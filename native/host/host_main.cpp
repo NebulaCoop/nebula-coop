@@ -9330,7 +9330,6 @@ int main(int argc, char** argv) {
     gCoopSaves.emplace(gSaveRoot / "coop_saves");
     gCoopMenu.set_saves(&*gCoopSaves);
     gCoopMenu.set_mods_source(coop_room_mods);
-    std::error_code error;
     if (gDevStart.on) {
         const std::string said = "on; saves in " + galaxy::path_text(gSaveRoot);
         log_line("dev mode:", said.c_str());
