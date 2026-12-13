@@ -10,3 +10,9 @@
 # The build machine's user folder, baked into compiled binaries (Rust binary metadata and the like). Only GitHub's
 # runner account is let through, so a release built on, or carrying a path from, anyone's own PC still fails the check.
 C:\Users\runneradmin\
+
+# Bytes that read as e-mail addresses in tracked binary files: the game's PGO profile (an MSVC-mangled name,
+# "...PEA_K@Zv.Lz", native/pgo/game.profdata) and a cooked texture of a material test mod
+# (tests/mods/materials/3302-material-stripes/android-vulkan/3302-front).
+@Zv.Lz
+@Y.VI

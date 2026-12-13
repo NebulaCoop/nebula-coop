@@ -685,7 +685,7 @@ class PushTest(unittest.TestCase):
         self.assertEqual(git(self.t.origin, "diff", "--name-only", first, second)[1], "STATUS.md\nprogress-data.json")
 
     def test_the_live_data_goes_out_with_a_home_folder_written_short(self):
-        lv.append_fault(self.t.live, 1, "A.1", "TOOL", "harness/self", "C:\\Users\\someone\\AppData\\x.log is missing", now=NOW)
+        lv.append_fault(self.t.live, 1, "A.1", "TOOL", "harness/self", "C:\\Users\\someone\\AppData\\x.log is missing", now=NOW)  # release-check: allow
         self.t.run(["page"], expect=0)
         text = git(self.t.origin, "show", "%s:progress-data.json" % self.tip())[1]
         self.assertNotIn("someone", text)
