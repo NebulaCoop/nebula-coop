@@ -76,6 +76,7 @@ void OceanRing::init(const TableIter& rIter) {
     MR::initDefaultPos(this, rIter);
     initRailRider(rIter);
     initPoints();
+    mSegBlocks.init(mSegCount, [this](s32 seg) -> const Vec3f& { return getPoint(cCenterPoint, seg)->mOrigPos; });
     mRingDrawer = new OceanRingDrawer(this);
     calcClippingBox();
     WaterAreaFunction::entryOceanRing(this);
@@ -182,22 +183,16 @@ bool OceanRing::calcWaterInfo(const Vec3f& rPos, const Vec3f& rGravity, WaterInf
     return true;
 }
 
+// The first segment whose center point is nearest rPos, as the walk of every segment found it.
+s32 OceanRing::findNearestSeg(const Vec3f& rPos) const {
+    return mSegBlocks.find(mSegCount, [this](s32 seg) -> const Vec3f& { return getPoint(cCenterPoint, seg)->mOrigPos; }, rPos);
+}
+
 // The rail coord nearest rPos (by the nearest center point and the foot on the segment toward the nearer
 // neighbour). pNearPos gets the foot, pDir the rail direction there, pCrossPos the foot on the cross-section.
 f32 OceanRing::calcNearestPos(const Vec3f& rPos, Vec3f* pNearPos, Vec3f* pDir, Vec3f* pCrossPos) const {
-    WaterPoint* pNearest = getPoint(cCenterPoint, 0);
-    f32 nearestDist = pNearest->mOrigPos.distance(rPos);
-
-    s32 nearestSeg = 0;
-    for (s32 seg = 1; seg < mSegCount; seg++) {
-        WaterPoint* pPoint = getPoint(cCenterPoint, seg);
-        f32 dist = pPoint->mOrigPos.distance(rPos);
-        if (dist < nearestDist) {
-            nearestDist = dist;
-            pNearest = pPoint;
-            nearestSeg = seg;
-        }
-    }
+    const s32 nearestSeg = findNearestSeg(rPos);
+    WaterPoint* pNearest = getPoint(cCenterPoint, nearestSeg);
 
     f32 coord = 0.0f;
     if (nearestSeg > 0 && nearestSeg < mSegCount - 1) {

@@ -11,11 +11,15 @@
 #include "Game/System/GameSystem.hpp"
 #include "Game/System/NebulaSaveImport.hpp"
 #include "Game/System/NebulaHost.hpp"
+#include "Game/System/GameSystemObjHolder.hpp"
+#include "Game/System/MessageHolder.hpp"
 #include "Game/System/NebulaMods.hpp"
 #include "Game/System/NebulaCoopMods.hpp"
 #include "Game/System/NebulaLoadTrace.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/Render/FrameList.hpp"
+#include "Game/Map/LightFunction.hpp"
+#include "Game/Mii/MiiHead.hpp"
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/NameObj/NameObjRegister.hpp"
 #include "Game/Scene/GameScene.hpp"
@@ -45,6 +49,7 @@
 #include "Game/Screen/NebulaMenuFocus.hpp"
 #include "Game/Screen/NebulaPrepare.hpp"
 #include "Game/Screen/NebulaSettingsMenu.hpp"
+#include "Game/Screen/NebulaFrameCounter.hpp"
 #include "Game/Screen/NebulaIcons.hpp"
 #include "Game/System/NebulaCutsceneSkip.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
@@ -68,9 +73,6 @@ namespace {
     u32 sOwnSlots[Own_Count];
 
     void drawOwn(u32 which) {
-        if (sOwnSlots[which] == 0) {
-            sOwnSlots[which] = Frame::newSlot();
-        }
         Frame::setObject(sOwnSlots[which], 0);
     }
 }  // namespace
@@ -79,7 +81,7 @@ namespace {
 extern "C" void nebula_game_main(void) {
     // Mods start here and hooks change only here (LumaCore.game_thread, docs/modding/concepts/how-nebula-loads-mods.md).
     luma::markGameThread();
-    NebulaArena::create(nullptr);
+    NebulaArena::create(nullptr)->setName("root");
     Ui::LytInit();
     Arenas::create();
     Arenas::permanent()->makeCurrent();
@@ -111,6 +113,11 @@ void GameSystem::init() {
     initNerve(GET_NERVE(GameSystem, GameSystemInitializeAudio));
     mSequenceDirector = new GameSequenceDirector();
     Frame::initDefaults();
+    LightFunction::initFixedLights();
+    Mii::initIconLight();
+    for (u32& rSlot : sOwnSlots) {
+        rSlot = Frame::newSlot();
+    }
     mSceneController = new GameSystemSceneController();
     mObjHolder->init();
     mErrorWatcher = new GameSystemErrorWatcher();
@@ -213,7 +220,17 @@ void GameSystem::frameLoop() {
 }
 
 void GameSystem::drawFrame() {
+    // A test's `paths` line (FRAME-MODEL 2.7.3): the groups of the switched steps by the old path, or the named groups by
+    // the new path too (a comparison, 2.7.4, is a second run of the same tour with that line). One list a frame.
+    const NebulaHostServices* const pHost = nebula_host();
+    const u32 paths = pHost->option(pHost->user, NEBULA_OPTION_RENDER_PATHS);
+    const u32 newGroups = paths != 0 ? pHost->option(pHost->user, NEBULA_OPTION_RENDER_PATHS_NEW) : 0u;
     GameFrame::begin();
+    if (paths == 1) {
+        Frame::setPaths(0u);
+    } else if (paths == 2) {
+        Frame::setPaths(RenderPath::defaultNew() | newGroups);
+    }
     draw();
     GameFrame::end();
 }
@@ -251,12 +268,15 @@ void GameSystem::draw() {
     // A diagnostics run's start: black under its panel until its first stage shows.
     SingletonHolder< GameSystemRestartProcess >::get()->drawHoldCover();
     NebulaBenchmarkPanel::draw();
+    NebulaFrameCounter::draw();
     // The mods' present point: every frame shown, over the game's screens and under Nebula's settings menu.
     luma::draw::point(LUMA_DRAW_PRESENT);
     if (isSettingsShown) {
         drawOwn(Own_Settings);
         NebulaSettingsMenu::draw();
-        mObjHolder->drawStarPointer();
+        if (NebulaSettingsMenu::isPointerShown()) {
+            mObjHolder->drawStarPointer();
+        }
     }
     drawOwn(Own_Restart);
     SingletonHolder< GameSystemRestartProcess >::get()->draw();
@@ -275,6 +295,9 @@ void GameSystem::update() {
     NebulaCoopMods::update();  // the room's players for mods, and their co-op events; nothing while no mod runs
     NebulaBenchmarkPanel::update();
     NebulaSaveImport::update();  // the settings' save import's read; one load when none waits
+    if (mObjHolder->mMessageHolder != nullptr) {
+        mObjHolder->mMessageHolder->reloadIfAsked();  // Dev Mode's messages reload; one host call
+    }
     luma::takeOutRequested();  // mods asked to be taken out (reload.md 2); one load when none is
     luma::frame();             // replaced hook lists and taken-out mods no call holds; nothing when there are none
     luma::services::frameStart();  // the services' events, then time's frame handlers; one load when nothing waits
@@ -364,6 +387,7 @@ void GameSystem::updateSceneController() {
     mObjHolder->updateAudioSystem();
 
     NebulaHost::gameContext(NEBULA_CONTEXT_SCREEN_COVERED, MR::isScreenCoveredByWipe() ? 1 : 0);
+    NebulaHost::gameContext(NEBULA_CONTEXT_SCENE_LOADING, mSceneController->isNerveNormal() ? 0 : 1);
 }
 
 void GameSystem::calcAnim() {

@@ -6,6 +6,8 @@
 // render_frame() call rather than leaving a frozen display.
 
 #include "galaxy/platform_time.h"
+#include "galaxy/render/list_still.h"
+#include "galaxy/render/game_bloom_shape.h"
 #include "galaxy/render/ambient_occlusion_objects.h"
 #include "galaxy/render/frame_pass.h"
 #include "galaxy/render/movie_playback.h"
@@ -27,6 +29,9 @@
 #include "galaxy/frame_telemetry.h"
 #include "render/core/draw_record.h"
 #include "render/core/frame_core.h"
+#include "render/core/instance_blocks.h"
+#include "render/core/material_block.h"
+#include "render/core/pass_replay.h"
 #include "render/core/pipelines.h"
 
 #include <array>
@@ -72,7 +77,7 @@ public:
 
     bool initialize(int width, int height);
     [[nodiscard]] std::string startup_failure() const { return renderer_.startup_failure(); }
-    void render_frame(bool present_swap_chain = true, bool black = false);
+    void render_frame(bool present_swap_chain = true, bool black = false, bool list_shows = false);
     void present_cached_display(
         bool black,
         bool present_swap_chain = true);
@@ -89,14 +94,19 @@ public:
     }
     // Services, on the game's thread.
     [[nodiscard]] core::Registries& registries() noexcept { return registries_; }
+    void count_every_draw(bool on) noexcept { count_every_draw_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t draws_counted() const noexcept { return draws_counted_.load(std::memory_order_relaxed); }
     [[nodiscard]] PipelineProgress pipeline_progress() const noexcept {
         const std::uint32_t queued = pipelines_queued_.load(std::memory_order_relaxed);
         // Registered counts from the moment the game names a pipeline: the cook's list, registered at the start, is
         // still to make before the render thread has been handed it (the title's wait asks in those first frames).
         const std::uint32_t count = registries_.registered_pipeline_count();
         return {static_cast<std::uint32_t>(pipelines_.created()), pipelines_.pending() + (count > queued ? count - queued : 0u),
-                pipelines_.warm()};
+                pipelines_.later(), pipelines_.warm()};
     }
+    void set_pipelines_hurried(bool hurried) noexcept { pipelines_.set_hurried(hurried); }
+    // Taken by the render thread's next queueing of the registered pipelines (render_api.h).
+    void drain_pipelines() noexcept { pipelines_drain_.store(true, std::memory_order_release); }
     [[nodiscard]] TextureStore& textures() noexcept { return texture_store_; }
     // The list the next render_frame hands over.
     void attach_frame_list(NebulaFrameList* list) noexcept { producer_list_ = list; }
@@ -164,6 +174,15 @@ private:
         // The moment of the step that made it on the step clock (set_step_moment); 0 none.
         std::int64_t step_moment_qpc = 0;
         NebulaFrameList* list = nullptr;
+        // The output's shape the game built the list for (g_display_aspect_word as it was handed over): the renderer fits
+        // the list's pictures with it (drawn_display_aspect).
+        std::uint64_t aspect_word = 0u;
+        // The list's own arrival: when the game handed it over (QPC, its thread) and the moment of the step that made
+        // it; with in-between pictures its sequence starts from these (I-004), not from the present asked later.
+        std::int64_t list_asked_qpc = 0;
+        std::int64_t list_step_qpc = 0;
+        // The game shows the list's picture (render_frame `list_shows`): its sequence starts as it arrives.
+        bool shows = false;
     };
 
     void reset_session_state();
@@ -187,6 +206,11 @@ private:
     void present_black_picture(bool in_frame);
     bool black_shown_ = false;
     PointerResponseStamp producer_pointer_response_{}, render_pointer_response_{}, last_response_{};
+    // --diagnostics pointer-latency: the stamp of the pointer drawn at a picture's moment (draw_walker.cpp) and of the
+    // step's sample a list shows (render_core.cpp), each with the position it answered.
+    PointerResponseStamp present_stamp_{};
+    float present_pointer_last_[2] = {0.0f, 0.0f};
+    std::uint64_t present_moved_pictures_ = 0u;
     // Render thread: inside GameScene::draw3D (between the scene markers).
     bool scene_phase_ = false;
     std::atomic<unsigned> bloom_route_{0u};
@@ -199,7 +223,7 @@ private:
     bool ambient_occlusion_ = false;
     // The view of a perspective scene draw for ambient occlusion: its projection with the upscaler's jitter, depth
     // range and viewport.
-    [[nodiscard]] SceneView scene_depth_view(const float terms[6], const ScaledViewport& viewport) const;
+    [[nodiscard]] SceneView scene_depth_view(const core::ViewProjection& projection, const ScaledViewport& viewport) const;
     // A list and what came with it, from its arrival until nothing can read it.
     struct ListEntry {
         core::ListData data;
@@ -207,10 +231,14 @@ private:
         PointerResponseStamp pointer_response{};
         bool prerecorded_movie = false;
         MovieFrameMark movie_frame{};
+        std::uint64_t still_run = 0u;  // its picture's run (list_still.h); 0 a moving one
         // What the services queued before this list, applied at its first walk.
         core::RegistryOps registry_ops;
         std::shared_ptr<TextureStore::Ops> texture_ops;
         bool ops_waiting = false;
+        // 2D: not drawn, its picture one the present rate leaves unshown (list_may_go_undrawn); the next list goes back
+        // to the game with it and pairs with the list before it.
+        bool undrawn = false;
     };
     struct WalkState {
         core::ListData* now = nullptr;
@@ -220,6 +248,7 @@ private:
         std::uint32_t rows_base = 0u;
         gpu::Address rows_address = 0u, instances = 0u, ring_vertices = 0u, ring_indices = 0u;
         bool between = false, same_list_ring = false;
+        bool compose_gpu = false;  // the compose pass makes the blocks' rows this walk (ListData::gpu_block: the blocks it makes)
         float mip_lines = 0.0f;  // log2 of the frame's lines over the authored lines, taken once per walk (every draw's table reads it)
     };
     struct WalkView {
@@ -228,6 +257,8 @@ private:
         gpu::Rect scissor{};
         gpu::ViewportRect viewport{};
         float frame_height = 0.0f;
+        // Pixels a distance of 1 at depth 1 spans on the picture shown (far_fade); 0 for an orthographic view.
+        float pixel_scale = 0.0f;
         bool empty = false;
     };
     // A generated frame's target has a copy of its own, named by this bit.
@@ -243,44 +274,136 @@ private:
     std::vector<core::TextureLists::Place> released_lists_;
     void give_up_released_lists();
     void walk_frame(ListEntry& entry, const core::WalkTime& time, bool present);
-    void flush_waiting_list();
+    // A picture of `list` was presented: the second of a 3-D scene after a load ends g_load_end_pending (G10.13).
+    void note_load_end_shown(const NebulaFrameList& list) noexcept;
+    unsigned load_end_shown_ = 0u;
     void scan_list(core::ListData& now);
     void prepare_walk(core::ListData& now, core::ListData* before, const core::WalkTime& time);
+    // `placed`: which pointer sources placed views this picture (bit 0 the pointer, bit 1 the finger); their blocks
+    // (walk_block_placed_) are packed without motions.
+    void plan_compose(core::ListData& now, const core::ListData* before, bool moving, std::uint8_t placed);
+    [[nodiscard]] bool keep_compose_inputs(core::ListData& now);
+    void release_compose_inputs(core::ListData& now) noexcept;
     void walk_list(core::ListData& now, core::ListData* before, const core::WalkTime& time);
     void walk_pass(core::ListData& now, std::uint32_t index, std::uint32_t& target_channels);
+    // NEBULA_PASS_COPY_FRAME: the frame so far, or before the list draws it the picture shown last, as `target`'s.
+    void walk_copy_frame(std::uint32_t target, std::uint32_t channels, bool before_frame);
+    // A list-only copy the list before left unmade, read by `pass` before this list's own: made here (frame_plan.h).
+    void fill_unmade_copies(const NebulaFrameList& list, const NebulaFramePass& pass);
     void set_scene_sky(const NebulaFramePass& scene_begin);
     void walk_draw_pass(const NebulaFramePass& pass);
     // The pass's draws, resolved in order and handed to `encoder` (draw_walker.cpp: drawn at once, or recorded for chunks).
     template <class Draws>
     void walk_draw_items(const NebulaFramePass& pass, Draws& encoder);
+    // G10.15: far scenery's (NEBULA_ITEM_FAR) share of the eased detail level as a fade (detail_fade: kFadeSteps all of it,
+    // 0 none), by its bound's span on the picture shown.
+    [[nodiscard]] unsigned far_fade(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
+                                    const core::GpuMesh* mesh, const WalkView& view) const noexcept;
+    // A curved mesh's refined triangles' share as a fade (kFadeSteps all of them, 0 the plain ones), by how far its plain
+    // bow (the cook's) stands off the round shape on the picture shown.
+    [[nodiscard]] unsigned refine_fade(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
+                                       const core::GpuMesh& mesh, const WalkView& view) const noexcept;
+    // A game pipeline's fading form (core/fade_stencil.h: kStateFadeBelow, or kStateFadeAbove for a cross-fade's other
+    // side), registered on first asking; null until made.
+    [[nodiscard]] gpu::Pipeline* fade_pipeline(std::uint32_t id, const core::PipelineEntry& entry, unsigned variant, std::uint8_t aux,
+                                               bool above = false);
+    // Registers the fading forms a far item (`both` false: the one side) or a curved mesh (both sides) of pipeline `id`
+    // can need, and the pattern's, the first time one is drawn at any share: the background workers make them before
+    // its first fade.
+    void ask_fade_forms(std::uint32_t id, const core::PipelineEntry& entry, bool both);
+    // The dither's steps written into the stencil's high bits over the whole target (erase: set to 0 again), in the pass
+    // form `aux` of the draw that asks (no pass change).
+    template <class Draws>
+    bool fade_pattern(Draws& encoder, bool erase, std::uint8_t aux);
     [[nodiscard]] unsigned recording_workers(const NebulaFramePass& pass) const;
-    void submit_recorded(unsigned workers);
+    void submit_recorded(const gpu::DrawRecorder& record, unsigned workers);
     gpu::DrawRecorder draw_record_;
     std::vector<std::uint8_t> record_chunk_aux_;
     std::unique_ptr<core::RecordPool> record_pool_;
+    // G2.8 (I-003, core/pass_replay.h): the list's draw passes as its first in-between picture recorded them, by pass, and
+    // what this walk does with them.
+    enum class ReplayWalk : std::uint8_t { None, Record, Replay };
+    ReplayWalk replay_walk_ = ReplayWalk::None;
+    std::vector<core::PassReplay> replays_;
+    std::uint64_t replay_list_ = 0u, replay_before_ = 0u;  // the serials of the pair recorded (replay_list_ 0: none)
+    std::vector<std::uint8_t> replay_pass_sorted_;  // per pass: a sort run orders it at the picture's camera (walked)
+    std::vector<core::ReplayTable> replay_tables_;  // this picture's texture tables, by the record's table slot
+    std::unordered_map<std::uint32_t, std::uint32_t> replay_table_slots_;  // while recording: table id -> slot
+    // The pair's ends for item_culled_pair (prepare_pair_cull): each camera at t = 0 and t = 1, the larger of its stretches,
+    // its turn (radians) and eye move over the pair; whether a view's side planes hold over the pair.
+    struct PairCamera {
+        Affine34 ends[2]{};
+        float stretch = 0.0f, turn = 0.0f, moved = 0.0f;
+    };
+    std::vector<PairCamera> pair_cameras_;
+    std::vector<std::uint8_t> pair_view_fixed_;
+    std::uint64_t stat_replayed_passes_ = 0u, stat_recorded_passes_ = 0u;
+    // --diagnostics replay-check: the pass walked again at a replayed picture, and the passes checked and found different.
+    core::PassReplay replay_check_;
+    std::uint64_t replay_checked_ = 0u, replay_differed_ = 0u;
+    void check_replay(const core::PassReplay& replay, const NebulaFramePass& pass, unsigned workers);
+    [[nodiscard]] core::ReplayKey replay_key();
+    void prepare_pair_cull();
+    void replay_pass(core::PassReplay& replay, const NebulaFramePass& pass, unsigned workers);
     const WalkView& walk_view(std::uint32_t index, const NebulaFramePass& pass);
     const core::StaticSlot& walk_material(std::uint32_t index);
     // Makes a frame constants entry's rows as this walk uploads them: the list's own, or at t (kept in walk_lerped_).
     void walk_material_settle(std::uint32_t index);
+    // The record of the list before that the entry moves from at this walk's t, or null.
+    [[nodiscard]] const NebulaFrameConstants* walk_material_before(std::uint32_t index) const;
+    // The same at any picture of the pair, in-between or not (G2.8).
+    [[nodiscard]] const NebulaFrameConstants* material_pair(std::uint32_t index) const;
+    // A step-3 new-path record's rows from `list` (number `serial`): its block with the values over it (FRAME-MODEL 2.11).
+    void walk_material_build(const NebulaFrameList& list, std::uint32_t serial, const NebulaFrameConstants& constants,
+                             float (*out)[4]) const;
+    // Step 3's engine (FRAME-MODEL 2.11): the material instances' values by list, and their blocks written once.
+    core::MaterialInstances material_instances_;
+    core::InstanceBlocks instance_blocks_;
+    std::vector<std::uint32_t> forgotten_instances_;
+    std::uint64_t material_ring_blocks_ = 0u;  // new-path blocks made for a walk (--diagnostics gpu-passes)
+    // --diagnostics gpu-passes: the material bytes the lists carried (constants records, sources, their values, ambient
+    // pairs) and the lists, since the last [draw-counts]; the blocks written as of it.
+    std::uint64_t material_list_bytes_ = 0u, material_lists_ = 0u;
+    std::uint64_t ring_vertex_list_bytes_ = 0u, ring_index_list_bytes_ = 0u;  // the lists' ring bytes, as many lists
+    std::uint64_t reported_ring_blocks_ = 0u, reported_instance_writes_ = 0u;
     // A settled entry's rows. Reads only: a pointer from it stays valid until the next walk_material_settle.
     [[nodiscard]] const float* walk_material_rows(std::uint32_t index) const;
     // One material at this walk's t: one entry, one registered slot, or rows the same to the byte.
     [[nodiscard]] bool walk_same_material(std::uint32_t a, std::uint32_t b);
-    // The ring draws from `first` that are one draw with it; their indices in `index_count`.
-    [[nodiscard]] std::uint32_t merge_ring_run(std::uint32_t first, std::uint32_t end, std::uint32_t matrix_at,
-                                               std::uint32_t& index_count);
-    // The table's texture list for this walk: the buffer and its first pair (DrawRoot::table). Direct3D 12, and Vulkan with
-    // descriptor indexing (renderer_.bindless()).
-    void walk_tables(std::uint32_t id, gpu::Address& lists, std::uint32_t& first);
+    // One material at every t of the pair (G2.8: a recorded pass joins draws only so).
+    [[nodiscard]] bool walk_same_material_always(std::uint32_t a, std::uint32_t b);
+    // Per entry: walk_material gave its registered block as it is (the same at every picture of the list).
+    std::vector<std::uint8_t> walk_constants_static_;
+    // The ring draws from `first` drawn under its state, each through its own instance row; their indices in `index_count`.
+    // `always`: joined only under one material at every t (walk_same_material_always).
+    [[nodiscard]] std::uint32_t merge_ring_run(std::uint32_t first, std::uint32_t end, std::uint32_t& index_count, bool always);
+    // The table's texture list for this walk: the buffer, its first pair (DrawRoot::table) and the first pair of the target
+    // slots beside it (DrawRoot::maps). Direct3D 12, Vulkan with descriptor indexing and Metal with arrays
+    // (renderer_.bindless()).
+    void walk_tables(std::uint32_t id, gpu::Address& lists, std::uint32_t& first, std::uint32_t& targets);
     std::vector<TextureHandle> walk_handles_;
     std::vector<std::uint32_t> walk_pairs_;
+    // Each target's number and the slots of its pictures as they stand (core::TargetSlots), written once a state.
+    core::TargetSlots target_slots_;
+    struct TargetState {
+        std::uint64_t walk = ~0ull, views = 0u, notes = 0u;
+        std::uint32_t generation = 0u;
+        [[nodiscard]] bool operator==(const TargetState&) const noexcept = default;
+    };
+    TargetState target_state_seen_{};
+    std::uint64_t target_state_ = 0u;
 #if defined(NEBULA_GPU_VULKAN) || defined(NEBULA_GPU_METAL) || defined(NEBULA_GPU_D3D11)
     // Vulkan without descriptor indexing: the table's descriptor sets, as many maps as a bound table holds.
     void walk_bound_tables(std::uint32_t id, gpu::Table& textures, gpu::Table& samplers, std::uint32_t& map_bias);
     std::vector<SamplerKey> walk_keys_;
 #endif
+    [[nodiscard]] bool ao_places(std::uint32_t block);
+    [[nodiscard]] const std::array<float, 4>* cull_bound(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
+                                                         const core::GpuMesh* mesh) const noexcept;
     [[nodiscard]] bool item_culled(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
                                    const core::GpuMesh* mesh) noexcept;
+    [[nodiscard]] bool item_culled_pair(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
+                                        const core::GpuMesh* mesh) const noexcept;
     [[nodiscard]] gpu::Address ring_item_before(std::uint32_t index, gpu::Address own) const noexcept;
     void walk_scene_begin(const NebulaFramePass& pass);
     void walk_opaque_end(const NebulaFramePass& pass);
@@ -290,6 +413,7 @@ private:
     void walk_show();
     // draw.post (docs/modding/reference/services/draw.md): a mod's post program full screen into a new picture, the frame from there.
     void walk_post(const NebulaFrameList& list, const NebulaFramePass& pass);
+    static bloom::Values bloom_values(const NebulaFrameList& list, const NebulaFramePass& pass);
     // draw.native (docs/modding/reference/services/draw.md): a mod's own GPU commands at a draw point, on this thread.
     void walk_native(const NebulaFrameList& list, const NebulaFramePass& pass);
     [[nodiscard]] bool generated_written(std::uint32_t texture) const noexcept;
@@ -335,38 +459,90 @@ private:
     std::vector<std::unique_ptr<ListEntry>> free_lists_;
     std::uint32_t list_serial_ = 0u;
     std::atomic<std::uint32_t> pipelines_queued_{0u};
+    std::atomic<bool> pipelines_drain_{false};  // drain_pipelines: made before the next picture
     std::uint32_t pipelines_settings_ = ~0u;
+    std::uint32_t pipelines_noted_ = 0u;  // the registered pipelines handed to note_registered once (render thread)
     bool pixel_lit_ = false;
 
     WalkState walk_{};
     std::uint64_t walk_serial_ = 0u;
     // Counts the frame captures and takes that published a target's picture in another image (a new view): a table naming
-    // a target, written earlier in the walk, names it again after one.
+    // a target, written earlier in the walk, names it again after one (a bound table).
     std::uint64_t pictures_moved_ = 0u;
     std::vector<Affine34> walk_cameras_;
+    std::vector<core::ItemRange> walk_ranges_;  // a draw pass's items in the order drawn (core::ordered_ranges)
+    core::OrderScratch walk_order_;
+    std::vector<float> walk_camera_stretch_;  // per camera at t, core::view_stretch: an item bound's radius in its view
     std::vector<std::uint32_t> walk_block_rows_, walk_block_world_, walk_previous_;
     std::vector<std::uint32_t> walk_light_rows_;  // per light set: its header row in this walk's rows
-    std::vector<float> walk_rows_, walk_joints_, walk_lerped_;
-    std::vector<float> walk_skin_;            // a weighted block's joint products (core::ComposeInput::skin)
-    std::vector<std::uint8_t> walk_skin_made_;
-    std::vector<std::array<float, 6>> walk_view_terms_, walk_view_previous_;
+    std::vector<float> walk_rows_, walk_lerped_;
+    std::vector<float> walk_ao_rows_;  // ao_places': a block's places for the reflection's occlusion
+    std::vector<core::ViewProjection> walk_view_projections_, walk_view_previous_;
+    // G2.6: the views a move places at this picture, and the blocks their items draw with (1 each).
+    std::vector<std::uint8_t> walk_view_placed_, walk_block_placed_;
     std::vector<std::array<float, 16>> walk_view_planes_;  // item_culled's four side planes a view: normal, length
     std::vector<WalkView> walk_views_;
     std::vector<core::StaticSlot> walk_constants_;
     std::vector<std::uint8_t> walk_constants_known_;
     std::vector<std::uint32_t> walk_material_at_;  // per entry: its rows' place in walk_lerped_, the list's, or not yet
     std::vector<std::byte> walk_ring_stage_;        // the ring's vertices with positions moved at t, before they are copied out
-    std::byte* walk_ring_cpu_ = nullptr;            // this walk's copies of the ring's vertices and indices
-    std::uint32_t* walk_index_cpu_ = nullptr;
     std::uint64_t walk_view_stamp_ = 0u;
     gpu::Address walk_rows_ring_ = 0u, walk_vertex_ring_ = 0u, walk_ring_previous_ = 0u;
-    const float (*walk_rows_cpu_)[4] = nullptr;
     std::byte* walk_rows_upload_ = nullptr;  // the same rows in the frame's upload memory
     std::unordered_map<std::uint32_t, std::uint64_t> generated_written_;
+    std::uint64_t generated_notes_ = 0u;  // note_generated_written's calls: a target read after one reads the copy
     float sky_up_[3]{0.0f, 1.0f, 0.0f};
     std::uint32_t view_flags_ = 0u;  // ViewRows::view_flags
     bool target_open_ = false;
+    // The list-only copies the last list walked left unmade, {target, channels} (fill_unmade_copies): a real walk's and an
+    // in-between one's, which name their own pictures.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> unmade_copies_[2];
+    bool walk_frame_drawn_ = false;  // the walk has drawn a pass of the list in place: the frame is this list's
     std::uint64_t stat_items_culled_ = 0u, stat_draws_no_pipeline_ = 0u;
+    // The compose pass's jobs dispatched, and the walks whose compose blocks the CPU made (the renderer could not run it).
+    std::uint64_t stat_compose_jobs_ = 0u, stat_compose_missed_walks_ = 0u;
+    unsigned compose_room_missed_ = 0u;  // walks the matrix ring had no room for the compose pass in (logged five times)
+    std::vector<const core::ModelTables*> compose_models_;  // plan_compose's: each block's tables, or null
+    std::uint64_t stat_rows_qpc_ = 0u, stat_rows_walks_ = 0u;  // the walks' time to the end of their rows, and how many
+    // --diagnostics gpu-passes: what the walks drew against what the lists asked, summed over kDrawCountWalks walks
+    // ([draw-counts], G10.11). Triangles are indices / 3 (vertices / 3 without indices), lines and points as the same.
+    struct DrawCounts {
+        std::uint64_t walks = 0u, draw_passes = 0u, target_passes = 0u, items = 0u, culled = 0u, draws = 0u, instances = 0u;
+        std::uint64_t recorded_passes = 0u;  // draw passes recorded in chunks (recording_workers)
+        std::uint64_t tris_asked = 0u, tris_drawn = 0u, refined_draws = 0u, refined_extra = 0u;
+        std::uint64_t pipeline_changes = 0u, material_changes = 0u, texture_changes = 0u;
+        std::uint64_t asked_scene = 0u, drawn_scene = 0u, asked_target = 0u, drawn_target = 0u;
+        std::uint64_t light_sets = 0u, lights = 0u, world_lights = 0u;  // the list's, each walk (FRAME-MODEL 2.14)
+        // G10.15: far items, those the detail level left out, the draws through a fading form, the fading draws whose form
+        // was not made yet (drawn whole from half their share, else left out), the dither's writes and erases, and the
+        // eased detail level summed.
+        std::uint64_t far_items = 0u, far_out = 0u, faded_draws = 0u, fade_unmade = 0u, fade_patterns = 0u;
+        std::uint64_t cross_fades = 0u;  // curved meshes drawn on both sides of the dither (refined and plain)
+        double detail_sum = 0.0;
+        std::uint64_t copies_unmade = 0u;  // list-only copies the plans left unmade (G10.16)
+        // G10.15's pops between two real pictures (note_fade_seen): an item whole in one and left out in the next or back,
+        // a curved mesh's plain and refined triangles switched with no cross-fade between; at a level change apart.
+        std::uint64_t far_pops = 0u, far_pops_level = 0u, curve_pops = 0u, curve_pops_level = 0u;
+        // Jumps that are not the levels' pops, counted apart: at a camera cut of the game's, an item whose far flag the
+        // game changed between the two (its running distance crossed), one drawn whole or left out because its fading
+        // form was not made yet; a curved mesh's switch while it fades as far scenery (inside that fade).
+        std::uint64_t pops_cut = 0u, pops_far_flag = 0u, pops_unmade = 0u, pops_in_fade = 0u;
+        // A jump with NEBULA_ITEM_FAR_NEAR_STEPS game steps or more between the two pictures (a hitch: the screen held).
+        std::uint64_t pops_hitch = 0u;
+        std::uint64_t copies_filled = 0u;  // of those, made in the next list where it read them before its own
+    };
+    DrawCounts draw_counts_{};
+    bool count_draws_ = false;  // sampled at each walk's start
+    const void* count_last_pipeline_ = nullptr;
+    std::uint32_t count_last_material_ = NEBULA_NONE32, count_last_textures_ = NEBULA_NONE32;
+    void report_draw_counts();
+    // The start check (host --start-check, P-346): every walk counts its draws, whatever the diagnostics ask; the draws
+    // drawn so far, for the check to read once the render thread is idle.
+    std::atomic<bool> count_every_draw_{false};
+    std::atomic<std::uint64_t> draws_counted_{0u};
+    std::uint64_t draws_reported_ = 0u;  // render thread: the draws of the counts reported (report_draw_counts) so far
+    void count_draw(const NebulaFrameItem& item, const core::GpuMesh* mesh, const NebulaFramePass& pass, const void* pipeline,
+                    std::uint32_t instances, std::uint32_t ring_indices, bool refined) noexcept;
 
     // Render thread: the chunk being rendered ended a game frame (a new picture).
     bool picture_made_in_chunk_ = false;
@@ -378,12 +554,29 @@ private:
         explicit ScheduleView(RenderCore& core) noexcept : core_(core) {}
         [[nodiscard]] ScheduleSettings settings() const override;
         [[nodiscard]] bool vblank_grid(std::int64_t& vblank, std::int64_t& period) const override;
+        [[nodiscard]] bool variable_refresh(double& cap) const override;
         [[nodiscard]] double generated_gpu_ms() const override;
         [[nodiscard]] bool temporal_upscaling() const override;
         void suspend_temporal_upscaling(double generated_ms) override;
         void reset_generated_gpu_ms() override;
         [[nodiscard]] bool benchmark() const override;
         [[nodiscard]] bool tracing() const override;
+        [[nodiscard]] bool display_time(std::int64_t present, std::int64_t& shown) const override;
+        [[nodiscard]] bool last_shown(ShownPicture& picture) override;
+        [[nodiscard]] unsigned present_queue() const override;
+        [[nodiscard]] bool queue_time(std::int64_t present, std::int64_t& shown) const override;
+        [[nodiscard]] bool resolution(unsigned& sixteenths, unsigned& floor) const override;
+        void set_resolution_budget(double budget_ms) override;
+        [[nodiscard]] double thermal_headroom() const override;
+        [[nodiscard]] double thermal_ahead() const override;
+        [[nodiscard]] double thermal_light() const override;
+        [[nodiscard]] bool ready_tight(double& share) const override;
+        [[nodiscard]] bool late_presents(unsigned& late) override;
+        [[nodiscard]] bool late_arbiter() const override;
+        [[nodiscard]] int game_mode() const override;
+        [[nodiscard]] bool battery_ignored() const override;
+        void set_resolution_ceiling(unsigned sixteenths) override;
+        [[nodiscard]] bool old_governors() const override;
 
     private:
         RenderCore& core_;
@@ -391,16 +584,13 @@ private:
     ScheduleView schedule_view_{*this};
     // When each picture between two game frames is shown (frame_schedule.h).
     FrameSchedule schedule_{schedule_view_, galaxy::qpc_frequency()};
-    // The game frame the playing sequence ends on.
+    // The game frame the playing sequence ends on, and the one whose sequence waits for its reference
+    // (FrameSchedule::waiting).
     ListEntry* interp_entry_ = nullptr;
-
-    // A ready frame's present arrived inside a render chunk: the render loop
-    // finishes the playing sequence, then starts this one.
-    bool interp_start_pending_ = false;
-    void run_pending_interp_start();
-    // A recorded frame whose present arrives as a separate present.
-    bool interp_list_waiting_ = false;
-    ListEntry* interp_waiting_entry_ = nullptr;
+    ListEntry* interp_next_entry_ = nullptr;
+    // The newest list's sequence shows it (a list the game marked shown, FrameChunk::shows): the present the next step
+    // asks for only feeds the cadence count.
+    bool interp_list_shown_ = false;
     bool interp_stopping_ = false;        // render thread draining for a stop
     // A native overlay (the HOME Menu, the settings) up while no interpolated frames run, at a present rate above
     // 60 Hz (the interpolation's slots, or none at an unlimited rate): the latest frame presents again at each slot
@@ -416,11 +606,15 @@ private:
     std::uint64_t interp_slot_to_vblank_samples_ = 0;
     void note_present_vblank(std::int64_t slot);
     void skip_slot_for_depth();
-    // The starting frame's present_asked_qpc and step moment (FrameChunk::step_moment_qpc), for start_interp_sequence.
-    std::int64_t interp_present_asked_qpc_ = 0;
-    std::int64_t interp_step_moment_qpc_ = 0;
+    void note_schedule_stall(std::int64_t now);
     void supersede_interp_sequence();
-    void start_interp_sequence();
+    // `entry`'s sequence starts at its arrival (FrameChunk::list_asked_qpc, list_step_qpc): at once, or waiting for its
+    // reference while the playing one goes on.
+    void start_interp_sequence(ListEntry& entry, std::int64_t arrived, std::int64_t step);
+    // The waiting sequence begins, replacing the playing one (its frame walked unseen).
+    void begin_waiting_interp_sequence();
+    // The playing and the waiting sequences end, their frames walked unseen.
+    void end_interp_sequences();
     // The game thread's time blocked on the render thread (queue space, drains, completions, scene target peeks), in QPC
     // ticks: the generated frames' share of it tells their misses from the game's own.
     std::atomic<std::uint64_t> game_wait_qpc_{0};
@@ -445,7 +639,18 @@ private:
         unsigned restarts = 0u;       // timings started again for a changed setting
     };
     FirstStartCalibration calibration_;
+    // The first start's frame rate (render_config.h even_first_frame_rate, G10.8): taken once the display's kind is known;
+    // true after it is taken or where it is not to be (not a first start, a benchmark, a test's start). Render thread.
+    bool even_rate_done_ = false;
+    void choose_even_first_rate();
     void calibrate_first_start(bool scene, double walk_ms);
+    // G10.13 (list_still.h): the runs of the same picture, for the pacing record. Render thread.
+    [[nodiscard]] std::uint64_t list_still_run(const FrameChunk& chunk);
+    [[nodiscard]] std::uint64_t presented_still_run(const DisplayTexture& picture) noexcept;
+    ListStill list_still_;
+    std::uint64_t render_still_run_ = 0u;  // the walked list's, for the picture it draws
+    std::uint64_t still_pipelines_ = 0u;   // the pipelines made when the last picture was presented
+    bool still_after_black_ = false;
     void end_first_start_calibration(unsigned height, const char* why, bool performance = false);
     std::uint64_t interp_presented_ = 0;        // since the last stats report
     std::uint64_t interp_dropped_ = 0;
@@ -460,6 +665,8 @@ private:
     void note_interp_real_present();
     void report_interp_stats();
     std::int64_t interp_stats_qpc_ = 0;
+    std::int64_t interp_picture_qpc_ = 0;    // the last picture the schedule gave (0: none yet)
+    std::int64_t interp_stall_said_qpc_ = 0; // the last [schedule] stall line
     // Render thread: steps the interpolation sequence of the latest frame
     // (one generated frame or the real frame when due; `flush` presents the real
     // frame now and drops the remaining generated frames).
@@ -470,8 +677,9 @@ private:
     core::WalkTime interp_walk_time(const ListEntry& entry, float t, bool count);
     // `entry` walked at t (presented or not): the picture the temporal history now holds.
     void note_interp_walked(const ListEntry& entry, float t) noexcept;
-    // Render thread: until a present slot's moment (qpc_now() ticks), precisely (precise_wait.h).
-    static void interp_wait_until(std::int64_t due_qpc);
+    // Render thread: until a present slot's moment (qpc_now() ticks), precisely (precise_wait.h until); `held`: the
+    // display holds the picture to the time its present asks, so the wait spins nothing (until_held).
+    static void interp_wait_until(std::int64_t due_qpc, bool held);
     float scene_jitter_px_[2]{};
     // The walked list's scene camera, kept at its scene's end for the passes after it (draw.post's depth, draw.native's
     // matrices): the view (3x4 rows, the game's), its projection terms and viewport; `post_scene_known_` false before a
@@ -502,6 +710,9 @@ private:
     MoviePlayback movie_playback_;
     std::uint64_t movie_mods_generation_ = ~0ull;
     galaxy::ClockInterval movie_stats_report_{4'000};  // [movie] every four seconds while one plays
+    bool movie_drawn_since_report_ = false;            // and once more when it stops or the render thread ends
+    std::uint32_t movie_walks_ = 0;                    // walks that drew the movie: a report after its first 60
+    void report_movie_stats();
     std::array<std::uint64_t,512> pointer_latency_bins_{};
     std::uint64_t pointer_response_count_{}, pointer_latency_total_{}, pointer_latency_max_{}, pointer_report_ns_{};
     std::array<std::uint64_t,512> pointer_acquisition_age_bins_{};
@@ -577,12 +788,47 @@ private:
     // Present rates below the game's 60 Hz show the newest frame on their own cadence. A 30 Hz present
     // shows every other frame at full game speed.
     [[nodiscard]] bool skip_for_present_rate();
+    // A present queued behind `chunk`'s that shows its picture or a newer (render_queue.h present_left_for_newer);
+    // counted.
+    [[nodiscard]] bool newer_present_queued(const FrameChunk& chunk);
+    std::uint64_t presents_left_for_newer_ = 0u;  // since the start
     std::int64_t next_rate_present_qpc_ = 0;
+    // 2D: skip_for_present_rate's answer for a present an eighth of its period after now, without moving the cadence: the
+    // walk asks it before the present does.
+    [[nodiscard]] bool present_rate_leaves_out();
+    // 2D: whether a list that shows need not be drawn: its picture would go unshown at the present rate, and nothing the
+    // GPU must see (a frame copy for later lists, a test's picture, the first start's timing) depends on it.
+    [[nodiscard]] bool list_may_go_undrawn(const FrameChunk& chunk, const NebulaFrameList& list);
+    std::uint64_t undrawn_lists_ = 0u;  // since the start
 
     // A temporal scene's texture level shift in 32nds, from its render scale to the output's (0 outside one).
     float scene_mip_bias_ = 0.0f;
     // RenderConfig::curved_surfaces, sampled at each frame start.
     bool curved_refine_ = false;
+    // G10.15: the eased detail level (g_detail_eased, dynamic_resolution.h), sampled at each frame start; the fading forms
+    // of the game's pipelines (id << 1, their ids) and the dither pattern's pipelines (its four bits, the erase).
+    float detail_eased_ = 0.0f;
+    // What each item of the walk before and of this one drew (--diagnostics gpu-passes, real pictures only): its far share
+    // and its refined share, 0 to kFadeSteps (0xFF: not curved), keyed by its slot, part, pass, mesh and material and its
+    // turn among the walk's items of that key (count_fade_pops).
+    struct FadeSeen {
+        std::uint32_t generation = 0u;
+        std::uint8_t far_share = 0u, refine_share = 0u;
+        bool far_flag = false, unmade = false;
+        std::uint8_t probe = 0u;  // the n-th item of its key in the walk
+        std::uint32_t mesh = 0u, slot = 0u;
+    };
+    unsigned pops_named_ = 0u;
+    std::unordered_map<std::uint64_t, FadeSeen> fades_seen_[2];
+    int fades_level_[2] = {0, 0};
+    std::uint32_t fades_epoch_[2] = {0u, 0u};
+    std::uint32_t fades_frame_[2] = {0u, 0u};  // the lists' game frames
+    void note_fade_seen(const NebulaFrameItem& item, std::uint32_t pass_index, unsigned far_share, unsigned refine_share,
+                        bool unmade);
+    void count_fade_pops();
+    std::unordered_map<std::uint32_t, std::uint32_t> fade_ids_;
+    std::vector<std::uint8_t> fade_asked_;  // by game pipeline id: bit 0 the one side asked for, bit 1 both
+    std::array<std::uint32_t, 5> pattern_ids_{NEBULA_NONE32, NEBULA_NONE32, NEBULA_NONE32, NEBULA_NONE32, NEBULA_NONE32};
     // RenderConfig::enhanced_lighting, sampled at each frame start; the last draw's eligibility and
     // material word (enhanced_lighting.h), kept until its keys or eligibility change.
     bool enhanced_lighting_ = false;
@@ -596,6 +842,9 @@ private:
     std::uint64_t texture_pack_cap_bytes_ = 0u;
     void cap_texture_packs();
     std::uint64_t texture_pack_mods_generation_ = ~0ull;
+    // Dev Mode's textures reload (mod_plugins.h): the number last taken from texture_reload_asked, and the last served.
+    std::uint64_t texture_reload_taken_ = 0u;
+    std::uint64_t texture_reload_served_ = 0u;
     std::vector<std::filesystem::path> texture_pack_mod_folders_;
     std::vector<std::uint32_t> texture_pack_mod_categories_off_;
     std::uint64_t frame_index_ = 0;

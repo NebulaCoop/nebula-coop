@@ -3,6 +3,7 @@
 // settings menu asks of its platform (host_window.h).
 
 #include "galaxy/achievements.h"
+#include "galaxy/windows_later.h"
 #include "galaxy/luma_input_service.h"
 #include "galaxy/stats.h"
 #include "galaxy/vendor_download.h"
@@ -14,11 +15,13 @@
 #include "galaxy/controller_hid.h"
 #include "galaxy/coop_menu.h"
 #include "galaxy/game_instance.h"
+#include "galaxy/input/mouse_look_hold.h"
 #include "galaxy/input/raw_mouse_win32.h"
 
 #include "galaxy/render/display_modes.h"
 #include "galaxy/render/galaxy_select.h"
 #include "galaxy/render/post_process_settings.h"
+#include "galaxy/render/present_clock.h"
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/renderer_check.h"
 #include "galaxy/render/renderer_common.h"
@@ -31,6 +34,7 @@
 #include "galaxy/mods.h"
 #include "galaxy/luma_system_platform.h"
 #include "galaxy/game_paths.h"
+#include "galaxy/host_text.h"
 #include "galaxy/native_settings_pad.h"
 #include "galaxy/platform_time.h"
 #include "galaxy/runtime_settings.h"
@@ -188,7 +192,7 @@ static UINT monitor_dpi(const MonitorInfo& monitor) noexcept {
     static const auto get_dpi = reinterpret_cast<GetDpiForMonitorFn>(
         GetProcAddress(LoadLibraryW(L"shcore.dll"), "GetDpiForMonitor"));
     if (get_dpi == nullptr || FAILED(get_dpi(handle, 0, &dpi_x, &dpi_y))) {
-        dpi_x = GetDpiForSystem();
+        dpi_x = ::galaxy::win::dpi_for_system();
     }
     return std::max<UINT>(96u, dpi_x);
 }
@@ -197,6 +201,7 @@ std::atomic<bool> quit_request{false};
 std::atomic<std::uint64_t> pending_resize_extent{0};
 std::atomic<bool> surface_withdrawn{false};
 std::timed_mutex surface_use;
+std::atomic<bool> surface_overdue{false};  // never set on Windows
 // RendererD3D12::suspend_temporal_interpolation (the FRAME RATE row says so).
 
 }  // namespace host_window
@@ -402,6 +407,7 @@ AcquiredHostPointerCoordinates update_pointer_absolute(
     const int raw_y = signed_lparam_y(lp);
     const bool inside =
         raw_x >= 0 && raw_y >= 0 && raw_x < width && raw_y < height;
+    galaxy::render::host_window::mod_mouse_at(static_cast<float>(raw_x), static_cast<float>(raw_y), inside);
     coordinates = {
         true,
         inside,
@@ -442,6 +448,7 @@ AcquiredHostPointerCoordinates update_pointer_absolute(
 void update_pointer_button(HWND hwnd, LPARAM lp, bool left, bool down) {
     const AcquiredHostPointerCoordinates publication =
         update_pointer_absolute(hwnd, lp);
+    galaxy::render::host_window::mod_mouse_button(left ? 0u : 1u, down);
     if (left) {
         s_pointer_left_button.store(down, std::memory_order_relaxed);
     } else {
@@ -458,7 +465,7 @@ void update_pointer_button(HWND hwnd, LPARAM lp, bool left, bool down) {
 // The input message being handled came from SendInput, not a device.
 bool input_message_injected() noexcept {
     INPUT_MESSAGE_SOURCE source{};
-    return GetCurrentInputMessageSource(&source) && source.originId == IMO_INJECTED;
+    return ::galaxy::win::current_input_message_source(&source) && source.originId == IMO_INJECTED;
 }
 
 // restart_game's request (restart_wanted): 0 none, else a Restart's value.
@@ -474,7 +481,7 @@ namespace host_window {
 RECT windowed_rect_on_monitor(const MonitorInfo& monitor, unsigned width,
                               unsigned height) {
     RECT frame{0, 0, 0, 0};
-    (void)AdjustWindowRectExForDpi(&frame, kWindowStyle, FALSE, WS_EX_APPWINDOW, monitor_dpi(monitor));
+    (void)::galaxy::win::adjust_window_rect_for_dpi(&frame, kWindowStyle, FALSE, WS_EX_APPWINDOW, monitor_dpi(monitor));
     const long frame_w = frame.right - frame.left;
     const long frame_h = frame.bottom - frame.top;
     const long work_w = monitor.work_area.right - monitor.work_area.left;
@@ -485,6 +492,86 @@ RECT windowed_rect_on_monitor(const MonitorInfo& monitor, unsigned width,
     const long left = monitor.work_area.left + std::max(0L, (work_w - outer_w) / 2);
     const long top = monitor.work_area.top + std::max(0L, (work_h - outer_h) / 2);
     return RECT{left, top, left + outer_w, top + outer_h};
+}
+
+namespace {
+// The display the window was last placed for (reconcile_display_state); the render thread's alone.
+struct AppliedDisplay {
+    bool valid = false;
+    unsigned mode = 0;
+    std::array<char, 64> monitor{};
+    unsigned window_width = 0;
+    unsigned window_height = 0;
+};
+AppliedDisplay s_applied_display;
+
+// The window is windowed with a client of `width` x `height` on `monitor` now.
+bool window_already_at(HWND window, const MonitorInfo& monitor, unsigned width, unsigned height) {
+    RECT client{};
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    return !borderless_active.load(std::memory_order_acquire) && GetClientRect(window, &client) &&
+           static_cast<unsigned>(client.right) == width && static_cast<unsigned>(client.bottom) == height &&
+           GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info) &&
+           _wcsicmp(info.szDevice, monitor.device.c_str()) == 0;
+}
+}  // namespace
+
+bool reconcile_display_state(HWND window) {
+    if (window == nullptr || hidden_window_mode_enabled()) {
+        return false;
+    }
+    const RenderConfig cfg = get_render_config();
+    const unsigned mode = std::min(cfg.display_mode, kDisplayBorderless);
+    AppliedDisplay& applied = s_applied_display;
+    const bool changed = display_changed.exchange(false, std::memory_order_acq_rel);
+    const bool same_display = !changed && applied.valid && applied.mode == mode && applied.monitor == cfg.monitor;
+    if (same_display) {
+        if (mode != kDisplayWindowed ||
+            (applied.window_width == cfg.window_width && applied.window_height == cfg.window_height) ||
+            move_size_active.load(std::memory_order_acquire)) {
+            return false;
+        }
+    }
+    const std::vector<MonitorInfo> monitors = enumerate_monitors();
+    const MonitorInfo* monitor = find_monitor(monitors, widen_utf8(cfg.monitor.data()));
+    if (monitor == nullptr) {
+        return false;
+    }
+    const auto record = [&applied, &cfg, mode] {
+        applied.valid = true;
+        applied.mode = mode;
+        applied.monitor = cfg.monitor;
+        applied.window_width = cfg.window_width;
+        applied.window_height = cfg.window_height;
+    };
+    // The player's own drag: the window is where and as large as the settings now say. Placing it again would centre it
+    // on the monitor (P-111).
+    if (!changed && applied.valid && applied.mode == mode && mode == kDisplayWindowed &&
+        window_already_at(window, *monitor, cfg.window_width, cfg.window_height)) {
+        record();
+        return false;
+    }
+    WindowPlacement placement{};
+    if (mode == kDisplayWindowed) {
+        placement.style = kWindowStyle;
+        placement.rect = windowed_rect_on_monitor(*monitor, cfg.window_width, cfg.window_height);
+        placement.borderless = false;
+    } else {
+        placement.style = WS_POPUP;
+        placement.rect = monitor->bounds;
+        placement.borderless = true;
+    }
+    DWORD_PTR result = 0u;
+    if (SendMessageTimeoutW(window, kPlaceWindowMessage, 0u, reinterpret_cast<LPARAM>(&placement), SMTO_NORMAL, 2000u,
+                            &result) == 0) {
+        std::cerr << "[Renderer] display change: the window did not respond\n";
+        return false;
+    }
+    record();
+    std::cout << "[Renderer] display " << (mode == kDisplayWindowed ? "windowed" : "borderless") << ' '
+              << narrow_utf8(monitor->device) << '\n';
+    return true;
 }
 
 OpenedWindow open_game_window(WindowOwner& owner, int window_width, int window_height) {
@@ -506,7 +593,7 @@ OpenedWindow open_game_window(WindowOwner& owner, int window_width, int window_h
     const MonitorInfo* start_monitor =
         find_monitor(start_monitors, widen_utf8(start_config.monitor.data()));
     // The window is made on that monitor: its frame is the one of that monitor's scale.
-    const UINT frame_dpi = start_monitor != nullptr ? monitor_dpi(*start_monitor) : GetDpiForSystem();
+    const UINT frame_dpi = start_monitor != nullptr ? monitor_dpi(*start_monitor) : ::galaxy::win::dpi_for_system();
     int actual_window_width = window_width;
     int actual_window_height = window_height;
     int window_x = CW_USEDEFAULT;
@@ -531,7 +618,7 @@ OpenedWindow open_game_window(WindowOwner& owner, int window_width, int window_h
             *start_monitor, static_cast<unsigned>(window_width),
             static_cast<unsigned>(window_height));
         RECT frame{0, 0, 0, 0};
-        (void)AdjustWindowRectExForDpi(&frame, kWindowStyle, FALSE, WS_EX_APPWINDOW, frame_dpi);
+        (void)::galaxy::win::adjust_window_rect_for_dpi(&frame, kWindowStyle, FALSE, WS_EX_APPWINDOW, frame_dpi);
         window_x = outer.left;
         window_y = outer.top;
         // A second game (galaxy/game_instance.h) a step down and right of the first, so both title bars show.
@@ -571,7 +658,7 @@ OpenedWindow open_game_window(WindowOwner& owner, int window_width, int window_h
 
         RECT frame{0, 0, 0, 0};
         if (!fullscreen_window) {
-            if (!AdjustWindowRectExForDpi(&frame, window_style, FALSE, WS_EX_APPWINDOW, frame_dpi)) {
+            if (!::galaxy::win::adjust_window_rect_for_dpi(&frame, window_style, FALSE, WS_EX_APPWINDOW, frame_dpi)) {
                 std::cerr << "[Renderer] AdjustWindowRect failed\n";
                 return {};
             }
@@ -657,6 +744,11 @@ double display_refresh_hz(NativeWindow window) noexcept {
     if (vblank_grid_known(vblank, period)) {
         return std::round(static_cast<double>(galaxy::qpc_frequency()) / static_cast<double>(period) * 100.0) / 100.0;
     }
+    return display_mode_hz(window);
+}
+
+// The mode's own rate (whole hertz), never the vblanks': a display whose refreshes follow the presents shows their rate.
+double display_mode_hz(NativeWindow window) noexcept {
     const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
     MONITORINFOEXW info{};
     info.cbSize = sizeof(info);
@@ -669,6 +761,14 @@ double display_refresh_hz(NativeWindow window) noexcept {
     return static_cast<double>(mode.dmDisplayFrequency);
 }
 
+// Windows says nothing of whether the display varies: the presents prove it (G2.3.5 point 5).
+RefreshKind system_refresh_kind(NativeWindow, double* shortest_s) noexcept {
+    if (shortest_s != nullptr) {
+        *shortest_s = 0.0;
+    }
+    return RefreshKind::kUnknown;
+}
+
 // Raw relative mouse motion (WM_INPUT) for the window while it is in front: no input sink and no legacy suppression, so
 // the cursor and the settings menu work as without it.
 static void raw_mouse_attach(HWND hwnd) noexcept {
@@ -677,6 +777,44 @@ static void raw_mouse_attach(HWND hwnd) noexcept {
 
 static void raw_mouse_detach(HWND hwnd) noexcept {
     galaxy::host::remove_native_raw_mouse(reinterpret_cast<std::uintptr_t>(hwnd));
+}
+
+// A mod's first-person look's mouse hold (galaxy/input/mouse_look_hold.h, M-061), on this thread only: the cursor kept in
+// a small box at the picture's middle (the window hides it over the picture) and the mouse's counts read from WM_INPUT,
+// both only while held, so a game with no look registers no raw input (M-069). `front_lost`: the message says another
+// window takes the front, which GetForegroundWindow may not show yet.
+static galaxy::input::MouseLookHold s_mouse_look;
+static ULONGLONG s_mouse_look_checked = 0;  // GetTickCount64 of the last check from WM_INPUT
+static void act_mouse_look(HWND hwnd, galaxy::input::MouseLookHold::Act act, bool was_held) noexcept {
+    using Act = galaxy::input::MouseLookHold::Act;
+    if (act == Act::Release) {
+        (void)ClipCursor(nullptr);
+        raw_mouse_detach(hwnd);
+        return;
+    }
+    if (act != Act::Hold) return;
+    if (!was_held) raw_mouse_attach(hwnd);
+    RECT client{};
+    POINT centre{};
+    if (!GetClientRect(hwnd, &client)) return;
+    centre.x = (client.left + client.right) / 2;
+    centre.y = (client.top + client.bottom) / 2;
+    if (!ClientToScreen(hwnd, &centre)) return;
+    const RECT box{centre.x - 8, centre.y - 8, centre.x + 8, centre.y + 8};
+    // Windows drops a clip when another window takes the front, and at a few system events besides: set again when
+    // it is not this one.
+    RECT now{};
+    if (!GetClipCursor(&now) || !EqualRect(&now, &box)) (void)ClipCursor(&box);
+}
+static void apply_mouse_look(HWND hwnd, bool front_lost = false) noexcept {
+    galaxy::input::MouseLookWindow window;
+    window.wanted = galaxy::host::native_mouse_look_wanted();
+    window.foreground = !front_lost && GetForegroundWindow() == hwnd;
+    window.minimized = IsIconic(hwnd) != FALSE;
+    window.moving = host_window::move_size_active.load(std::memory_order_acquire) ||
+                    s_system_menu_active.load(std::memory_order_acquire);
+    const bool was_held = s_mouse_look.held();
+    act_mouse_look(hwnd, s_mouse_look.update(window), was_held);
 }
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -688,6 +826,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // LumaCore's display snapshot (services-system 4), where the window's changes arrive.
         galaxy::luma_system::win32_window_changed(hwnd, msg == WM_ACTIVATE ? (LOWORD(wp) != WA_INACTIVE ? 1 : 0) : -1,
                                                   msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED);
+        // The look's mouse hold follows the window: given back when it is minimised or loses the front, its box moved
+        // with it. Nothing to do with no look.
+        if (s_mouse_look.held() || galaxy::host::native_mouse_look_wanted()) {
+            apply_mouse_look(hwnd, msg == WM_KILLFOCUS || (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE));
+        }
+    }
+    if (msg == galaxy::host::kNativeMouseLookMessage) {
+        // The game's controller read changed what the look wants.
+        apply_mouse_look(hwnd);
+        return 0;
     }
     if (msg == kUncloakMessage) {
         const BOOL cloak = FALSE;
@@ -758,8 +906,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == kResizeClientMessage) {
         RECT rect{0, 0, static_cast<LONG>(wp), static_cast<LONG>(lp)};
-        (void)AdjustWindowRectEx(&rect, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
-                                 static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
+        // The frame at the window's own density, as every other frame here (P-112): on a monitor scaled unlike the
+        // primary the system's would leave the client a few pixels off.
+        (void)::galaxy::win::adjust_window_rect_for_dpi(&rect, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)), FALSE,
+                                       static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)), ::galaxy::win::dpi_for_window(hwnd));
         (void)SetWindowPos(hwnd, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -778,7 +928,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 placement->rect.bottom - placement->rect.top,
                 SWP_FRAMECHANGED | SWP_NOACTIVATE |
                     (placement->borderless ? 0u : SWP_NOZORDER));
-            host_window::borderless_active.store(placement->borderless, std::memory_order_release);
+            // Full screen entered or left: the renderer asks again whether the display is variable (G2.3.5 point 5 (a)).
+            if (host_window::borderless_active.exchange(placement->borderless, std::memory_order_acq_rel) != placement->borderless) {
+                galaxy::render::g_display_recheck.store(true, std::memory_order_release);
+            }
         }
         return 0;
     }
@@ -787,11 +940,22 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         galaxy::luma_input::set_text_entry_available(true);
         host_window::pointer_hwnd.store(reinterpret_cast<std::uintptr_t>(hwnd),
                              std::memory_order_release);
-        raw_mouse_attach(hwnd);
+        // Raw input is registered only while a look holds the mouse (apply_mouse_look); a look wanted before the window
+        // existed is taken up now.
+        galaxy::host::set_native_mouse_look_window(reinterpret_cast<std::uintptr_t>(hwnd));
+        if (galaxy::host::native_mouse_look_wanted()) apply_mouse_look(hwnd);
     }
     if (msg == WM_INPUT) {
-        // Relative motion for the pointer paths that ask for raw movement; DefWindowProc releases the packet.
+        // The look's relative motion (registered only while it holds the mouse); DefWindowProc releases the packet.
         galaxy::host::publish_native_raw_mouse(reinterpret_cast<std::uintptr_t>(hwnd), static_cast<std::uintptr_t>(lp));
+        // The clip checked again as the mouse moves, at most every 100 ms: the cheapest place to see one Windows dropped.
+        if (s_mouse_look.held()) {
+            const ULONGLONG now = GetTickCount64();
+            if (now - s_mouse_look_checked >= 100) {
+                s_mouse_look_checked = now;
+                apply_mouse_look(hwnd);
+            }
+        }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     if (msg == WM_ENTERMENULOOP || msg == WM_ENTERSIZEMOVE) {
@@ -800,13 +964,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         galaxy::host::clear_native_window_key_presses();
         invalidate_pointer_focus_once();
         clear_pointer_buttons();
+        // The player moves the window or uses its menu with the mouse: the look gives it back until that ends.
+        if (s_mouse_look.held()) apply_mouse_look(hwnd);
     }
     if (msg == WM_EXITSIZEMOVE &&
         !host_window::borderless_active.load(std::memory_order_acquire)) {
-        // A size the player drags the window to becomes the windowed size.
+        // A size and a monitor the player drags the window to become the windowed size and the monitor (P-111).
         RECT client{};
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
         if (GetClientRect(hwnd, &client) && client.right > 0 && client.bottom > 0) {
-            native_settings_window_resized(static_cast<unsigned>(client.right), static_cast<unsigned>(client.bottom));
+            const bool known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info) != FALSE;
+            native_settings_window_resized(static_cast<unsigned>(client.right), static_cast<unsigned>(client.bottom),
+                                           known ? narrow_utf8(info.szDevice).c_str() : "");
         }
     }
     if (msg == WM_EXITMENULOOP || msg == WM_EXITSIZEMOVE) {
@@ -815,6 +985,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         s_pointer_focus_valid.store(GetForegroundWindow() == hwnd,
                                     std::memory_order_release);
         seed_pointer_from_client(hwnd, false);
+        if (galaxy::host::native_mouse_look_wanted()) apply_mouse_look(hwnd);
     }
     // LumaCore's text entry (input.text_request): while a request is open the keyboard types into it, not into the game.
     // The system's input method composes in its own window and hands each result here as WM_CHAR (TranslateMessage
@@ -883,6 +1054,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
     }
+    // F10 and a lone Alt never start the menu bar's mode (it would take the next key press); Alt+Space's system menu
+    // stays Windows' (window_keys.h).
+    if (msg == WM_SYSCOMMAND && galaxy::input::window_keeps_key_menu(static_cast<std::uintptr_t>(wp), static_cast<std::intptr_t>(lp))) {
+        return 0;
+    }
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         // Alt+Space belongs to the native system menu, not the game's A key.
         if (msg == WM_SYSKEYDOWN && wp == VK_SPACE) {
@@ -917,7 +1093,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        if (native_settings_handle_window_key(wp, was_down, handled_key)) {
+        if (native_settings_handle_window_key(wp, was_down, handled_key, (GetKeyState(VK_SHIFT) & 0x8000) != 0)) {
             return 0;
         }
         // T in a co-op game: the chat's line opens (galaxy/coop_chat.h), and the game doesn't see the key.
@@ -999,6 +1175,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         const std::uint32_t vk = (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP)
             ? VK_MBUTTON
             : (GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2);
+        galaxy::render::host_window::mod_mouse_button(vk == VK_MBUTTON ? 2u : vk == VK_XBUTTON1 ? 3u : 4u, down);
         if (!galaxy::host::native_keyboard_capture_active()) {
             if (down) galaxy::host::publish_native_window_input_origin(vk, input_message_injected());
             if (down) galaxy::host::publish_native_window_key_press(vk);
@@ -1012,6 +1189,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_MOUSEWHEEL) {
         // The game's own screens scroll by it (the achievement board).
         host_window::pointer_wheel.fetch_add(GET_WHEEL_DELTA_WPARAM(wp), std::memory_order_relaxed);
+        host_window::mod_wheel.fetch_add(GET_WHEEL_DELTA_WPARAM(wp), std::memory_order_relaxed);
+        host_window::mod_mouse_seen.store(true, std::memory_order_relaxed);
         return 0;
     }
     if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
@@ -1069,6 +1248,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_MOUSELEAVE) {
         s_tracking_mouse_leave = false;
+        host_window::mod_mouse_over.store(false, std::memory_order_relaxed);
         mark_pointer_outside();
         return 0;
     }
@@ -1087,6 +1267,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         galaxy::host::hold_high_resolution_timer(wp != FALSE || galaxy::launch_args().no_focus);
         // What the game does without focus is the host's to decide (runtime_settings focus_loss): it is woken to look.
         s_background.store(wp == FALSE, std::memory_order_relaxed);
+        // Focus lost or regained: whether the system composes the window may change (G2.3.5 point 5 (b)).
+        galaxy::render::g_display_recheck.store(true, std::memory_order_release);
         wake_main_thread();
     }
     if (msg == WM_SIZE) {
@@ -1118,7 +1300,6 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_SETFOCUS) {
         s_pointer_focused.store(true, std::memory_order_relaxed);
         s_pointer_focus_valid.store(true, std::memory_order_release);
-        raw_mouse_attach(hwnd);
         seed_pointer_from_client(hwnd, false);
         maybe_hide_os_cursor();
         return 0;
@@ -1132,7 +1313,6 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KILLFOCUS) {
         s_coop_keys_held.store(0u, std::memory_order_relaxed);
         galaxy::host::clear_native_window_key_presses();
-        raw_mouse_detach(hwnd);
         s_pointer_focused.store(false, std::memory_order_relaxed);
         invalidate_pointer_focus_once();
         clear_pointer_window_state(hwnd);
@@ -1141,14 +1321,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_ACTIVATEAPP) {
         s_pointer_focused.store(wp != 0, std::memory_order_relaxed);
+        if (s_mouse_look.held() || galaxy::host::native_mouse_look_wanted()) apply_mouse_look(hwnd, wp == 0);
         if (wp != 0) {
             s_pointer_focus_valid.store(true, std::memory_order_release);
-            raw_mouse_attach(hwnd);
             seed_pointer_from_client(hwnd, false);
             maybe_hide_os_cursor();
         } else {
             galaxy::host::clear_native_window_key_presses();
-            raw_mouse_detach(hwnd);
             invalidate_pointer_focus_once();
             clear_pointer_window_state(hwnd);
             SetCursor(LoadCursorA(nullptr, IDC_ARROW));
@@ -1191,6 +1370,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         save_native_settings_now();
         host_window::quit_request.store(true, std::memory_order_release);
         wake_main_thread();
+        // A look's hold ends with the window, whatever the game's thread does next.
+        galaxy::host::set_native_mouse_look_window(0u);
+        act_mouse_look(hwnd, s_mouse_look.end(), true);
         raw_mouse_detach(hwnd);
         invalidate_pointer_focus_once();
         clear_pointer_buttons();
@@ -1548,7 +1730,7 @@ std::vector<SettingsMonitor> settings_monitors() {
     std::vector<SettingsMonitor> out;
     for (const MonitorInfo& monitor : cached_monitors()) {
         RECT frame{0, 0, 0, 0};
-        (void)AdjustWindowRectExForDpi(&frame, kWindowStyle, FALSE, WS_EX_APPWINDOW, monitor_dpi(monitor));
+        (void)::galaxy::win::adjust_window_rect_for_dpi(&frame, kWindowStyle, FALSE, WS_EX_APPWINDOW, monitor_dpi(monitor));
         SettingsMonitor entry;
         entry.id = narrow_utf8(monitor.device);
         entry.name = monitor.name;
@@ -1578,7 +1760,16 @@ void resize_window_client(unsigned width, unsigned height) noexcept {
 }
 
 // The file picker on its own thread, a COM apartment of its own.
-void pick_files(FilePick kind, std::function<void(std::vector<std::filesystem::path>)> done) {
+// A host text in the player's language (galaxy/host_text.h), for a Windows dialog.
+std::wstring said(std::string_view english) {
+    const std::string_view text = galaxy::host_text(english);
+    std::wstring wide(static_cast<std::size_t>(MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0)),
+                      L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), wide.data(), static_cast<int>(wide.size()));
+    return wide;
+}
+
+void pick_files(FilePick kind, std::function<void(galaxy::PickedFiles)> done) {
     const HWND owner = reinterpret_cast<HWND>(settings_window.load(std::memory_order_acquire));
     std::thread([owner, kind, done = std::move(done)] {
         const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1590,32 +1781,35 @@ void pick_files(FilePick kind, std::function<void(std::vector<std::filesystem::p
             options |= FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM;
             if (kind == FilePick::Miis) {
                 // Every kind of Mii file (galaxy::host::read_mii_file); the Mii Studio code as text.
+                const std::wstring kind_name = said("Mii files (Wii, DS, 3DS, Wii U, Switch, Mii Studio, Mii Creator)");
+                const std::wstring all = said("All files");
                 const COMDLG_FILTERSPEC filters[] = {
-                    {L"Mii files (Wii, DS, 3DS, Wii U, Switch, Mii Studio, Mii Creator)",
+                    {kind_name.c_str(),
                      L"*.mii;*.rcd;*.rsd;*.mae;*.miigx;*.ncd;*.nsd;*.cfcd;*.cfsd;*.ffcd;*.ffsd;*.charinfo;*.nfsd;*.nfcd;"
                      L"*.mnms;*.emnms;*.miic;*.dat;*.bin;*.txt"},
-                    {L"All files", L"*.*"}};
+                    {all.c_str(), L"*.*"}};
                 dialog->SetFileTypes(2u, filters);
-                dialog->SetTitle(L"Import Miis");
+                dialog->SetTitle(said("Import Miis").c_str());
                 options |= FOS_FILEMUSTEXIST;
             } else if (kind == FilePick::ModFolders) {
                 options |= FOS_PICKFOLDERS | FOS_PATHMUSTEXIST;
-                dialog->SetTitle(L"Import mod folders");
+                dialog->SetTitle(said("Import mod folders").c_str());
             } else if (kind == FilePick::Saves) {
-                const COMDLG_FILTERSPEC filters[] = {
-                    {L"Saves (zip, Nebula.sav, GameData.bin, Wii SD data.bin)", L"*.zip;*.sav;*.bin"},
-                    {L"All files", L"*.*"}};
+                const std::wstring kind_name = said("Saves (zip, Nebula.sav, GameData.bin, Wii SD data.bin)");
+                const std::wstring all = said("All files");
+                const COMDLG_FILTERSPEC filters[] = {{kind_name.c_str(), L"*.zip;*.sav;*.bin"}, {all.c_str(), L"*.*"}};
                 dialog->SetFileTypes(2u, filters);
-                dialog->SetTitle(L"Import saves");
+                dialog->SetTitle(said("Import saves").c_str());
                 options &= ~static_cast<DWORD>(FOS_ALLOWMULTISELECT);
                 options |= FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
             } else {
+                const std::wstring kind_name = said("Mods and texture packs (luma, zip, 7z, rar, tar)");
+                const std::wstring all = said("All files");
                 const COMDLG_FILTERSPEC filters[] = {
-                    {L"Mods and texture packs (luma, lumacoop, zip, 7z, rar, tar)",
-                     L"*.luma;*.lumacoop;*.zip;*.7z;*.rar;*.tar;*.tgz;*.gz;*.txz;*.xz;*.tbz2;*.bz2;*.tzst;*.zst"},
-                    {L"All files", L"*.*"}};
+                    {kind_name.c_str(), L"*.luma;*.lumacoop;*.lumas;*.zip;*.7z;*.rar;*.tar;*.tgz;*.gz;*.txz;*.xz;*.tbz2;*.bz2;*.tzst;*.zst"},
+                    {all.c_str(), L"*.*"}};
                 dialog->SetFileTypes(2u, filters);
-                dialog->SetTitle(L"Import mods");
+                dialog->SetTitle(said("Import mods").c_str());
                 options |= FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
             }
             dialog->SetOptions(options);
@@ -1646,18 +1840,20 @@ void pick_files(FilePick kind, std::function<void(std::vector<std::filesystem::p
 }
 
 // The save dialog on its own thread, as the picker; the file is copied where the player chose.
-void save_copy(const std::filesystem::path& file, std::function<void(SaveCopy)> done) {
+void save_copy(const std::filesystem::path& file, SaveKind kind, std::function<void(SaveCopy)> done) {
     const HWND owner = reinterpret_cast<HWND>(settings_window.load(std::memory_order_acquire));
-    std::thread([owner, file, done = std::move(done)] {
+    std::thread([owner, file, kind, done = std::move(done)] {
         const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         SaveCopy result = SaveCopy::Failed;
         IFileSaveDialog* dialog = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-            const COMDLG_FILTERSPEC filters[] = {{L"Zip archive", L"*.zip"}};
+            const bool pack = kind == SaveKind::Modpack;
+            const std::wstring kind_name = said(pack ? "Nebula modpack" : "Zip archive");
+            const COMDLG_FILTERSPEC filters[] = {{kind_name.c_str(), pack ? L"*.lumas" : L"*.zip"}};
             dialog->SetFileTypes(1u, filters);
-            dialog->SetDefaultExtension(L"zip");
+            dialog->SetDefaultExtension(pack ? L"lumas" : L"zip");
             dialog->SetFileName(file.filename().c_str());
-            dialog->SetTitle(L"Export saves");
+            dialog->SetTitle(said(pack ? "Export modpack" : "Export saves").c_str());
             DWORD options = 0u;
             dialog->GetOptions(&options);
             dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST);
@@ -1867,7 +2063,7 @@ unsigned window_width_dp() noexcept {
     if (window == nullptr || !GetClientRect(window, &area)) {
         return 0u;
     }
-    const UINT dpi = GetDpiForWindow(window);
+    const UINT dpi = ::galaxy::win::dpi_for_window(window);
     const int width = area.right - area.left;
     return static_cast<unsigned>(dpi != 0u ? MulDiv(width, 96, static_cast<int>(dpi)) : width);
 }

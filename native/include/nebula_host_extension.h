@@ -37,15 +37,17 @@ enum {
 };
 
 /* A sample of the controls from an extension. They add to the devices': a button either holds is held; a stick or
-   pointer the extension gives replaces the devices'. */
+   pointer the extension gives replaces the devices'. A look turns a mod's first-person look by its degrees once a game
+   frame, whether the window is in front or not, on top of the devices' turn. */
 typedef struct NebulaExtensionControls {
     uint32_t buttons;        /* NEBULA_EXT_BUTTON_* */
     uint8_t has_stick;       /* stick_x/y are given */
     uint8_t has_pointer;     /* pointer_x/y are given */
     uint8_t shake;           /* a Wii Remote shake */
-    uint8_t reserved;
+    uint8_t has_look;        /* look_x/y are given */
     float stick_x, stick_y;  /* the Nunchuk stick, -1 to 1 */
     float pointer_x, pointer_y; /* the pointer on the game's picture, -1 to 1 (y down) */
+    float look_x, look_y;    /* a mod's look's turn this game frame, degrees (x right, y up) */
 } NebulaExtensionControls;
 
 /* Where the game is, as the host counts it. */
@@ -58,6 +60,13 @@ enum {
     NEBULA_EXT_PICTURE_GAME = 0,      /* a picture the game made, shown for the first time */
     NEBULA_EXT_PICTURE_REPEAT = 1,    /* a picture shown again */
     NEBULA_EXT_PICTURE_GENERATED = 2, /* a frame interpolated between two of the game's */
+};
+
+/* NebulaHostExtension.render_paths' answer: which path the groups of a switched step draw by (FRAME-MODEL 2.7.3). */
+enum {
+    NEBULA_EXT_PATHS_DEFAULT = 0, /* every group as main's default has it */
+    NEBULA_EXT_PATHS_OLD = 1,     /* every group on the old path */
+    NEBULA_EXT_PATHS_NEW = 2,     /* the groups `new_groups` names on the new path too */
 };
 
 /* NebulaHostForExtension.menu_key: keys to the host's menus (Nebula Settings, the HOME menu), as a player presses them. */
@@ -129,6 +138,11 @@ typedef struct NebulaHostForExtension {
        does): taken out with the mods that use it, loaded again, then they are; the harness fact reload.<id> once it
        ends. Null in a host without mods. */
     void (*reload_mod)(void* host, const char* mod_id);
+    /* The open Nebula Settings page's first row named `label` (as the page shows it, UTF-8) chosen, as the arrow keys
+       choose a row: a page's rows differ by device (a GPU picker only where there are two), so a run names the row, not
+       its place. Nonzero when chosen; 0, and nothing changes, when the open page has no such row or none is open. Null
+       in a host without Nebula Settings. */
+    uint32_t (*choose_settings_row)(void* host, const char* label);
 } NebulaHostForExtension;
 
 /* What the extension offers. Each function may be null. */
@@ -182,6 +196,27 @@ typedef struct NebulaHostExtension {
     /* Nonzero: each new graphics device after a loss takes this much longer to make, in milliseconds, a slow driver
        (the longest of the extensions'). */
     uint32_t device_rebuild_delay_ms;
+    /* Nonzero: each read ahead (asset_read_async) is done this many game steps after it was asked, not before: a drive's
+       latency on the game's own clock, the same however fast the machine runs the steps (the longest of the extensions'). */
+    uint32_t read_ahead_delay_steps;
+    /* Game thread, as the game writes the lists of game frame `game_frame` (NebulaExtensionFrame.game_frames then):
+       NEBULA_EXT_PATHS_*, and in `new_groups` the groups put on the new path, as bits of their numbers in the game's
+       switch (Game/Render/RenderPath.hpp's Group). A test run's plan line `paths`. Null: main's defaults. */
+    uint32_t (*render_paths)(void* user, uint64_t game_frame, uint32_t* new_groups);
+    /* Nonzero: the process's worker threads (the game step's passes) are this count less one, whatever the processor
+       (1: none, every pass on its caller); the fewest of the extensions'. A test run's GALAXY_TEST_WORKERS. */
+    uint32_t worker_threads;
+    /* Nonzero: every actor runs and the game's rules ask whether a thing is seen of one reference view volume, the same
+       on every screen (G5's switch, FRAME-MODEL 2.18); any extension's. A test run's GALAXY_TEST_RUN_ALL. */
+    uint32_t run_all;
+    /* The achievements' events (docs/achievements-hook.md), each one line of JSON without its line end, valid during
+       the call; on the achievement hook's own thread, in order, never on the game's (the game never waits for them).
+       An extension that gives either takes the events, and the run is not counted as a test's for them: no event
+       during a benchmark (dropped) or while the HDR calibration is up (held until it closes). Null: none. */
+    /* An achievement unlocked, the game's or a mod's: the "unlocked" event. */
+    void (*on_achievement_unlocked)(void* user, const char* event_json);
+    /* Every achievement and what is unlocked: the "catalog" event, at the start (once the store is read). */
+    void (*on_achievements_catalog)(void* user, const char* catalog_json);
 } NebulaHostExtension;
 
 typedef const NebulaHostExtension* (*NebulaExtensionAttach)(const NebulaHostForExtension* host);

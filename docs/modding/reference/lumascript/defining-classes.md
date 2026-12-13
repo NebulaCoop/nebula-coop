@@ -19,7 +19,7 @@ signature, and a wrap hook).
 
 | Call | Does | Refuses |
 |---|---|---|
-| `define_class` | Takes each override's slot in the class's own table (below); makes the factory answer the class's name (and `replaces`) with the kernel's maker. Returns the class's number, at or above the game's record count. Logs `class <name>: from <base> (made by the factory's <maker>[; in place of <replaces>]), <n> bytes of its own, <k> overrides`. | -1 the definition is not whole: null, `size` below luma.h's, name empty or over 63 bytes, base not a polymorphic class with a row or without NameObj at its start, data_align not a power of two up to 4096, 1024 classes already this session; -2 the name is a game class's, a factory row's or a live class's, or `replaces` is replaced already; -3 not the game thread; -4 an override names no virtual, one not of the base (or the base's twice), one declared by a class the factory does not make, one of a base not at the base's start, has no hook, returns a class with a destructor or no default constructor, names one slot twice, or the build gives no layout of the base's table (a template's instance) or its slot; -5 no factory row named `maker`, or `replaces` names nothing the factory makes. Each is logged `define_class <name>: <why>`; nothing of the class is left. |
+| `define_class` | Takes each override's slot in the class's own table (below); makes the factory answer the class's name (and `replaces`) with the kernel's maker. Returns the class's number, at or above the game's record count. Logs `class <name>: from <base> (made by the factory's <maker>[; in place of <replaces>]), <n> bytes of its own, <k> overrides`. | -1 the definition is not whole: null, `size` below luma.h's, name empty or over 63 bytes, base not a polymorphic class with a row or without NameObj at its start, data_align not a power of two up to 4096, no memory for one more class; -2 the name is a game class's, a factory row's or a live class's, or `replaces` is replaced already; -3 not the game thread; -4 an override names no virtual, one not of the base (or the base's twice), one declared by a class the factory does not make, one of a base not at the base's start, has no hook, returns a class with a destructor or no default constructor, names one slot twice, or the build gives no layout of the base's table (a template's instance) or its slot; -5 no factory row named `maker`, or `replaces` names nothing the factory makes. Each is logged `define_class <name>: <why>`; nothing of the class is left. |
 | `class_data` | The object's own data (from the object or any subobject) when it is one of that class's, else null. Any thread. | |
 | `class_of`, `own_class`, `as_class`, `is_a` | Know the class: `class_of(name)` its number (a game record of the name wins: such names are refused); `own_class` of one of its objects is the class's number; `as_class(object, class)` the whole object; `is_a` true for the class and every game class of the base's. | |
 
@@ -51,16 +51,22 @@ start) is refused for now. The game's own tables are never written.
 
 - NameObj's destructor (a kernel before hook) forgets the object and frees its data; the scene's destruction
   (`GameSystemSceneController::destroyScene` calls `luma::classes::sceneGone`) forgets the rest.
-- The mod goes (taken out, start refused, unloaded): after its hooks, its classes end, a make in progress finishes, and
+- The mod goes (taken out, start refused, unloaded): after its hooks, its classes end and
   their objects are the base's again (each gets the base's table back; a call already in an entry runs the base's code). Logged `its <n> classes ended; their <m> objects are the game's own now`. The
   objects' data is the mod's memory, freed with it after the grace (counted in `takeout.<id>`).
-- A class number is never reused in a session.
-- gone (LumaClassDef's last field): `void (*gone)(void* object, void* data, void* user)`, called once for each object the class kept (whose `made` ran), before the kernel frees its data, through the guard as `made` is: in NameObj's destructor (object: its address, only its NameObj part still whole: read `data`), at the scene's destruction (object null: the scene's memory went with it), and when an object is made at an address one of the class's had without its destructor seen (object null). On the thread that runs them. Not called when the mod goes (its memory goes whole). A definition whose `size` ends before `gone` (offsetof) is taken as before, with none; smaller than that is refused as before. Tests gone 1405 (once each, its own data, through a scene change) and 1406 (a definition without it: never called).
+- An override running on another thread when its mod goes finishes: its proceed runs the base's code, and the mod's
+  library closes only after the call has left (every mod's end waits for the grace).
+- A class's objects are made on the game thread only (the game's memory takes no lock): its creator, called on another
+  thread, makes nothing and says so in the log once.
+- A class number is never reused in a session. A class whose mod has finished frees its place for a new class when a
+  new scene begins, so a mod reloaded again and again (dev mode) defines its classes every time, each with a new
+  number.
+- gone (LumaClassDef's last field): `void (*gone)(void* object, void* data, void* user)`, called once for each object the class kept (whose `made` ran), before the kernel frees its data, through the guard as `made` is: in NameObj's destructor (object: its address, only its NameObj part still whole: read `data`), at the scene's destruction (object null: the scene's memory went with it), and when an object is made at an address one of the class's had without its destructor seen (object null). On the thread that runs them. Not called when the mod goes (its memory goes whole). A definition whose `size` ends before `gone` (offsetof) is taken as before, with none; smaller than that is refused as before.
 
 ## make
 
 `int32_t (*make)(const LumaMod* mod, const char* name, uint32_t count, const LumaPlace* place, uint32_t flags, void objects)`,
-the last field of LumaCore. `count` (1 to 1024) objects by a name the factory makes, made as PlacementInfoOrdered makes a
+the last field of LumaCore. `count` (1 to 29826104) objects by a name the factory makes, made as PlacementInfoOrdered makes a
 placed one: NameObjFactory::getCreator (a game object, a mod class, a mod's object, a mod's change of the name), the
 creator given the mod object's name or the Japanese name, initStep to the end with a placement row, then the old
 object_classes attach. The row is a table the kernel writes in the scene's memory (one per call, a row per object):
@@ -78,9 +84,7 @@ steps): -3, said, as off the game thread. Clipping system info: when no placemen
 another placement's init they get that placement's, as the objects it makes. LUMA_MAKE_DEAD: makeActorDead after init
 (actors only; another object is made alive and that is said). Returns the count made (fewer when a creator makes
 nothing, said); -1 no factory row by the name; -2 its files are not in this game (NebulaMods::isMissingFiles); -4 a bad
-argument (count, a place smaller than LumaPlace or not finite, an unknown flag) or no scene memory. Test
-1407 (eight Kuribo with their pos, scale and Obj_arg0, of class Kuribo, alive; one dead that appears; one made during
-play; the refusals).
+argument (count, a place smaller than LumaPlace or not finite, an unknown flag) or no scene memory.
 
 ## alias
 
@@ -91,10 +95,9 @@ initStep, make's), its placement row's Obj_argN read as args[N] where args[N] is
 override is in PlacementUtil's one Obj_arg reader (getPlacementArgNoInit), on the thread that places, for that row only
 (nested placements each their own); the stage's tables are never written (they may be read-only file mappings). The
 alias is the calling mod's; it goes when that mod goes or the class does; the same mod calling again for the name
-changes it. 0 stands; -1 a bad argument (null, a name empty or over 63 bytes, null args, 4096 aliases standing, no
-memory); -2 the name is a game class's, a factory row's, a mod class's or another mod's alias; -3 not on the game
-thread; -5 no live mod class `class_name`. Each said `alias_class <name>: <why>`; a standing one `alias <name>: places
-<class> (arguments ...)`.
+changes it. 0 stands; -1 a bad argument (null, a name empty or over 63 bytes, null args, no memory); -2 the name is a
+game class's, a factory row's, a mod class's or another mod's alias; -3 not on the game thread; -5 no live mod class
+`class_name`. Each said `alias_class <name>: <why>`; a standing one `alias <name>: places <class> (arguments ...)`.
 
 ## placement
 

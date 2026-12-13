@@ -2,6 +2,7 @@
 // PostProcessor: the Direct3D 11 presentation chain (post_process_d3d11.h), pass for pass the D3D12 one (post_process.cpp).
 #include "galaxy/render/d3d11/post_process_d3d11.h"
 #include "galaxy/render/idle_clock.h"
+#include "galaxy/render/release_worker.h"
 
 #include <algorithm>
 #include <array>
@@ -62,16 +63,16 @@ constexpr DXGI_FORMAT kEdgesFormat = DXGI_FORMAT_R8G8_UNORM;
 // SMAA's edge marks: its stencil alone is used, never its depth, so the smallest format with a stencil.
 constexpr DXGI_FORMAT kStencilFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
 
-bool make(ID3D11Device1* device, ShaderBytes code, ComPtr<ID3D11VertexShader>& out) {
+bool make(ID3D11Device* device, ShaderBytes code, ComPtr<ID3D11VertexShader>& out) {
     return SUCCEEDED(device->CreateVertexShader(code.data, code.size, nullptr, &out));
 }
 
-bool make(ID3D11Device1* device, ShaderBytes code, ComPtr<ID3D11PixelShader>& out) {
+bool make(ID3D11Device* device, ShaderBytes code, ComPtr<ID3D11PixelShader>& out) {
     return SUCCEEDED(device->CreatePixelShader(code.data, code.size, nullptr, &out));
 }
 
 // EASU in its packed 16-bit form where the device runs min16float at 16 bits in the pixel stage, else at 32.
-ShaderBytes easu_shader(ID3D11Device1* device) noexcept {
+ShaderBytes easu_shader(ID3D11Device* device) noexcept {
     D3D11_FEATURE_DATA_SHADER_MIN_PRECISION_SUPPORT precision{};
     const bool half = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_SHADER_MIN_PRECISION_SUPPORT, &precision,
                                                             sizeof(precision))) &&
@@ -89,7 +90,7 @@ D3D11_VIEWPORT whole_viewport(unsigned width, unsigned height) noexcept {
 }
 
 // Targets and inputs off the pipeline, so the renderer's next use of either binding is not nulled by the runtime.
-void unbind(ID3D11DeviceContext1* context) {
+void unbind(ID3D11DeviceContext* context) {
     ID3D11ShaderResourceView* const none[3] = {};
     context->PSSetShaderResources(0, 3, none);
     context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -117,25 +118,18 @@ void PostProcessor::apply_settings(const PostProcessSettings& settings) {
     PostProcessSettings next = settings;
     next.smaa_quality = std::min<std::uint8_t>(next.smaa_quality, 3u);
     if (ready_ && status_.smaa_ok && next.smaa_quality != settings_.smaa_quality) {
-        ComPtr<ID3D11PixelShader> edges, weights;
-        ComPtr<ID3D11VertexShader> weights_vs;
-        if (!create_smaa_shaders(next.smaa_quality, edges, weights_vs, weights)) {
-            std::cerr << "[post-process] SMAA quality " << unsigned(next.smaa_quality)
-                      << " shaders failed; keeping " << unsigned(settings_.smaa_quality) << '\n';
-            next.smaa_quality = settings_.smaa_quality;
-        } else {
-            // Direct3D 11 keeps the old shaders alive while a frame in flight uses them.
-            smaa_edges_ = std::move(edges);
-            smaa_weights_vs_ = std::move(weights_vs);
-            smaa_weights_ = std::move(weights);
-        }
+        // The quality's shaders were made at the start; Direct3D 11 keeps the old ones while a frame in flight uses them.
+        const SmaaShaders& made = smaa_qualities_[next.smaa_quality];
+        smaa_edges_ = made.edges;
+        smaa_weights_vs_ = made.weights_vs;
+        smaa_weights_ = made.weights;
     }
     settings_ = next;
     status_.live_aa = static_cast<std::uint8_t>(settings_.aa);
     status_.live_quality = settings_.smaa_quality;
 }
 
-bool PostProcessor::initialize(ID3D11Device1* device, ID3D11DeviceContext1* context,
+bool PostProcessor::initialize(ID3D11Device* device, ID3D11DeviceContext* context,
                                const PostProcessSettings& settings) {
     shutdown();
     device_ = device;
@@ -200,11 +194,20 @@ bool PostProcessor::initialize(ID3D11Device1* device, ID3D11DeviceContext1* cont
         rgb && SUCCEEDED(device_->CreateDepthStencilState(&mark, &stencil_mark_)) &&
         SUCCEEDED(device_->CreateDepthStencilState(&test, &stencil_test_)) &&
         make(device_, bytes(g_post_smaa_edges_vs), smaa_edges_vs_) &&
-        create_smaa_shaders(settings_.smaa_quality, smaa_edges_, smaa_weights_vs_, smaa_weights_) &&
+        create_smaa_shaders(0u, smaa_qualities_[0].edges, smaa_qualities_[0].weights_vs, smaa_qualities_[0].weights) &&
+        create_smaa_shaders(1u, smaa_qualities_[1].edges, smaa_qualities_[1].weights_vs, smaa_qualities_[1].weights) &&
+        create_smaa_shaders(2u, smaa_qualities_[2].edges, smaa_qualities_[2].weights_vs, smaa_qualities_[2].weights) &&
+        create_smaa_shaders(3u, smaa_qualities_[3].edges, smaa_qualities_[3].weights_vs, smaa_qualities_[3].weights) &&
         make(device_, bytes(g_post_smaa_blend_vs), smaa_blend_vs_) &&
         make(device_, bytes(g_post_smaa_blend_ps), smaa_blend_) &&
         make(device_, bytes(g_post_smaa_blend_keep_ps), smaa_blend_keep_);
     const bool fxaa_pass = rgb && make(device_, bytes(g_post_fxaa_ps), fxaa_);
+    if (smaa_passes) {
+        const SmaaShaders& made = smaa_qualities_[settings_.smaa_quality];
+        smaa_edges_ = made.edges;
+        smaa_weights_vs_ = made.weights_vs;
+        smaa_weights_ = made.weights;
+    }
 
     // The lookup textures are immutable: their bytes go in with the texture, without an upload pass.
     const auto lookup = [&](unsigned width, unsigned height, unsigned pitch, DXGI_FORMAT format, const void* data,
@@ -265,6 +268,7 @@ void PostProcessor::shutdown() noexcept {
     smaa_edges_.Reset();
     smaa_weights_vs_.Reset();
     smaa_weights_.Reset();
+    smaa_qualities_ = {};
     smaa_blend_vs_.Reset();
     smaa_blend_.Reset();
     smaa_blend_keep_.Reset();
@@ -285,8 +289,9 @@ bool PostProcessor::ensure_target(Target& target, unsigned width, unsigned heigh
         target.used = idle_clock();
         return true;
     }
-    // The old picture goes with its last reference: Direct3D 11 keeps it while a frame in flight reads it.
-    target = {};
+    // The old picture goes with its last reference, on the release worker: Direct3D 11 keeps it while a frame in
+    // flight reads it.
+    release_target(target);
     const bool depth = format == kStencilFormat;
     const std::uint32_t bind = depth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     target.texture = Context::get().create_texture(width, height, 1u, format, bind, "post-process target");
@@ -298,10 +303,21 @@ bool PostProcessor::ensure_target(Target& target, unsigned width, unsigned heigh
     return true;
 }
 
+void PostProcessor::release_target(Target& target) {
+    if (target.texture) {
+        release_later([texture = std::move(target.texture)]() mutable { texture.reset(); });
+    }
+    target = {};
+}
+
 void PostProcessor::trim_idle_targets() noexcept {
     for (Target* target : {&edges_, &weights_, &stencil_, &antialiased_, &scaled_}) {
         if (target->texture && idle_since(target->used)) {
-            *target = {};
+            try {
+                release_target(*target);
+            } catch (...) {
+                *target = {};  // no room to hand it over: released here
+            }
         }
     }
     if (traded_ && idle_since(traded_step_)) {
@@ -309,7 +325,7 @@ void PostProcessor::trim_idle_targets() noexcept {
     }
 }
 
-void PostProcessor::bind_passes(ID3D11DeviceContext1* context) {
+void PostProcessor::bind_passes(ID3D11DeviceContext* context) {
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->RSSetState(rasterizer_.Get());
@@ -320,7 +336,7 @@ void PostProcessor::bind_passes(ID3D11DeviceContext1* context) {
 }
 
 // The pass's target is bound before it: an input that was the last pass's target is off the output by then.
-void PostProcessor::draw(ID3D11DeviceContext1* context, ID3D11VertexShader* vs, ID3D11PixelShader* ps,
+void PostProcessor::draw(ID3D11DeviceContext* context, ID3D11VertexShader* vs, ID3D11PixelShader* ps,
                          std::initializer_list<ID3D11ShaderResourceView*> inputs, const D3D11_VIEWPORT& viewport,
                          const PostConstants& constants) {
     const Context::ConstantPlace place = Context::get().put_constants(&constants, sizeof(constants));
@@ -337,7 +353,7 @@ void PostProcessor::draw(ID3D11DeviceContext1* context, ID3D11VertexShader* vs, 
     context->Draw(3, 0);
 }
 
-void PostProcessor::run_aa(ID3D11DeviceContext1* context, AaRun pass, ID3D11ShaderResourceView* source,
+void PostProcessor::run_aa(ID3D11DeviceContext* context, AaRun pass, ID3D11ShaderResourceView* source,
                            ID3D11RenderTargetView* target, unsigned width, unsigned height, unsigned part_width,
                            unsigned part_height, bool whole) {
     bind_passes(context);
@@ -392,7 +408,7 @@ void PostProcessor::note_aa_run(const PostProcessPlan& plan, AaRun ran) {
     }
 }
 
-AaRun PostProcessor::record_scene_aa(ID3D11DeviceContext1* context, const Texture& color,
+AaRun PostProcessor::record_scene_aa(ID3D11DeviceContext* context, const Texture& color,
                                      ID3D11RenderTargetView* target, unsigned width, unsigned height,
                                      unsigned picture_width, unsigned picture_height, unsigned display_width,
                                      unsigned display_height, const SceneTrade& trade) {
@@ -413,7 +429,9 @@ AaRun PostProcessor::record_scene_aa(ID3D11DeviceContext1* context, const Textur
     // The passes read the scene's own image, traded out, and write every pixel and channel of the image that took its
     // place; or they read a copy of the scene and write its colour back into the scene target.
     const bool traded = static_cast<bool>(trade);
-    if (pass != AaRun::kNone && !traded && !ensure_target(antialiased_, width, height, color.format)) {
+    // Over MSAA the last pass writes the multisampled target: the resolved picture is read where it lies (P-025).
+    const bool in_place = !traded && color.target.Get() != target;
+    if (pass != AaRun::kNone && !traded && !in_place && !ensure_target(antialiased_, width, height, color.format)) {
         pass = AaRun::kNone;
     }
     note_aa_run(plan, pass);
@@ -431,8 +449,13 @@ AaRun PostProcessor::record_scene_aa(ID3D11DeviceContext1* context, const Textur
         traded_step_ = idle_clock();
         source = traded_->view.Get();
         out = swapped.target;
-        // Every pixel and channel is written next: a tiled GPU neither loads nor keeps the old contents.
-        context->DiscardView(out);
+        // Every pixel and channel is written next: a tiled GPU neither loads nor keeps the old contents (a hint of
+        // Direct3D 11.1's).
+        if (ID3D11DeviceContext1* const context1 = Context::get().immediate1()) {
+            context1->DiscardView(out);
+        }
+    } else if (in_place) {
+        source = color.view.Get();
     } else {
         const D3D11_BOX box{0u, 0u, 0u, part_width, part_height, 1u};  // the picture's part (no pass reads further)
         context->CopySubresourceRegion(antialiased_.texture->texture.Get(), 0, 0, 0, 0, color.texture.Get(), 0, &box);
@@ -442,7 +465,7 @@ AaRun PostProcessor::record_scene_aa(ID3D11DeviceContext1* context, const Textur
     return pass;
 }
 
-void PostProcessor::self_test(ID3D11DeviceContext1* context) {
+void PostProcessor::self_test(ID3D11DeviceContext* context) {
     const auto fail = [&](AaRun pass, const char* why) {
         if (pass != AaRun::kFxaa && status_.smaa_ok) {
             status_.smaa_ok = false;
@@ -526,7 +549,7 @@ void PostProcessor::self_test(ID3D11DeviceContext1* context) {
     edges_ = weights_ = stencil_ = {};
 }
 
-void PostProcessor::record(ID3D11DeviceContext1* context, const Texture& source, unsigned source_width,
+void PostProcessor::record(ID3D11DeviceContext* context, const Texture& source, unsigned source_width,
                            unsigned source_height, ID3D11RenderTargetView* target, const D3D11_VIEWPORT& viewport,
                            const PostOutput& output) {
     if (!ready_ || target == nullptr) {
@@ -582,8 +605,10 @@ void PostProcessor::record(ID3D11DeviceContext1* context, const Texture& source,
             set_post_output(constants, output, static_cast<unsigned>(viewport.Width), static_cast<unsigned>(viewport.Height));
         } else {
             ID3D11RenderTargetView* const scaled = scaled_.texture->target.Get();
-            // Written whole next: a tiled GPU neither loads nor keeps the old contents.
-            context->DiscardView(scaled);
+            // Written whole next: a tiled GPU neither loads nor keeps the old contents (a hint of Direct3D 11.1's).
+            if (ID3D11DeviceContext1* const context1 = Context::get().immediate1()) {
+                context1->DiscardView(scaled);
+            }
             context->OMSetRenderTargets(1, &scaled, nullptr);
             out_viewport = window_sized;
             constants.origin[0] = 0;

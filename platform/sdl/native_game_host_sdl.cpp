@@ -23,11 +23,15 @@
 #if !defined(NEBULA_HOST_NATIVE_APPLE)
 #include <SDL3/SDL.h>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <sstream>
@@ -92,23 +96,30 @@ in::LogicalInput touch_logic(const sdl::InputState& state) {
     return logic;
 }
 
+// A first-person look's motion at controller read `read` (below), worked out only when the controls ask (M-069).
+controls::LookSample look_sample(const sdl::InputState& state, std::uint64_t read);
+
 // The shared live controls' window services: the finger (or the mouse) is the absolute pointer, as the mouse is on
 // Windows; nothing is injected.
 class SdlControlsHost final : public controls::LiveControlsHost {
 public:
-    SdlControlsHost(const controls::PointerSample& finger, const controls::LookSample& look, std::uint64_t now_ms,
-                    std::uint64_t now_us)
-        : finger_(finger), look_(look), now_ms_(now_ms), now_us_(now_us) {}
+    SdlControlsHost(const controls::PointerSample& finger, const sdl::InputState& state, std::uint64_t read,
+                    std::uint64_t now_ms, std::uint64_t now_us)
+        : finger_(finger), state_(state), read_(read), now_ms_(now_ms), now_us_(now_us) {}
     std::uint64_t now_ms() override { return now_ms_; }
     std::uint64_t now_us() override { return now_us_; }
     bool injected(bool) override { return false; }
     controls::PointerSample pointer(bool, bool) override { return finger_; }
     in::NativeMousePointerProjection cursor() override { return {}; }
-    controls::LookSample look() override { return look_; }
+    controls::LookSample look() override { return look_sample(state_, read_); }
+    PresentCursor present_cursor() override { return &::galaxy::host::present_cursor; }
+    PresentCursor present_gyro() override { return &::galaxy::host::present_gyro; }
+    PresentFinger present_finger() override { return &::galaxy::host::menu_finger; }
 
 private:
     controls::PointerSample finger_;
-    controls::LookSample look_;
+    const sdl::InputState& state_;
+    std::uint64_t read_;
     std::uint64_t now_ms_;
     std::uint64_t now_us_;
 };
@@ -121,9 +132,9 @@ struct TouchTarget {
     float radius = 0.0f;
 };
 
+// As many as the game names (P-192: 32, the rest dropped); the two lists swap at each handoff, so their room is kept.
 struct TouchTargets {
-    std::array<TouchTarget, 32> list{};
-    std::uint32_t count = 0;
+    std::vector<TouchTarget> list;
 };
 
 // Filled by the game during its frame; the next input after it hands it to `g_touch_targets`, for the UI thread too.
@@ -155,6 +166,33 @@ bool project_window_point(const sdl::InputState& state, float x, float y, float&
     return true;
 }
 
+// The mouse's own motion while the window holds it, and a finger's travel on the picture (a phone; pointer units, y
+// down) while it is down and no mouse points. A finger's travel counts from the last read that asked: after reads that
+// did not (no look), it starts again where the finger is, so a look turned on never turns by the travel before it.
+controls::LookSample look_sample(const sdl::InputState& state, std::uint64_t read) {
+    static bool s_look_finger = false;
+    static float s_look_finger_x = 0.0f;
+    static float s_look_finger_y = 0.0f;
+    static std::uint64_t s_last_read = 0;
+    if (read != s_last_read + 1u) s_look_finger = false;
+    s_last_read = read;
+    controls::LookSample look{};
+    look.mouse_x = state.mouse_dx;
+    look.mouse_y = state.mouse_dy;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    const bool down = state.finger_down && !state.mouse_pointer &&
+                      project_window_point(state, state.finger_x, state.finger_y, fx, fy);
+    if (down && s_look_finger) {
+        look.finger_x = fx - s_look_finger_x;
+        look.finger_y = fy - s_look_finger_y;
+    }
+    s_look_finger = down;
+    s_look_finger_x = fx;
+    s_look_finger_y = fy;
+    return look;
+}
+
 std::uint32_t g_rumble_pad = 0;  // the gamepad the player used last (SDL id; 0: none)
 float g_rumble_strength = 1.0f;
 
@@ -173,7 +211,7 @@ bool touch_target_under(const sdl::InputState& state, float x, float y, TouchTar
                                      : half_height * 0.1f;
     float best = -1.0f;
     std::lock_guard<std::mutex> lock(g_touch_targets_mutex);
-    for (std::uint32_t i = 0; i < g_touch_targets.count; ++i) {
+    for (std::size_t i = 0; i < g_touch_targets.list.size(); ++i) {
         const TouchTarget& target = g_touch_targets.list[i];
         const float distance = std::hypot((point_x - target.x) * half_width, (point_y - target.y) * half_height);
         const float reach = target.radius * half_height * 2.0f + pad;
@@ -193,17 +231,55 @@ unsigned touch_pointer_state() noexcept {
 
 void note_touch_target(std::uint32_t circle) noexcept {
     std::lock_guard<std::mutex> lock(g_touch_targets_mutex);
-    if (g_touch_targets_coming.count < g_touch_targets_coming.list.size()) {
-        TouchTarget& target = g_touch_targets_coming.list[g_touch_targets_coming.count++];
-        target.x = static_cast<float>(circle & 0xfffu) / 4095.0f * 2.0f - 1.0f;
-        target.y = static_cast<float>((circle >> 12u) & 0xfffu) / 4095.0f * 2.0f - 1.0f;
-        target.radius = static_cast<float>(circle >> 24u) / 255.0f;
-    }
+    TouchTarget target;
+    target.x = static_cast<float>(circle & 0xfffu) / 4095.0f * 2.0f - 1.0f;
+    target.y = static_cast<float>((circle >> 12u) & 0xfffu) / 4095.0f * 2.0f - 1.0f;
+    target.radius = static_cast<float>(circle >> 24u) / 255.0f;
+    g_touch_targets_coming.list.push_back(target);
 }
 
 bool touch_target_at(float x, float y) noexcept {
     TouchTarget target;
     return touch_target_under(sdl::input_state(), x, y, target);
+}
+
+// The pointer drawn at the picture's moment (G2.6, host_input.h): the mouse's place now, as the controls' sample maps it
+// onto the picture; none off the picture or the window.
+bool present_cursor(float& x, float& y) noexcept {
+    const sdl::InputState state = sdl::input_state();
+    if (!state.mouse_pointer || !state.mouse_inside) {
+        return false;
+    }
+    const auto content = galaxy::g_presentation_content.read();
+    if (!content || content->surface_width != state.window_width || content->surface_height != state.window_height ||
+        content->viewport.width <= 1 || content->viewport.height <= 1) {
+        return false;
+    }
+    const galaxy::input::NativeMousePointerProjection projected = galaxy::input::project_native_mouse_pointer({
+        true, true, true, static_cast<int>(state.finger_x), static_cast<int>(state.finger_y), state.window_width,
+        state.window_height, content->viewport});
+    if (!projected.visible) {
+        return false;
+    }
+    x = projected.x;
+    y = projected.y;
+    return true;
+}
+
+// The pads' gyro turns since the controls last took them (InputState::motion), read without taking them.
+bool present_gyro(float& x, float& y) noexcept {
+    const sdl::InputState state = sdl::input_state();
+    bool any = false;
+    x = 0.0f;
+    y = 0.0f;
+    for (const sdl::PadMotion& motion : state.motion) {
+        if (motion.imu_live) {
+            x += motion.gyro_x;
+            y += motion.gyro_y;
+            any = true;
+        }
+    }
+    return any;
 }
 
 // The finger mapped onto the picture as project_native_mouse_pointer maps it, but neither clamped nor dropped outside:
@@ -273,19 +349,17 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
     sdl::set_menu_context(context == in::PlayContext::Menu && (captured || star_pointer_mode != kStarPointerModeTitle));
     sdl::set_title_screen(star_pointer_mode == kStarPointerModeTitle);
     sdl::set_direct_touch(captured);
-    const in::tilt::Section section = tilt_section == 1u ? in::tilt::Section::StarBall
-        : tilt_section == 2u ? in::tilt::Section::Ray
-        : in::tilt::Section::None;
+    const in::tilt::Section section = in::tilt::section_of(tilt_section);
     sdl::InputState state = sdl::take_input_state();
     {
         std::lock_guard<std::mutex> lock(g_touch_targets_mutex);
         const std::uint64_t now_ms = galaxy::steady_ms();
-        if (g_touch_targets_coming.count != 0u) {
-            g_touch_targets = g_touch_targets_coming;
-            g_touch_targets_coming.count = 0u;
+        if (!g_touch_targets_coming.list.empty()) {
+            g_touch_targets.list.swap(g_touch_targets_coming.list);
+            g_touch_targets_coming.list.clear();
             g_touch_targets_ms = now_ms;
         } else if (now_ms - g_touch_targets_ms > kTouchTargetHoldMs) {
-            g_touch_targets.count = 0u;
+            g_touch_targets.list.clear();
         }
         if (g_corner_foot_coming != kNoCornerButtons) {
             g_corner_foot = g_corner_foot_coming;
@@ -475,27 +549,8 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
             s_finger_ms = now;
         }
     }
-    // A first-person look's motion: the mouse's own while the window holds it, and a finger's travel on the picture (a
-    // phone; pointer units, y down) while it is down and no mouse points.
-    controls::LookSample look{};
-    look.mouse_x = state.mouse_dx;
-    look.mouse_y = state.mouse_dy;
-    {
-        static bool s_look_finger = false;
-        static float s_look_finger_x = 0.0f;
-        static float s_look_finger_y = 0.0f;
-        float fx = 0.0f;
-        float fy = 0.0f;
-        const bool down = state.finger_down && !state.mouse_pointer &&
-                          project_window_point(state, state.finger_x, state.finger_y, fx, fy);
-        if (down && s_look_finger) {
-            look.finger_x = fx - s_look_finger_x;
-            look.finger_y = fy - s_look_finger_y;
-        }
-        s_look_finger = down;
-        s_look_finger_x = fx;
-        s_look_finger_y = fy;
-    }
+    static std::uint64_t s_reads = 0;
+    const std::uint64_t read = ++s_reads;
     controls::PointerSample finger{};
     finger.polled = true;
     finger.window_focused = state.window_focused;
@@ -568,7 +623,7 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
             state.device_motion.shake_until_us != 0u && now_us < state.device_motion.shake_until_us;
     }
     static controls::LiveControlsEngine s_engine;
-    SdlControlsHost host(finger, look, now, now_us);
+    SdlControlsHost host(finger, state, read, now, now_us);
     const controls::LiveControlsResult result = s_engine.sample(controls_frame, host);
     // Held only for a mouse that points here: a phone's finger is no mouse (Android's pointer capture is a mouse's).
     sdl::set_mouse_look(result.mouse_look && state.mouse_pointer);
@@ -584,9 +639,18 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
         g_rumble_pad = state.pad_ids[result.rumble.device->slot];
         g_rumble_strength = static_cast<float>(result.rumble.strength) / 255.0f;
     }
-#if defined(__ANDROID__)
-    const bool by_finger = result.pointer_owner == in::PointerSource::Mouse;
-    g_touch_pointer_state.store(!by_finger ? 1u : context == in::PlayContext::Menu ? 3u : 2u, std::memory_order_relaxed);
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    // The finger points: it moved the pointer last, or nothing else can point (no controller, no Wii Remote, the keys
+    // not pointing), so a touch-only device never shows "move the pointer" before the first finger on the picture or
+    // after a controller leaves. A mouse (or a trackpad) on an iPad points as a mouse does, the guidance with it.
+    const bool no_pad = std::none_of(state.pads.begin(), state.pads.end(), [](const in::PadSample& pad) { return pad.connected; });
+    const bool by_finger = !state.mouse_pointer &&
+                           (result.pointer_owner == in::PointerSource::Mouse ||
+                            (no_pad && result.pointer_owner != in::PointerSource::Keys && !galaxy::host::wii_remote_state().connected));
+    const unsigned touch_state = !by_finger ? 1u : context == in::PlayContext::Menu ? 3u : 2u;
+    if (g_touch_pointer_state.exchange(touch_state, std::memory_order_relaxed) != touch_state) {
+        std::fprintf(stderr, "[input] touch pointer state %u\n", touch_state);
+    }
 #endif
     return snapshot;
 }

@@ -9,9 +9,13 @@
 //   device pad                     the controls are a controller's (NEBULA_EXT_CONTROLS_PAD); its motor is the fact
 //                                  input.motor (0 to 255) at each change
 //   time real|steps                the host's own clocks, or fixed steps (the default)
-//   memory <seconds>               the fact process.memory {"seconds", "bytes"} at frame 0 and each <seconds> (1 to
-//                                  3600) of wall time after it: the process's own memory (process_memory.h), what a
-//                                  soak run (tools/gate/soak.py) watches for growth
+//   memory <seconds> [census <s>]  the fact process.memory {"seconds", "bytes", "video", "heap", "heaps_other",
+//                                  "heap_allocated"} at frame 0 and each <seconds> (1 to 3600) of wall time after it: the
+//                                  process's own memory (process_memory.h), what a soak run (tools/gate/soak.py) watches
+//                                  for growth, with its video memory and its heaps' (null where the system does not
+//                                  say); with census, also process.heap_census (process_heap_census) at frame 0 and each
+//                                  <s> (60 to 3600) after it, the default heap walked (P-343: whose blocks it holds);
+//                                  with callers too, its live blocks by the stacks that made them (heap_callers.h)
 //   setup <item ...>               given to the game half in order ("setup save.spin 1", ..., "setup done")
 //   step <at|after> <action ...>   a step; `at` a frame of the test clock, or `after` with the cond lines below it
 //   cond fact <key> <op> <within|-> <JSON>   the step above waits for this fact (its newest value) to hold
@@ -27,7 +31,10 @@
 // harness.end {"frame"} at the end step; harness.stop {"verdict", "reason"} when setup or a step failed. The runner
 // decides every verdict from these files.
 #include "harness.h"
+#include "heap_callers.h"
 #include "process_memory.h"
+
+#include "Game/Render/RenderPath.hpp"
 
 #include <luma_harness.h>
 
@@ -372,8 +379,8 @@ std::string json_string(std::string_view text) {
 
 // --- The plan ------------------------------------------------------------------------------------------------------
 
-enum class Action { Hold, Stick, Shake, Pointer, Key, Text, Settings, Picture, Wait, End, Game, TakeOut, Reload, Forget,
-                    Window, LoseDevice };
+enum class Action { Hold, Stick, Shake, Pointer, Look, Key, Text, Settings, SettingsRow, Picture, Wait, End, Game, TakeOut,
+                    Reload, Forget, Window, LoseDevice };
 
 struct Cond {
     bool log = false;
@@ -411,7 +418,7 @@ struct Step {
 struct Input {
     std::int64_t start, frames;
     std::uint32_t buttons;
-    bool shake, stick, pointer;
+    bool shake, stick, pointer, look;
     float x, y;
 };
 
@@ -430,8 +437,12 @@ struct State {
     bool as_pad = false;          // `device pad`
     bool real_time = false;       // `time real`: the host's own clocks, not fixed steps
     double memory_every = 0.0;    // `memory <seconds>`; 0: no process.memory facts
+    double census_every = 0.0;    // `memory <seconds> census <s>`; 0: no process.heap_census facts
+    double census_next = 0.0;     // the seconds after frame 0 of the next census
     std::optional<std::chrono::steady_clock::time_point> memory_start;  // frame 0's wall time
     double memory_next = 0.0;     // the seconds after frame 0 of the next process.memory fact
+    std::uint32_t paths = NEBULA_EXT_PATHS_DEFAULT;  // `paths old|new [group ...]` (FRAME-MODEL 2.7.3, 2.7.4)
+    std::uint32_t paths_new = 0u;                     // the groups it puts on the new path (RenderPath::Group bits)
     bool title_seen = false;
     bool setup_finished = false;  // "setup done" answered
     std::string out;
@@ -626,11 +637,41 @@ bool read_line(const std::string& line, std::string& why) {
         return true;
     }
     if (w[0] == "memory") {
-        if (w.size() != 2u || !number(w[1], value) || !(value >= 1.0 && value <= 3600.0)) {
-            why = "a memory line is `memory <seconds>`, 1 to 3600";
+        double census = 0.0;
+        if ((w.size() != 2u && w.size() != 4u && w.size() != 5u) || !number(w[1], value) || !(value >= 1.0 && value <= 3600.0) ||
+            (w.size() >= 4u && (w[2] != "census" || !number(w[3], census) || !(census >= 60.0 && census <= 3600.0))) ||
+            (w.size() == 5u && w[4] != "callers")) {
+            why = "a memory line is `memory <seconds>`, 1 to 3600, then optionally `census <seconds>`, 60 to 3600, and `callers`";
             return false;
         }
         g.memory_every = value;
+        g.census_every = census;
+        if (w.size() == 5u && !track_heap_callers()) {
+            why = "`callers`: the heap's calls cannot be tallied here (Windows only)";
+            return false;
+        }
+        return true;
+    }
+    if (w[0] == "paths") {
+        // Which path the switched steps' groups draw by: `old`, or `new` then the groups on the new path; none named:
+        // every group. A comparison (FRAME-MODEL 2.7.4) is a second run of the same plan with this line.
+        if (w.size() < 2u || (w[1] != "old" && w[1] != "new") || (w[1] == "old" && w.size() > 2u)) {
+            why = "a paths line is `paths old`, or `paths new [group ...]`";
+            return false;
+        }
+        g.paths = w[1] == "old" ? NEBULA_EXT_PATHS_OLD : NEBULA_EXT_PATHS_NEW;
+        g.paths_new = 0u;
+        for (std::size_t i = 2; i < w.size(); ++i) {
+            const RenderPath::Group group = RenderPath::groupNamed(w[i].c_str());
+            if (group == RenderPath::Group_Count) {
+                why = "paths: no group is named " + w[i];
+                return false;
+            }
+            g.paths_new |= RenderPath::groupBit(group);
+        }
+        if (g.paths != NEBULA_EXT_PATHS_OLD && w.size() == 2u) {
+            g.paths_new |= RenderPath::everyGroup();
+        }
         return true;
     }
     if (w[0] == "bare") {
@@ -671,8 +712,8 @@ bool read_line(const std::string& line, std::string& why) {
                 s.buttons |= bit;
             }
             s.frames = frames_at(1u);
-        } else if ((a == "stick" || a == "pointer") && args.size() == 3u) {
-            s.action = a == "stick" ? Action::Stick : Action::Pointer;
+        } else if ((a == "stick" || a == "pointer" || a == "look") && args.size() == 3u) {
+            s.action = a == "stick" ? Action::Stick : a == "pointer" ? Action::Pointer : Action::Look;
             double x = 0.0, y = 0.0;
             if (!number(args[0], x) || !number(args[1], y)) {
                 why = "step " + std::to_string(s.number) + ": " + a + " takes two numbers";
@@ -691,9 +732,9 @@ bool read_line(const std::string& line, std::string& why) {
                 why = "step " + std::to_string(s.number) + ": no key " + args[0];
                 return false;
             }
-        } else if (a == "text" && args.size() == 1u) {
-            // The runner writes the text as hex of its UTF-8 (a line splits at spaces).
-            s.action = Action::Text;
+        } else if ((a == "text" || a == "settings_row") && args.size() == 1u) {
+            // The runner writes the text (a settings row's label) as hex of its UTF-8 (a line splits at spaces).
+            s.action = a == "text" ? Action::Text : Action::SettingsRow;
             s.text.clear();
             const std::string& hex = args[0];
             const auto nibble = [](char c) -> int {
@@ -706,7 +747,7 @@ bool read_line(const std::string& line, std::string& why) {
                 s.text.push_back(static_cast<char>(hi * 16 + lo));
             }
             if (!good) {
-                why = "step " + std::to_string(s.number) + ": text takes the hex of non-empty UTF-8";
+                why = "step " + std::to_string(s.number) + ": " + a + " takes the hex of non-empty UTF-8";
                 return false;
             }
         } else if (a == "settings" && args.size() == 1u) {
@@ -758,7 +799,8 @@ bool read_line(const std::string& line, std::string& why) {
             why = "step " + std::to_string(s.number) + ": not an action this host half knows: " + a;
             return false;
         }
-        if ((s.action == Action::Hold || s.action == Action::Stick || s.action == Action::Shake || s.action == Action::Pointer) &&
+        if ((s.action == Action::Hold || s.action == Action::Stick || s.action == Action::Shake || s.action == Action::Pointer ||
+             s.action == Action::Look) &&
             s.frames == 0) {
             why = "step " + std::to_string(s.number) + ": frames is a whole number from 1";
             return false;
@@ -913,11 +955,13 @@ bool holds(const Cond& c) {
 void run_step(Step& s, std::int64_t now) {
     g.since_step.clear();
     switch (s.action) {
-    case Action::Hold: g.inputs.push_back({now, s.frames, s.buttons, false, false, false, 0.0f, 0.0f}); break;
-    case Action::Shake: g.inputs.push_back({now, s.frames, 0u, true, false, false, 0.0f, 0.0f}); break;
-    case Action::Stick: g.inputs.push_back({now, s.frames, 0u, false, true, false, s.x, s.y}); break;
+    case Action::Hold: g.inputs.push_back({now, s.frames, s.buttons, false, false, false, false, 0.0f, 0.0f}); break;
+    case Action::Shake: g.inputs.push_back({now, s.frames, 0u, true, false, false, false, 0.0f, 0.0f}); break;
+    case Action::Stick: g.inputs.push_back({now, s.frames, 0u, false, true, false, false, s.x, s.y}); break;
     // The plan's pointer is in 0..1 of the screen; the host's in -1..1.
-    case Action::Pointer: g.inputs.push_back({now, s.frames, 0u, false, false, true, s.x * 2.0f - 1.0f, s.y * 2.0f - 1.0f}); break;
+    case Action::Pointer: g.inputs.push_back({now, s.frames, 0u, false, false, true, false, s.x * 2.0f - 1.0f, s.y * 2.0f - 1.0f}); break;
+    // Degrees a game frame, x right and y up, as the host takes them.
+    case Action::Look: g.inputs.push_back({now, s.frames, 0u, false, false, false, true, s.x, s.y}); break;
     case Action::Key:
         if (g.host == nullptr || g.host->menu_key == nullptr) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host takes no menu keys");
@@ -954,6 +998,18 @@ void run_step(Step& s, std::int64_t now) {
             return;
         }
         g.host->open_settings(g.host->host, s.key);
+        break;
+    case Action::SettingsRow:
+        if (g.host == nullptr ||
+            g.host->size < offsetof(NebulaHostForExtension, choose_settings_row) + sizeof(g.host->choose_settings_row) ||
+            g.host->choose_settings_row == nullptr) {
+            finish("harness-error", "step " + std::to_string(s.number) + ": this host cannot choose a Settings row");
+            return;
+        }
+        if (g.host->choose_settings_row(g.host->host, s.text.c_str()) == 0u) {
+            finish("fail", "step " + std::to_string(s.number) + ": the open Settings page has no row " + s.text);
+            return;
+        }
         break;
     case Action::Picture: g.pictures.push_back({g.game_frame, s.text}); break;
     case Action::Wait: break;
@@ -1015,6 +1071,27 @@ void run_step(Step& s, std::int64_t now) {
 }
 
 // --- The service the game half asks ------------------------------------------------------------------------------
+
+// Revision 1.2: the threads thread_start made, joined when the process ends (join_threads).
+std::mutex g_threads_lock;
+std::vector<std::thread> g_threads;
+
+// Revision 1.2: fn(user) on a thread of its own; the game goes on.
+std::int32_t service_thread_start(void (*fn)(void*), void* user) {
+    if (fn == nullptr) {
+        return 0;
+    }
+    try {
+        std::lock_guard<std::mutex> hold(g_threads_lock);
+        g_threads.emplace_back(fn, user);
+        return 1;
+    } catch (const std::system_error&) {
+        if (g.log != nullptr) {
+            g.log("harness: thread_start: no thread could be made");
+        }
+        return 0;
+    }
+}
 
 // Revision 1.1: fn(user) on a thread of its own; the game thread waits until it ends.
 std::int32_t service_other_thread(void (*fn)(void*), void* user) {
@@ -1187,12 +1264,26 @@ bool start(const NebulaHostForExtension* host, const std::string& plan, void (*l
     g_service.done = service_done;
     g_service.fact = service_fact;
     g_service.other_thread = service_other_thread;
+    g_service.thread_start = service_thread_start;
     log("harness: plan read: " + std::to_string(g.setup.size()) + " setup lines, " + std::to_string(g.steps.size()) + " steps");
     return true;
 }
 
 bool on() {
     return g.on;
+}
+
+void join_threads() {
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> hold(g_threads_lock);
+        threads.swap(g_threads);
+    }
+    for (std::thread& t : threads) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
 }
 
 // `memory <seconds>`: the process's own memory at frame 0 and each given seconds of wall time after it (a run that
@@ -1213,10 +1304,28 @@ static void sample_memory() {
         g.memory_next += g.memory_every;
     }
     const std::optional<std::uint64_t> bytes = process_private_bytes();
+    const std::optional<std::uint64_t> video = process_video_bytes();  // what private bytes do not see (P-376)
+    const std::optional<HeapBytes> heaps = process_heap_bytes();      // whose private bytes they are (P-343)
     char at[32];
     std::snprintf(at, sizeof(at), "%.3f", seconds);
     write_fact("process.memory", std::string("{\"seconds\":") + at + ",\"bytes\":" +
-                                     (bytes ? std::to_string(*bytes) : std::string("null")) + "}");
+                                     (bytes ? std::to_string(*bytes) : std::string("null")) + ",\"video\":" +
+                                     (video ? std::to_string(*video) : std::string("null")) + ",\"heap\":" +
+                                     (heaps ? std::to_string(heaps->own) : std::string("null")) + ",\"heaps_other\":" +
+                                     (heaps ? std::to_string(heaps->other) : std::string("null")) + ",\"heap_allocated\":" +
+                                     (heaps ? std::to_string(heaps->own_allocated) : std::string("null")) + "}");
+    if (g.census_every > 0.0 && seconds >= g.census_next) {
+        while (g.census_next <= seconds) {
+            g.census_next += g.census_every;
+        }
+        if (const std::optional<std::string> census = process_heap_census()) {
+            const std::optional<std::string> vm = process_vm_census();
+            const std::optional<std::string> callers = heap_callers_census();
+            write_fact("process.heap_census", "{\"seconds\":" + std::string(at) + ",\"heap\":" + *census +
+                                                  (vm ? ",\"vm\":" + *vm : std::string()) +
+                                                  (callers ? ",\"callers\":" + *callers : std::string()) + "}");
+        }
+    }
 }
 
 void frame(std::uint64_t game_frames) {
@@ -1330,7 +1439,18 @@ void controls(std::uint64_t game_frames, NebulaExtensionControls* out) {
             out->pointer_x = i.x;
             out->pointer_y = i.y;
         }
+        if (i.look) {
+            out->has_look = 1u;
+            out->look_x = i.x;
+            out->look_y = i.y;
+        }
     }
+}
+
+std::uint32_t render_paths(std::uint64_t, std::uint32_t* new_groups) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    *new_groups = g.on ? g.paths_new : 0u;
+    return g.on ? g.paths : NEBULA_EXT_PATHS_DEFAULT;
 }
 
 const char* picture_path(std::uint64_t game_frame, std::uint32_t kind) {

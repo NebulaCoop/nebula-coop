@@ -5,10 +5,15 @@
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <string>
 #include <utility>
 
 namespace galaxy::ui {
 using namespace galaxy::render;
+bool hdr_offered(const render::RenderFeatureStatus& renderer_hdr, bool display_hdr, bool display_switchable) noexcept {
+    return renderer_hdr.implemented && renderer_hdr.runtime_supported && (display_hdr || display_switchable);
+}
+
 std::vector<SettingsRow> display_page(const RenderConfig& render, const DisplayPageHost& host) {
     std::vector<SettingsRow> rows;
     char text[96]{};
@@ -81,7 +86,15 @@ std::vector<SettingsRow> display_page(const RenderConfig& render, const DisplayP
         } else {
             std::snprintf(text, sizeof(text), "UNKNOWN");
         }
-        rows.push_back({"REFRESH RATE", text, nullptr, state.fullscreen_only ? "FOLLOWS THE PHONE DISPLAY" : "SET IN THE SYSTEM DISPLAY SETTINGS"});
+        std::string value = text;
+        const char* help = state.fullscreen_only ? "FOLLOWS THE PHONE DISPLAY" : "SET IN THE SYSTEM DISPLAY SETTINGS";
+        // A display whose refreshes follow the pictures (G2.3.5): its mode's rate is the fastest, and each picture is
+        // shown as it comes.
+        if (state.frame_rates.variable_refresh) {
+            value += " (VARIABLE)";
+            help = "THE DISPLAY REFRESHES AS EACH PICTURE COMES";
+        }
+        rows.push_back({"REFRESH RATE", value, nullptr, help});
     }
     {
         static constexpr const char* kAspects[] = {"AUTO", "4:3", "3:2", "16:10", "16:9", "21:9", "32:9", "48:9"};
@@ -135,6 +148,14 @@ std::vector<SettingsRow> display_page(const RenderConfig& render, const DisplayP
                                       : !state.hdr_in_use ? "APPLY HDR FIRST"
                                                            : waiting));
         }
+    }
+    // 10 bits a channel to an SDR display: smoother skies and shadows. An HDR picture is 10 bits already: not shown then.
+    if (state.ten_bit_offered && !(render.hdr && state.hdr_offered)) {
+        const bool waits = state.ten_bit_in_use && !state.ten_bit_active;
+        rows.push_back({"10-BIT OUTPUT", render.ten_bit_output ? "ON" : "OFF",
+                        [](RenderConfig& draft, int) { draft.ten_bit_output = !draft.ten_bit_output; },
+                        render.ten_bit_output && waits ? "WAITING: THE DISPLAY OR FRAME GENERATION KEEPS IT AT EIGHT BITS"
+                                                       : "TEN BITS A CHANNEL TO THE DISPLAY: SMOOTHER SKIES AND SHADOWS"});
     }
     rows.push_back({"INTERFACE", {}, nullptr, {}, true});
     // A temporal upscaler always draws the HUD at the display's. With an exact internal resolution INTERNAL is

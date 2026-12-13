@@ -14,15 +14,63 @@
 #include "Game/Util/SceneUtil.hpp"
 #include "Game/Util/TriangleFilter.hpp"
 
+namespace {
+#if defined(NEBULA_PLAIN_MODULE)
+    // The zone that lists a part makes its index again at its next query (P-129), valid or not: a part that
+    // moved while left out is taken again where it is.
+    void noteMoved(CollisionParts* pParts) {
+        if (pParts->mListZone != nullptr) {
+            pParts->mListZone->mChanges++;
+        }
+    }
+#endif
+
+    // The keeper's log for the shadows' kept drops (P-140): a move from the base matrix's place to the new matrix's.
+    void logMove(CollisionParts* pParts) {
+        if (pParts->mKeeperIndex >= 0) {
+            Vec3f from;
+            Vec3f to;
+            pParts->mBaseMatrix.getTrans(from);
+            pParts->mMatrix.getTrans(to);
+            MR::getCollisionDirector()->getCategoryKeeper(pParts->mKeeperIndex)->noteMove(from, to, pParts->mBoundingRadius);
+        }
+    }
+
+    // A change the log cannot place (a reset, whose place before is gone; a new radius).
+    void logReshape(CollisionParts* pParts) {
+        if (pParts->mKeeperIndex >= 0) {
+            MR::getCollisionDirector()->getCategoryKeeper(pParts->mKeeperIndex)->noteReshape();
+        }
+    }
+}  // namespace
+
 CollisionParts::CollisionParts()
     : mFollowMtx(), mHitSensor(), mIsValid(), mIsUpdate(true), mIsUpdateOnce(), mUseEqualScale(), mIsNotUsingScale(), mStillCount(), mBoundingRadius(-1.0f), mScale(1.0f), mKeeperIndex(-1), mZone() {
     mServer = new KCollisionServer();
+#if defined(NEBULA_PLAIN_MODULE)
+    mListZone = nullptr;
+#endif
 
     mPrevBaseMatrix.identity();
     mBaseMatrix.identity();
     mMatrix.identity();
     NebulaMtxInverse(mBaseMatrix.toMtxPtr(), mInvBaseMatrix.toMtxPtr());
+#if defined(NEBULA_PLAIN_MODULE)
+    mInvPrevBaseMatrix.identity();
+    keepInverses();
+#endif
 }
+
+#if defined(NEBULA_PLAIN_MODULE)
+// What the queries made from the matrices at each call (P-132), made when they change: the same operations on the
+// same values. A singular previous matrix leaves the last inverse, as NebulaMtxInverse leaves its output.
+void CollisionParts::keepInverses() {
+    NebulaMtxInverse(mPrevBaseMatrix.toMtxPtr(), mInvPrevBaseMatrix.toMtxPtr());
+    Vec3f scale;
+    mInvBaseMatrix.getScale(scale);
+    mInvAverageScale = (scale.x + scale.y + scale.z) / 3.0f;
+}
+#endif
 
 void CollisionParts::init(const Pos3f& rMatrix, HitSensor* pHitSensor, const void* pKclData, const void* pMapInfo, s32 keeperIndex,
                           bool /*useAutoScale*/) {
@@ -134,6 +182,11 @@ void CollisionParts::resetAllMtxPrivate(const Pos3f& rMatrix) {
     mBaseMatrix.setInline(rMatrix);
     mMatrix.setInline(rMatrix);
     NebulaMtxInverse(mBaseMatrix.toMtxPtr(), mInvBaseMatrix.toMtxPtr());
+#if defined(NEBULA_PLAIN_MODULE)
+    keepInverses();
+    noteMoved(this);
+#endif
+    logReshape(this);
 }
 
 void CollisionParts::setMtx(const Pos3f& rMatrix) {
@@ -176,9 +229,21 @@ void CollisionParts::updateMtx() {
         mIsUpdateOnce = false;
 
         if (mStillCount < 2) {
+#if defined(NEBULA_PLAIN_MODULE)
+            // A part that keeps its place is not noted: its matrix is written again as it was.
+            if (!MR::isSameMtx(mMatrix.toMtxPtr(), mBaseMatrix.toMtxPtr())) {
+                noteMoved(this);
+            }
+#endif
+            if (!MR::isSameMtx(mMatrix.toMtxPtr(), mBaseMatrix.toMtxPtr())) {
+                logMove(this);
+            }
             mPrevBaseMatrix.setInline(mBaseMatrix);
             mBaseMatrix.setInline(mMatrix);
             NebulaMtxInverse(mBaseMatrix.toMtxPtr(), mInvBaseMatrix.toMtxPtr());
+#if defined(NEBULA_PLAIN_MODULE)
+            keepInverses();
+#endif
         }
     }
 }
@@ -233,6 +298,10 @@ void CollisionParts::updateBoundingSphereRange(Vec3f scale) {
 void CollisionParts::updateBoundingSphereRangePrivate(f32 scale) {
     mScale = scale;
     mBoundingRadius = scale * mServer->mMaxVertexDistance;
+#if defined(NEBULA_PLAIN_MODULE)
+    noteMoved(this);
+#endif
+    logReshape(this);
 }
 
 const char* CollisionParts::getHostName() const {
@@ -256,9 +325,13 @@ s32 CollisionParts::getPlacementZoneID() const {
 bool CollisionParts::checkStrikePoint(HitInfo* pHitInfo, const Vec3f& rPos) {
     Vec3f localPos;
     mInvBaseMatrix.mult(rPos, localPos);
+#if defined(NEBULA_PLAIN_MODULE)
+    const f32 averageScale = mInvAverageScale;
+#else
     Vec3f scale;
     mInvBaseMatrix.getScale(scale);
     f32 averageScale = (scale.x + scale.y + scale.z) / 3.0f;
+#endif
     f32 distance;
     KC_PrismData* prism = nullptr;
     u8 classification;
@@ -292,23 +365,74 @@ bool CollisionParts::checkStrikePoint(HitInfo* pHitInfo, const Vec3f& rPos) {
 }
 
 namespace {
-    // A query's working lists: room for the common case on the stack, more when more hits were asked for.
+    // Lists for queries that ask for more hits than the stack holds, kept from one query to the next (P-131): one set per
+    // depth of queries in progress (a triangle filter may make a query while its caller's lists are in use), each grown
+    // to the most asked for, in the permanent arena. Only those queries count a depth and use the kept lists, and they are
+    // the game thread's: a query of at most 64 hits (a shadow worker's line query, G3.3) touches nothing shared.
+    constexpr u32 cKeptDepths = 8;
+
+    struct KeptStrikeLists {
+        KC_PrismData** mPrisms;
+        f32* mDistances;
+        u8* mClassifications;
+        u32 mRoom;
+    };
+
+    KeptStrikeLists sKeptStrikeLists[cKeptDepths];
+    u32 sStrikeDepth = 0;
+
+    // A query's working lists: room for the common case on the stack, the kept lists of its depth when more hits were
+    // asked for (lists of its own past cKeptDepths).
     struct StrikeLists {
-        explicit StrikeLists(u32 maxHits) {
-            const bool fits = maxHits <= ARRAY_SIZEU(mPrismRoom);
-            mPrisms = fits ? mPrismRoom : new KC_PrismData*[maxHits];
-            mDistances = fits ? mDistanceRoom : new f32[maxHits];
-            mClassifications = fits ? mClassificationRoom : new u8[maxHits];
+        explicit StrikeLists(u32 maxHits) : mDepth(0), mCounted(false), mOwned(false) {
+            if (maxHits <= ARRAY_SIZEU(mPrismRoom)) {
+                mPrisms = mPrismRoom;
+                mDistances = mDistanceRoom;
+                mClassifications = mClassificationRoom;
+                return;
+            }
+
+            mDepth = sStrikeDepth++;
+            mCounted = true;
+            if (mDepth < cKeptDepths) {
+                KeptStrikeLists& rKept = sKeptStrikeLists[mDepth];
+                if (rKept.mRoom < maxHits) {
+                    delete[] rKept.mPrisms;
+                    delete[] rKept.mDistances;
+                    delete[] rKept.mClassifications;
+                    rKept.mPrisms = new (Arenas::permanent(), 0) KC_PrismData*[maxHits];
+                    rKept.mDistances = new (Arenas::permanent(), 0) f32[maxHits];
+                    rKept.mClassifications = new (Arenas::permanent(), 0) u8[maxHits];
+                    rKept.mRoom = maxHits;
+                }
+                mPrisms = rKept.mPrisms;
+                mDistances = rKept.mDistances;
+                mClassifications = rKept.mClassifications;
+            } else {
+                mOwned = true;
+                mPrisms = new KC_PrismData*[maxHits];
+                mDistances = new f32[maxHits];
+                mClassifications = new u8[maxHits];
+            }
         }
 
         ~StrikeLists() {
-            if (mPrisms != mPrismRoom) {
+            if (mOwned) {
                 delete[] mPrisms;
                 delete[] mDistances;
                 delete[] mClassifications;
             }
+            if (mCounted) {
+                sStrikeDepth--;
+            }
         }
 
+        StrikeLists(const StrikeLists&) = delete;
+        StrikeLists& operator=(const StrikeLists&) = delete;
+
+        u32 mDepth;
+        bool mCounted;
+        bool mOwned;
         KC_PrismData* mPrismRoom[64];
         f32 mDistanceRoom[64];
         u8 mClassificationRoom[64];
@@ -327,15 +451,23 @@ u32 CollisionParts::checkStrikeBall(HitInfo* pHitInfo, u32 maxHits, const Vec3f&
     Pos3f inversePrev;
     Vec3f localPos;
     mInvBaseMatrix.mult(rPos, localPos);
+#if defined(NEBULA_PLAIN_MODULE)
+    const f32 averageScale = mInvAverageScale;
+#else
     Vec3f scale;
     mInvBaseMatrix.getScale(scale);
     f32 averageScale = (scale.x + scale.y + scale.z) / 3.0f;
+#endif
     f32 inverseScale = 1.0f / averageScale;
     radius *= averageScale;
     Vec3f movement(0, 0, 0);
 
     if (checkMovement && mStillCount == 0) {
+#if defined(NEBULA_PLAIN_MODULE)
+        inversePrev = mInvPrevBaseMatrix;
+#else
         NebulaMtxInverse(mPrevBaseMatrix.toMtxPtr(), inversePrev.toMtxPtr());
+#endif
         Vec3f prevPos;
         inversePrev.mult(rPos, prevPos);
         Vec3f localMovement(localPos - prevPos);
@@ -416,9 +548,13 @@ u32 CollisionParts::checkStrikeBallWithThickness(HitInfo* pHitInfo, u32 maxHits,
     u8* const classifications = lists.mClassifications;
     Vec3f localPos;
     mInvBaseMatrix.mult(rPos, localPos);
+#if defined(NEBULA_PLAIN_MODULE)
+    const f32 averageScale = mInvAverageScale;
+#else
     Vec3f scale;
     mInvBaseMatrix.getScale(scale);
     f32 averageScale = (scale.x + scale.y + scale.z) / 3.0f;
+#endif
     f32 scaledRadius = radius * averageScale;
     u32 count = mServer->checkSphereWithThickness(&localPos,scaledRadius, averageScale, maxHits, prisms, distances, classifications, thickness);
     f32 inverseScale = 1.0f / averageScale;

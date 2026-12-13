@@ -103,7 +103,7 @@ public:
     s16 mRotateSpeed;
     NebulaColor8 mPrmClr;
     NebulaColor8 mEnvClr;
-    u8 mTexAnmIdx;
+    u32 mTexAnmIdx;  // a place in the resource's texture list
     u8 mAnmRandom;
     u8 mPrmColorAlphaAnm;
     // Where it was drawn (ParticleDraw): its matrix, or up to four corners; this game frame and the one before.
@@ -120,6 +120,12 @@ public:
     }
 
     virtual void draw(EmitterCore*, ParticleCore*) {
+    }
+    // Whether its calc callbacks read only what does not change while particles calculate (its host's placement, its
+    // effect's settings) and write only the emitter they are given: then the emitter calculates on a worker (G3.5).
+    // Game code that asks or changes more says false, the default.
+    virtual bool isOwnEmitterOnly() const {
+        return false;
     }
 };
 

@@ -44,6 +44,21 @@ void GameTexture::set(const ResTIMG* pInfo) {
     SiteTextures::init(&mSite, mImage, pInfo->mWidth, pInfo->mHeight, pInfo->mWrapS, pInfo->mWrapT);
     SiteTextures::setFilter(&mSite, pInfo->mMinType, pInfo->mMagType, pInfo->mMinLod, pInfo->mMaxLod, pInfo->mLodBias, false,
                             pInfo->mMaxAnisotropy);
+    decide();
+}
+
+void GameTexture::decide() {
+    mFrame = SiteTextures::frameOf(mSite, 0);
+    mFrameGeneration = 0xFFFFFFFFu;
+}
+
+const NebulaFrameTexture& GameTexture::frameTexture() const {
+    const u32 generation = RenderTexture::generation();
+    if (mFrameGeneration != generation) {
+        mFrame.texture = RenderTexture::idOf(mImage);
+        mFrameGeneration = RenderTexture::generation();  // idOf may hand an image over: the generation it left
+    }
+    return mFrame;
 }
 
 void GameTexture::set(const ModelTexture& rTexture) {
@@ -51,11 +66,12 @@ void GameTexture::set(const ModelTexture& rTexture) {
     mImage = const_cast< u8* >(rTexture.mImage);
     SiteTextures::init(&mSite, mImage, rTexture.mWidth, rTexture.mHeight, rTexture.mSampler.wrap_s, rTexture.mSampler.wrap_t);
     SiteTextures::setSampler(&mSite, rTexture.mSampler);
+    decide();
 }
 
-void GameTexture::copyFrame() {
+void GameTexture::copyFrame(bool listOnly) {
     if (mOwned != nullptr) {
-        Frame::copyFrame(mImage);
+        Frame::copyFrame(mImage, listOnly);
     }
 }
 
@@ -68,6 +84,7 @@ GameTexture* GameTexture::createPixelTarget(u32 width, u32 height) {
     pInfo->mHeight = height;
     pTexture->mSite.mWidth = width;
     pTexture->mSite.mHeight = height;
+    pTexture->decide();
     return pTexture;
 }
 

@@ -59,6 +59,7 @@ public:
     SpiderThreadMainPoint* mMainPoint;
     SpiderThreadHangInfo** mHangInfos;
     s32 mNumHangInfos;
+    s32 mHangInfoRoom;  // mHangInfos' count: it grows past the 64 made with the web (P-246)
     SpiderThreadHangInfo* mShootHangInfo;
     s32 mNumRadialLines;
     SpiderThreadRadialLine** mRadialLines;
@@ -77,6 +78,9 @@ public:
     bool mIsBloomOn;
     GameTexture* mThreadTexture;
     GameTexture* mIndirectTexture;
+    u32 mBloomSlot;  // the bloom pass's drawing of the web has a draw slot of its own
+    // The threads' band records (R4.2), handed again only when the web moves.
+    mutable SiteStateMesh< VertexBand2 > mBand;
 };
 
 namespace MR {

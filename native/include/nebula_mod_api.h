@@ -74,7 +74,7 @@ typedef enum NebulaModEvent {
     /* The camera changed. value: 0 for an area camera (also when the last event camera ends), 1 for an event camera.
        name: its id in the stage's camera table. */
     NEBULA_MOD_EVENT_CAMERA_CHANGE,
-    /* A sound effect started. value: its number. name: its name. Costs one call per sound. */
+    /* A sound effect started. value: its number in the disc's form (0xSSGGWWWW), -1 for one past it (a mod's own). name: its name. Costs one call per sound. */
     NEBULA_MOD_EVENT_SOUND_START,
     /* An object started an effect. actor: the object. name: the effect's name in the object's effect table. */
     NEBULA_MOD_EVENT_EFFECT_START,
@@ -283,6 +283,10 @@ typedef struct NebulaModApi {
        instead of the prologue; "hub" is where the player returns after a galaxy instead of the Comet Observatory;
        "story_scenes" "off" skips the game's story scenes. */
     int32_t (*set_story)(const char* key, const char* value);
+    /* Ends the subscription of `callback` with `user` to `event` (the first, if made twice); -1: there is none. A
+       callback may end its own while the event runs: the callbacks after it in that run still run. An event no
+       callback and no mod watches is not raised. */
+    int32_t (*unsubscribe)(NebulaModEvent event, NebulaModCallback callback, void* user);
 
     /* Online co-op (NebulaCoop only; a mod using these says "requires": ["coop"] and is a .lumacoop). A room's players
        by index: the host 0, then 1, 2... as they joined, an index kept while its player stays (a later joiner takes

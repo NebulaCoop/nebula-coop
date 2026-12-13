@@ -1,6 +1,7 @@
 #include "Game/Render/RenderTexture.hpp"
 #include "Game/System/GameAssets.hpp"
 #include "Game/System/NebulaArena.hpp"
+#include "Game/Util/SharedSpin.hpp"
 #include <nebula_cooked_texture.h>
 #include <string.h>
 
@@ -92,6 +93,10 @@ namespace {
         const u32 room = sRoom != 0 ? sRoom * 2 : 8192;
         const NebulaHostServices* pHost = nebula_host();
         Entry* pNew = static_cast< Entry* >(pHost->heap_alloc(pHost->user, room * sizeof(Entry)));
+        if (pNew == nullptr) {
+            // The table as it was stays whole; the game cannot go on without a number for the image (P-255).
+            NEBULA_PANIC("RenderTexture: no memory for a table of %u textures", static_cast< unsigned >(room));
+        }
         memset(pNew, 0, room * sizeof(Entry));
         u32 used = 0;
         for (u32 i = 0; i < sRoom; i++) {
@@ -146,7 +151,10 @@ namespace {
         return pFree;
     }
 
+    u32 sGeneration;
+
     void release(const void* pImage) {
+        sGeneration++;
         Entry* pEntry = find(pImage, false);
         if (pEntry == nullptr) {
             return;
@@ -171,11 +179,22 @@ namespace {
     }
 }  // namespace
 
+namespace {
+    // The table while the frame list's category runs are recorded on the workers (G3.6 part 2c-3): a draw may name an
+    // image first.
+    SharedSpin sTableSpin;
+}  // namespace
+
 namespace RenderTexture {
+    void shareBetweenThreads(bool shared) {
+        sTableSpin.share(shared);
+    }
+
     u32 idOf(const void* pImage) {
         if (pImage == nullptr) {
             return 0;
         }
+        const SharedSpin::Held held(sTableSpin);
         Entry* pEntry = find(pImage, true);
         if (pEntry->mId != 0 && !pEntry->mStale) {
             return pEntry->mId;
@@ -210,7 +229,9 @@ namespace RenderTexture {
         if (pImage == nullptr || width == 0 || height == 0) {
             return 0;
         }
+        const SharedSpin::Held held(sTableSpin);
         Entry* pEntry = find(pImage, true);
+        sGeneration++;
         NebulaTextureImage image;
         image.bytes = pImage;
         image.size = linearSize(format, width, height, levels);
@@ -232,7 +253,12 @@ namespace RenderTexture {
         return pEntry->mId;
     }
 
+    u32 generation() {
+        return sGeneration;
+    }
+
     void rewritten(const void* pAddress, u32 size) {
+        sGeneration++;
         const uintptr_t start = reinterpret_cast< uintptr_t >(pAddress);
         for (u32 i = 0; i < sRoom; i++) {
             const uintptr_t at = reinterpret_cast< uintptr_t >(sTable[i].mImage);
@@ -244,6 +270,7 @@ namespace RenderTexture {
     }
 
     void forget(uintptr_t start, uintptr_t end) {
+        sGeneration++;
         const NebulaHostServices* pHost = nebula_host();
         for (u32 i = 0; i < sRoom; i++) {
             const uintptr_t at = reinterpret_cast< uintptr_t >(sTable[i].mImage);
@@ -288,6 +315,7 @@ namespace RenderTexture {
     }  // namespace
 
     void forget(const Range* pRanges, u32 count) {
+        sGeneration++;
         const NebulaHostServices* pHost = nebula_host();
         // pByStart[count], pFirst[count + 1] (where each range's images begin in pOrder), pOrder[sRoom].
         u32* const pBuffer = count > 1 && sRoom != 0 ? static_cast< u32* >(pHost->heap_alloc(pHost->user, (2 * count + 1 + sRoom) * sizeof(u32)))

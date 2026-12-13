@@ -1,5 +1,6 @@
 #include "Game/MapObj/WhirlPool.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/Render/FrameList.hpp"
 #include "Game/Map/WaterAreaHolder.hpp"
 #include "Game/Map/WhirlPoolAccelerator.hpp"
 #include "Game/Scene/SceneFunction.hpp"
@@ -79,21 +80,20 @@ void WhirlPool::initPoints() {
 }
 
 void WhirlPool::draw() const {
-    const SiteMaterial material = loadMaterial();
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
-    f32 scrollAU = mTexOffsetU0;
-    f32 nextScrollAU = 1.0f / 6.0f + scrollAU;
-    f32 scrollBU = mTexOffsetU1;
-    f32 nextScrollBU = 1.0f / 6.0f + scrollBU;
-
-    for (s32 i = 0; i < 6; i++) {
-        drawPlane(site, cWhirlPoolOutline[i][0], cWhirlPoolOutline[i][1], cWhirlPoolOutline[i + 1][0], cWhirlPoolOutline[i + 1][1], scrollAU,
-                  nextScrollAU, scrollBU, nextScrollBU);
-        scrollAU = nextScrollAU;
-        nextScrollAU += 1.0f / 6.0f;
-        scrollBU = nextScrollBU;
-        nextScrollBU += 1.0f / 6.0f;
+    SiteMaterial material = loadMaterial();
+    // The points never move: their records are handed once; the scrolls and the spiral's turn are values.
+    material.constants[24] = mTexOffsetU0;
+    material.constants[25] = mTexOffsetU1;
+    material.constants[26] = mTexOffsetV0;
+    material.constants[27] = mTexOffsetV1;
+    material.constants[28] = mTexOffsetV2;
+    material.constants[29] = mRotation;
+    material.constants[30] = 50.0f;
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
+    if (!mBand.held()) {
+        writeWhirlBand(mBand, mPoints, mPointCount, 0.01f);
     }
+    mBand.drawBand(site);
 }
 
 // Scroll A feeds the first swirl sample and the indirect texture, scroll B the second swirl sample.
@@ -134,8 +134,7 @@ void WhirlPool::drawPlane(TypedDraw& rDraw, f32 side0, f32 normal0, f32 side1, f
 SiteMaterial WhirlPool::loadMaterial() const {
     // runtime/src/render/materials/whirlpool.hlsl: the swirl (texture 0) over the screen behind (texture 1) warped by
     // the indirect texture (texture 2); blended by its alpha where above zero, depth tested and written.
-    
-    GameTexture screenTexture(MR::getScreenResTIMG());
+    const GameTexture& screenTexture = MR::getScreenTexture();
     SiteMaterial material;
     material.init(NEBULA_SHADER_WHIRLPOOL, SiteMaterial::BLEND_ALPHA, NEBULA_COMPARE_LEQUAL, true,
                        NEBULA_CULL_NONE);

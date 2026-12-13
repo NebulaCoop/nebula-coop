@@ -19,14 +19,21 @@ namespace {
     static_assert(offsetof(LayoutQuadVertex, matrix) == cQuadMatrixAt, "NEBULA_INPUT_MATRIX's place");
 
     enum DrawKind { Draw_Nothing, Draw_Picture, Draw_Form };
-    DrawKind sDrawKind = Draw_Nothing;
-    Mtx sDrawMtx;
-    SiteMaterial sDrawPicture;
-    const UiFormData* sDrawForm = nullptr;
-    const u8* sDrawInputs = nullptr;
-    u32 sDrawConstants = 0;
-    u32 sDrawTable = 0;
-    u32 sDrawState = 0;
+    // The pending pane draw of a writer of lists (G3.6: each its own, Frame::local).
+    struct PaneDrawState {
+        DrawKind mDrawKind = Draw_Nothing;
+        Mtx mDrawMtx;
+        SiteMaterial mDrawPicture;
+        const UiFormData* mDrawForm = nullptr;
+        const u8* mDrawInputs = nullptr;
+        u32 mDrawConstants = 0;
+        u32 mDrawTable = 0;
+        u32 mDrawState = 0;
+    };
+
+    PaneDrawState& drawerState() {
+        return Frame::local< PaneDrawState >(Frame::Local_PaneDraw);
+    }
 
     void setInput(NebulaLayoutInput& rInput, u32 semantic, u32 format, u32 offset, u32 stride) {
         rInput.semantic = static_cast< u16 >(semantic);
@@ -38,7 +45,7 @@ namespace {
 
     // Four vertices of a quad, `num` coordinates each: the stride and the inputs follow from the count. A quad with no
     // coordinate still has room for one, which nothing reads.
-    void writeQuad(TypedDraw& rSite, const Vec2f& rBase, const Ui::Size& rSize, u8 num, const Vec2f (*pCoords)[4],
+    void writeQuad(TypedDraw& rSite, const Vec2f& rBase, const Ui::Size& rSize, u32 num, const Vec2f (*pCoords)[4],
                    const Color8* pColors) {
         const u32 stride = cQuadCoordAt + 8 * (num > 0 ? num : 1);
         const u32 inputCount = 2 + num;
@@ -93,7 +100,7 @@ namespace Ui {
             }
         }
 
-        void TexCoordAry::Reserve(u8 num) {
+        void TexCoordAry::Reserve(u32 num) {
             if (mCap < num) {
                 Free();
                 const u32 coordNum = num;
@@ -105,12 +112,12 @@ namespace Ui {
             }
         }
 
-        void TexCoordAry::SetSize(u8 num) {
+        void TexCoordAry::SetSize(u32 num) {
             if (mData != nullptr && num <= mCap) {
                 const Vec2f texCoords[] = {Vec2f(0.0f, 0.0f), Vec2f(1.0f, 0.0f), Vec2f(0.0f, 1.0f),
                                                        Vec2f(1.0f, 1.0f)};
 
-                for (int j = mNum; j < num; j++) {
+                for (u32 j = mNum; j < num; j++) {
                     for (int i = 0; i < 4; i++) {
                         mData[j][i] = texCoords[i];
                     }
@@ -119,11 +126,11 @@ namespace Ui {
             }
         }
 
-        void TexCoordAry::Copy(const void* pResTex, u8 texCoordNum) {
-            mNum = Max(mNum, texCoordNum);
-            // The resource's coordinates, big-endian.
+        void TexCoordAry::Copy(const void* pResTex, u32 texCoordNum) {
+            const u32 num = Min(texCoordNum, mCap);
+            mNum = Max(mNum, num);
             const Vec2f(*src)[4] = reinterpret_cast< const Vec2f(*)[4] >(pResTex);
-            for (int j = 0; j < texCoordNum; j++) {
+            for (u32 j = 0; j < num; j++) {
                 for (int i = 0; i < 4; i++) {
                     mData[j][i] = src[j][i];
                 }
@@ -160,47 +167,53 @@ namespace Ui {
         }
 
         void SetDrawMtx(const f32 (*pMtx)[4]) {
-            memcpy(sDrawMtx, pMtx, sizeof(sDrawMtx));
+            PaneDrawState& rLocal = drawerState();
+            memcpy(rLocal.mDrawMtx, pMtx, sizeof(rLocal.mDrawMtx));
         }
 
         const f32 (*GetDrawMtx())[4] {
-            return sDrawMtx;
+            PaneDrawState& rLocal = drawerState();
+            return rLocal.mDrawMtx;
         }
 
         void SetDrawNothing() {
-            sDrawKind = Draw_Nothing;
+            PaneDrawState& rLocal = drawerState();
+            rLocal.mDrawKind = Draw_Nothing;
         }
 
         void SetDrawPicture(const SiteMaterial& rMaterial) {
-            sDrawKind = Draw_Picture;
-            sDrawPicture = rMaterial;
+            PaneDrawState& rLocal = drawerState();
+            rLocal.mDrawKind = Draw_Picture;
+            rLocal.mDrawPicture = rMaterial;
         }
 
         void SetDrawForm(const UiFormData* pForm, const u8* pInputs, u32 constants, u32 table, u32 state) {
-            sDrawKind = Draw_Form;
-            sDrawForm = pForm;
-            sDrawInputs = pInputs;
-            sDrawConstants = constants;
-            sDrawTable = table;
-            sDrawState = state;
+            PaneDrawState& rLocal = drawerState();
+            rLocal.mDrawKind = Draw_Form;
+            rLocal.mDrawForm = pForm;
+            rLocal.mDrawInputs = pInputs;
+            rLocal.mDrawConstants = constants;
+            rLocal.mDrawTable = table;
+            rLocal.mDrawState = state;
         }
 
-        void DrawQuad(const Vec2f& basePt, const Size& size, u8 num, const Vec2f (*texCoords)[4], const Color8* vtxColors) {
-            if (sDrawKind == Draw_Nothing) {
+        void DrawQuad(const Vec2f& basePt, const Size& size, u32 num, const Vec2f (*texCoords)[4], const Color8* vtxColors) {
+            PaneDrawState& rLocal = drawerState();
+            if (rLocal.mDrawKind == Draw_Nothing) {
                 return;
             }
-            if (sDrawKind == Draw_Picture) {
-                TypedDraw site = TypedDraw::eyeSpace(sDrawPicture, sDrawMtx);
+            if (rLocal.mDrawKind == Draw_Picture) {
+                TypedDraw site = TypedDraw::eyeSpace(rLocal.mDrawPicture, rLocal.mDrawMtx);
                 writeQuad(site, basePt, size, num, texCoords, vtxColors);
                 return;
             }
-            TypedDraw site = TypedDraw::eyeSpace(sDrawMtx);
-            site.setForm(sDrawForm->mVertex, sDrawForm->mPixel, sDrawInputs, sDrawForm->mInputs.mCount, sDrawConstants, sDrawTable,
-                         sDrawState);
+            TypedDraw site = TypedDraw::eyeSpace(rLocal.mDrawMtx);
+            site.setForm(rLocal.mDrawForm->mVertex, rLocal.mDrawForm->mPixel, rLocal.mDrawInputs, rLocal.mDrawForm->mInputs.mCount, rLocal.mDrawConstants, rLocal.mDrawTable,
+                         rLocal.mDrawState);
             writeQuad(site, basePt, size, num, texCoords, vtxColors);
         }
 
-        void DrawQuad(const Vec2f& basePt, const Size& size, u8 num, const Vec2f (*texCoords)[4], const Color8* vtxColors,
+        void DrawQuad(const Vec2f& basePt, const Size& size, u32 num, const Vec2f (*texCoords)[4], const Color8* vtxColors,
                       u8 alpha) {
             Color8 colors[4];
             if (vtxColors) {

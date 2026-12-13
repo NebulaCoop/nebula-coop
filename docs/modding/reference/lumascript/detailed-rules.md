@@ -11,22 +11,23 @@ This page holds the detailed rules of LumaScript that complete the other referen
 
 ## More types and calls
 
-1. `if let`: takes the same list as `guard`: `if let r = room, not r.host, let p = r.peers.get { }`
+1. `if let`: takes the same list as `guard`: `if let r = room, not r.host, let p = r.peers.get() { }`
    checks each in order; the names bound are in scope in the `if` block only.
 2. container functions (each a compile error on the wrong type, never a run-time lookup):
-   - `list<T>`: `len -> int`, `push(T)`, `pop -> T?`, `insert(int, T)`, `remove(int) -> T` (out of range: a
+   - `list<T>`: `len() -> int`, `push(T)`, `pop() -> T?`, `insert(int, T)`, `remove(int) -> T` (out of range: a
      script error), `get(int) -> T?`, `[int]` (out of range: a script error), `contains(T) -> bool` (T with `==`),
-     `indexed -> list<(int, T)>`, `map(fn(T) -> U) -> list<U>`, `filter(fn(T) -> bool) -> list<T>`,
+     `indexed() -> list<(int, T)>`, `map(fn(T) -> U) -> list<U>`, `filter(fn(T) -> bool) -> list<T>`,
      `any(fn(T) -> bool) -> bool`, `all(fn(T) -> bool) -> bool`, `sum(fn(T) -> N) -> N` (N a number type),
-     `sort` (T with `<`), `sort_by(fn(T, T) -> bool)`, `first -> T?`, `last -> T?`.
-   - `map<K, V>`: `len`, `get(K) -> V?`, `[K]` (read: a missing key is a script error; write: adds or replaces),
-     `contains(K)`, `remove(K) -> V?`, `keys -> list<K>`, `values -> list<V>` (both in key order: integers and
+     `sort()` (T with `<`), `sort_by(fn(T, T) -> bool)`, `first() -> T?`, `last() -> T?`. The `fn` argument is a closure
+     written there or any function value.
+   - `map<K, V>`: `len()`, `get(K) -> V?`, `[K]` (read: a missing key is a script error; write: adds or replaces),
+     `contains(K)`, `remove(K) -> V?`, `keys() -> list<K>`, `values() -> list<V>` (both in key order: integers and
      enums by value, `text` by bytes, so the same on every platform); `for (k, v) in m`.
-   - `set<T>`: `len`, `add(T) -> bool`, `remove(T) -> bool`, `contains(T)`, `values -> list<T>` (in order).
-   - `text`: `len` (bytes), `chars`, `split(text) -> list<text>`, `starts_with`, `ends_with`, `find(text) -> int?`,
-     `slice(int, int)` (byte offsets on code point boundaries, else a script error), `lower`, `upper` (Unicode
-     simple case mapping), `parse_int -> i64?`, `parse_float -> f64?`.
-   - `bytes`: `len`, `[int]`, `slice`, `push(u8)`, `read_u16/u32/u64/f32/f64(at, big: bool)`,
+   - `set<T>`: `len()`, `add(T) -> bool`, `remove(T) -> bool`, `contains(T)`, `values() -> list<T>` (in order).
+   - `text`: `len()` (bytes), `chars()`, `split(text) -> list<text>`, `starts_with(text)`, `ends_with(text)`, `find(text) -> int?`,
+     `slice(int, int)` (byte offsets on code point boundaries, else a script error), `lower()`, `upper()` (Unicode
+     simple case mapping), `parse_int() -> i64?`, `parse_float() -> f64?`.
+   - `bytes`: `len()`, `[int]`, `slice(int, int)`, `push(u8)`, `read_u16/u32/u64/f32/f64(at, big: bool)`,
      `write_u16/...(at, value, big: bool)` (out of range: a script error).
 3. nerves by name: `nerve "DinoPackunVs1.BattleLv2"` is the game's `const Nerve *` for that class's
    step, usable where a game function takes `const Nerve *` (`self.setNerve(nerve "...")`) and comparable with
@@ -35,7 +36,7 @@ This page holds the detailed rules of LumaScript that complete the other referen
    named by a run-time `text` is not possible (no run-time lookup): a nerve chosen while running is a `match`
    over the class's steps, which the mod's build can generate from the same list.
 4. `wrap ... every override of`: `wrap every override of LiveActor::movement { ... }` as `hook`
-   allows (`K.vhook`); `self` is the object, of the virtual's class.
+   allows; `self` is the object, of the virtual's class.
 5. a hook calling the function it hooks: inside any hook of a mod, a call to a function the same mod
    hooks runs the other mods' hooks and the game's code, not this mod's hooks on it (no recursion through one's own
    hooks); another mod's hooks run as usual (an `after MR::getPlayerPos` that calls `MR::getPlayerPos` gets the value
@@ -43,9 +44,9 @@ This page holds the detailed rules of LumaScript that complete the other referen
 6. `result =` for a function returning a pointer to a vector (`Vec3f *`, `const TVec3f &`): the value
    is kept in a slot of that hook (one per hook, on the game thread) and the caller receives a pointer to the slot,
    valid until the hook next runs. A caller that keeps the pointer across a second call of the same function sees the
-   newer value; the compiler warns (S-code) on every such hook, naming the function.
-7. The self-description's nerves come from the game source's `NEW_NERVE` and `NEW_NERVE_ONEND` declarations
-   (3,434 and 161 of them): `NEW_NERVE(BossKameckVs1NrvBattleLv2, BossKameckVs1, BattleLv2)` is
+   newer value.
+7. The self-description's nerves come from the game source's `NEW_NERVE` and `NEW_NERVE_ONEND` declarations:
+   `NEW_NERVE(BossKameckVs1NrvBattleLv2, BossKameckVs1, BattleLv2)` is
    `nerve "BossKameckVs1.BattleLv2"`, with its address per build.
 
 ---
@@ -77,7 +78,7 @@ block's `}`, the next statement may follow on the same line (`enter { ... } wait
 
 ## Hooks: re-entry, replace's error path, threads, order
 
-- The hook flag is cleared around `core->proceed(call)` and set again after it , so a
+- The hook flag is cleared around `core->proceed(call)` and set again after it, so a
   recursive game function, or an override that calls its base under `every override of`, runs every mod's hooks each
   time, as the game would.
 - A `replace` whose body ends in a script error gives the game's own result by `core->proceed(call)` (which runs
@@ -85,24 +86,26 @@ block's `}`, the next statement may follow on the same line (`enter { ... } wait
   every hook twice).
 - Every script hook, task and handler runs on the game thread only. The generated code tests it first; a call on
   another thread does nothing (a `before` does not skip, a `wrap` proceeds, an `after` leaves the result) and logs
-  once per hook `S0901: <function> called off the game thread: the hook is left out there`. The self-description marks
-  functions known to run off the game thread (the self-description); hooking one is a build warning naming it.
+  once per hook `S0901: <function> was called off the game thread, so the mod's script did not run there`. An
+  `export c fn` the mod's own C calls on another thread runs none of its script either: it returns its result's zero
+  and logs the same S0901. So does a library's export another mod's C calls on another thread: the call is a
+  script error of the caller's, and the library runs nothing. Which functions the game calls off the game thread is not in the self-description: the
+  build does not warn, and the log line is how a mod learns it.
 - Between mods: the mod higher in the list is outermost: its `before` runs first, its `after` last (its result
   stands), its `wrap` encloses the lower mods' wraps.
 
 ## Handles across a stage change
 
-6.2's last paragraph reads: an object goes in one of two ways, and a handle learns both: one by one, through the
-destructor rows of its class (`LUMA_TELL` on `NameObj::~NameObj` and its overrides); and all at once when a stage's
-arena is released (`NebulaArena::destroy` runs no destructor for most actors): the kernel tells the mod the
-released address range and `lumart` empties every handle whose object lies in it. A test: a
-`ref<Kuribo>` kept in a module `var` across a stage change gives `none`. `ref<C>` takes only a class derived
+An object goes in one of two ways, and a handle notices both: one at a time, when the object's destructor runs, and
+all at once when a stage is unloaded, which frees most actors without running their destructors. Either way, every
+handle to a freed object becomes empty. So a `ref<Kuribo>` kept in a module `var` across a stage change gives
+`none`. `ref<C>` takes only a class derived
 from `NameObj` (or one the self-description marks with a lifetime); anything else is a compile error naming it.
 
 ## Operators and precedence
 
 Loosest first: `??` (right to left); `or`; `and`; `not` (prefix); comparisons `== != < <= > >=` (one per expression:
-`a == b == c` is an error); `..` `..=`; `|`; `^`; `&`; `<< >>`; `+ -`; `* / %`; prefix `-`, `wait`, `start`; `as`
+`a == b == c` is an error); `..` `..=`; `|`; `^`; `&`; `<< >>`; `+ -`; `* / %`; prefix `-`, `wait`, `start`, `optional`; `as`
 (binds tighter than every binary operator: `a as u32 * b as u32` is `(a as u32) * (b as u32)`); postfix: a call
 `(...)`, `[i]`, `.name`, `?.name`, and `!` ("the value, which must not be `none`", a script error when it
 is). There is no prefix `!` and no `&&`, `||`, `? :`. `x == none` and `x != none` test any `T?` (T need not have
@@ -122,7 +125,7 @@ written `var x`.
 Every game pointer or reference result, every pointer field read from a game object, and every pointer
 parameter is `T?` (and `const char *` is `text?`), unless the self-description marks it never-null. The self-description takes
 that mark only from a C++ reference type `T &`. So `MarioAccess::getPlayerActor` is `MarioActor?`
-(`if let p = MarioAccess::getPlayerActor { ... }`, none while there is no player), and `none`
+(`if let p = MarioAccess::getPlayerActor() { ... }`, none while there is no player), and `none`
 may be passed for a pointer parameter (`initModelManagerWithAnm("Crumble", none, false)`). `self` in a hook or a class
 is never `none`.
 
@@ -169,7 +172,7 @@ no `option("key")` call.
 ## Smaller words
 
 - One container way each: `filter` (no `retain`: `balls = balls.filter(...)`), `set.add` (no `insert`), `filter(...)
-  .last` (no `last_where`). A handle is empty when `h.get == none` (no `empty`).
+  .last` (no `last_where`). A handle is empty when `h.get() == none` (no `empty`).
 - `map[K]` gives `V` (a missing key is a script error); `map.get(K)` gives `V?`.
 - `same(a, b)` for views and service handles (no `same_stream`).
 - `self` is the first parameter of a struct's function or a class member only; a free function names its own.
@@ -182,7 +185,7 @@ no `option("key")` call.
 - A call that answers later (a service request such as `fs.read`, or LumaKit's `screen.choose`, `talk.ask` and `cutscene.play`) returns
   `pending<T>`. Only `wait` reads one, and `wait` is allowed only in a `task`, a state's body or `enter`, or a
   `wait`-holding handler that the compiler makes a task (`on start` and events): in a `fn` or a hook it is an error
-  naming the line (a function that waits is a `task`). A `pending` dropped without `wait` is a warning.
+  naming the line (a function that waits is a `task`). A `pending` dropped without `wait` is note S0097.
 - `text "Key"` is the mod's text row in the player's language. Its placeholders `{name}` are filled by named arguments
   right after it: `text "Coop.Hosting"(address: outside)`. Each placeholder of the row must be given (in every
   language's row), and no other: checked when building, as content names are.
@@ -190,7 +193,7 @@ no `option("key")` call.
 
 ## Grammar
 
-```lumascript
+```ebnf
 (* G.1 tokens *)
 IDENT    = letter_or_ "_" { letter | digit | "_" } ;          (* not a reserved word *)
 GAME     = "`" { any but "`" and line end } "`" ;
@@ -245,6 +248,7 @@ bor      = bxor { "|" bxor } ;  bxor = band { "^" band } ;  band = shift { "&" s
 shift    = sum { ("<<" | ">>") sum } ;  sum = product { ("+" | "-") product } ;
 product  = unary { ("*" | "/" | "%") unary } ;
 unary    = "-" unary | "wait" ( "until" expr | unary [ "frames" | "seconds" ] ) | "start" postfix
+         | "optional" postfix                       (* a game function's call only: S0162 *)
          | postfix { "as" type } ;
 postfix  = primary { args | "[" expr "]" | ("." | "?.") WORD [targs] | "!" } ;   (* targs only before "(" *)
 args     = "(" [ arg { "," arg } ] ")" ;  arg = ["var"] expr | IDENT ":" expr ;   (* positional first *)
@@ -305,29 +309,26 @@ for `&&` (`and`), `||` (`or`) and a prefix `!` (`not`).
   It marks it only from evidence:
   - the function tests it (`if (p)`, `p != nullptr`, `p == nullptr` before any use);
   - or it passes it only to a parameter that is itself may-be-null, followed through the calls;
-  - or a hand-kept list row gives the reason.
+  - or a reviewed exception, written down with its reason.
   Passing `none`, or a `T?`, to a `T` parameter is a compile error naming the function and the parameter: "test it
   first (`if let`) or give a value". A `var x` argument is never null.
-  Rows with their evidence:
-  - `LiveActor::initModelManagerWithAnm` 2nd: LiveActor.cpp:382 and 384 test it, and ModelManager.cpp:437.
-  - `MR::calcGravityVector(const LiveActor *, ...)` 3rd: through calcGravityVectorOrZero to
-    PlanetGravityManager::calcTotalGravityVector, which tests it at :21. 4th: GravityUtil.cpp:45 tests it.
-  - `MR::getFirstPolyOnLineToMap` 1st and 2nd: getFirstPolyOnLineCategory tests both (MapUtil.cpp:79 and 83).
+  For example, these parameters may be none: the 2nd of `LiveActor::initModelManagerWithAnm`, the 3rd and 4th of
+  `MR::calcGravityVector(const LiveActor *, ...)`, and the 1st and 2nd of `MR::getFirstPolyOnLineToMap`.
 - Text with a `T?`. Interpolating a `T?` (`"{x}"`) is a compile error: "`x` may be none: write
   `{x ?? ...}` or test it with `if let`". A `T?` given where a `T` goes is the same error, for the mod's own
   functions as for the game's.
 - A pointer result that is never null in fact is still `T?` when its type is a pointer: `MR::getCurrentStageName`
   never gives null (it is `""` before any stage), but its type is `const char *`, so it is `text?`. Write
-  `MR::getCurrentStageName ?? ""`.
+  `MR::getCurrentStageName() ?? ""`.
 - The player. There is no player at the boot, on the file select, and while a scene is being built.
   - `MarioAccess::getPlayerActor` is none then (`MarioActor?`). Test it before using the player:
-    `if let p = MarioAccess::getPlayerActor { ... }`.
+    `if let p = MarioAccess::getPlayerActor() { ... }`.
   - These rows answer with no player instead of reading one: `MR::getPlayerPos`, `getPlayerCenterPos`,
     `getPlayerRotate`, `getPlayerShadowRotate` and `getPlayerGravity` give none (`vec3?`); `getPlayerHitRadius`
     gives 0; `isPlayerInAreaObj` gives false; `getPlayerUpVec`, `getPlayerFrontVec`, `getPlayerSideVec` and
-    `getPlayerGroundPos` leave their out-parameter as it was (PlayerUtil.cpp).
+    `getPlayerGroundPos` leave their out-parameter as it was.
   - Every other function of `MarioAccess` and of the player in `MR` reads the player with no test, as the game
-    calls it only with one: call it inside `if let p = MarioAccess::getPlayerActor { ... }`. Called with no player,
+    calls it only with one: call it inside `if let p = MarioAccess::getPlayerActor() { ... }`. Called with no player,
     it faults inside the game, and the game stops.
 
 ## Nested wraps
@@ -361,6 +362,10 @@ around `proceed` saves and restores it: `let was = current; current = self; proc
   interpolation, and each node an operator or a postfix wraps around what came before (`a + b + c` is two deep,
   `f` two, `x as A as B` two). Past it is S0022 at the place, and the parse goes on. The compiler works on a stack
   of its own (64 MB), so any program within the limit is read in any build.
+- Structs and enums nest through their fields within the same limit. A struct is one level more than its deepest
+  field's type, and a type inside a type is one level (`list<S>` is one more than `S`). Structs that reach each other
+  through a list count the sum of their levels. Past it is S0022, once, at the struct or enum that starts the chain,
+  and the fields of each one past it are not checked further.
 - A line end after `>` or `>>` is not dropped by the lexer, so a type ending in them ends its
   line (`items: list<int>`, `target: ref<Actor>`, `var m: map<text, list<int>>`). As operators they still go on to the
   next line (`a >` / `b` is one comparison, `a >>` / `b` one shift): the parser skips the line end after them.
@@ -381,8 +386,7 @@ around `proceed` saves and restores it: `let was = current; current = self; proc
 
 ## What the checker reads
 
-Each item is what the checker (crates/lumascript, check/body*)
-does, tested in tests/body.rs; codes S0047 to S0100 are worded in LumaLink's rows in the 14 languages.
+Each item is what LumaLink's checker does with a function's body. Codes S0047 to S0100 are worded in the 14 languages.
 
 ## Strings
 
@@ -412,6 +416,8 @@ does, tested in tests/body.rs; codes S0047 to S0100 are worded in LumaLink's row
 | `and or not` | `bool` | `bool` |
 | `??` | a `T?` and a `T` (or a `T?`) | `T` (or `T?`) |
 
+- `%` is the remainder of a division rounded toward zero, so it keeps the left side's sign (`-7 % 2` is `-1`). On
+  floats it is exact, with no rounding (`-7.5 % 2.0` is `-1.5`); a zero right side gives NaN.
 - A literal side takes the other side's type (`x + 1` with `x: u8` is `u8`; `1.5 * v` is `f32 * vec3`); two literals
   are `int`, or `f32` when either is a float. A mismatch is S0065, a wrong single side S0066, said once.
 - What compares (`==`, `!=`, a list's `contains`): every type but functions, views, game arrays, service
@@ -446,7 +452,7 @@ Built-in names take positional arguments only. `json` alone is no value (S0083).
   are json data; a struct or enum of the mod whose fields are json data. A game struct by value is not (its fields
   may be pointers: copy what is wanted into a struct of the mod). Views, `ref`s, functions, `bytes`, tasks, pending
   results, classes and service handles are not either (S0094).
-- How it is written (4.3 and lumart follow this; `json.decode` reads the same back):
+- How it is written (`json.decode` reads the same back):
 
   | Value | json |
   |---|---|
@@ -554,13 +560,12 @@ statement in these places, and only these. Each is S0103, naming the name and wh
 - a local of a state's body read in its `update` or `exit`, which run on later frames: `Script.Keep.State`.
 
 The rule follows the type through `?`, tuples, lists, sets and maps. A local list of views lives as long as a local
-view, so it is allowed. It is refused wherever the view itself would be. This replaces 6.1's "a container", which
-read as any container.
+view, so it is allowed. It is refused wherever the view itself would be.
 
 A plain game struct (no vtable, crossing by value) read through a view is the script's copy, and also through `?.`
 (`let b = a?.mBox` is `Box?`, a copy). It is no view.
 
-The way to keep an object is a handle: `ref(x)`, then `h.get`, which gives `none` once the object is gone.
+The way to keep an object is a handle: `ref(x)`, then `h.get()`, which gives `none` once the object is gone.
 
 ## `wait`
 
@@ -599,7 +604,7 @@ the word.
   u32)) -> time.Timer?`, `time.cancel(timer: time.Timer)`. No property or other sugar: the docs show one list, the
   header's.
 - What the C results become: `set_rate`, `hold`, `release` and `cancel` return nothing (a mistake is reported by the
-  service to the mod log, registry 7); `step` is false for LUMA_E_BUSY (another mod holds too, or loading: an answer,
+  service to the mod log); `step` is false for LUMA_E_BUSY (another mod holds too, or loading: an answer,
   not a mistake) and true for LUMA_OK; `timer` is `none` when it was refused (reported). `now` and `wall` cannot fail.
 - A service's struct `Luma<Service><Name>` is `<service>.<Name>` (`time.Now`, `time.Wall`), its enums likewise
   (`time.Clock.Frames`, `.Steps`, `.Nanoseconds`; the state's `time.State`); a handle is `<service>.<Name>` of the
@@ -610,7 +615,7 @@ the word.
 
 ## `on frame` and `on step`
 
-- `on frame { }` stays lumart's frame pass: at the frame's start in list order, before the mod's tasks
+- `on frame { }` is the mod's frame pass: at the frame's start in list order, before the mod's tasks
  . It runs while the world is held. One per module: the mod's one frame pass calls each module's in
   module list order. `on start` and `on stop` are one per module the same way (starts in module order, stops in
   reverse), as is LumaKit's `on mods.stopped`.
@@ -640,7 +645,7 @@ the word.
 - `wait N seconds` counts world steps at 60 a second: ceil(N × 60) steps, N an `int` or `f32` of at least 0. It
   follows the world's rate and stops while the world is held, as "game time; paused when the game
   pauses" said. A real-time wait is `wait until time.monotonic_ns >= end`.
-- How lumart does it: in its frame pass it reads `time.now` once; a frames wait resumes when `frame` reaches its
+- How it works: in the mod's frame pass it reads `time.now` once; a frames wait resumes when `frame` reaches its
   end, a seconds wait when `step` does. No timer is opened for a wait, so the service's 64 timers a mod are the
   script's own (`time.timer`). A mod whose code waits imports `time` 1.0 (the compiler adds the import; it needs no
   permission).
@@ -715,8 +720,7 @@ For what hooks, tasks and states do, see [Hooks](hooks.md), [Tasks](tasks.md) an
 ## `keep` and `kept`
 
 - `keep(value) -> bool` in `on stop`'s own body: the value, json data, encoded by the compiler, handed to
-  LumaCore's `keep`; true when kept, false when over 1 MiB encoded (lumart also writes that to the
-  mod log). The last call wins.
+  LumaCore's `keep`; true when kept, false when over 1 MiB encoded (the Mod Log also says so). The last call wins.
 - `kept<T> -> T?` in `on start`'s own body, before any `wait` on its path (the kept bytes last until `start`
   returns): what the previous load of the mod's code kept this session, decoded as T; `none` when nothing was kept
   or the bytes are not a T (a changed struct after a reload), the latter also in the mod log.
@@ -802,8 +806,7 @@ function of the header for C mods.
     its event. `R` is the event's value (u64), or the take's result
     (below). It is `none` for any answer, including refusal.
 - Take functions. A member whose comment says `inside the <KIND> event's call` is that event's take. It is not
-  callable from a script: the closure's event record has the taken `text` or `bytes` as `data`, which the compiler
-  takes in the call lumart makes. A waited request's `R` is that data.
+  callable from a script: the closure's event record has the taken `text` or `bytes` as `data`. A waited request's `R` is that data.
 - `svc.Answer` is the enum of the answers the registry defines (`Denied`, `Absent`, `NotFound`, `Exists`,
   `Io`, `Timeout`, `Closed`, `Memory`, `Busy`, `Format`, `TooLarge`, `Unreachable`, `State`): every `LUMA_E_*` status
   except the mistakes (`ARGUMENT`, `THREAD`, `HANDLE`, `LIMIT`) and `CANCELLED`. It is one

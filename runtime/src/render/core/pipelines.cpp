@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "render/core/pipelines.h"
+#include "render/core/fade_stencil.h"
 
 #include "galaxy/atomic_file.h"
 #include "galaxy/cpu_count.h"
+#include "galaxy/frame_timeline.h"
 #include "galaxy/windows_power.h"
 
 #include <algorithm>
@@ -10,10 +12,12 @@
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <string>
 
 #include "galaxy/render/program_table.h"
 #include "render/core/pipeline_cache_file.h"
 #include "render/core/pipeline_workers.h"
+#include "render/core/present_gate.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -66,6 +70,37 @@ std::int64_t steady_ticks() noexcept {
     return std::chrono::steady_clock::now().time_since_epoch().count();
 }
 
+// An entry as Pipelines.bin's record (nebula_frame_list.h NEBULA_PIPELINE_RECORD_BYTES, then its inputs), in hexadecimal.
+std::string record_hex(const PipelineEntry& entry) {
+    unsigned char header[NEBULA_PIPELINE_RECORD_BYTES];
+    std::memcpy(header, &entry.desc.vertex, 8u);
+    std::memcpy(header + 8, &entry.desc.pixel, 8u);
+    std::memcpy(header + 16, &entry.desc.state, 4u);
+    const auto count = static_cast<std::uint32_t>(entry.inputs.size());
+    std::memcpy(header + 20, &count, 4u);
+    std::memcpy(header + 24, &entry.desc.position_stride, 4u);
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string text;
+    text.reserve((sizeof(header) + entry.inputs.size() * NEBULA_LAYOUT_INPUT_BYTES) * 2u);
+    const auto add = [&text](const unsigned char* bytes, std::size_t size) {
+        for (std::size_t i = 0; i < size; ++i) {
+            text += kDigits[bytes[i] >> 4u];
+            text += kDigits[bytes[i] & 15u];
+        }
+    };
+    add(header, sizeof(header));
+    for (const NebulaLayoutInput& input : entry.inputs) {
+        unsigned char bytes[NEBULA_LAYOUT_INPUT_BYTES];
+        std::memcpy(bytes, &input.semantic, 2u);
+        bytes[2] = input.stream;
+        bytes[3] = input.format;
+        std::memcpy(bytes + 4, &input.offset, 4u);
+        std::memcpy(bytes + 8, &input.stride, 4u);
+        add(bytes, sizeof(bytes));
+    }
+    return text;
+}
+
 }  // namespace
 
 void note_pipeline_out_of_memory() noexcept {
@@ -84,13 +119,16 @@ void Pipelines::initialize(gpu::Device* device, RootLayout root, void* backend) 
     started_ = std::chrono::steady_clock::now();
     created_.store(0u, std::memory_order_relaxed);  // counts are this device's
     failures_.store(0u, std::memory_order_relaxed);
-    misses_ = 0u;
+    misses_.store(0u, std::memory_order_relaxed);
     reported_.store(false, std::memory_order_relaxed);
-    scene_drawn_.store(false, std::memory_order_relaxed);  // a new device's left forms wait for its own first scene
+    scene_drawn_.store(false, std::memory_order_relaxed);  // a new device's play begins at its own first scene
     scene_shown_.store(false, std::memory_order_relaxed);
+    gPresentGate.set_in_play(false);
+    later_.store(0u, std::memory_order_relaxed);
     // Workers at the lowest priority (worker()): the list is prepared by whatever the game and render threads leave idle,
-    // and no frame waits for it. A draw whose pipeline is not made yet makes that one itself (create_now); idle workers
-    // cost nothing. How many: pipeline_workers.h, from the cores and the memory free now.
+    // and no frame waits for it. A stage's load waits for its pipelines with the workers raised (set_hurried); a draw whose
+    // pipeline is not made yet is left out in play (before play it waits) and its job moved to the queue's front (missing),
+    // never built on the draw's thread; idle workers cost nothing. How many: pipeline_workers.h, from the cores and the memory free now.
     memory_failed_.clear();
     memory_wait_until_.store(0, std::memory_order_relaxed);
     memory_failures_.store(0u, std::memory_order_relaxed);
@@ -106,21 +144,29 @@ void Pipelines::initialize(gpu::Device* device, RootLayout root, void* backend) 
 }
 
 void Pipelines::shutdown() noexcept {
+    // A worker in a job finishes it at the normal priority: the caller (a device restore, the end) waits for it (N-1072).
+    // Raised before the queue's lock is taken (P-333): a worker at the lowest preempted inside the lock by busy threads of
+    // the normal priority holds it, and this thread with it, until Windows lifts it against starvation about 4 s later (a
+    // second device loss while 6,544 jobs failed one after another: "pipeline workers stopped 4914").
+    stopping_.store(true, std::memory_order_seq_cst);
+    for (std::thread& thread : threads_) {
+        galaxy::host::raise_waited_thread(thread);
+    }
     {
         std::lock_guard guard(lock_);
         quit_ = true;
         jobs_.clear();
+        later_.fetch_sub(static_cast<std::uint32_t>(left_jobs_.size()), std::memory_order_relaxed);  // a running one counts down
         left_jobs_.clear();
+        urgent_.clear();
     }
     wake_.notify_all();
-    // A worker in a job finishes it at the normal priority: the caller (a device restore, the end) waits for it (N-1072).
-    for (std::thread& thread : threads_) {
-        galaxy::host::raise_waited_thread(thread);
-    }
+    made_.notify_all();
     for (std::thread& thread : threads_) {
         thread.join();
     }
     threads_.clear();
+    stopping_.store(false, std::memory_order_relaxed);
     // The forms stored before the cache's last write are the ones it holds.
     std::vector<std::uint64_t> stored;
     try {
@@ -209,6 +255,7 @@ void Pipelines::failed(std::uint64_t id, const PipelineEntry& entry, unsigned va
                 Job later = *job;
                 later.deferred = true;  // not counted in pending_ again: the start's drain does not wait for it
                 left_jobs_.push_back(std::move(later));
+                later_.fetch_add(1u, std::memory_order_relaxed);
             }
         }
         std::fprintf(stderr, "[pipelines] out of memory building %llx %llx variant %u aux %u: %s\n",
@@ -250,55 +297,118 @@ bool Pipelines::pair_refused(const PipelineEntry& entry) {
     return found != refused_pairs_.end() && found->second >= kPairRefusals;
 }
 
-gpu::Pipeline* Pipelines::create_now(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux) {
-    std::atomic<gpu::Pipeline*>* at = cell(id, variant, aux);
-    if (at == nullptr) {
-        return nullptr;
-    }
+gpu::Pipeline* Pipelines::missing(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux) {
+    std::atomic<gpu::Pipeline*>* const at = cell(id, variant, aux);
     if (gpu::Pipeline* existing = at->load(std::memory_order_acquire); existing != nullptr) {
         return existing;
     }
-    {
-        std::lock_guard guard(lock_);
-        if (refused_.count(std::uint64_t{id} << 9u | key_of(variant, aux)) != 0u) {
-            return nullptr;
-        }
-    }
-    if (pair_refused(entry) || waiting_for_memory(std::uint64_t{id} << 9u | key_of(variant, aux))) {
-        return nullptr;
-    }
-    ++misses_;
-    // Where pipelines link from parts, the draw gets a quick link and a worker replaces it with the optimised one.
-    gpu::Pipeline* built = build_fast(entry, variant, aux);
-    const bool linked = built != nullptr;
-    Failure why = Failure::refused;
-    if (built == nullptr) {
-        built = build_noting(entry, variant, aux, why);
-    }
-    if (built == nullptr) {
-        failed(id, entry, variant, aux, why, nullptr);
-        return nullptr;
-    }
-    if (!linked && target_form(variant, aux)) {
-        try {
-            if (targets_open()) {
-                note_target_stored(form_key(entry, variant, aux));
-            }
-        } catch (...) {
-        }
-    }
-    gpu::Pipeline* const published = publish(*at, built);
-    if (linked && published == built) {
+    const std::uint32_t key = key_of(variant, aux);
+    const std::uint64_t form = std::uint64_t{id} << 9u | key;
+    std::atomic<std::uint32_t>& missed = page_of(id)->missed[id & kPageMask][key >> 5u];
+    const std::uint32_t bit = 1u << (key & 31u);
+    if ((missed.load(std::memory_order_relaxed) & bit) == 0u) {
+        bool refused = false;
         {
             std::lock_guard guard(lock_);
-            if (!quit_) {
-                pending_.fetch_add(1u, std::memory_order_relaxed);
-                jobs_.push_back(Job{static_cast<std::uint32_t>(id), std::make_shared<const PipelineEntry>(entry), variant, aux, true});
+            refused = refused_.count(form) != 0u;
+        }
+        refused = refused || pair_refused(entry);
+        if (!refused && waiting_for_memory(form)) {
+            return nullptr;  // asked again once the workers' wait is over (pipeline_workers.h)
+        }
+        bool first = false;
+        {
+            // The bit and the urgent entry under one lock: a draw on another record worker that finds the bit set and waits
+            // (wait_for_missing_) finds the form in urgent_ until its pipeline is published or its job has ended.
+            std::lock_guard guard(lock_);
+            first = (missed.fetch_or(bit, std::memory_order_relaxed) & bit) == 0u;
+            if (first && !refused && !quit_) {
+                urgent_.insert(form);
             }
         }
-        wake_.notify_one();
+        if (refused) {
+            return nullptr;  // a refused form is not asked for again: the bit keeps later draws off the lock
+        }
+        if (first) {
+            note_missed(id, entry, variant, aux, form, *at);
+        }
     }
-    return published;
+    if (!wait_for_missing_.load(std::memory_order_relaxed) && scene_shown_.load(std::memory_order_relaxed)) {
+        return at->load(std::memory_order_acquire);
+    }
+    // Fixed steps, and before play (no picture with a scene yet: the start's set is being made and the start waits for it
+    // anyway): the draw waits for its urgent job (made by a worker, not here), whatever it ends in.
+    std::unique_lock guard(lock_);
+    made_.wait(guard, [&] { return quit_ || at->load(std::memory_order_acquire) != nullptr || urgent_.count(form) == 0u; });
+    return at->load(std::memory_order_acquire);
+}
+
+void Pipelines::note_missed(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux, std::uint64_t form,
+                            std::atomic<gpu::Pipeline*>& at) {
+    const std::uint32_t key = key_of(variant, aux);
+    misses_.fetch_add(1u, std::memory_order_relaxed);
+    ::galaxy::timeline::record(::galaxy::timeline::Event::PipelineMissed, id, key);
+    // Where pipelines link from parts, the draw gets a quick link now and a worker replaces it with the optimised one.
+    gpu::Pipeline* const linked = build_fast(entry, variant, aux);
+    if (scene_shown_.load(std::memory_order_relaxed)) {
+        // After a scene's first picture each load has waited for what it registered: a miss here is a form no load named.
+        const char* const then = linked != nullptr                                    ? "linked from parts at once"
+                                 : wait_for_missing_.load(std::memory_order_relaxed) ? "the draw waits for its worker"
+                                                                                     : "left out until it is made";
+        // The record as a line of crates/nebula-import/data/site_pipelines.txt: the cook's list then names it, and every
+        // load registers it before its first picture.
+        std::fprintf(stderr, "[pipelines] missed by a draw in play: programs %llx %llx variant %u aux %u, %s; record %s\n",
+                     static_cast<unsigned long long>(entry.desc.vertex), static_cast<unsigned long long>(entry.desc.pixel), variant,
+                     aux, then, record_hex(entry).c_str());
+    }
+    if (linked != nullptr) {
+        gpu::Pipeline* const published = publish(at, linked);
+        bool queued = false;
+        {
+            std::lock_guard guard(lock_);
+            urgent_.erase(form);  // the cell is filled: nothing is left to wait for
+            if (published == linked && !quit_) {
+                pending_.fetch_add(1u, std::memory_order_relaxed);
+                Job better{static_cast<std::uint32_t>(id), std::make_shared<const PipelineEntry>(entry), variant, aux};
+                better.optimize = true;
+                jobs_.push_back(std::move(better));
+                queued = true;
+            }
+        }
+        made_.notify_all();
+        if (queued) {
+            wake_.notify_one();
+        }
+        return;
+    }
+    {
+        std::lock_guard guard(lock_);
+        if (quit_) {
+            urgent_.erase(form);
+            return;
+        }
+        Job now{static_cast<std::uint32_t>(id), std::make_shared<const PipelineEntry>(entry), variant, aux};
+        now.urgent = true;
+        pending_.fetch_add(1u, std::memory_order_relaxed);
+        jobs_.push_front(std::move(now));
+    }
+    wake_.notify_one();
+}
+
+void Pipelines::set_hurried(bool hurried) noexcept {
+    if (hurried_.exchange(hurried, std::memory_order_relaxed) == hurried) {
+        return;
+    }
+    // A Present that waits for a creation while a load waits for its pipelines is the load's, not play's.
+    gPresentGate.set_in_play(!hurried && scene_shown_.load(std::memory_order_relaxed));
+    if (hurried) {
+        try {
+            { std::lock_guard guard(lock_); }  // a worker between its wait's test and its sleep sees the flag
+            wake_.notify_all();
+        } catch (...) {
+            // The lock failed: the workers see the flag at their next job.
+        }
+    }
 }
 
 std::uint8_t scene_aux(std::uint32_t state, bool layer_window) noexcept {
@@ -355,8 +465,8 @@ void Pipelines::prepare(const std::vector<Prepared>& entries, const std::vector<
             const unsigned out_of_window = scene_form(false);
             const unsigned in_window = layer ? scene_form(true) : out_of_window;
             // With the wide variant listed, walk_scene_begin draws every scene wide unless the wide targets cannot be
-            // had (begin_wide_scene: memory, the camera pass): the narrow variant's motion forms are left for after the
-            // first scene, made then or by such a draw.
+            // had (begin_wide_scene: memory, the camera pass): the narrow variant's motion forms are left for a load's
+            // wait (left_jobs_), made then or for such a draw.
             const bool left = (variant & kSceneVariantHdr) == 0u &&
                               std::any_of(variants.begin(), variants.end(),
                                           [](unsigned listed) { return (listed & kSceneVariantHdr) != 0u; });
@@ -391,6 +501,7 @@ void Pipelines::prepare(const std::vector<Prepared>& entries, const std::vector<
         for (Job& job : later) {
             left_jobs_.push_back(std::move(job));
         }
+        later_.fetch_add(static_cast<std::uint32_t>(later.size()), std::memory_order_relaxed);
     }
     wake_.notify_all();
 }
@@ -399,6 +510,7 @@ void Pipelines::worker() {
     // Below the frame's threads on every platform (windows_power.h); on Windows, started on battery, it also asks for
     // efficiency, and on Apple what the compiler does in the system's service for this thread runs at the same class.
     galaxy::host::lower_current_thread_priority();
+    bool raised = false;
     for (;;) {
         Job job;
         {
@@ -409,8 +521,9 @@ void Pipelines::worker() {
                 (void)wake_.wait_until(guard, std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(until)),
                                        [this] { return quit_; });
             }
-            // The left forms only once the queue is empty and a scene has been shown (release_left).
-            const auto left_ready = [this] { return scene_shown_.load(std::memory_order_relaxed) && !left_jobs_.empty(); };
+            // The left forms only once the queue is empty and while a load waits for them (set_hurried): in play no worker
+            // starts one, so no creation of theirs is in flight when a Present comes (present_gate.h).
+            const auto left_ready = [this] { return hurried_.load(std::memory_order_relaxed) && !left_jobs_.empty(); };
             wake_.wait(guard, [&] { return quit_ || !jobs_.empty() || left_ready(); });
             if (quit_) {
                 return;
@@ -418,6 +531,20 @@ void Pipelines::worker() {
             std::deque<Job>& from = !jobs_.empty() ? jobs_ : left_jobs_;
             job = std::move(from.front());
             from.pop_front();
+        }
+        // A job someone waits for (a draw's, or any while the load waits) at the normal priority; else the lowest again. A
+        // Present that waited for this thread's last creation raised it (present_gate.h). A stop raises every worker: one
+        // that lowered itself before reading stopping_ is raised again here, else the stop's raise came after (P-333).
+        if (take_present_raise()) {
+            raised = true;
+        }
+        if (const bool waited = job.urgent || hurried_.load(std::memory_order_relaxed); waited != raised) {
+            galaxy::host::set_current_thread_waited_for(waited);
+            raised = waited;
+            if (!waited && stopping_.load(std::memory_order_seq_cst)) {
+                galaxy::host::set_current_thread_waited_for(true);
+                raised = true;
+            }
         }
         if (!warm_decided_.load(std::memory_order_acquire)) {
             decide_warm();
@@ -443,7 +570,7 @@ void Pipelines::worker() {
                     }
                 }
             } else if (at != nullptr && at->load(std::memory_order_acquire) == nullptr && !pair_refused(*job.entry)) {
-                if (!job.deferred && left_to_cache(form)) {
+                if (!job.deferred && !job.urgent && left_to_cache(form)) {
                     left_.fetch_add(1u, std::memory_order_relaxed);
                     defer(job);  // a load from the cache then, at this thread's priority, not the draw's
                 } else {
@@ -473,10 +600,55 @@ void Pipelines::worker() {
             } catch (...) {
             }
         }
-        if (!job.deferred && pending_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        if (job.urgent) {
+            // Its draw (wait_for_missing_) or the next picture finds the cell filled, or nothing more to wait for.
+            try {
+                {
+                    std::lock_guard guard(lock_);
+                    urgent_.erase(std::uint64_t{job.id} << 9u | key_of(job.variant, job.aux));
+                }
+                made_.notify_all();
+            } catch (...) {
+            }
+        }
+        bool emptied = false;
+        if (job.deferred) {
+            emptied = later_.fetch_sub(1u, std::memory_order_acq_rel) == 1u;
+        } else if (pending_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
             drained();
+            emptied = true;
+        }
+        if (emptied) {
+            try {
+                { std::lock_guard guard(lock_); }  // drain tests pending_ and later_ under the lock
+                made_.notify_all();
+            } catch (...) {
+            }
         }
     }
+}
+
+void Pipelines::drain() {
+    set_hurried(true);
+    {
+        std::unique_lock guard(lock_);
+        made_.wait(guard, [this] {
+            return quit_ || (pending_.load(std::memory_order_acquire) == 0u && later_.load(std::memory_order_acquire) == 0u);
+        });
+    }
+    set_hurried(false);
+}
+
+void Pipelines::note_registered(const PipelineEntry& entry) {
+    // A form the renderer derives from a game pipeline (the fade's sides and the pattern's writes, state bits from 27,
+    // fade_stencil.h) is never the cook's: it is asked when its draw is first walked, and its draw is drawn whole or
+    // left out until it is made (draw_walker.cpp, G10.15).
+    if (!scene_shown_.load(std::memory_order_relaxed) || (entry.desc.state & kStateRendererBits) != 0u) {
+        return;
+    }
+    std::fprintf(stderr, "[pipelines] registered after the first picture, not in the cook's list: programs %llx %llx; record %s\n",
+                 static_cast<unsigned long long>(entry.desc.vertex), static_cast<unsigned long long>(entry.desc.pixel),
+                 record_hex(entry).c_str());
 }
 
 void Pipelines::defer(const Job& job) noexcept {
@@ -486,33 +658,27 @@ void Pipelines::defer(const Job& job) noexcept {
             Job later = job;
             later.deferred = true;
             left_jobs_.push_back(std::move(later));
+            later_.fetch_add(1u, std::memory_order_relaxed);
         }
-        // Taken by a waiting worker only once a scene has been shown; before that, release_left wakes them.
+        // Taken by a waiting worker only while a load waits; set_hurried wakes them.
     } catch (...) {
         // Out of memory for the entry: it stays to the draw that first needs it.
     }
-    if (scene_shown_.load(std::memory_order_relaxed)) {
+    if (hurried_.load(std::memory_order_relaxed)) {
         wake_.notify_one();
     }
 }
 
-void Pipelines::release_left() noexcept {
-    try {
-        {
-            std::lock_guard guard(lock_);
-            scene_shown_.store(true, std::memory_order_relaxed);
-        }
-        wake_.notify_all();
-    } catch (...) {
-        // The lock failed: the left forms stay to the draws that first need them, and the next present asks again.
-    }
+void Pipelines::enter_play() noexcept {
+    scene_shown_.store(true, std::memory_order_relaxed);
+    gPresentGate.set_in_play(!hurried_.load(std::memory_order_relaxed));
 }
 
 // The cache files (the driver's pipeline library or cache, both back ends) are written twice at most in a run, never on the
 // render thread and never in the middle of a frame's work: when the first queue drains (warm-up done, here, on the worker that
 // finished it), so the next boot loads it whatever way this one ends, and at exit (destroy_all). Each write is whole or absent:
 // a temporary file renamed over (replace_file), one writer at a time. Pipelines made later in the run, by what a scene change
-// registers or by a draw, join the file at exit.
+// registers or for a draw that missed one, join the file at exit.
 void Pipelines::drained() noexcept {
     if (reported_.exchange(true, std::memory_order_relaxed)) {
         return;
@@ -532,7 +698,7 @@ void Pipelines::drained() noexcept {
     save_targets(stored);
     {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_).count();
-        std::fprintf(stderr, "[pipelines] %llu prepared by %u workers at %lld ms (%llu made by draws first, %llu refused, %llu texture "
+        std::fprintf(stderr, "[pipelines] %llu prepared by %u workers at %lld ms (%llu missed by draws first, %llu refused, %llu texture "
                      "target forms left to the cache), cache %zu bytes written\n",
                      static_cast<unsigned long long>(created_.load(std::memory_order_relaxed)), workers_, static_cast<long long>(ms),
                      static_cast<unsigned long long>(misses_.load(std::memory_order_relaxed)), static_cast<unsigned long long>(failures_.load(std::memory_order_relaxed)),

@@ -21,9 +21,14 @@ machine fault) and on a pass moves origin's main to the tip, as the gate's move 
   tool_fault_between_is_not_counted a tool fault between two failures does not count and does not reset them
   a_different_failure_starts_again  another first failing check or error line resets the count
   two_callers_at_once               one caller becomes the runner, the other waits, gets its own verdict, and runs nothing
+  a_waiter_left_not_judged          a waiting caller whose branch another caller's runner left not judged runs it once itself;
+                                    not judged by its own run too, it ends not judged after that one run (mend M-006)
   documents_only_run                a branch of documents only runs the group `repo` and prints its lines (the case prints them)
   groups_of_the_union               the groups a batch runs are those of the union of its changed files
   queue_file                        rows, states, the lock folder, a branch in the queue twice, a stale runner lock
+  a_landed_batch_closes / land_queue_closes / only_an_open_earlier_row
+                                    a landed batch/<ID> closes the earlier waiting row native/<ID> (`superseded`), before the
+                                    runner could run it, and no other row (mend M-028)
   github_red_fails_the_batch / main_moved_is_not_judged   what a pass that did not move main means
   run_output_is_read                gate.py's lines (KIND, MOVED, NOT-MOVED, result:, VERDICT) become a Result
 Exit 0 when every case holds.
@@ -47,6 +52,7 @@ import failures  # noqa: E402
 import gate  # noqa: E402
 import kinds  # noqa: E402
 import landing  # noqa: E402
+import long_parts  # noqa: E402
 import scope  # noqa: E402
 
 GIT = gate.GIT
@@ -78,6 +84,9 @@ class FakeChecker:
         if planted["faults"]:
             verdict = "fail"
             lines = ["KIND fail tour/d3d12 001-stage-1 :: " + planted["faults"][0].read_text(encoding="utf-8").strip()]
+        elif w.env_once:
+            verdict = "not-judged"
+            lines = ["KIND env pace/pc - :: " + w.env_once.pop(0)]
         elif planted["tool"] or planted["env"]:
             kind = "tool" if planted["tool"] else "env"
             verdict = "not-judged"
@@ -102,6 +111,7 @@ class World:
         self.t = pathlib.Path(tmp)
         self.github_red = False
         self.main_moves = False
+        self.env_once = []        # a line for each run to come that the machine refuses, whatever the tree holds
         self.origin = self.t / "origin.git"
         self.src = self.t / "src"
         self.tree = self.t / "landing"
@@ -319,6 +329,96 @@ class Cases(unittest.TestCase):
         self.assertTrue(any("not the change's" in l for l in out), out)
         self.assertEqual(w.faults[0][2], "ENV")
 
+    # --- the one automatic retry of a refusal that is the machine's (mend M-053) -------------------------------------------
+
+    def test_a_machine_refusal_is_played_once_more_on_the_same_tree(self):
+        w = self.w
+        w.env_once = ["the machine was not quiet"]
+        w.branch("feat/a", {"docs/a.md": "a"})
+        code, out, _ = land(w, ["feat/a"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(w.checker.calls), 2, "the run and its one retry")
+        self.assertEqual(w.checker.calls[0]["tip"], w.checker.calls[1]["tip"], "the identical tree")
+        self.assertEqual(w.main_sha(), w.checker.calls[0]["tip"])
+        self.assertTrue(any("the one automatic retry" in l for l in out), out)
+        self.assertEqual([f[2] for f in w.faults], ["ENV"], "the first refusal is on the fault record")
+
+    def test_a_second_machine_refusal_stands(self):
+        w = self.w
+        w.branch("feat/a", {"docs/a.md": "a", "ENV": "the tablet does not answer\n"})
+        before = w.main_sha()
+        code, out, _ = land(w, ["feat/a"])
+        self.assertEqual((code, len(w.checker.calls)), (2, 2), out)
+        self.assertEqual(w.main_sha(), before)
+        row = w.rows()["feat/a"]
+        self.assertEqual(row["state"], "waiting")
+        self.assertTrue(row["note"].startswith("not judged: " + landing.RETRIED_MARK), row["note"])
+        # a runner that takes the row up again as it is (land --queue, another caller's own run) plays it once, with no new retry
+        self.assertEqual(w.landing().run_only_queue(), 2)
+        self.assertEqual(len(w.checker.calls), 3, "no second automatic retry for the marked row")
+
+    def test_a_refusal_of_the_tree_or_of_nobody_is_never_retried(self):
+        w = self.w
+        w.branch("feat/fault", {"docs/f.md": "x", "FAULT": "boom\n"})
+        self.assertEqual(land(w, ["feat/fault"])[0], 1)
+        self.assertEqual(len(w.checker.calls), 1, "the tree's refusal")
+        w.branch("feat/tool", {"docs/t.md": "x", "TOOL": "the runner raised\n"})
+        self.assertEqual(land(w, ["feat/tool"])[0], 2)
+        self.assertEqual(len(w.checker.calls), 2, "a tool fault is not the machine's")
+
+        def result(verdict="not-judged", lines=(), failures_=None, moved=""):
+            return landing.Result(verdict, list(lines), landing.failures_of_lines(lines) if failures_ is None else failures_, "", moved)
+        env, tool = "KIND env pace/pc - :: busy", "KIND tool x - :: raised"
+        self.assertTrue(landing.machine_refusal(result(lines=[env])))
+        for refused in (result(lines=[env, tool]), result(lines=[env, "KIND fail t a :: boom"]), result(lines=[]),
+                        result(lines=["KIND env tablet/prepare - :: away [owed]"]), result("fail", [env]),
+                        result("pass", [env]), result(lines=[env], failures_=[("landing/tree", "tool", "broke")]),
+                        result(lines=[], failures_=[("gate.py", "env", "no line of a run")])):
+            self.assertEqual(landing.machine_refusal(refused), [], (refused.verdict, refused.lines, refused.failures))
+
+    def test_no_retry_when_the_landing_tree_is_not_as_it_was(self):
+        w = self.w
+
+        class Dirtying(FakeChecker):
+            def run(self, tree, tip, names, groups_text, also=""):
+                found = super().run(tree, tip, names, groups_text, also)
+                (pathlib.Path(tree) / "shared.txt").write_text("changed by the run\n", encoding="utf-8")
+                return found
+        checker = Dirtying(w)
+        w.env_once = ["the drive is full"]
+        w.branch("feat/a", {"docs/a.md": "a"})
+        code, out, _ = land(w, ["feat/a"], checker=checker)
+        self.assertEqual((code, len(checker.calls)), (2, 1), out)
+        self.assertTrue(any("no automatic retry" in l for l in out), out)
+
+    # --- a refused branch never shares a run (mend M-053) ------------------------------------------------------------------
+
+    def test_a_refused_branch_runs_alone_after_the_ready_ones(self):
+        w = self.w
+        names = []
+        for n in "abc":
+            files = {"docs/%s.md" % n: n}
+            if n == "a":
+                files["FAULT"] = "boom in a\n"
+            w.branch("feat/" + n, files)
+            names.append("feat/" + n)
+        failures.Store(w.store_path).record("feat/a", [("tour/d3d12", "FAIL", "boom in a")])
+        code, out, _ = land(w, names)
+        self.assertEqual(code, 1, out)
+        self.assertEqual([c["names"] for c in w.checker.calls], [["feat/b", "feat/c"], ["feat/a"]],
+                         "the ready ones in one run first, the refused one alone: no halving, no run that holds it with another")
+        self.assertEqual([w.rows()[n]["state"] for n in names], ["failed", "landed", "landed"])
+
+    def test_two_refused_branches_run_one_at_a_time(self):
+        w = self.w
+        for n in "ab":
+            w.branch("feat/" + n, {"docs/%s.md" % n: n})
+            failures.Store(w.store_path).record("feat/" + n, [("x", "FAIL", "boom")])
+        code, out, _ = land(w, ["feat/a", "feat/b"])
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c["names"] for c in w.checker.calls], [["feat/a"], ["feat/b"]])
+        self.assertEqual(failures.Store(w.store_path).count("feat/a"), 0, "landed: it may share a run again")
+
     def test_advisory_github_line_is_no_failure(self):
         """An advisory GitHub job that ended red twice is told in one line (tools/gate/github_rule.py): it is no failure of the
         batch and no tool fault; a job that could not run (env) and a red job (fail) are."""
@@ -435,6 +535,79 @@ class Cases(unittest.TestCase):
         self.assertEqual(code, 0, L.out)
         self.assertEqual(w.rows()["feat/a"]["state"], "landed")
 
+    # --- rows a landed batch closes (mend M-028) -------------------------------------------------------------------
+
+    def waiting_row(self, branch, when, note="not judged: not run: PC restart", commit="c0ffee"):
+        """Plants a row of `branch`, added at `when` (seconds), left waiting after a run that judged nothing."""
+        q = landing.Queue(self.w.plan / "landing-queue.tsv", clock=lambda: when)
+        q.add([branch], "2", lambda b: commit)
+        q.claim(retry=True, skip=[r["branch"] for r in q.read() if r["branch"] != branch])
+        q.requeue({branch}, note[len("not judged: "):])
+        return q
+
+    def test_a_landed_batch_closes_every_earlier_row_of_its_step(self):
+        w = self.w
+        w.branch("batch/A.1", {"docs/a1.md": "a1"})
+        w.branch("batch/A.2", {"docs/a2.md": "a2"})
+        early, late = 1.0e9, 4.0e9
+        q = self.waiting_row("native/A.1", early)
+        self.waiting_row("native/A.2", early)
+        watch = long_parts.LandingWatch(q.path, w.plan / "landing-runner.lock", lambda p: False, lambda lock: None)
+        self.assertIn("native/A.1", watch.busy())
+        code, out, _ = land(w, ["batch/A.1", "batch/A.2"])
+        self.assertEqual(code, 0, out)
+        rows = w.rows()
+        main = rows["batch/A.1"]["commit"][:9]
+        self.assertEqual(rows["native/A.1"]["state"], "superseded")
+        self.assertEqual(rows["native/A.1"]["note"], "superseded by batch/A.1, landed %s (was waiting: not judged: not run: PC restart)" % main)
+        self.assertEqual(rows["native/A.2"]["state"], "superseded", "each step of the batch")
+        self.assertIn("gate.py: native/A.1: superseded by batch/A.1, landed %s (was waiting: not judged: not run: PC restart)" % main, out)
+        self.assertEqual([c["names"] for c in w.checker.calls], [["batch/A.1", "batch/A.2"]], "a closed row is never run")
+        self.assertEqual(watch.busy(), "", "a long run is no longer held")
+        self.assertTrue(landing.ended(rows["native/A.1"]))
+        # a row of the step added after the batch's is a new request: it stays
+        self.waiting_row("native/A.1", late)
+        self.assertEqual(landing.Queue(q.path).close_superseded(), [])
+        self.assertEqual(w.rows()["native/A.1"]["state"], "waiting")
+
+    def test_land_queue_closes_a_row_an_earlier_landed_batch_left_and_does_not_run_it(self):
+        w = self.w
+        w.branch("native/G.2", {"docs/old.md": "old"})
+        q = self.waiting_row("native/G.2", 1.0e9)
+        landed = landing.Queue(q.path, clock=lambda: 1.1e9)
+        landed.add(["batch/G.2"], "2", lambda b: "")
+        landed.finish("batch/G.2", "landed", "4c008084f" + "0" * 31, "D:/runs/1", "main moved to 60f489118")
+        before = w.main_sha()
+        L = w.landing()
+        self.assertEqual(L.run_only_queue(), 0, L.out)
+        self.assertEqual(w.checker.calls, [])
+        self.assertEqual(w.main_sha(), before)
+        self.assertEqual(w.rows()["native/G.2"]["state"], "superseded")
+        self.assertIn("superseded by batch/G.2, landed 4c008084f", w.rows()["native/G.2"]["note"])
+        self.assertTrue(any("nothing waits" in l for l in L.out), L.out)
+
+    def test_only_an_open_earlier_row_of_a_landed_batchs_step_is_closed(self):
+        w = self.w
+        q = landing.Queue(w.plan / "landing-queue.tsv", clock=lambda: 1.0e9)
+        names = ["native/A.1", "native/A.1b", "native/B.1", "native/C.1", "native/D.1", "native/E.1", "mend/A.1", "plan/A.1",
+                 "native/F.1"]
+        q.add(names, "1", lambda b: "abc")
+        q.finish("native/C.1", "failed", note="x: y")
+        q.finish("native/D.1", "conflict", note="does not apply")
+        q.finish("native/E.1", "landed", "e" * 40, note="main moved to eeee")
+        q.finish("native/F.1", "running")
+        later = landing.Queue(q.path, clock=lambda: 1.1e9)
+        later.add(["batch/A.1", "batch/B.1", "batch/C.1", "batch/D.1", "batch/E.1", "batch/F.1"], "1", lambda b: "abc")
+        for step in "ACDEF":
+            later.finish("batch/%s.1" % step, "landed", "a" * 40)
+        later.finish("batch/B.1", "failed", note="the checks failed")
+        before = {r["branch"]: (r["state"], r["note"]) for r in q.read()}
+        self.assertEqual([b for b, _ in q.close_superseded()], ["native/A.1"])
+        after = {r["branch"]: (r["state"], r["note"]) for r in q.read()}
+        self.assertEqual(after.pop("native/A.1")[0], "superseded")
+        before.pop("native/A.1")
+        self.assertEqual(after, before, "a near name, a failed batch, a mend or plan branch, an ended and a running row stay")
+
     def test_land_queue_runs_what_waits(self):
         w = self.w
         w.branch("feat/a", {"docs/a.md": "a"})
@@ -464,10 +637,21 @@ class Cases(unittest.TestCase):
         w.branch("feat/game", {"native/g2.cpp": "g"})
         w.branch("feat/render", {"runtime/src/render/r.cpp": "r"})
         land(w, ["feat/doc", "feat/game", "feat/render"])
-        self.assertEqual(w.checker.calls[0]["groups"], "repo,build,unit,start,engine1,engine3,tour1,tour3,validate,android,github,measure_pc,measure_tablet")
+        # A step's landing (mend M-006): the debug layers and the speed measures are the section's check.
+        self.assertEqual(w.checker.calls[0]["groups"], "repo,build,unit,start,engine3,tour3,pictures,android,tablet12,github")
         w.branch("feat/odd", {"installer/x.ps1": "x"})
         land(w, ["feat/odd"])
         self.assertTrue(w.checker.calls[-1]["groups"].startswith("full"), "a file no row names")
+
+    def test_a_section_check_of_game_code_runs_the_whole_set_and_names_no_check(self):
+        w = self.w
+        w.branch("feat/last", {"native/last.cpp": "l"})
+        L = w.landing()
+        self.assertEqual(L.land(["feat/last"], also=landing.SECTION_CHECK), 0)
+        call = w.checker.calls[-1]
+        self.assertEqual(call["groups"],
+                         "repo,build,unit,start,engine3,tour3,pictures,validate,android,tablet12,github,measure_pc,measure_tablet,section")
+        self.assertEqual(call["also"], "", "the word names no check")
 
     # --- the queue file ---------------------------------------------------------------------------------------------
 
@@ -554,6 +738,57 @@ class Cases(unittest.TestCase):
         self.assertEqual(results, {"a": 0, "b": 0})
         self.assertEqual(set(w.checker.threads), {"caller-a"}, "the second caller only waited")
         self.assertEqual([(c["names"], c["also"]) for c in w.checker.calls], [(["feat/a"], ""), (["feat/b"], "tour/vulkan")])
+
+    def waiter_left_not_judged(self, tool_file):
+        """Caller a is the runner (its run of feat/a held); caller b queues feat/b and waits; a's runner then runs feat/b, and that
+        run judges nothing (planted: a tool line). Returns ({caller: exit code}, b's lines)."""
+        w = self.w
+        w.branch("feat/a", {"docs/a.md": "a"})
+        w.branch("feat/b", dict({"docs/b.md": "b"}, **({"tool/x": "the runner raised: OSError\n"} if tool_file else {})))
+
+        class OnceNotJudged(FakeChecker):
+            def run(self, tree, tip, names, groups_text, also=""):
+                if names == ["feat/b"] and threading.current_thread().name == "caller-a":
+                    self.calls.append({"names": list(names), "groups": groups_text, "tip": tip, "tree": str(tree), "also": also})
+                    self.threads.append(threading.current_thread().name)
+                    lines = ["KIND tool tour/d3d12 - :: run-as dev.nebula.galaxy.test gave no folder"]
+                    return landing.Result("not-judged", lines, landing.failures_of_lines(lines), "", "", "", "")
+                return FakeChecker.run(self, tree, tip, names, groups_text, also)
+
+        w.checker = OnceNotJudged(w)
+        w.checker.hold = threading.Event()
+        first, second = w.landing(pid=1001), w.landing(pid=1002)
+        results = {}
+        t1 = threading.Thread(target=lambda: results.update(a=first.land(["feat/a"])), name="caller-a")
+        t1.start()
+        self.assertTrue(w.checker.entered.wait(30))
+        t2 = threading.Thread(target=lambda: results.update(b=second.land(["feat/b"])), name="caller-b")
+        t2.start()
+        deadline = time.time() + 30
+        while w.rows().get("feat/b") is None and time.time() < deadline:
+            time.sleep(0.01)
+        w.checker.hold.set()
+        t1.join(60)
+        t2.join(60)
+        return results, second.out
+
+    def test_a_waiter_left_not_judged_by_another_callers_runner_runs_its_branch_once_itself(self):
+        results, out = self.waiter_left_not_judged(tool_file=False)
+        w = self.w
+        self.assertEqual(results, {"a": 0, "b": 0}, out)
+        self.assertEqual([(c["names"], t) for c, t in zip(w.checker.calls, w.checker.threads)],
+                         [(["feat/a"], "caller-a"), (["feat/b"], "caller-a"), (["feat/b"], "caller-b")])
+        self.assertEqual(w.rows()["feat/b"]["state"], "landed")
+        self.assertTrue(any("another caller's runner left feat/b not judged" in l and "runs it once itself" in l for l in out), out)
+
+    def test_a_waiter_not_judged_by_its_own_run_too_ends_not_judged_after_that_one_run(self):
+        results, out = self.waiter_left_not_judged(tool_file=True)
+        w = self.w
+        self.assertEqual(results, {"a": 0, "b": 2}, out)
+        self.assertEqual([t for c, t in zip(w.checker.calls, w.checker.threads) if c["names"] == ["feat/b"]], ["caller-a", "caller-b"],
+                         "one run by the other caller's runner, then exactly one of its own")
+        self.assertEqual(w.rows()["feat/b"]["state"], "waiting")
+        self.assertEqual(out[-1], "VERDICT not-judged")
 
     def test_one_batch_runs_the_union_of_its_branches_also(self):
         w = self.w

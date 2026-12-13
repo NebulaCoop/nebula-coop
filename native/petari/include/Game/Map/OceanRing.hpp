@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Game/LiveActor/LiveActor.hpp"
+#include "Game/Map/NearestPointBlocks.hpp"
 #include "Game/Map/WaterInfo.hpp"
 #include "Game/Map/WaterPoint.hpp"
 
@@ -58,4 +59,8 @@ public:
     AudSoundObject* mCamSoundObj;
     OceanRingPipe* mOceanRingPipe;
     OceanRingBloomDrawer* mBloomDrawer;
+
+    // The segments' center points by blocks, for the nearest (P-240): none for a short ring.
+    NearestPointBlocks mSegBlocks;
+    s32 findNearestSeg(const Vec3f& rPos) const;
 };

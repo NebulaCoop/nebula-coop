@@ -7,6 +7,8 @@
 #include "Game/Particle/ParticleResources.hpp"
 #include "Game/Particle/ParticleDraw.hpp"
 #include "Game/Util/MathUtil.hpp"
+#include "Game/Util/MotionSignal.hpp"
+#include "Game/System/NebulaHost.hpp"
 
 void EmitterManager::addEmitters(u32 num) {
     EmitterCore* p_emtr_link = new (mHeap, 0) EmitterCore[num];
@@ -39,7 +41,29 @@ void EmitterManager::giveChunks(ParticleChunk* pFirst, ParticleChunk* pLast) {
     mpFreeChunks = pFirst;
 }
 
-EmitterManager::EmitterManager(u32 i_emtrNum, NebulaArena* pHeap, u8 i_gidMax, u8 i_ridMax) {
+namespace {
+    // Chunks a worker's cache takes from the list at once.
+    const u32 cChunkRefill = 4;
+}  // namespace
+
+ParticleChunk* EmitterManager::takeChunkOnWorker(EmitterWork* pWork) {
+    if (pWork->mpChunkCache == NULL) {
+        while (__atomic_test_and_set(&mChunkLock, __ATOMIC_ACQUIRE)) {
+        }
+        for (u32 i = 0; i < cChunkRefill; i++) {
+            ParticleChunk* const pChunk = takeChunk();
+            pChunk->mpNext = pWork->mpChunkCache;
+            pWork->mpChunkCache = pChunk;
+        }
+        __atomic_clear(&mChunkLock, __ATOMIC_RELEASE);
+    }
+    ParticleChunk* const pChunk = pWork->mpChunkCache;
+    pWork->mpChunkCache = pChunk->mpNext;
+    pChunk->mpNext = NULL;
+    return pChunk;
+}
+
+EmitterManager::EmitterManager(u32 i_emtrNum, NebulaArena* pHeap, u32 i_gidMax, u32 i_ridMax) {
     emtrNum = i_emtrNum;
     mpFreeChunks = NULL;
     mpFreeEmtrs = NULL;
@@ -50,19 +74,23 @@ EmitterManager::EmitterManager(u32 i_emtrNum, NebulaArena* pHeap, u8 i_gidMax, u
     addEmitters(i_emtrNum);
 
     pEmtrUseList = new (pHeap, 0) EmitterList[gidMax];
-    for (int i = 0; i < gidMax; i++) {
+    for (u32 i = 0; i < gidMax; i++) {
         pEmtrUseList[i].mpFirst = NULL;
         pEmtrUseList[i].mpLast = NULL;
     }
     pResMgrAry = new (pHeap, 0) ParticleResources*[ridMax];
     mpMadeCounts = new (pHeap, 0) u32*[ridMax];
-    for (int i = 0; i < ridMax; i++) {
+    for (u32 i = 0; i < ridMax; i++) {
         pResMgrAry[i] = NULL;
         mpMadeCounts[i] = NULL;
     }
     mSceneSeed = 0;
 
     pWd = new (pHeap, 0) EmitterWork();
+    mpBuckets = NULL;
+    mBucketRoom = 0;
+    mCalcStamp = 0;
+    mChunkLock = false;
 }
 
 namespace {
@@ -75,8 +103,13 @@ namespace {
     }
 }  // namespace
 
-EmitterCore* EmitterManager::createSimpleEmitterID(Vec3f const& pos, u16 resID, u8 group_id, u8 res_mgr_id,
+EmitterCore* EmitterManager::createSimpleEmitterID(Vec3f const& pos, u32 resID, u32 group_id, u32 res_mgr_id,
                                                          EmitterCallBack* emtrCB, ParticleCallBack* ptclCB) {
+    // P-192: the group and manager indexed their tables with no bound and the manager was read with no null check.
+    if (group_id >= gidMax || res_mgr_id >= ridMax || pResMgrAry[res_mgr_id] == NULL) {
+        NEBULA_PANIC("a particle emitter in group %u of %u, resource manager %u of %u (%s)", group_id, gidMax, res_mgr_id, ridMax,
+                     res_mgr_id < ridMax ? "none entered" : "past the managers");
+    }
     ParticleResource* pRes = pResMgrAry[res_mgr_id]->getResource(resID);
 
     if (pRes == NULL) {
@@ -96,13 +129,15 @@ EmitterCore* EmitterManager::createSimpleEmitterID(Vec3f const& pos, u16 resID, 
             list.mpFirst = emtr;
         }
         list.mpLast = emtr;
-        static_assert(sizeof(resID) == 2 && sizeof(res_mgr_id) == 1, "the resource fields of the seed state overlap");
+        // The disc's seeds as made: manager and resource in the low 32 bits (P-188's packing is R4.4's).
         const u64 resource = (u64(mSceneSeed) << 32) | (u64(res_mgr_id) << 16) | resID;
         emtr->init(this, pRes, mixSeed(resource, mpMadeCounts[res_mgr_id][resID]++));
         emtr->mpEmtrCallBack = emtrCB;
+        emtr->mWorkerStamp = 0;  // a freed emitter made again in the walk is calculated there
         emtr->mpPtclCallBack = ptclCB;
         emtr->mGroupID = group_id;
         emtr->mResMgrID = res_mgr_id;
+        emtr->mEffectName = MotionSignal::emitterName(emtr);
         emtr->mGlobalTrs.set(pos);
         return emtr;
     }
@@ -110,12 +145,104 @@ EmitterCore* EmitterManager::createSimpleEmitterID(Vec3f const& pos, u16 resID, 
     return NULL;
 }
 
-void EmitterManager::calc(u8 group_id) {
+#if defined(NEBULA_PLAIN_MODULE)
+namespace {
+    // Fewer emitters without callbacks than this in a group: the pass is not worth its start.
+    const u32 cWorkerEmitters = 16;
+
+    // An emitter whose callbacks, if any, touch only it (EmitterCallBack::isOwnEmitterOnly): the game's follow of its
+    // host and its colours do; game code that asks more of the game stays on the game thread.
+    bool isOnWorker(const EmitterCore* pEmitter) {
+        return (pEmitter->mpEmtrCallBack == NULL || pEmitter->mpEmtrCallBack->isOwnEmitterOnly()) &&
+               (pEmitter->mpPtclCallBack == NULL || pEmitter->mpPtclCallBack->isOwnEmitterOnly());
+    }
+
+    struct CalcPass {
+        EmitterManager* mpManager;
+        EmitterManager::CalcBucket* mpBuckets;
+    };
+
+    // A worker's buckets: each its resource's emitters in list order, with a work record of the worker's own (the
+    // manager's, as the camera left it) and its chunk cache.
+    void calcBuckets(void* pContext, u32 first, u32 last) {
+        const CalcPass* const pPass = static_cast< const CalcPass* >(pContext);
+        EmitterWork work = *pPass->mpManager->pWd;
+        work.mOnWorker = true;
+        work.mpChunkCache = NULL;
+        for (u32 b = first; b < last; b++) {
+            for (EmitterCore* pEmitter = pPass->mpBuckets[b].mpFirst; pEmitter != NULL; pEmitter = pEmitter->mpNextJob) {
+                pEmitter->mWorkerDone = pEmitter->mpRes->calc(&work, pEmitter);
+            }
+        }
+        pPass->mpBuckets[first].mpCache = work.mpChunkCache;
+    }
+}  // namespace
+#endif
+
+void EmitterManager::calc(u32 group_id) {
+    if (group_id >= gidMax) {
+        NEBULA_PANIC("particle group %u calculated, of %u", group_id, gidMax);
+    }
+    mCalcStamp++;
+#if defined(NEBULA_PLAIN_MODULE)
+    // G3.5: the emitters whose calc reads and writes only the emitter, its particles, its resource and the work record
+    // (no callback, or callbacks that touch only it) first, on the workers, a resource's emitters on one thread in list
+    // order. Then the walk below in list order on this thread: it calculates the rest (a callback that calls game code)
+    // and frees every finished emitter, so the frees, and any emitter a callback makes, go as they did.
+    u32 buckets = 0;
+    u32 jobs = 0;
+    for (EmitterCore* emtr = pEmtrUseList[group_id].mpFirst; emtr != NULL; emtr = emtr->mpNextEmtr) {
+        if (::isOnWorker(emtr)) {
+            jobs++;
+        }
+    }
+    if (jobs >= cWorkerEmitters) {
+        if (mBucketRoom < jobs) {
+            // As many again, for as long as the scene lasts (as the emitters grow).
+            mBucketRoom = jobs * 2;
+            mpBuckets = new (mHeap, 0) CalcBucket[mBucketRoom];
+        }
+        for (EmitterCore* emtr = pEmtrUseList[group_id].mpFirst; emtr != NULL; emtr = emtr->mpNextEmtr) {
+            if (!::isOnWorker(emtr)) {
+                continue;
+            }
+            ParticleResource* const pRes = emtr->mpRes;
+            if (pRes->mBucketStamp != mCalcStamp) {
+                pRes->mBucketStamp = mCalcStamp;
+                pRes->mBucket = buckets++;
+                mpBuckets[pRes->mBucket].mpFirst = NULL;
+                mpBuckets[pRes->mBucket].mpCache = NULL;
+            }
+            CalcBucket& bucket = mpBuckets[pRes->mBucket];
+            if (bucket.mpFirst == NULL) {
+                bucket.mpFirst = emtr;
+            } else {
+                bucket.mpLast->mpNextJob = emtr;
+            }
+            bucket.mpLast = emtr;
+            emtr->mpNextJob = NULL;
+            emtr->mWorkerStamp = mCalcStamp;
+        }
+        const CalcPass pass = {this, mpBuckets};
+        NebulaHost::parallelFor(buckets, 1, &calcBuckets, const_cast< CalcPass* >(&pass));
+        for (u32 b = 0; b < buckets; b++) {
+            ParticleChunk* const pFirst = mpBuckets[b].mpCache;
+            if (pFirst != NULL) {
+                ParticleChunk* pLast = pFirst;
+                while (pLast->mpNext != NULL) {
+                    pLast = pLast->mpNext;
+                }
+                giveChunks(pFirst, pLast);
+            }
+        }
+    }
+#endif
     EmitterCore* pNext = NULL;
     for (EmitterCore* emtr = pEmtrUseList[group_id].mpFirst; emtr != NULL; emtr = pNext) {
         pNext = emtr->mpNextEmtr;
 
-        if (emtr->mpRes->calc(pWd, emtr) && !emtr->checkStatus(0x200))
+        const bool done = emtr->mWorkerStamp == mCalcStamp ? emtr->mWorkerDone : emtr->mpRes->calc(pWd, emtr);
+        if (done && !emtr->checkStatus(0x200))
             forceDeleteEmitter(emtr);
     }
 }
@@ -139,7 +266,10 @@ void EmitterManager::calcYBBCam() {
     }
 }
 
-void EmitterManager::draw(ParticleCamera const* drawInfo, u8 group_id) {
+void EmitterManager::draw(ParticleCamera const* drawInfo, u32 group_id) {
+    if (group_id >= gidMax) {
+        NEBULA_PANIC("particle group %u drawn, of %u", group_id, gidMax);
+    }
     drawInfo->getCamMtx(pWd->mPosCamMtx);
     drawInfo->getPrjMtx(pWd->mPrjMtx);
     calcYBBCam();
@@ -173,7 +303,10 @@ void EmitterManager::forceDeleteEmitter(EmitterCore* emtr) {
     mpFreeEmtrs = emtr;
 }
 
-void EmitterManager::entryResourceManager(ParticleResources* resMgr, u8 resMgrID) {
+void EmitterManager::entryResourceManager(ParticleResources* resMgr, u32 resMgrID) {
+    if (resMgrID >= ridMax || resMgr == NULL) {
+        NEBULA_PANIC("particle resource manager %u entered, of %u", resMgrID, ridMax);
+    }
     pResMgrAry[resMgrID] = resMgr;
     mpMadeCounts[resMgrID] = new (mHeap, 0) u32[resMgr->mUserIndexCount];
     for (u32 i = 0; i < resMgr->mUserIndexCount; i++) {
@@ -183,7 +316,7 @@ void EmitterManager::entryResourceManager(ParticleResources* resMgr, u8 resMgrID
 
 void EmitterManager::startScene(u32 sceneSeed) {
     mSceneSeed = sceneSeed;
-    for (int id = 0; id < ridMax; id++) {
+    for (u32 id = 0; id < ridMax; id++) {
         if (pResMgrAry[id] != NULL) {
             for (u32 i = 0; i < pResMgrAry[id]->mUserIndexCount; i++) {
                 mpMadeCounts[id][i] = 0;

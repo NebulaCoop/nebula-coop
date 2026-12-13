@@ -182,6 +182,19 @@ int main(int argc, char** argv) {
               is_beta("2.0.0-beta.1") && !is_beta("2.0.0"),
           "2.0.0-beta.1 is a beta, below 2.0.0 and above 1.0.2");
 
+    // The package file takes a download's own bytes only (P-307): a resume's 206 after what it holds, a 200 to a resume
+    // from the start, an error page nothing.
+    {
+        using detail::BodyPlace;
+        using detail::package_body_place;
+        check(package_body_place(206, 1000u) == BodyPlace::Append && package_body_place(200, 0u) == BodyPlace::Append &&
+                  package_body_place(200, 1000u) == BodyPlace::FromStart,
+              "a resume's rest appended, a whole file from the start");
+        check(package_body_place(404, 0u) == BodyPlace::Nothing && package_body_place(503, 1000u) == BodyPlace::Nothing &&
+                  package_body_place(416, 1000u) == BodyPlace::Nothing && package_body_place(302, 0u) == BodyPlace::Nothing,
+              "an error page reaches no package file");
+    }
+
     // Listing selection.
     bool is_list = false;
     auto found = select_newer(listing("9.9.9-beta.1", "## News\\n\\n* One **fix**, [notes](https://example.org/n)."), "2.0.8-beta.1", kRelease, kAsset, is_list);
@@ -417,6 +430,66 @@ int main(int argc, char** argv) {
     detail::reset_for_tests();
     detail::set_release_key_for_tests({});
     check(!verify_signature(kSignedText, kSignedTextSignature), "the release key does not take the test key's signature");
+
+    // P-125: install.sh's folder updated in place by the game (the Linux update outside an AppImage).
+    {
+        namespace fs = std::filesystem;
+        std::error_code ignored;
+        const fs::path root = data / "folder-install";
+        const auto write = [](const fs::path& file, std::string_view text) {
+            std::error_code made;
+            fs::create_directories(file.parent_path(), made);
+            std::ofstream(file, std::ios::binary) << text;
+        };
+        const auto make_install = [&] {
+            std::error_code gone;
+            fs::remove_all(root, gone);
+            write(root / "versions" / "2.0.0" / "nebula", "old program");
+            write(root / "versions" / "1.9.0" / "nebula", "older program");
+            write(root / "current.json", "{\n  \"version\": \"2.0.0\",\n  \"previous\": \"1.9.0\"\n}\n");
+            write(root / "nebula-launch", "old launcher");
+            write(root / "uninstall.sh", "old uninstaller");
+            write(root / "content" / "game.pak", "the game");
+        };
+        const fs::path package = data / "folder-package" / "Nebula-2.1.0-Linux-x86_64";
+        write(package / "support" / "VERSION", "2.1.0\n");
+        write(package / "support" / "nebula-launch", "new launcher");
+        write(package / "support" / "uninstall.sh", "new uninstaller");
+        write(package / "files" / "nebula", "new program");
+        write(package / "files" / "luma" / "mods" / "kit.luma", "a mod");
+        make_install();
+        check(detail::versioned_root(root / "versions" / "2.0.0") == root, "a program in versions/<version> beside current.json is a folder install");
+        check(detail::versioned_root(data / "elsewhere").empty(), "a program in no such folder is not one");
+        std::string why;
+        const bool took = detail::install_versioned(root, package, "2.0.0", why);
+        check(took, "the folder install takes the package (" + why + ")");
+        check(read_file(root / "versions" / "2.1.0" / "nebula") == "new program" &&
+                  read_file(root / "versions" / "2.1.0" / "luma" / "mods" / "kit.luma") == "a mod",
+              "the new version's files are in versions/2.1.0");
+        check(read_file(root / "current.json") == "{\n  \"version\": \"2.1.0\",\n  \"previous\": \"2.0.0\"\n}\n",
+              "current.json names the new version, the running one as previous (nebula-launch starts the new one)");
+        check(read_file(root / "versions" / "2.0.0" / "nebula") == "old program", "the running version stays");
+        check(!fs::exists(root / "versions" / "1.9.0", ignored), "an older version goes, as install.sh's update removes it");
+        check(read_file(root / "nebula-launch") == "new launcher" && read_file(root / "uninstall.sh") == "new uninstaller",
+              "the launcher and the uninstaller are the new package's");
+        check(read_file(root / "content" / "game.pak") == "the game", "the game is kept");
+        check(!fs::exists(root / "versions" / "2.1.0.new", ignored), "no half-made version is left");
+
+        // A package without its program: nothing changes, the running version still the one started.
+        make_install();
+        fs::remove_all(package / "files", ignored);
+        check(!detail::install_versioned(root, package, "2.0.0", why) &&
+                  read_file(root / "current.json").find("\"version\": \"2.0.0\"") != std::string::npos &&
+                  read_file(root / "nebula-launch") == "old launcher" && !fs::exists(root / "versions" / "2.1.0", ignored),
+              "a package that is not whole changes nothing");
+        // A package of the running version, or one whose version is a path: refused.
+        write(package / "files" / "nebula", "new program");
+        write(package / "support" / "VERSION", "2.0.0\n");
+        check(!detail::install_versioned(root, package, "2.0.0", why), "a package of the running version is refused");
+        write(package / "support" / "VERSION", "../2.1.0\n");
+        check(!detail::install_versioned(root, package, "2.0.0", why) && !fs::exists(root / "2.1.0", ignored),
+              "a version that names a path out of versions/ is refused");
+    }
 
     std::error_code ignored;
     std::filesystem::remove_all(data, ignored);

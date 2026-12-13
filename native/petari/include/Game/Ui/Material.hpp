@@ -1,26 +1,12 @@
 #pragma once
 
 #include "Game/Ui/Animation.hpp"
+#include "Game/Ui/MaterialStorage.hpp"
 #include "Game/Ui/TexMap.hpp"
 #include "Game/Ui/UiTypes.hpp"
 #include "Game/Util/Color.hpp"
 
 namespace Ui {
-    class TexMap;
-
-    namespace detail {
-        // How many of each a material holds (or has room for): the lists are counted, the single records 0 or 1.
-        struct StorageNums {
-            u32 texMap;
-            u32 texSRT;
-            u32 texCoordGen;
-            u32 indSRT;
-            u32 chanCtrl;
-            u32 matCol;
-            u32 alpComp;
-            u32 blendMode;
-        };
-    };  // namespace detail
     class Material {
     public:
         Material();
@@ -108,11 +94,11 @@ namespace Ui {
             return GetTexMapAry()[texMapIdx];
         }
 
-        void SetStageColor(u32 idx, const NebulaColor16& color) {
+        void SetStageColor(u32 idx, const StageColor& color) {
             mRegisterColors[idx] = color;
         }
 
-        const NebulaColor16 GetStageColor(u32 idx) const {
+        const StageColor GetStageColor(u32 idx) const {
             return mRegisterColors[idx];
         }
 
@@ -131,12 +117,12 @@ namespace Ui {
         void AddAnimationLink(AnimationLink*);
 
         AnimationList mAnimList;
-        NebulaColor16 mRegisterColors[3];
+        StageColor mRegisterColors[3];
         Color8 mConstantColors[4];
         detail::StorageNums mCap;
         detail::StorageNums mNum;
         void* mpStorage;
-        NameText< 21 > mName;
+        NameText< cNameInline > mName;
         const UiLayoutHeader* mpFile;    // the cooked layout the material was read from: its forms' tables lie in it
         const UiFormData* mNativeForms;  // the cook's four forms in the layout file
         const u8* mCoordMap;  // each texture coordinate's texture, 255 none (the cook's; its size scales the coordinate)

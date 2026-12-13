@@ -15,7 +15,9 @@
 // settles what came of it under the lock again; the game thread never waits on cryptography.
 
 #include "galaxy/luma_net_service.h"
+#include "galaxy/luma_mod_memory.h"
 #include "galaxy/luma_net_reach.h"
+#include "galaxy/luma_net_walk.h"
 
 #include "galaxy/luma.h"
 #include "galaxy/mods.h"
@@ -56,6 +58,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
@@ -208,14 +211,53 @@ bool system_ready() noexcept { return true; }
 
 // ---- What a mod may reach (layer 1: this machine and the local network, by address) --------------------------------
 
-// The address of `host` (text, never a name looked up: layer 1) and port into *out; false when it is not local.
+// An IPv6 zone's interface (RFC 4007 11): its number, or (where the system names interfaces) its name. 0: none such.
+std::uint32_t zone_index(const std::string& zone) noexcept {
+    if (zone.empty() || zone.size() > 15u) {
+        return 0u;
+    }
+    std::uint64_t number = 0;
+    bool digits = true;
+    for (const char c : zone) {
+        if (c < '0' || c > '9') {
+            digits = false;
+            break;
+        }
+        number = number * 10u + static_cast<std::uint64_t>(c - '0');
+    }
+    if (digits) {
+        return number <= 0xFFFFFFFFull ? static_cast<std::uint32_t>(number) : 0u;
+    }
+#if defined(_WIN32)
+    return 0u;  // Windows gives zones by number ("fe80::1%12")
+#else
+    return static_cast<std::uint32_t>(::if_nametoindex(zone.c_str()));
+#endif
+}
+
+// The address of `host` (text, never a name looked up: layer 1) and port into *out; false when it is not local. A
+// link-local IPv6 address comes with its zone ("fe80::1%12"), the interface it is reached by, and only it takes one: the
+// system cannot send to one without it (M-099).
 bool local_address(const char* host, std::uint16_t port, sockaddr_storage* out, socklen_t* length) noexcept {
     std::memset(out, 0, sizeof(*out));
     std::string_view text(host);
     if (text == "localhost") {
         text = "127.0.0.1";
     }
-    const std::string copy(text);
+    std::string copy;
+    std::uint32_t zone = 0;
+    try {
+        copy.assign(text);
+        if (const std::size_t at = copy.find('%'); at != std::string::npos) {
+            zone = zone_index(copy.substr(at + 1u));
+            if (zone == 0u) {
+                return false;
+            }
+            copy.resize(at);
+        }
+    } catch (...) {
+        return false;
+    }
     sockaddr_in v4{};
     sockaddr_in6 v6{};
     static const unsigned char kMapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFFu, 0xFFu};
@@ -224,10 +266,18 @@ bool local_address(const char* host, std::uint16_t port, sockaddr_storage* out, 
         if (inet_pton(AF_INET6, copy.c_str(), &v6.sin6_addr) != 1) {
             return false;
         }
+        const bool link_local = v6.sin6_addr.s6_addr[0] == 0xFEu && (v6.sin6_addr.s6_addr[1] & 0xC0u) == 0x80u;
+        if (link_local != (zone != 0u)) {
+            return false;
+        }
+        v6.sin6_scope_id = zone;
         if (std::memcmp(v6.sin6_addr.s6_addr, kMapped, 12) == 0) {
             std::memcpy(&v4.sin_addr.s_addr, v6.sin6_addr.s6_addr + 12, 4);  // ::ffff:a.b.c.d is a.b.c.d
             is_v4 = true;
         }
+    }
+    if (is_v4 && zone != 0u) {
+        return false;  // a zone is an IPv6 link-local address's
     }
     if (is_v4) {
         v4.sin_family = AF_INET;
@@ -252,6 +302,40 @@ constexpr auto kCloseTime = std::chrono::seconds(10);
 constexpr int kPollMs = 10;  // the I/O thread's wait while it holds sockets (a socket made meanwhile waits at most this)
 
 std::atomic<const LumaServiceKernel*> g_kernel{nullptr};
+
+// The kernel a call reads and writes the mod's memory through (M-029). Set while a call runs: enter checks it.
+const LumaServiceKernel* mod_kernel() noexcept {
+    return g_kernel.load(std::memory_order_acquire);
+}
+
+// A text of the mod's through the kernel (M-029): p then points at *keep. A longer one than `most` keeps its first
+// most + 1 bytes, so the length checks after still find it too long. Null stays null (the checks after report it).
+// False: unreadable, or no memory.
+bool mod_text_in(const LumaMod* mod, const char*& p, std::size_t most, std::string* keep) noexcept {
+    if (p == nullptr) {
+        return true;
+    }
+    try {
+        const std::int32_t read = galaxy::mod_memory::text(mod_kernel(), mod, p, most + 1u, keep);
+        if (read != LUMA_OK && read != LUMA_E_TOO_LARGE) {
+            return false;
+        }
+    } catch (...) {
+        return false;
+    }
+    p = keep->c_str();
+    return true;
+}
+
+// `bytes` bytes of the mod's through the kernel into *keep. False: unreadable, or no memory.
+bool mod_bytes_in(const LumaMod* mod, const void* p, std::uint64_t bytes, std::string* keep) noexcept {
+    try {
+        keep->resize(static_cast<std::size_t>(bytes));
+    } catch (...) {
+        return false;
+    }
+    return bytes == 0u || mod_kernel()->copy_in(mod, keep->data(), p, bytes) == LUMA_OK;
+}
 void (*g_log)(const char*) = nullptr;
 
 enum class Kind : std::uint8_t { Resolving, Connecting, Open, Listener, Udp };
@@ -490,6 +574,10 @@ struct Socket {
     std::vector<Socket*> accepted;  // ACCEPTED to give, in order
     std::string received;        // bytes read, not yet taken
     std::string outgoing;        // bytes queued to send
+    // A WebSocket's pong that waits whole in `outgoing` (g_lock): its end, counted from the front, and its size (0: none
+    // waits). A newer ping's pong takes its place (RFC 6455 5.5.3), so a peer's pings hold one control frame of the queue.
+    std::size_t pong_end = 0;
+    std::size_t pong_size = 0;
     std::uint64_t sent_since = 0;  // sent since the last SENT
     bool sent_event = false;     // SENT to give
     bool peer_closed = false;    // the other side ended (or broke): nothing more is read
@@ -499,6 +587,7 @@ struct Socket {
     // net.internet's (layer 2).
     bool internet = false;       // made by net.internet: its calls only, its name in the kernel's calls
     bool resolving = false;      // its lookup thread still holds it: never freed before that thread lets go
+    bool counted_lookup = false; // closed while its lookup ran: in its mod's count until the lookup ends (M-095)
     bool looked_up = false;      // the lookup's answer is in: `addresses` and `lookup_status`
     std::int32_t lookup_status = LUMA_OK;
     std::vector<sockaddr_storage> addresses;  // public ones, in the lookup's order; tried one after another
@@ -556,9 +645,11 @@ struct ModState {
     std::shared_ptr<const Roots> roots;  // its luma.json's TLS roots, or null (read at its begin)
 };
 
-std::mutex g_lock;  // every Socket's fields but node.event's (the kernel's), g_sockets, ModState::open
-std::vector<Socket*> g_sockets;  // g_lock
-std::vector<std::unique_ptr<ModState>> g_mods;  // game thread
+// The I/O thread and the lookup threads are detached and may still run as the process ends (M-098): what they use
+// is made once and never destroyed, so no static destructor frees it under them.
+std::mutex& g_lock = *new std::mutex;  // every Socket's fields but node.event's (the kernel's), g_sockets, ModState::open
+std::vector<Socket*>& g_sockets = *new std::vector<Socket*>;  // g_lock
+std::vector<std::unique_ptr<ModState>>& g_mods = *new std::vector<std::unique_ptr<ModState>>;  // game thread
 std::atomic<LumaHandle> g_next_handle{1};
 const Socket* g_in_data = nullptr;  // game thread: the socket whose DATA (or HEADERS) call runs
 bool g_in_headers = false;          // game thread: that call is a HEADERS: `take` gives the header lines
@@ -697,6 +788,17 @@ Socket* own_stream_end_locked(Socket* socket) noexcept {
     return nullptr;
 }
 
+// With g_lock: `bytes` left the front of `outgoing` (sent, moved to TLS, or dropped): the waiting pong's end moves with
+// them, and a pong that left whole or in part no longer waits there.
+void outgoing_taken_locked(Socket* socket, std::size_t bytes) noexcept {
+    if (socket->pong_size != 0u && bytes > socket->pong_end - socket->pong_size) {
+        socket->pong_end = 0;
+        socket->pong_size = 0;
+    } else if (socket->pong_size != 0u) {
+        socket->pong_end -= bytes;
+    }
+}
+
 void io_loop();
 
 bool io_started() {
@@ -756,7 +858,13 @@ void refuse_peer_locked(Socket* socket) {
 
 // With g_lock: the socket leaves its mod's count (once).
 void uncount_locked(Socket* socket) {
-    if (socket->owner != nullptr && socket->owner->open > 0u && !socket->finished) {
+    if (socket->owner != nullptr && socket->owner->open > 0u && !socket->finished && !socket->counted_lookup) {
+        if (socket->resolving) {
+            // Its lookup's thread still runs (getaddrinfo has no time of its own): the mod's count keeps it until
+            // look_up lets go, so a mod cannot start lookups without end by connecting and closing (M-095).
+            socket->counted_lookup = true;
+            return;
+        }
         socket->owner->open--;
     }
 }
@@ -1189,6 +1297,7 @@ void udp_turn_locked(Socket* socket, short revents) {
 std::string host_text(const char* given);
 bool host_named(const std::vector<std::string>& hosts, std::string_view host);
 void look_up(Socket* socket, std::string host, std::uint16_t port);
+bool start_lookup(Socket* socket, std::string host, std::uint16_t port);
 
 // With g_lock, I/O thread: reads the socket into `in` while it holds less than `most` (straight into it, grown by up
 // to 64 KiB and cut back after; nothing on the stack, R9). False once the other side ended (*broke: it broke).
@@ -1483,6 +1592,7 @@ void tls_turn_locked(Socket* socket, short revents) {
         try {
             tls.plain_out += socket->outgoing;
             tls.moved += socket->outgoing.size();
+            outgoing_taken_locked(socket, socket->outgoing.size());
             socket->outgoing.clear();
         } catch (...) {
         }
@@ -2207,9 +2317,7 @@ void start_redirect_locked(Socket* socket) {
         socket->addresses.clear();
         socket->next_address = 0;
         socket->resolving = true;
-        try {
-            std::thread(look_up, socket, h.host, h.port).detach();
-        } catch (...) {
+        if (!start_lookup(socket, h.host, h.port)) {
             socket->resolving = false;
             socket->looked_up = true;
             socket->lookup_status = LUMA_E_IO;  // no thread: the Resolving turn gives the ERROR
@@ -2525,12 +2633,14 @@ void turn_locked(Socket* socket, short revents) {
             if (put < 0 && !would_block(system_error())) {
                 socket->peer_closed = true;
                 socket->closed_status = LUMA_E_IO;
+                outgoing_taken_locked(socket, socket->outgoing.size());
                 socket->outgoing.clear();
                 done = 0;
             }
             break;
         }
         if (done > 0) {
+            outgoing_taken_locked(socket, done);
             socket->outgoing.erase(0, done);
             socket->sent_since += done;
         }
@@ -2542,6 +2652,7 @@ void turn_locked(Socket* socket, short revents) {
     if (socket->closing &&
         (socket->outgoing.empty() || std::chrono::steady_clock::now() - socket->started > kCloseTime)) {
         close_locked(socket);  // the mod closed it: what it queued went first (or kCloseTime passed)
+        outgoing_taken_locked(socket, socket->outgoing.size());
         socket->outgoing.clear();
     } else if (socket->peer_closed && socket->received.empty() && !socket->closing) {
         close_locked(socket);
@@ -2697,12 +2808,9 @@ void io_loop() {
                 }
                 turn_locked(polled[i], fds[i].revents);
             }
-            // Sockets made since the poll's list (none polled yet) and those the mod closed with nothing queued.
-            for (Socket* socket : g_sockets) {
-                if (std::find(polled.begin(), polled.end(), socket) == polled.end()) {
-                    turn_locked(socket, 0);
-                }
-            }
+            // Sockets made since the poll's list (none polled yet) and those the mod closed with nothing queued; a
+            // listener's turn adds to g_sockets (galaxy/luma_net_walk.h).
+            turn_unpolled(g_sockets, polled, [](Socket* socket) { turn_locked(socket, 0); });
             try {
                 for (Socket* socket : g_sockets) {
                     if (!socket->system_closed && socket->kind == Kind::Open &&
@@ -3067,7 +3175,7 @@ std::int32_t join(Socket* socket, LumaHandle* out) {
         socket->owner->open++;
     }
     wake_io();
-    *out = socket->handle;
+    (void)luma_value_out(mod_kernel(), socket->node.event.mod, out, socket->handle);
     return LUMA_OK;
 }
 
@@ -3115,16 +3223,17 @@ std::int32_t local_connect(const LumaMod* mod, const char* where, bool udp, cons
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (host == nullptr) {
+    std::string host_keep;
+    if (host == nullptr || !mod_text_in(mod, host, LUMA_NET_HOST_MOST + 2u, &host_keep)) {
         return argument(mod, where, "host");
     }
     if (port == 0u) {
         return argument(mod, where, "port");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     try {
@@ -3192,10 +3301,10 @@ std::int32_t net_udp_open(const LumaMod* mod, std::uint16_t port, std::uint32_t 
     if (local_network > 1u) {
         return argument(mod, where, "local_network");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     ModState* state = state_of(mod);
@@ -3235,8 +3344,10 @@ std::int32_t net_udp_open(const LumaMod* mod, std::uint16_t port, std::uint32_t 
 // A file of the mod's own into *out (`given`: a path inside its folder, '/' between parts). LUMA_OK; a part empty,
 // "." or "..", a drive or a separator (a root, a way out): LUMA_E_ARGUMENT; missing, or no folder: LUMA_E_NOT_FOUND;
 // past kOwnFileMost: LUMA_E_FORMAT.
+constexpr std::size_t kOwnFileNameMost = 1024u;  // a file of the mod's own (tls_listen's certificate and key)
+
 std::int32_t read_own_file(const std::filesystem::path& package, std::string_view given, std::string* out) {
-    if (given.empty() || given.size() > 1024u) {
+    if (given.empty() || given.size() > kOwnFileNameMost) {
         return LUMA_E_ARGUMENT;
     }
     std::filesystem::path path = package;
@@ -3282,10 +3393,12 @@ std::int32_t read_own_file(const std::filesystem::path& package, std::string_vie
 // tls_listen's context: the certificate chain (the server's first) and its private key, from the mod's own files.
 std::int32_t server_context(const LumaMod* mod, const char* where, const ModState* state, const char* certificate,
                             const char* key, std::shared_ptr<SSL_CTX>* out) noexcept {
-    if (certificate == nullptr) {
+    std::string certificate_keep;
+    std::string key_keep;
+    if (certificate == nullptr || !mod_text_in(mod, certificate, kOwnFileNameMost, &certificate_keep)) {
         return argument(mod, where, "certificate");
     }
-    if (key == nullptr) {
+    if (key == nullptr || !mod_text_in(mod, key, kOwnFileNameMost, &key_keep)) {
         return argument(mod, where, "key");
     }
     try {
@@ -3357,10 +3470,10 @@ std::int32_t listen_on(const LumaMod* mod, const char* where, std::uint16_t port
     if (local_network > 1u) {
         return argument(mod, where, "local_network");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     ModState* state = state_of(mod);
@@ -3422,7 +3535,7 @@ std::int32_t port_on(const LumaMod* mod, const char* where, bool internet, LumaH
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     const ModState* state = state_of(mod);
@@ -3431,20 +3544,23 @@ std::int32_t port_on(const LumaMod* mod, const char* where, bool internet, LumaH
     if (socket == nullptr || socket->ipc || (socket->kind != Kind::Listener && !(socket->udp && !socket->tied))) {
         return bad_handle(mod, where);  // a listener's or a udp_open socket's
     }
-    *out = socket->port;
+    (void)luma_value_out(mod_kernel(), mod, out, socket->port);
     return LUMA_OK;
 }
 
 // With g_lock: LUMA_OK when `bytes` more fit the mod's send queue (streams and datagrams together), else LIMIT,
-// reported.
-std::int32_t room_locked(const LumaMod* mod, const char* where, const ModState* state, std::uint64_t bytes) noexcept {
+// reported. `one_most`: the most one call may queue when nothing of the mod's waits (a WebSocket message, up to
+// LUMA_NET_MESSAGE_MOST, M-096); with something waiting, the queue's LUMA_NET_SEND_QUEUED_MOST holds.
+std::int32_t room_locked(const LumaMod* mod, const char* where, const ModState* state, std::uint64_t bytes,
+                         std::uint64_t one_most = LUMA_NET_SEND_QUEUED_MOST) noexcept {
     std::uint64_t queued = 0;
     for (const Socket* other : g_sockets) {
         if (other->owner == state) {
             queued += other->outgoing.size() + other->datagrams_out_bytes + other->tls_queued;
         }
     }
-    if (bytes > LUMA_NET_SEND_QUEUED_MOST || queued + bytes > LUMA_NET_SEND_QUEUED_MOST) {
+    const std::uint64_t most = queued == 0u && one_most > LUMA_NET_SEND_QUEUED_MOST ? one_most : LUMA_NET_SEND_QUEUED_MOST;
+    if (bytes > most || queued + bytes > most) {
         report(mod, where, 104u, "4194304");  // Service.Limit
         return LUMA_E_LIMIT;
     }
@@ -3457,6 +3573,11 @@ std::int32_t send_on(const LumaMod* mod, const char* where, bool internet, LumaH
         return status;
     }
     if (data == nullptr && bytes != 0u) {
+        return argument(mod, where, "data");
+    }
+    // The mod's data through the kernel (M-029), before the sockets' lock; more than the queue holds is refused below.
+    thread_local std::string sent;
+    if (bytes <= LUMA_NET_SEND_QUEUED_MOST && !mod_bytes_in(mod, data, bytes, &sent)) {
         return argument(mod, where, "data");
     }
     const ModState* state = state_of(mod);
@@ -3485,11 +3606,11 @@ std::int32_t send_on(const LumaMod* mod, const char* where, bool internet, LumaH
         try {
             if (socket->udp) {
                 Datagram datagram;
-                datagram.bytes.assign(static_cast<const char*>(data), static_cast<std::size_t>(bytes));
+                datagram.bytes.assign(sent.data(), static_cast<std::size_t>(bytes));
                 socket->datagrams_out.push_back(std::move(datagram));
                 socket->datagrams_out_bytes += static_cast<std::size_t>(bytes);
             } else {
-                socket->outgoing.append(static_cast<const char*>(data), static_cast<std::size_t>(bytes));
+                socket->outgoing.append(sent.data(), static_cast<std::size_t>(bytes));
             }
         } catch (...) {
             return LUMA_E_MEMORY;
@@ -3519,7 +3640,10 @@ std::int64_t take_on(const LumaMod* mod, const char* where, bool internet, LumaH
         return static_cast<std::int64_t>(from.size());
     }
     const std::size_t taken = static_cast<std::size_t>(std::min<std::uint64_t>(size, from.size()));
-    std::memcpy(buf, from.data(), taken);
+    if (taken != 0u && mod_kernel()->copy_out(mod, buf, from.data(), taken) != LUMA_OK) {
+        report(mod, where, 101u, "buf");
+        return LUMA_E_ARGUMENT;
+    }
     from.erase(0, taken);
     return static_cast<std::int64_t>(taken);
 }
@@ -3851,9 +3975,20 @@ void deliver_ws(Socket* socket, const LumaMod* mod) {
             }
             message_done = fin;
         } else if (op == 9u) {
+            // A pong with the ping's data (RFC 6455 5.5.3). When an earlier ping's pong still waits whole in the queue,
+            // this one takes its place there: only the most recent ping is answered, and a peer that pings without end
+            // and never reads holds one control frame of the mod's queue, not a pong a ping.
             const std::lock_guard<std::mutex> lock(g_lock);
             try {
-                socket->outgoing += ws_frame(10u, payload);  // a pong with the ping's data (RFC 6455 5.5.3)
+                std::string pong = ws_frame(10u, payload);
+                if (socket->pong_size != 0u && socket->pong_end <= socket->outgoing.size()) {
+                    socket->outgoing.replace(socket->pong_end - socket->pong_size, socket->pong_size, pong);
+                    socket->pong_end = socket->pong_end - socket->pong_size + pong.size();
+                } else {
+                    socket->outgoing += pong;
+                    socket->pong_end = socket->outgoing.size();
+                }
+                socket->pong_size = pong.size();
             } catch (...) {
             }
         } else if (op == 8u) {
@@ -3964,11 +4099,19 @@ std::int32_t ws_connect_on(const LumaMod* mod, const char* where, bool internet,
     if (url == nullptr) {
         return argument(mod, where, "url");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
+    }
+    std::string url_keep;
+    std::string protocol_keep;
+    if (!mod_text_in(mod, url, LUMA_NET_URL_MOST, &url_keep)) {
+        return argument(mod, where, "url");
+    }
+    if (!mod_text_in(mod, protocol, LUMA_NET_PROTOCOL_MOST, &protocol_keep)) {
+        return argument(mod, where, "protocol");
     }
     try {
         const std::string_view given(url, ::strnlen(url, LUMA_NET_URL_MOST + 1u));
@@ -4066,6 +4209,11 @@ std::int32_t ws_send_on(const LumaMod* mod, const char* where, bool internet, Lu
     if (binary > 1u) {
         return argument(mod, where, "binary");
     }
+    // The mod's data through the kernel (M-029), before the sockets' lock; a longer message is refused below.
+    thread_local std::string message;
+    if (bytes <= LUMA_NET_MESSAGE_MOST && !mod_bytes_in(mod, data, bytes, &message)) {
+        return argument(mod, where, "data");
+    }
     const ModState* state = state_of(mod);
     {
         const std::lock_guard<std::mutex> lock(g_lock);
@@ -4079,11 +4227,13 @@ std::int32_t ws_send_on(const LumaMod* mod, const char* where, bool internet, Lu
         if (bytes > LUMA_NET_MESSAGE_MOST) {
             return LUMA_E_TOO_LARGE;  // an answer (header)
         }
-        const std::string_view payload(static_cast<const char*>(data), static_cast<std::size_t>(bytes));
+        const std::string_view payload(message.data(), static_cast<std::size_t>(bytes));
         if (binary == 0u && !utf8(payload)) {
             return argument(mod, where, "data");  // text must be UTF-8 (RFC 6455 5.6)
         }
-        if (const std::int32_t status = room_locked(mod, where, state, bytes + 14u); status != LUMA_OK) {
+        // The frame's header is at most 14 bytes (RFC 6455 5.2: 2, an 8-byte length, a 4-byte mask).
+        if (const std::int32_t status = room_locked(mod, where, state, bytes + 14u, LUMA_NET_MESSAGE_MOST + 14u);
+            status != LUMA_OK) {
             return status;
         }
         try {
@@ -4157,13 +4307,19 @@ std::int32_t net_send_to(const LumaMod* mod, LumaHandle handle, const char* host
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (host == nullptr) {
+    std::string host_keep;
+    if (host == nullptr || !mod_text_in(mod, host, LUMA_NET_HOST_MOST + 2u, &host_keep)) {
         return argument(mod, where, "host");
     }
     if (port == 0u) {
         return argument(mod, where, "port");
     }
     if (data == nullptr && bytes != 0u) {
+        return argument(mod, where, "data");
+    }
+    // The mod's data through the kernel (M-029); a longer datagram is refused below.
+    thread_local std::string sent;
+    if (bytes <= LUMA_NET_DATAGRAM_MOST && !mod_bytes_in(mod, data, bytes, &sent)) {
         return argument(mod, where, "data");
     }
     try {
@@ -4187,7 +4343,7 @@ std::int32_t net_send_to(const LumaMod* mod, LumaHandle handle, const char* host
             if (const std::int32_t status = room_locked(mod, where, state, bytes); status != LUMA_OK) {
                 return status;
             }
-            datagram.bytes.assign(static_cast<const char*>(data), static_cast<std::size_t>(bytes));
+            datagram.bytes.assign(sent.data(), static_cast<std::size_t>(bytes));
             socket->datagrams_out.push_back(std::move(datagram));
             socket->datagrams_out_bytes += static_cast<std::size_t>(bytes);
         }
@@ -4226,16 +4382,22 @@ std::int64_t take_datagram_on(const LumaMod* mod, const char* where, bool intern
     if (buf == nullptr && size != 0u) {
         return argument(mod, where, "buf");
     }
+    if (from != nullptr && luma_out_ready(mod_kernel(), mod, from) != LUMA_OK) {
+        return argument(mod, where, "from");
+    }
     if (socket->datagrams_in.empty()) {
         return LUMA_E_NOT_FOUND;  // an answer: all taken
     }
     const Datagram& datagram = socket->datagrams_in.front();
     const std::size_t length = datagram.bytes.size();
-    if (buf != nullptr) {
-        std::memcpy(buf, datagram.bytes.data(), static_cast<std::size_t>(std::min<std::uint64_t>(size, length)));
+    const std::uint64_t given = std::min<std::uint64_t>(size, length);
+    if (buf != nullptr && given != 0u && mod_kernel()->copy_out(mod, buf, datagram.bytes.data(), given) != LUMA_OK) {
+        return argument(mod, where, "buf");  // not taken: a right buf may take it still
     }
     if (from != nullptr) {
-        peer_of(datagram, from);
+        LumaNetPeer peer{};
+        peer_of(datagram, &peer);
+        (void)luma_value_out(mod_kernel(), mod, from, peer);
     }
     socket->datagrams_in_bytes -= length;
     socket->datagrams_in.pop_front();
@@ -4309,13 +4471,30 @@ std::int32_t make_pipe(const LumaMod* mod, const char* where, ModState* state, L
     return LUMA_OK;
 }
 #else
+// A name too long for the system's socket address, the same short one in every Nebula (M-097): "nebula-" and the
+// 64-bit FNV-1a hash of the name in hex.
+std::string short_endpoint(const std::string& name) {
+    std::uint64_t hash = 0xCBF29CE484222325ull;
+    for (const char c : name) {
+        hash = (hash ^ static_cast<unsigned char>(c)) * 0x100000001B3ull;
+    }
+    static const char kHex[] = "0123456789abcdef";
+    std::string out = "nebula-";
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        out += kHex[(hash >> shift) & 0xFu];
+    }
+    return out;
+}
+
 // An endpoint's Unix socket address: Linux and Android's abstract name (no file; gone with its last socket), elsewhere
-// a socket file in the temporary folder (*path). False: too long for the system's address.
-bool unix_address(const std::string& name, sockaddr_un* out, socklen_t* length, std::string* path) {
+// a socket file in the temporary folder (*path); a name too long for the address takes short_endpoint's. False: the
+// temporary folder's own path leaves no room.
+bool unix_address(const std::string& given, sockaddr_un* out, socklen_t* length, std::string* path) {
     std::memset(out, 0, sizeof(*out));
     out->sun_family = AF_UNIX;
     path->clear();
 #if defined(__linux__)
+    const std::string name = given.size() + 1u > sizeof(out->sun_path) ? short_endpoint(given) : given;
     if (name.size() + 1u > sizeof(out->sun_path)) {
         return false;
     }
@@ -4327,9 +4506,10 @@ bool unix_address(const std::string& name, sockaddr_un* out, socklen_t* length, 
     if (file.back() != '/') {
         file += '/';
     }
-    file += name;
+    const std::size_t room = sizeof(out->sun_path) - 1u;
+    file += file.size() + given.size() + 5u > room ? short_endpoint(given) : given;
     file += ".sock";
-    if (file.size() + 1u > sizeof(out->sun_path)) {
+    if (file.size() > room) {
         return false;
     }
     std::memcpy(out->sun_path, file.c_str(), file.size() + 1u);
@@ -4346,13 +4526,16 @@ std::int32_t net_ipc_connect(const LumaMod* mod, const char* name, LumaEventFn f
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (!endpoint_ok(name, LUMA_NET_ENDPOINT_MOST)) {
+    // Every endpoint a listen makes, "nebula.<mod id>.<name>" included (M-097).
+    std::string name_keep;
+    if (!mod_text_in(mod, name, LUMA_NET_ENDPOINT_FULL_MOST, &name_keep) ||
+        !endpoint_ok(name, LUMA_NET_ENDPOINT_FULL_MOST)) {
         return argument(mod, where, "name");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     try {
@@ -4401,20 +4584,21 @@ std::int32_t net_ipc_listen(const LumaMod* mod, const char* name, LumaEventFn fn
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (!endpoint_ok(name, LUMA_NET_ENDPOINT_MOST)) {
+    std::string name_keep;
+    if (!mod_text_in(mod, name, LUMA_NET_ENDPOINT_MOST, &name_keep) || !endpoint_ok(name, LUMA_NET_ENDPOINT_MOST)) {
         return argument(mod, where, "name");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     try {
         const LumaServiceKernel* kernel = g_kernel.load(std::memory_order_acquire);
         const char* id = kernel != nullptr ? kernel->mod_id(mod) : nullptr;
         const std::string endpoint = std::string("nebula.") + (id != nullptr ? id : "") + "." + name;
-        if (id == nullptr || !endpoint_ok(endpoint.c_str(), 100u)) {
+        if (id == nullptr || !endpoint_ok(endpoint.c_str(), LUMA_NET_ENDPOINT_FULL_MOST)) {
             return argument(mod, where, "name");  // with the mod's id: too long, or a letter no endpoint takes
         }
         ModState* state = state_of(mod);
@@ -4597,8 +4781,62 @@ void look_up(Socket* socket, std::string host, std::uint16_t port) {
         socket->lookup_status = status;
         socket->looked_up = true;
         socket->resolving = false;
+        if (socket->counted_lookup) {
+            socket->counted_lookup = false;
+            if (socket->owner != nullptr && socket->owner->open > 0u) {
+                socket->owner->open--;
+            }
+        }
     }
     wake_io();
+}
+
+// Name lookups run on at most kLookupThreads threads at once (M-095): a lookup asked while they all run waits in
+// g_lookups, and each thread takes the next one as it ends. A thread lives as long as the system's lookup, which has no
+// time of its own, so a DNS server that does not answer holds these threads and no more.
+constexpr std::size_t kLookupThreads = 8;
+struct Lookup {
+    Socket* socket;
+    std::string host;
+    std::uint16_t port;
+};
+std::mutex& g_lookup_lock = *new std::mutex;  // never destroyed (M-098)
+std::deque<Lookup>& g_lookups = *new std::deque<Lookup>;  // g_lookup_lock
+std::size_t g_lookup_running = 0;  // g_lookup_lock
+
+void lookup_thread(Lookup lookup) {
+    for (;;) {
+        look_up(lookup.socket, std::move(lookup.host), lookup.port);
+        const std::lock_guard<std::mutex> lock(g_lookup_lock);
+        if (g_lookups.empty()) {
+            g_lookup_running--;
+            return;
+        }
+        lookup = std::move(g_lookups.front());
+        g_lookups.pop_front();
+    }
+}
+
+// The socket's lookup (its `resolving` set by the caller), now or once a thread is free. False: no thread could be
+// started and none runs to take it (the caller gives the lookup's ERROR).
+bool start_lookup(Socket* socket, std::string host, std::uint16_t port) {
+    std::unique_lock<std::mutex> lock(g_lookup_lock);
+    try {
+        if (g_lookup_running >= kLookupThreads) {
+            g_lookups.push_back(Lookup{socket, std::move(host), port});
+            return true;
+        }
+        g_lookup_running++;
+        lock.unlock();
+        std::thread(lookup_thread, Lookup{socket, std::move(host), port}).detach();
+        return true;
+    } catch (...) {
+        if (!lock.owns_lock()) {
+            lock.lock();
+            g_lookup_running--;
+        }
+        return false;
+    }
 }
 
 // tcp_connect and udp_connect of net.internet: the host's name looked up, then a stream or a datagram socket tied to
@@ -4608,16 +4846,17 @@ std::int32_t internet_connect(const LumaMod* mod, const char* where, bool udp, c
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (host == nullptr) {
+    std::string host_keep;
+    if (host == nullptr || !mod_text_in(mod, host, LUMA_NET_HOST_MOST + 2u, &host_keep)) {
         return argument(mod, where, "host");
     }
     if (port == 0u) {
         return argument(mod, where, "port");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     try {
@@ -4668,16 +4907,14 @@ std::int32_t internet_connect(const LumaMod* mod, const char* where, bool udp, c
             g_sockets.push_back(socket);
             state->open++;
         }
-        try {
-            std::thread(look_up, socket, name, port).detach();
-        } catch (...) {
+        if (!start_lookup(socket, name, port)) {
             const std::lock_guard<std::mutex> lock(g_lock);
             socket->resolving = false;
             socket->looked_up = true;
             socket->lookup_status = LUMA_E_IO;  // no thread: the I/O thread gives the ERROR
         }
         wake_io();
-        *out = socket->handle;
+        (void)luma_value_out(mod_kernel(), mod, out, socket->handle);
         return LUMA_PENDING;
     } catch (...) {
         return LUMA_E_MEMORY;
@@ -4717,21 +4954,25 @@ constexpr std::string_view kServiceHeaders[] = {"host", "content-length", "trans
 
 // http of both services: the request checked and copied, then a connect (net.internet's: luma.json's hosts) that
 // sends it.
-std::int32_t http_on(const LumaMod* mod, const char* where, bool internet, const LumaNetHttpRequest* request,
+std::int32_t http_on(const LumaMod* mod, const char* where, bool internet, const LumaNetHttpRequest* request_given,
                      LumaEventFn fn, void* user, LumaHandle* out) noexcept {
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (request == nullptr || request->size < kHttpRequestLeast) {
+    // The mod's request through the kernel (M-029); its texts, headers and body below.
+    LumaNetHttpRequest request_copy{};
+    const LumaNetHttpRequest* const request = &request_copy;
+    if (galaxy::mod_memory::sized(mod_kernel(), mod, request_given, &request_copy) != LUMA_OK ||
+        request->size < kHttpRequestLeast) {
         return argument(mod, where, "request");
     }
     if (request->url == nullptr) {
         return argument(mod, where, "url");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     if (request->timeout_ms > LUMA_NET_TIMEOUT_MOST_MS) {
@@ -4748,6 +4989,29 @@ std::int32_t http_on(const LumaMod* mod, const char* where, bool internet, const
         return argument(mod, where, "body");
     }
     try {
+        std::string url_keep;
+        std::string method_keep;
+        if (!mod_text_in(mod, request_copy.url, LUMA_NET_URL_MOST, &url_keep)) {
+            return argument(mod, where, "url");
+        }
+        if (!mod_text_in(mod, request_copy.method, 8u, &method_keep)) {
+            return argument(mod, where, "method");
+        }
+        std::vector<LumaNetHeader> headers(request->header_count);
+        std::vector<std::string> header_texts(std::size_t{request->header_count} * 2u);  // never grows
+        if (!headers.empty()) {
+            if (mod_kernel()->copy_in(mod, headers.data(), request->headers,
+                                      headers.size() * sizeof(LumaNetHeader)) != LUMA_OK) {
+                return argument(mod, where, "headers");
+            }
+            for (std::size_t i = 0; i < headers.size(); i++) {
+                if (!mod_text_in(mod, headers[i].name, 64u, &header_texts[i * 2u]) ||
+                    !mod_text_in(mod, headers[i].value, 4096u, &header_texts[i * 2u + 1u])) {
+                    return argument(mod, where, "headers");
+                }
+            }
+            request_copy.headers = headers.data();
+        }
         auto h = std::make_unique<Http>();
         h->method = "GET";
         if (request->method != nullptr) {
@@ -4808,7 +5072,9 @@ std::int32_t http_on(const LumaMod* mod, const char* where, bool internet, const
         }
         const LumaServiceKernel* kernel = g_kernel.load(std::memory_order_acquire);
         const char* const id = kernel != nullptr ? kernel->mod_id(mod) : nullptr;
-        h->body.assign(static_cast<const char*>(request->body), static_cast<std::size_t>(request->body_bytes));
+        if (!mod_bytes_in(mod, request->body, request->body_bytes, &h->body)) {
+            return argument(mod, where, "body");
+        }
         h->https = target.https;
         h->host = target.host;
         h->port = target.port;
@@ -5084,7 +5350,9 @@ std::int64_t net_address(const LumaMod* mod, char* buf, std::uint64_t size) noex
             if (size < length + 1u) {
                 return LUMA_E_TOO_LARGE;
             }
-            std::memcpy(buf, text, length + 1u);
+            if (mod_kernel()->copy_out(mod, buf, text, length + 1u) != LUMA_OK) {
+                return argument(mod, where, "buf");
+            }
             return static_cast<std::int64_t>(length);
         }
     }

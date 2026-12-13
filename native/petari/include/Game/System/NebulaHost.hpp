@@ -28,9 +28,34 @@ namespace NebulaHost {
         return nebula_host()->galaxy_travel(nebula_host()->user, pStage, capacity, pStar);
     }
 
+    // A pass of independent items on the host's worker threads and this one (nebula_game_api.h parallel_for, P-040):
+    // work(context, first, last) over [0, count), each item once, all done on return. work writes only its own items'
+    // results; the caller applies them in its own order. A host without the service runs it here, and so does a build
+    // made to measure the passes on one thread (NEBULA_STEP_WORKERS_OFF).
+    inline void parallelFor(u32 count, u32 grain, void (*work)(void* context, u32 first, u32 last), void* context) {
+#if defined(NEBULA_STEP_WORKERS_OFF)
+        static_cast< void >(grain);
+        if (count != 0) {
+            work(context, 0, count);
+        }
+#else
+        const NebulaHostServices* const host = nebula_host();
+        if (host->parallel_for != nullptr) {
+            host->parallel_for(host->user, count, grain, work, context);
+        } else if (count != 0) {
+            work(context, 0, count);
+        }
+#endif
+    }
+
     // Nanoseconds on a steady clock: durations a person feels (a hold, a press), the same at any frame rate.
     inline u64 clockNs() {
         return nebula_host()->clock_ns(nebula_host()->user);
+    }
+
+    // How often the display takes a picture, in nanoseconds; 0 with no slot clock (nebula_game_api.h).
+    inline u64 pictureIntervalNs() {
+        return nebula_host()->picture_interval_ns(nebula_host()->user);
     }
 
 
@@ -96,8 +121,18 @@ namespace NebulaHost {
         nebula_host()->button_icons(nebula_host()->user, pIcons);
     }
 
+    // A mod's input action as the player presses it now ("F5", "Minus+Plus"): its length, 0 for none.
+    inline u32 modActionKeys(const char* pModId, const char* pAction, char* pText, u32 capacity) {
+        const NebulaHostServices* const host = nebula_host();
+        return host->mod_action_keys != nullptr ? host->mod_action_keys(host->user, pModId, pAction, pText, capacity) : 0;
+    }
+
     inline void textureHd(u32 texture, const void* pHd) {
         nebula_host()->texture_hd(nebula_host()->user, texture, pHd);
+    }
+
+    inline u32 textureHdLost() {
+        return nebula_host()->texture_hd_lost(nebula_host()->user);
     }
 
     inline u32 layer2DLines() {

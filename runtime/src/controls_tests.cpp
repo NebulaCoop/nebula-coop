@@ -3,6 +3,7 @@
 // the stick pointer, the jump/back context rule, tilt sections, vibration and
 // settings migration.
 
+#include "galaxy/display_aspect.h"
 #include "galaxy/input_bindings.h"
 #include "galaxy/input/key_positions.h"
 #include "galaxy/native_input.h"
@@ -192,6 +193,29 @@ void test_evaluation() {
     levels = project_key_positions(levels, KeyPositionMap{});
     kb = evaluate_keyboard_bindings(config.table(ControlScheme::Keyboard), levels);
     expect(approx(kb.stick_x, 0.0f), "A and D cancel like the fixed map");
+    // The HOME Menu closes with the keyboard's HOME binding (key_opens_home): its places turned into keys.
+    {
+        const BindingTable keys = key_position_labels(config.table(ControlScheme::Keyboard), KeyPositionMap{});
+        bool any = false;
+        for (unsigned vk = 1u; vk < 256u; ++vk) {
+            if (bindings_take_key(keys[GameInput::Home], static_cast<std::uint8_t>(vk))) {
+                any = true;
+                expect(evaluate_keyboard_bindings(config.table(ControlScheme::Keyboard),
+                                                  project_key_positions([vk] {
+                                                      KeyboardMouseLevels one{};
+                                                      one.set_key(static_cast<std::uint8_t>(vk), true);
+                                                      return one;
+                                                  }(), KeyPositionMap{}))
+                           .held(GameInput::Home),
+                       "a key that closes the HOME Menu is one that presses HOME");
+            }
+        }
+        expect(any, "the default keyboard gives HOME a key");
+        TargetBindings rebound{};
+        rebound[0] = InputSource{SourceKind::Key, static_cast<std::uint8_t>('J')};
+        expect(bindings_take_key(rebound, 'J') && !bindings_take_key(rebound, 'H') && !bindings_take_key(rebound, 0u),
+               "a rebound HOME: its own key, no other");
+    }
     levels = {};
     levels.mouse = 1u << static_cast<unsigned>(MouseButton::Right);
     expect(mouse_bound_targets(config.table(ControlScheme::Keyboard), levels.mouse) ==
@@ -357,6 +381,18 @@ void test_switch_pro_decoding() {
            "flat controller reads +1 g up");
     expect(approx(decoded.imu[0].gyro[1], 143.0f / 14.2842f * 3.14159265f / 180.0f, 1e-3f),
            "gyro z becomes yaw");
+    // Presses since the last read beside the levels (P-075): a key, a place and a mouse button pressed and let go.
+    {
+        galaxy::input::KeyboardMouseLevels levels{};
+        levels.set_key(0x41, true);
+        galaxy::input::KeyboardMouseLevels presses{};
+        presses.set_key(0x20, true);
+        presses.set_position('W', true);
+        presses.mouse = 1u;
+        levels.add(presses);
+        expect(levels.key(0x41) && levels.key(0x20) && levels.mouse == 1u && !levels.key(0x42),
+               "the presses since the last read are down with the held keys");
+    }
     const PadSample sample = pad_sample_from(decoded, ControlScheme::SwitchPro, left, right, 0.12f, 0.12f);
     expect(approx(sample.axes[0], 1.0f) && approx(sample.axes[1], 0.0f), "left stick full right");
     expect(sample.axes[3] > 0.5f && approx(sample.axes[5], 1.0f), "right stick up, ZR full");
@@ -620,8 +656,7 @@ void test_motion() {
     using namespace switch_hid;
     constexpr float kPi = 3.14159265f;
     constexpr float kDeg = kPi / 180.0f;
-    MotionSettings settings{};
-    settings.picture_aspect = 16.0f / 9.0f;
+    MotionSettings settings{};  // the picture's shape unlatched: the game's 16:9
 
     // At rest (held flat: gravity reaction along +Y) nothing shakes and the
     // pointer does not move, even with a constant 1.5 deg/s gyro bias, once a
@@ -694,6 +729,38 @@ void test_motion() {
         }
         expect(approx(y, 2.0f, 0.05f) && std::fabs(x) < 0.03f, "22.5 deg of pitch up is one picture height up");
     }
+
+    // One source for every host's gyro pointer (P-279): the picture's shape as latched. From the middle, 20 degrees of
+    // yaw reach the side edge on every shape and 20 / aspect degrees of pitch the top, at 4:3, 21:9, 32:9 and a phone
+    // held upright.
+    for (const std::array<int, 2> shape : {std::array<int, 2>{1440, 1080}, std::array<int, 2>{2520, 1080},
+                                           std::array<int, 2>{3840, 1080}, std::array<int, 2>{1080, 2340}}) {
+        galaxy::latch_display_aspect(shape[0], shape[1]);
+        const float aspect = static_cast<float>(shape[0]) / static_cast<float>(shape[1]);
+        for (const bool vertical : {false, true}) {
+            SwitchMotion motion{};
+            ImuSample s{};
+            s.accel = {0.0f, 1.0f, 0.0f};
+            std::uint64_t t = 0;
+            for (int i = 0; i < 40; ++i, t += 5000) (void)motion.feed(s, 0.005f, t, settings);
+            float x = 0.0f, y = 0.0f;
+            std::array<float, 3> g{0.0f, 1.0f, 0.0f};
+            const float rate = (vertical ? 20.0f / aspect : 20.0f) * kDeg / 0.5f;
+            for (int i = 0; i < 100; ++i, t += 5000) {
+                s.gyro = vertical ? std::array<float, 3>{rate, 0.0f, 0.0f} : std::array<float, 3>{0.0f, -rate, 0.0f};
+                if (vertical) g = rotate(g, {1.0f, 0.0f, 0.0f}, -rate * 0.005f);
+                s.accel = g;
+                const auto out = motion.feed(s, 0.005f, t, settings);
+                x += out.pointer_x;
+                y += out.pointer_y;
+            }
+            expect(vertical ? approx(y, 1.0f, 0.03f) && std::fabs(x) < 0.03f
+                            : approx(x, 1.0f, 0.03f) && std::fabs(y) < 0.03f,
+                   vertical ? "the gyro pointer reaches the top edge at the latched picture's turn"
+                            : "the gyro pointer reaches the side edge at the same turn on every picture");
+        }
+    }
+    galaxy::g_display_aspect_word.store(0u);
 
     // Gyro off: no pointer output, gravity and bias still tracked.
     {
@@ -1068,15 +1135,21 @@ void test_rumble_encoding() {
     const auto x_min = rb::xinput_motor_speeds(rb::kLevelSteps, rb::kMinStrength);
     expect(x_off.left == 0u && x_off.right == 0u, "xbox off");
     expect(x_full.left == 0u && x_full.right == 65535u, "xbox full: light motor full, heavy motor off");
-    expect(x_half.left == 0u && x_half.right == 32768u, "xbox half level");
+    expect(x_half.left == 0u && x_half.right == static_cast<std::uint16_t>(std::lround(65535.0f * (127.0f / 255.0f))),
+           "xbox half level");
     expect(x_min.right == 9830u, "xbox 10%: light motor at 15%");
     expect(rb::snap_strength(30.0f) == 30u && rb::snap_strength(63.0f) == 60u && rb::snap_strength(65.0f) == 60u &&
                rb::snap_strength(66.0f) == 70u && rb::snap_strength(110.0f) == 100u &&
                rb::snap_strength(-5.0f) == 10u && rb::snap_strength(std::nanf("")) == rb::kDefaultStrength,
            "strength snaps to 10..100 in steps of 10");
     expect(rb::quantize_level(0.0f) == 0u && rb::quantize_level(0.001f) == 1u &&
-               rb::quantize_level(1.0f) == rb::kLevelSteps && rb::quantize_level(0.5f) == rb::kLevelSteps / 2u,
-           "levels quantize to 0..32, any motion to at least 1");
+               rb::quantize_level(1.0f) == rb::kLevelSteps && rb::quantize_level(0.5f) == 128u,
+           "levels quantize to 0..255, any motion to at least 1");
+    bool every_strength = true;
+    for (unsigned strength = 0; strength <= 255u; ++strength) {
+        every_strength = every_strength && rb::quantize_level(static_cast<float>(strength) / 255.0f) == strength;
+    }
+    expect(every_strength, "each of the game's 256 strengths reaches the motor as itself (P-236)");
 }
 
 void test_rumble_gate() {
@@ -1108,32 +1181,10 @@ void test_rumble_gate() {
     expect(!rb::motor_should_run(clock_back), "a publication from the future is not trusted");
 }
 
-// Tamakoro's calcTiltXY for the Wii Remote: X from (a.x, |a.y|),
-// Y the signed angle of (-a.y, a.z) from (cos 10, sin 10); 5-degree dead zone,
-// full at 25 degrees.
-std::array<float, 2> star_ball_calc_xy(const tilt::Vec3& a) {
-    constexpr float kDeg = 3.14159265f / 180.0f;
-    const float dead = 5.0f * kDeg, full = 25.0f * kDeg, lean = 10.0f * kDeg;
-    float x = 0.0f, y = 0.0f;
-    if (a[0] * a[0] + a[1] * a[1] > 3.8147e-6f) x = std::asin(a[0] / std::sqrt(a[0] * a[0] + a[1] * a[1]));
-    const float vx = -a[1], vy = a[2];
-    const float l = std::sqrt(vx * vx + vy * vy);
-    if (l * l > 3.8147e-6f) {
-        const float nx = vx / l, ny = vy / l;
-        y = std::acos(std::clamp(nx * std::cos(lean) + ny * std::sin(lean), -1.0f, 1.0f));
-        if (ny * std::cos(lean) - nx * std::sin(lean) < 0.0f) y = -y;
-    }
-    const auto shape = [&](float v) {
-        if (std::fabs(v) < dead) return 0.0f;
-        return (v > 0.0f ? v - dead : v + dead) / (full - dead);
-    };
-    return {shape(x), shape(y)};
-}
-
-// SurfRay::updateRotate's turn input: turning when a.z > -0.7 or
-// |a.x| > 0.15; amount a.x pushed away from zero by clamp(-a.z, 0, 1),
-// clamped to 1.5.
-float ray_turn(const tilt::Vec3& a) {
+// SurfRay::updateRotate's turn input from the lean: turning when upright > -0.7 or |right| > 0.15; amount `right` pushed
+// away from zero by clamp(-upright, 0, 1), clamped to 1.5. (The Star Ball's steering is the game's own, in
+// native/tests/star_ball_tilt_tests.cpp.)
+float ray_turn(const Lean& a) {
     if (!(a[2] > -0.7f || std::fabs(a[0]) > 0.15f)) return 0.0f;
     float f = a[0];
     const float extra = std::clamp(-a[2], 0.0f, 1.0f);
@@ -1143,67 +1194,56 @@ float ray_turn(const tilt::Vec3& a) {
 
 void test_tilt() {
     using namespace tilt;
-    const auto close_to = [](float a, float b, float eps) { return std::fabs(a - b) <= eps; };
-    // Star Ball: the controller's neutral hold is calcXY's zero.
-    const auto neutral = star_ball_calc_xy(remote_gravity(Section::StarBall, {0.0f, 1.0f, 0.0f}));
-    expect(close_to(neutral[0], 0.0f, 1e-4f) && close_to(neutral[1], 0.0f, 1e-4f), "star ball: the neutral hold rolls nowhere");
-    // Tilt right / forward 15 degrees: half of the range, positive.
-    const auto right = star_ball_calc_xy(remote_gravity(Section::StarBall, up_from_angles(15.0f, 0.0f)));
-    const auto forward = star_ball_calc_xy(remote_gravity(Section::StarBall, up_from_angles(0.0f, 15.0f)));
-    const auto left_back = star_ball_calc_xy(remote_gravity(Section::StarBall, up_from_angles(-15.0f, -15.0f)));
-    expect(close_to(right[0], 0.5f, 0.02f) && close_to(right[1], 0.0f, 0.02f), "star ball: 15 degrees right is X +0.5");
-    expect(close_to(forward[1], 0.5f, 0.02f) && close_to(forward[0], 0.0f, 0.02f), "star ball: 15 degrees forward is Y +0.5");
-    expect(left_back[0] < -0.4f && left_back[1] < -0.4f, "star ball: left and back are negative");
-    // The tutorial's raise check: within 30 degrees of (0,-1,0).
-    const Vec3 held = remote_gravity(Section::StarBall, {0.0f, 1.0f, 0.0f});
-    expect(-held[1] > std::cos(30.0f * 3.14159265f / 180.0f), "star ball: the neutral passes the raise check");
-    // A neutral captured in the player's own hold (30 degrees toward the
-    // face) is zero; 15 degrees more forward is +0.5.
+    constexpr float kDeg = 3.14159265f / 180.0f;
+    const auto leans = [](const Lean& a, float right, float forward, float upright) {
+        return std::fabs(a[0] - right) <= 1e-4f && std::fabs(a[1] - forward) <= 1e-4f && std::fabs(a[2] - upright) <= 1e-4f;
+    };
+    const float s15 = std::sin(15.0f * kDeg), c15 = std::cos(15.0f * kDeg);
+    // A flat controller's tilt as the lean: right, forward, upright.
+    expect(leans(lean_from_up({0.0f, 1.0f, 0.0f}), 0.0f, 0.0f, 1.0f), "the neutral hold leans nowhere");
+    expect(leans(lean_from_up(up_from_angles(15.0f, 0.0f)), s15, 0.0f, c15), "right side down leans right");
+    expect(leans(lean_from_up(up_from_angles(0.0f, 15.0f)), 0.0f, s15, c15), "far edge down leans forward");
+    expect(leans(lean_from_up(up_from_angles(-15.0f, 0.0f)), -s15, 0.0f, c15), "left side down leans left");
+    expect(leans(lean_from_up(up_from_angles(0.0f, -15.0f)), 0.0f, -s15, c15), "far edge up leans back");
+    // A neutral captured in the player's own hold (30 degrees toward the face) is zero; 15 degrees more forward leans 15.
     const Vec3 hold = up_from_angles(0.0f, -30.0f);
-    const auto from_hold = star_ball_calc_xy(remote_gravity(Section::StarBall, relative_up(hold, hold)));
-    const auto more = star_ball_calc_xy(remote_gravity(Section::StarBall, relative_up(up_from_angles(0.0f, -15.0f), hold)));
-    expect(close_to(from_hold[0], 0.0f, 1e-3f) && close_to(from_hold[1], 0.0f, 1e-3f), "star ball: the captured hold is neutral");
-    expect(close_to(more[1], 0.5f, 0.03f), "star ball: tilt is measured from the captured hold");
-    // Stick: full deflection is the full range.
-    const auto stick_right = star_ball_calc_xy(remote_gravity(Section::StarBall, up_from_stick(Section::StarBall, 1.0f, 0.0f)));
-    const auto stick_down = star_ball_calc_xy(remote_gravity(Section::StarBall, up_from_stick(Section::StarBall, 0.0f, -1.0f)));
-    expect(close_to(stick_right[0], 1.0f, 0.02f) && close_to(stick_right[1], 0.0f, 0.02f),
-           "star ball: stick right is full right");
-    expect(close_to(stick_down[1], -1.0f, 0.02f) && close_to(stick_down[0], 0.0f, 0.02f),
-           "star ball: stick down is full back");
-    // Ray: flat neutral does not turn; a twist right turns positive, left
-    // negative, proportionally.
-    expect(ray_turn(remote_gravity(Section::Ray, {0.0f, 1.0f, 0.0f})) == 0.0f, "ray: the neutral hold does not turn");
-    const float twist = ray_turn(remote_gravity(Section::Ray, up_from_angles(20.0f, 0.0f)));
-    expect(close_to(twist, std::sin(20.0f * 3.14159265f / 180.0f), 0.01f), "ray: a 20-degree twist right turns +sin 20");
-    expect(ray_turn(remote_gravity(Section::Ray, up_from_angles(-20.0f, 0.0f))) < -0.3f, "ray: a twist left turns negative");
-    expect(close_to(ray_turn(remote_gravity(Section::Ray, up_from_stick(Section::Ray, 1.0f, 0.0f))),
-                std::sin(kRayStickDegrees * 3.14159265f / 180.0f), 0.01f),
+    expect(leans(lean_from_up(relative_up(hold, hold)), 0.0f, 0.0f, 1.0f), "the captured hold is neutral");
+    expect(leans(lean_from_up(relative_up(up_from_angles(0.0f, -15.0f), hold)), 0.0f, s15, c15),
+           "tilt is measured from the captured hold");
+    // Stick: full deflection is the section's full tilt.
+    const float s25 = std::sin(kStarBallStickDegrees * kDeg), c25 = std::cos(kStarBallStickDegrees * kDeg);
+    expect(leans(lean_from_up(up_from_stick(Section::StarBall, 1.0f, 0.0f)), s25, 0.0f, c25), "star ball: stick right");
+    expect(leans(lean_from_up(up_from_stick(Section::StarBall, 0.0f, -1.0f)), 0.0f, -s25, c25), "star ball: stick back");
+    // Ray: a level neutral does not turn; a twist right turns positive, left negative, proportionally.
+    expect(ray_turn(lean_from_up({0.0f, 1.0f, 0.0f})) == 0.0f, "ray: the neutral hold does not turn");
+    const float twist = ray_turn(lean_from_up(up_from_angles(20.0f, 0.0f)));
+    expect(std::fabs(twist - std::sin(20.0f * kDeg)) <= 0.01f, "ray: a 20-degree twist right turns +sin 20");
+    expect(ray_turn(lean_from_up(up_from_angles(-20.0f, 0.0f))) < -0.3f, "ray: a twist left turns negative");
+    expect(std::fabs(ray_turn(lean_from_up(up_from_stick(Section::Ray, 1.0f, 0.0f))) - std::sin(kRayStickDegrees * kDeg)) <=
+               0.01f,
            "ray: full stick is a 50-degree twist");
-    // State: inactive outside sections; the neutral is captured at the start
-    // and again on recenter; a motion controller steers by tilt only, a
-    // controller without motion by the stick.
+    expect(section_of(0u) == Section::None && section_of(1u) == Section::StarBall && section_of(2u) == Section::Ray &&
+               section_of(7u) == Section::None,
+           "the game's section numbers");
+    // State: inactive outside sections; the neutral is captured at the start and again on recenter; a motion controller
+    // steers by tilt only, a controller without motion by the stick.
     Tilt t{};
-    expect(!t.update(Section::None, nullptr, 0.0f, 0.0f, false).active, "no section: no tilt");
+    const auto rest = t.update(Section::None, nullptr, 0.0f, 0.0f, false);
+    expect(!rest.active && leans(rest.lean, 0.0f, 0.0f, 1.0f), "no section: no tilt");
     const Vec3 start = up_from_angles(5.0f, -20.0f);
     auto out = t.update(Section::StarBall, &start, 0.0f, 0.0f, false);
-    auto xy = star_ball_calc_xy(out.game);
-    expect(out.active && !out.from_stick && close_to(xy[0], 0.0f, 1e-3f) && close_to(xy[1], 0.0f, 1e-3f),
-           "section start captures the hold as neutral");
+    expect(out.active && !out.from_stick && leans(out.lean, 0.0f, 0.0f, 1.0f), "section start captures the hold as neutral");
     const Vec3 tilted = up_from_angles(5.0f, -5.0f);
-    xy = star_ball_calc_xy(t.update(Section::StarBall, &tilted, 0.0f, 0.0f, false).game);
-    expect(xy[1] > 0.4f, "tilting forward from the hold rolls forward");
-    xy = star_ball_calc_xy(t.update(Section::StarBall, &tilted, 0.0f, 0.0f, true).game);
-    expect(close_to(xy[1], 0.0f, 1e-3f), "recenter takes the current hold as neutral");
+    expect(t.update(Section::StarBall, &tilted, 0.0f, 0.0f, false).lean[1] > 0.2f,
+           "tilting forward from the hold leans forward");
+    expect(leans(t.update(Section::StarBall, &tilted, 0.0f, 0.0f, true).lean, 0.0f, 0.0f, 1.0f),
+           "recenter takes the current hold as neutral");
     out = t.update(Section::StarBall, &tilted, -1.0f, 0.0f, false);
-    xy = star_ball_calc_xy(out.game);
-    expect(!out.from_stick && close_to(xy[0], 0.0f, 1e-3f), "a Pro Controller's stick does not tilt");
+    expect(!out.from_stick && leans(out.lean, 0.0f, 0.0f, 1.0f), "a Pro Controller's stick does not tilt");
     out = t.update(Section::StarBall, nullptr, -1.0f, 0.0f, false);
-    xy = star_ball_calc_xy(out.game);
-    expect(out.from_stick && xy[0] < -0.9f, "without motion (Xbox, keyboard) the stick steers");
+    expect(out.from_stick && leans(out.lean, -s25, 0.0f, c25), "without motion (Xbox, keyboard) the stick steers");
     out = t.update(Section::StarBall, nullptr, 0.1f, 0.05f, false);
-    xy = star_ball_calc_xy(out.game);
-    expect(close_to(xy[0], 0.0f, 1e-3f) && close_to(xy[1], 0.0f, 1e-3f), "a stick at rest is level");
+    expect(leans(out.lean, 0.0f, 0.0f, 1.0f), "a stick at rest is level");
     expect(!t.update(Section::None, &tilted, 0.0f, 0.0f, false).active && !t.neutral_valid, "leaving resets the neutral");
 }
 

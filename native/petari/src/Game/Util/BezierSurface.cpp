@@ -1,3 +1,4 @@
+#include "Game/Render/BandStrips.hpp"
 #include "Game/Util/BezierSurface.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Util/MathUtil.hpp"
@@ -589,11 +590,30 @@ namespace {
         {sBezierTriangleCoef6, sBezierTriangleCoefTangentS6, sBezierTriangleCoefTangentT6, 36, sBezierTriangleStripOrder6,
          ARRAY_SIZE(sBezierTriangleStripOrder6), sBezierTriangleST6},
     };
+
+    // A divide level is an index of the table: one outside it is a fault of the caller.
+    s32 checkedDivideLevel(s32 divideLevel) {
+        const s32 levelNum = static_cast< s32 >(ARRAY_SIZE(sTrianglePatchTableGroup));
+        if (divideLevel < 0 || divideLevel >= levelNum) {
+            NEBULA_PANIC("BezierSurface: divide level %d outside the table of %d", static_cast< int >(divideLevel), static_cast< int >(levelNum));
+        }
+        return divideLevel;
+    }
+
+    // The points of the table's largest patch: a cache of them holds the patch of every level.
+    s32 cachePointNum() {
+        s32 most = 0;
+        for (const TrianglePatch& rPatch : sTrianglePatchTableGroup) {
+            most = rPatch.mNumPoints > most ? rPatch.mNumPoints : most;
+        }
+        return most;
+    }
 };  // namespace
 
 BezierSurface::BezierSurface(s32 divideLevel, u32 flags)
-    : mTrianglePatchVertices(), mTrianglePatchNormals(), mDivideLevel(divideLevel), mIsLit(flags != 0) {
-    s32 numPoints = ::sTrianglePatchTableGroup[mDivideLevel].mNumPoints;
+    : mTrianglePatchVertices(), mTrianglePatchNormals(), mDivideLevel(::checkedDivideLevel(divideLevel)), mIsLit(flags != 0) {
+    // The cache is made for the largest level, so setDivideLevel never outgrows it.
+    const s32 numPoints = ::cachePointNum();
 
     if ((flags & FLAG_CACHE) != 0) {
         mTrianglePatchVertices = new Vec3f[numPoints];
@@ -632,7 +652,7 @@ void BezierSurface::setST(const Vec2f& rST0, const Vec2f& rST1, const Vec2f& rST
 }
 
 void BezierSurface::setDivideLevel(s32 divideLevel) {
-    mDivideLevel = divideLevel;
+    mDivideLevel = ::checkedDivideLevel(divideLevel);
 }
 
 void BezierSurface::calcBuffer() {
@@ -713,12 +733,14 @@ void BezierSurface::drawTrianglePatchPos(TypedDraw& rDraw) const {
         vertices = vertexBuffer;
     }
 
-    VertexP* vtx = rDraw.vertices< VertexP >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, numPoints);
+    KeptStrips< VertexP > strips(rDraw, mPosStrip);
+    VertexP* vtx = strips.strip(numPoints);
 
     for (s32 idx = 0; idx < numPoints; idx++) {
         u16 vertexIndex = vertexOrder[idx];
         *vtx++ = {vertices[vertexIndex].x, vertices[vertexIndex].y, vertices[vertexIndex].z};
     }
+    strips.finish();
 }
 
 void BezierSurface::drawTrianglePatchPosNormST(TypedDraw& rDraw) const {
@@ -743,7 +765,8 @@ void BezierSurface::drawTrianglePatchPosNormST(TypedDraw& rDraw) const {
         normal = normalBuffer;
     }
 
-    VertexPNT* vtx = rDraw.vertices< VertexPNT >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, numPoints);
+    KeptStrips< VertexPNT > strips(rDraw, mLitStrip);
+    VertexPNT* vtx = strips.strip(numPoints);
 
     for (s32 idx = 0; idx < numPoints; idx++) {
         u16 vertexIndex = vertexOrder[idx];
@@ -751,4 +774,5 @@ void BezierSurface::drawTrianglePatchPosNormST(TypedDraw& rDraw) const {
             (mSTPoints[0] * triangleST[vertexIndex].x + mSTPoints[1] * triangleST[vertexIndex].y + mSTPoints[2] * triangleST[vertexIndex].z);
         *vtx++ = {vertices[vertexIndex].x, vertices[vertexIndex].y, vertices[vertexIndex].z, normal[vertexIndex].x, normal[vertexIndex].y, normal[vertexIndex].z, texCoord.x, texCoord.y};
     }
+    strips.finish();
 }

@@ -4,7 +4,8 @@
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/Util/SystemUtil.hpp"
 
-struct ResTIMG;
+class GameTexture;
+struct TextRuns;
 
 namespace MR {
     s32 getScreenWidth();
@@ -18,6 +19,10 @@ namespace MR {
     inline s32 getScreenHeight() {
         return NebulaFrameClock::cScreenLines;
     }
+    // The layout canvas setupDrawForLayout projects, in square units (the layouts' world matrices, the pointer's
+    // layout positions): 608 * 4/3 x 456 at 16:9; a wider picture widens it, a narrower one makes it taller.
+    f32 getLayoutCanvasWidth();
+    f32 getLayoutCanvasHeight();
     // What a plate keeps from the screen's sides.
     s32 getScreenMargin();
     // A point of the screen as fractions of the frame.
@@ -25,7 +30,11 @@ namespace MR {
     void startToCaptureScreen(const char*);
     void endToCaptureScreen(const char*);
     void captureScreenIfAllow(const char*);
-    const ResTIMG* getScreenResTIMG();
+    // The capture's target opened for a view drawn into it, when the capture at `pName`'s place would take the frame.
+    bool beginCaptureScreenTargetIfAllow(const char* pName);
+    void endCaptureScreenTarget();
+    // The copy of the screen as its target (R4.0): what a draw names, by id.
+    const GameTexture& getScreenTexture();
     void closeWipeCircle(s32 frame = -1);
     void forceOpenWipeCircle();
     void forceCloseWipeCircle();
@@ -96,9 +105,9 @@ namespace MR {
     bool isStopCinemaFrame();
     void appearInformationMessage(const char*, bool);
     void appearInformationMessageCenter(const char*, bool);
-    void appearInformationMessage(const char16_t*, bool);
-    void appearInformationMessageCenter(const char16_t*, bool);
-    void setInformationMessageReplaceString(const char16_t*, s32);
+    void appearInformationMessage(const TextRuns& rMessage, bool hasButtonLayout);
+    void appearInformationMessageCenter(const TextRuns& rMessage, bool hasButtonLayout);
+    void setInformationMessageReplaceString(const TextRuns& rMessage, s32 argIndex);
     void disappearInformationMessage();
     bool isDeadInformationMessage();
     void appearYesNoSelector(const char*, const char*, const char*);

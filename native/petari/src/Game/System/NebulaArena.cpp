@@ -1,6 +1,7 @@
 #include "Game/Render/RenderTexture.hpp"
 #include "Game/System/NebulaArena.hpp"
 
+#include "Game/Util/SharedSpin.hpp"
 #include <new>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@ extern "C" const NebulaHostServices* nebula_host(void);
 #include "Game/System/LumaContentFx.hpp"
 #include "Game/System/LumaContentModel.hpp"
 #include "Game/System/LumaDraw.hpp"
+#include "Game/System/LumaWeak.hpp"
 #include "Game/System/LumaDrawInst.hpp"
 #include "Game/System/LumaDrawView.hpp"
 #include "Game/System/LumaAnim.hpp"
@@ -34,14 +36,19 @@ NebulaArena* NebulaArena::sCurrent;
 NebulaArena* NebulaArena::sRoot;
 
 namespace {
-    // The arenas have no lock: only the game thread allocates and frees (NebulaArena.hpp). Two threads inside the
+    // The arenas have no lock while only the game thread allocates and frees (NebulaArena.hpp). Two threads inside the
     // global new or delete at once would corrupt a free list without a sign; this flag makes the overlap a stop that
     // says so (P-012). Plain stores: no cost a lock or an atomic would add to every allocation. The thread
     // sanitizer's build reports the same overlap as a race on it.
     volatile bool sArenaBusy = false;
+    // While the frame list's category runs are recorded on the workers (shareBetweenThreads, G3.6 part 2c-3) a draw may
+    // allocate (a material's first form state): each allocation and free then takes this lock. The game thread
+    // works in that pass too, and nothing else allocates meanwhile.
+    SharedSpin sArenaSpin;
 
     struct ArenaUse {
-        ArenaUse() {
+        const SharedSpin::Held mHeld;
+        ArenaUse() : mHeld(sArenaSpin) {
             if (sArenaBusy) {
                 sArenaBusy = false;
                 NEBULA_PANIC("the game's memory was used by two threads at once (only the game thread allocates)");
@@ -95,7 +102,6 @@ namespace {
         return 64 + (shift - 10) * 4 + quarter;
     }
 
-#ifdef NEBULA_ASAN_HEAPS
     u32 sizeOfClass(u32 index) {
         if (index < 64) {
             return (index + 1) * 16;
@@ -104,27 +110,49 @@ namespace {
         const u32 shift = 10 + (index - 64) / 4;
         return ((index - 64) % 4 + 4) * (1u << (shift - 2));
     }
-#endif
 
-    // Every arena, for findFromRoot: a flat list by address is all it takes, as none lies in another.
+    // Every arena, for findFromRoot, sorted by where its span starts: none lies in another, so the one that can hold an
+    // address is the last that starts at or before it, found by halving (P-013: every construction and delete asks).
     NebulaArena** sArenas;
     s32 sArenaCount;
     s32 sArenaMax;
 
+    // The number of arenas that start at or before the address.
+    s32 countStartingBy(const void* pData) {
+        s32 low = 0;
+        s32 high = sArenaCount;
+        while (low < high) {
+            const s32 middle = low + (high - low) / 2;
+            if (static_cast< const void* >(sArenas[middle]->getStartAddr()) <= pData) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
     void addToList(NebulaArena* pArena) {
         if (sArenaCount == sArenaMax) {
-            sArenaMax = sArenaMax != 0 ? sArenaMax * 2 : 64;
-            sArenas = static_cast< NebulaArena** >(realloc(sArenas, sizeof(NebulaArena*) * sArenaMax));
+            const s32 max = sArenaMax != 0 ? sArenaMax * 2 : 64;
+            NebulaArena** const pGrown = static_cast< NebulaArena** >(realloc(sArenas, sizeof(NebulaArena*) * max));
+            if (pGrown == nullptr) {
+                ARENA_PANIC("out of memory for the list of arenas (%d)", max);
+            }
+            sArenas = pGrown;
+            sArenaMax = max;
         }
-        sArenas[sArenaCount++] = pArena;
+        const s32 place = countStartingBy(pArena->getStartAddr());
+        memmove(&sArenas[place + 1], &sArenas[place], sizeof(NebulaArena*) * (sArenaCount - place));
+        sArenas[place] = pArena;
+        sArenaCount++;
     }
 
     void removeFromList(NebulaArena* pArena) {
-        for (s32 i = 0; i < sArenaCount; i++) {
-            if (sArenas[i] == pArena) {
-                sArenas[i] = sArenas[--sArenaCount];
-                break;
-            }
+        const s32 place = countStartingBy(pArena->getStartAddr()) - 1;
+        if (place >= 0 && sArenas[place] == pArena) {
+            sArenaCount--;
+            memmove(&sArenas[place], &sArenas[place + 1], sizeof(NebulaArena*) * (sArenaCount - place));
         }
     }
 }  // namespace
@@ -150,6 +178,10 @@ NebulaArena::NebulaArena() {
     mEnd = mStart + cSpan;
     mNext = mStart;
     mCommitted = mStart;
+    mLive = 0;
+    mName = nullptr;
+    memset(mLiveBlocks, 0, sizeof(mLiveBlocks));
+    memset(mMadeBlocks, 0, sizeof(mMadeBlocks));
     memset(mFree, 0, sizeof(mFree));
     mParent = nullptr;
     mFirstChild = nullptr;
@@ -187,6 +219,8 @@ NebulaArena* NebulaArena::create(NebulaArena* pParent) {
 }
 
 void NebulaArena::destroy(NebulaArena* pArena) {
+    // The mods' weak references to objects in it read null from here (LumaCore.weak), whatever a hook below does.
+    luma::weak::released(pArena->mStart, pArena->mEnd);
     // Mods that keep objects forget those in it, before any of them or its memory goes.
     lumacore::released(pArena->mStart, pArena->mEnd);
     // The mods' effects on actors in it (content.fx): ended, never touched again.
@@ -264,6 +298,7 @@ void* NebulaArena::takeBlock(u32 bytes) {
         commitTo(pBlock + rounded);
     }
     mNext = pBlock + rounded;
+    mMadeBlocks[index]++;
     UNPOISON_BLOCK(pBlock, rounded);
     return pBlock;
 }
@@ -286,7 +321,8 @@ void* NebulaArena::alloc(u32 size, int alignment) {
     const u32 index = classOf(bytes, &rounded);
 
     u8* const pBlock = static_cast< u8* >(takeBlock(bytes));
-
+    mLive += rounded;
+    mLiveBlocks[index]++;
 
     const uintptr_t data = (reinterpret_cast< uintptr_t >(pBlock) + sizeof(Header) + align - 1) & ~static_cast< uintptr_t >(align - 1);
     Header* const pHeader = reinterpret_cast< Header* >(data) - 1;
@@ -301,6 +337,8 @@ void NebulaArena::free(void* pData) {
     if (pData == nullptr) {
         return;
     }
+    // An object freed without its destructor: the mods' weak references to it read null from here (LumaCore.weak).
+    luma::weak::freed(pData);
 
     Header* const pHeader = static_cast< Header* >(pData) - 1;
     const u32 index = pHeader->mClass;
@@ -308,9 +346,26 @@ void NebulaArena::free(void* pData) {
 
     *reinterpret_cast< void** >(pBlock) = mFree[index];
     mFree[index] = pBlock;
-#ifdef NEBULA_ASAN_HEAPS
+    mLive -= sizeOfClass(index);
+    mLiveBlocks[index]--;
     POISON_BLOCK(pBlock, sizeOfClass(index));
-#endif
+}
+
+s32 NebulaArena::getUses(Use* pUses, s32 max) {
+    for (s32 i = 0; i < sArenaCount && i < max; i++) {
+        const NebulaArena* const pArena = sArenas[i];
+        pUses[i].mName = pArena->mName;
+        pUses[i].mHanded = static_cast< u64 >(pArena->mNext - pArena->mStart);
+        pUses[i].mInUse = pArena->mLive;
+        pUses[i].mInMemory = static_cast< u64 >(pArena->mCommitted - pArena->mStart);
+        pUses[i].mLiveBlocks = pArena->mLiveBlocks;
+        pUses[i].mMadeBlocks = pArena->mMadeBlocks;
+    }
+    return sArenaCount;
+}
+
+u32 NebulaArena::getClassSize(s32 index) {
+    return sizeOfClass(static_cast< u32 >(index));
 }
 
 NebulaArena* NebulaArena::makeCurrent() {
@@ -324,6 +379,10 @@ void NebulaArena::destroyOwned() {
     while (mOwned.getFirst() != mOwned.getEnd()) {
         mOwned.getFirst()->getObject()->~ArenaOwned();
     }
+}
+
+void NebulaArena::shareBetweenThreads(bool shared) {
+    sArenaSpin.share(shared);
 }
 
 void* NebulaArena::alloc(u32 size, int alignment, NebulaArena* pArena) {
@@ -350,13 +409,12 @@ void NebulaArena::free(void* pData, NebulaArena* pArena) {
 }
 
 NebulaArena* NebulaArena::findFromRoot(void* pData) {
-    for (s32 i = 0; i < sArenaCount; i++) {
-        NebulaArena* const pArena = sArenas[i];
-        if (pData >= static_cast< void* >(pArena->mStart) && pData < static_cast< void* >(pArena->mEnd)) {
-            return pArena;
-        }
+    const s32 place = countStartingBy(pData) - 1;
+    if (place < 0) {
+        return nullptr;
     }
-    return nullptr;
+    NebulaArena* const pArena = sArenas[place];
+    return pData < static_cast< void* >(pArena->mEnd) ? pArena : nullptr;
 }
 
 void* operator new(size_t size) {
@@ -409,3 +467,14 @@ void operator delete[](void* pData) {
 #ifdef NEBULA_ARENA_INSTRUMENTED
 #error "NebulaArena.cpp is compiled with the address sanitizer: native/CMakeLists.txt must give this file (and the rows module's copy of it) -fno-sanitize=address"
 #endif
+
+// The sized forms, which a program built with sized deallocation (the unit tests' C++ library: std::allocator) calls for
+// blocks the arena's operator new gave; the module builds with -fno-sized-deallocation and never calls them. Without
+// them those calls reach the C runtime's (or the address sanitizer's) delete, which frees memory it never gave.
+void operator delete(void* pData, size_t) {
+    NebulaArena::free(pData, nullptr);
+}
+
+void operator delete[](void* pData, size_t) {
+    NebulaArena::free(pData, nullptr);
+}

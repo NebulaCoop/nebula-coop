@@ -15,6 +15,10 @@ struct NativeInputScriptOverlay {
     float pointer_x = 0.0f;
     float pointer_y = 0.0f;
     bool shake = false;
+    // A mod's look's turn this game frame, degrees (x right, y up).
+    bool has_look = false;
+    float look_x = 0.0f;
+    float look_y = 0.0f;
 };
 
 // An XInput trigger is down from this far (of 255).
@@ -22,7 +26,7 @@ inline constexpr std::uint8_t kXInputTriggerThreshold = 96u;
 
 // The host extensions' controls at game frame `frame` (none without one).
 NativeInputScriptOverlay extension_controls(std::uint64_t frame);
-void apply_tilt_accel(galaxy::input::PlayerInput& input, galaxy::input::tilt::Tilt& state,
-                      galaxy::input::tilt::Section section, const galaxy::input::tilt::Vec3* controller_up,
-                      float stick_x, float stick_y, bool recenter);
+void apply_tilt(galaxy::input::PlayerInput& input, galaxy::input::tilt::Tilt& state,
+                galaxy::input::tilt::Section section, const galaxy::input::tilt::Vec3* controller_up,
+                float stick_x, float stick_y, bool recenter);
 }  // namespace galaxy::host::controls

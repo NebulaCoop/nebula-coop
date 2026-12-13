@@ -4,6 +4,7 @@
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/MapObj/Coin.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
+#include "Game/Scene/ScenePools.hpp"
 #include "Game/Util.hpp"
 #include "Game/System/NebulaCoopWorld.hpp"
 
@@ -13,6 +14,10 @@ namespace {
     const f32 sCoinVelVertical = 25.0f;
     const f32 sCircleVelHRatio = 0.25f;
     const f32 sCircleVelLength = 30.0f;
+
+    void growCoins(void* pPool) {
+        static_cast< CoinHolder* >(pPool)->growSpare();
+    }
 };  // namespace
 
 CoinHolder::CoinHolder(const char* pName) : DeriveActorGroup< Coin >(pName, ::sCreateCoinNum) {
@@ -136,17 +141,27 @@ void CoinHolder::init(const TableIter& /*rIter*/) {
 }
 
 Coin* CoinHolder::takeDeadCoin() {
+    ScenePools::ask(this, &growCoins);
     Coin* pCoin = getDeadMember();
     if (pCoin == nullptr) {
-        const s32 first = getObjNum();
-        createCoins();
-        for (s32 i = first; i < getObjNum(); i++) {
-            getMember(i)->initAfterPlacement();
-        }
+        growSpare();
         pCoin = getDeadMember();
     }
 
     return pCoin;
+}
+
+// Made and started as a coin of createCoins is when a take finds none dead.
+void CoinHolder::growSpare() {
+    if (getDeadMember() != nullptr) {
+        return;
+    }
+
+    NebulaArena::CurrentScope scope(Arenas::scene());
+    Coin* pCoin = new Coin("コイン(共用)");
+    pCoin->initWithoutIter();
+    registerActor(pCoin);
+    pCoin->initAfterPlacement();
 }
 
 void CoinHolder::createCoins() {

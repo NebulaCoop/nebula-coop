@@ -139,11 +139,12 @@ impl Document {
             .ok_or_else(|| refuse("Cook.Model.ViewPast", &[("view", index.to_string())]))
     }
 
-    /// The `byteStride` of a buffer view, or `packed` (its elements side by side) when it has none.
+    /// The `byteStride` of a buffer view, or `packed` (its elements side by side) when it has none. A stride shorter
+    /// than an element (0 among them, M-145) is not glTF's: one view's few bytes would stand for every element.
     fn stride(&self, view: u64, packed: usize) -> Option<usize> {
         match &self.root["bufferViews"][place(view)?]["byteStride"] {
             Value::Null => Some(packed),
-            s => place(s.as_u64()?),
+            s => place(s.as_u64()?).filter(|s| *s >= packed && *s > 0),
         }
     }
 
@@ -156,6 +157,8 @@ impl Document {
             return Err(refuse("Cook.Model.Accessor", &[("accessor", index.to_string()), ("count", count.to_string()), ("max", MAX_ELEMENTS.to_string())]));
         }
         let count = count as usize;
+        // Each read of an accessor is charged, however many primitives name it (M-145).
+        super::budget::bytes((count * width * std::mem::size_of::<f32>()) as u64)?;
         let past = || refuse("Cook.Model.AccessorPast", &[("accessor", index.to_string())]);
         let kind = accessor["componentType"].as_u64().or_invalid(|| format!("/accessors/{index}/componentType"))?;
         let normalized = accessor["normalized"].as_bool().unwrap_or(false);
@@ -181,7 +184,7 @@ impl Document {
             Some(view_index) => {
                 let view = self.view(place(view_index).ok_or_else(past)?)?;
                 let start = place(accessor["byteOffset"].as_u64().unwrap_or(0)).ok_or_else(past)?;
-                let stride = self.stride(view_index, size * width).ok_or_else(past)?;
+                let stride = self.stride(view_index, size * width).ok_or_else(|| invalid(format!("/bufferViews/{view_index}/byteStride")))?;
                 // The last number is in the view, before any memory is taken for them all.
                 if count > 0 {
                     element_at(view, start, count - 1, stride, (width - 1) * size, size).ok_or_else(past)?;
@@ -258,7 +261,7 @@ impl Document {
                     return Err(refuse("Cook.Model.Accessor", &[("accessor", index.to_string()), ("count", count.to_string()), ("max", MAX_ELEMENTS.to_string())]));
                 }
                 let count = count as usize;
-                let stride = self.stride(view_index, size).ok_or_else(past)?;
+                let stride = self.stride(view_index, size).ok_or_else(|| invalid(format!("/bufferViews/{view_index}/byteStride")))?;
                 if count > 0 {
                     element_at(view, start, count - 1, stride, 0, size).ok_or_else(past)?;
                 }
@@ -1256,6 +1259,21 @@ fn scene_tree(root: &Value, scene_number: usize) -> Result<SceneTree> {
 }
 
 /// A glTF document as the model that stands in for `game` (None: a new model), its clips and what was made.
+/// The replacing passes the file declares its model is drawn under (`extras.nebula.passes` at the top of the file: any of
+/// "player", "flexible", "search_light", programs::PASS_NAMES): their forms are cooked for its materials (P-309).
+fn declared_passes(root: &Value) -> Result<u8> {
+    let Some(list) = root["extras"]["nebula"].get("passes") else {
+        return Ok(0);
+    };
+    let list = list.as_array().or_invalid(|| "/extras/nebula/passes".to_string())?;
+    let mut passes = 0u8;
+    for (k, name) in list.iter().enumerate() {
+        let bit = name.as_str().and_then(|n| super::programs::PASS_NAMES.iter().find(|(known, _)| *known == n)).map(|(_, bit)| *bit);
+        passes |= bit.or_invalid(|| format!("/extras/nebula/passes/{k}"))?;
+    }
+    Ok(passes)
+}
+
 pub fn to_ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>) -> Result<(ModelIr, Clips, ModelFacts)> {
     ir_for(bytes, folder, game, false)
 }
@@ -1467,9 +1485,7 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
             }
             other => return Err(refuse("Cook.Shader.Name", &[("material", material_name.clone()), ("name", other.to_string())])),
         };
-        super::surface_shader::material_ray(&nebula["ray"])
-            .map_err(|key| refuse("Cook.Material.Ray", &[("material", material_name.clone()), ("key", format!("/materials/{i}/extras/nebula/ray{key}"))]))?;
-        // Ray tracing's rows, here or in its shader.json: checked, used for nothing, said once for the file.
+        // The shelved ray tracing's rows, here or in its shader.json: not read, said once for the file.
         if !ray_data && (!nebula["ray"].is_null() || shader.as_ref().is_some_and(|(source, _, _)| source.ray)) {
             ray_data = true;
             super::refuse::note("Cook.RayData", &[]);
@@ -1546,7 +1562,7 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
     let has_materials = root["materials"].as_array().is_some_and(|m| !m.is_empty());
     let mut pbr: Vec<PbrMaterial> = Vec::new();
 
-    let mut ir = ModelIr::default();
+    let mut ir = ModelIr { passes: declared_passes(root)?, ..ModelIr::default() };
     let mut positions = Pool::<3>::new();
     let mut normals = Pool::<3>::new();
     let mut colour_pools: [Pool<1>; 2] = [Pool::new(), Pool::new()];
@@ -1922,7 +1938,7 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
             }
             // Its glow (glTF: + emissive factor x emissive texture), last and in no light: a stage adds constant 1 x the
             // emissive map, or constant 1 alone, to what the stages before made; alpha stays theirs. The sum is taken
-            // on sRGB values as the game's stages take theirs; the hit record holds the glow unclamped and linear.
+            // on sRGB values as the game's stages take theirs.
             if let Some(Glow { constant, map }) = source.glow {
                 made.constants[1] = constant;
                 let mut glow = made.stages[0];
@@ -1981,7 +1997,7 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
                     let width = if p.four { 4 } else { 1 };
                     for (k, &given) in value.iter().enumerate() {
                         let v = if k < width { given } else { 0.0 };
-                        // Place 0 to 2 is register 1 to 3: registers[0] to [2] (NEBULA_ROW_REGISTER, Material::fillRow).
+                        // Place 0 to 2 is register 1 to 3: registers[0] to [2] (the sources REGISTER 0 to 2, FRAME-MODEL 2.11).
                         if place < 3 {
                             made.registers[usize::from(place)][k] = (v * 255.0).round() as i16;
                         } else {

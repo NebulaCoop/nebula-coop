@@ -32,11 +32,35 @@ namespace {
         {"Comet5Status", 0},
         {"Comet6Status", 0},
     };
+
+    // Values with Japanese names: the names are UTF-8, the console's chunk keys them by the hash of their Shift-JIS bytes
+    // (as getSaveHash does for the flags), low 16 bits.
+    struct ConsoleHash {
+        const char* mName;
+        u16 mHash;
+    };
+    constexpr ConsoleHash cConsoleHashes[] = {
+        {"ペンギンレース[オーシャンリング]/hi", 0x4E3C},
+        {"ペンギンレース[オーシャンリング]/lo", 0x4EBE},
+        {"テレサレース[ファントム]/hi", 0x8D99},
+        {"テレサレース[ファントム]/lo", 0x8E1B},
+        {"テレサレース[デスプロムナード]/hi", 0x3DF1},
+        {"テレサレース[デスプロムナード]/lo", 0x3E73},
+        {"サーフィン[トライアル]/hi", 0x19B3},
+        {"サーフィン[トライアル]/lo", 0x1A35},
+        {"サーフィン[チャレンジ]/hi", 0xD68D},
+        {"サーフィン[チャレンジ]/lo", 0xD70F},
+        {"絵本既読章", 0x9AC3},
+    };
 };  // namespace
 
 GameEventValueChecker::GameEventValueChecker()
     : mValues(new u16[ARRAY_SIZE(::cGameEventValueTable)]), mNumValues(ARRAY_SIZE(::cGameEventValueTable)) {
     initializeData();
+}
+
+GameEventValueChecker::~GameEventValueChecker() {
+    delete[] mValues;
 }
 
 // A name not in the table (a mod's) reads 0 and keeps nothing.
@@ -60,35 +84,61 @@ u32 GameEventValueChecker::getSignature() const {
     return 'VLE1';
 }
 
-s32 GameEventValueChecker::serialize(u8* pData, u32 maxBufferSize) const {
-    SaveWriter stream(pData, maxBufferSize);
-
-    // Each entry: the name's hash (low 16 bits), then the value.
-    for (s32 idx = 0; idx < mNumValues; idx++) {
-        stream.writeU16(MR::getHashCode(::cGameEventValueTable[idx].mName));
-        stream.writeU16(mValues[idx]);
-    }
-
-    return stream.getPosition();
+const char* GameEventValueChecker::getRecordName() const {
+    return "eventValues";
 }
 
-s32 GameEventValueChecker::deserialize(const u8* pData, u32 maxBufferSize) {
-    bool isFailed = false;
-    SaveReader stream(pData, maxBufferSize);
-    const s32 numEntries = static_cast< s32 >(maxBufferSize) / 2;
+// The record: the count, then each value by name (SaveWriter::writeName) and its value (u32).
+void GameEventValueChecker::writeRecord(SaveWriter& rWriter) const {
+    rWriter.writeU32(static_cast< u32 >(mNumValues));
+    for (s32 idx = 0; idx < mNumValues; idx++) {
+        rWriter.writeName(::cGameEventValueTable[idx].mName);
+        rWriter.writeU32(mValues[idx]);
+    }
+}
 
-    for (s32 idx = 0; idx < numEntries; idx++) {
+// A name this game does not have is skipped.
+ChunkRead GameEventValueChecker::readRecord(SaveReader& rReader) {
+    bool isUnknown = false;
+    const u32 count = rReader.readU32();
+    for (u32 idx = 0; idx < count && !rReader.isOver(); idx++) {
+        const char* const pName = rReader.readName();
+        const u32 value = rReader.readU32();
+        if (pName == nullptr || value > 0xFFFF) {
+            return ChunkRead::Damaged;
+        }
+        const s32 valueIndex = findIndex(pName);
+        if (valueIndex >= 0) {
+            mValues[valueIndex] = static_cast< u16 >(value);
+        } else {
+            isUnknown = true;
+        }
+    }
+    return isUnknown ? ChunkRead::Unknown : ChunkRead::Ok;
+}
+
+// The old chunk: entries of four bytes (cEntrySize): a size that is not whole entries is damage; a name this game does not have is skipped.
+ChunkRead GameEventValueChecker::deserialize(const u8* pData, u32 maxBufferSize) {
+    if (maxBufferSize % cEntrySize != 0) {
+        return ChunkRead::Damaged;
+    }
+
+    bool isUnknown = false;
+    SaveReader stream(pData, maxBufferSize);
+    const u32 numEntries = maxBufferSize / cEntrySize;
+
+    for (u32 idx = 0; idx < numEntries; idx++) {
         const u16 hash = stream.readU16();
         const u16 value = stream.readU16();
         const s32 valueIndex = findIndexFromHashCode(hash);
         if (valueIndex >= 0) {
             mValues[valueIndex] = value;
         } else {
-            isFailed = true;
+            isUnknown = true;
         }
     }
 
-    return isFailed;
+    return isUnknown ? ChunkRead::Unknown : ChunkRead::Ok;
 }
 
 void GameEventValueChecker::initializeData() {
@@ -107,10 +157,17 @@ s32 GameEventValueChecker::findIndex(const char* pName) const {
     return -1;
 }
 
+// The hash of the name's UTF-8 bytes (this game's own old chunk), or for a Japanese name the console's hash of its
+// Shift-JIS bytes (cConsoleHashes); the 35 hashes are all different.
 s32 GameEventValueChecker::findIndexFromHashCode(u16 hash) const {
     for (s32 idx = 0; idx < mNumValues; idx++) {
         if (hash == static_cast< u16 >(MR::getHashCode(::cGameEventValueTable[idx].mName))) {
             return idx;
+        }
+    }
+    for (const ConsoleHash& rConsole : ::cConsoleHashes) {
+        if (hash == rConsole.mHash) {
+            return findIndex(rConsole.mName);
         }
     }
 

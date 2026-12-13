@@ -1,7 +1,9 @@
 #include "Game/Sound/SoundVoices.hpp"
 #include "Game/Sound/SoundEngine.hpp"
 #include <cstring>
+#include <new>
 #include <nebula_geometry.hpp>
+#include <nebula_module.h>
 
 namespace {
     const f32 cCurveLinear[17] = {
@@ -25,7 +27,7 @@ namespace {
     const f32 cNoteGain = 0.18310547f;
     // Envelope and LFO steps of one tick.
     const f32 cLfoStep = 1.000890625f;
-    const f32 cEnvelopeStep = 1.5f;
+    const f32 cEnvelopeStep = Oscillator::cEnvelopeStep;
 
     void effectOsc(const Oscillator& rOsc, OscEffect* pEffect) {
         f32 value = rOsc.getValue();
@@ -65,10 +67,13 @@ namespace {
         return 0.5f + (sound - 0.5f) + (effect - 0.5f) + (channel - 0.5f);
     }
 
-    // The volume setting of a sound id: its archive section in the high byte, its sound table category in the next.
-    bool categoryOfSound(u32 id, u8* pCategory) {
-        const u32 section = (id >> 24) & 0xff;
-        const u32 category = (id >> 16) & 0xff;
+    // The volume setting of a sound id: by its archive section and its sound table category (the id's group).
+    bool categoryOfSound(SoundID id, u8* pCategory) {
+        if (id.isAnonymous()) {
+            return false;
+        }
+        const u32 section = id.getSectionID();
+        const u32 category = id.getGroupID();
         if (section == 0x01 || section == 0x02) {
             *pCategory = NEBULA_SOUND_MUSIC;
             return true;
@@ -116,20 +121,19 @@ namespace {
         for (int i = 0; i < 8; i++) {
             pVoice->fir[i] = 0.0f;
         }
-        pVoice->fir[0] = 32767.0f / 32768.0f;
+        pVoice->fir[0] = VoiceFilter::cPass;
         for (int i = 0; i < 4; i++) {
             pVoice->iir[i] = 0.0f;
         }
-        pVoice->iir[0] = 32767.0f / 32768.0f;
+        pVoice->iir[0] = VoiceFilter::cPass;
     }
 
-    // `skip`: samples to start into the wave (1: from its loop start). A wave stored as PCM16 in the game's data is music unless a sound
-    // names the voice.
+    // `skip`: samples to start into the wave (1: from its loop start). The wave's category holds until a sound names the
+    // voice.
     void setVoiceWave(NebulaVoice* pVoice, const SoundNote& rNote, u32 skip) {
-        const u8 kind = rNote.mFormat & SoundNote::FORMAT_MASK;
         pVoice->wave = rNote.mWave;
-        pVoice->format = kind < SoundNote::FORMAT_SAMPLED_NUM ? NEBULA_AUDIO_PCM16 : NEBULA_AUDIO_SILENT;
-        pVoice->category = kind == SoundNote::FORMAT_PCM16 ? NEBULA_SOUND_MUSIC : NEBULA_SOUND_EFFECT;
+        pVoice->format = rNote.mPlayable ? NEBULA_AUDIO_PCM16 : NEBULA_AUDIO_SILENT;
+        pVoice->category = rNote.mCategory;
         pVoice->restart = 0;
         if (pVoice->format == NEBULA_AUDIO_SILENT) {
             return;
@@ -198,7 +202,7 @@ void Oscillator::initStart(const OscData* pData) {
         mValue = 1.0f;
         return;
     }
-    mTo = mData->mTable[0].mValue / 32768.0f;
+    mTo = mData->mTable[0].mValue;
     mCurve = mData->mTable[0].mMode;
     mState = RUN;
 }
@@ -229,7 +233,7 @@ void Oscillator::release() {
     if (mData->mTable != mData->mRelease) {
         mTime = 0.0f;
         mFrom = mValue;
-        mTo = mData->mRelease[0].mValue / 32768.0f;
+        mTo = mData->mRelease[0].mValue;
         mPoint = 0;
         mCurve = mData->mRelease[0].mMode;
     }
@@ -270,11 +274,11 @@ void Oscillator::update() {
             mState = HOLD;
             return;
         case 0xd:
-            mPoint = rNext.mValue;
+            mPoint = static_cast< u32 >(rNext.mValue);
             break;
         default:
             mCurve = rNext.mMode;
-            mTo = rNext.mValue / 32768.0f;
+            mTo = rNext.mValue;
             break;
         }
     }
@@ -316,8 +320,88 @@ void Voices::setup(SoundEngine* pEngine, NebulaVoice* pVoices, u32 count, Slot* 
     mVoices = pVoices;
     mCount = count;
     mSlots = pSlots;
-    mNotes = pNotes;
+    mFirstNotes[0] = pNotes;
+    mNoteBlocks = mFirstNotes;
+    if (count == 0 || (count & (count - 1)) != 0) {
+        NEBULA_PANIC("the voices made at the start (%u) are not a power of two", count);
+    }
+    mBlock = count;
+    mBlockShift = 0;
+    while ((1u << mBlockShift) < count) {
+        mBlockShift++;
+    }
     mUsed = 0;
+}
+
+namespace {
+    // Host memory aligned to `alignment`; the start of the allocation is kept just before the address returned.
+    void* alignedHeap(u32 bytes, u32 alignment) {
+        const NebulaHostServices* const host = nebula_host();
+        u8* const raw = static_cast< u8* >(host->heap_alloc(host->user, bytes + alignment + sizeof(void*)));
+        if (raw == nullptr) {
+            return nullptr;
+        }
+        const uintptr_t start = reinterpret_cast< uintptr_t >(raw + sizeof(void*));
+        u8* const aligned = reinterpret_cast< u8* >((start + alignment - 1) & ~static_cast< uintptr_t >(alignment - 1));
+        reinterpret_cast< void** >(aligned)[-1] = raw;
+        std::memset(aligned, 0, bytes);
+        return aligned;
+    }
+
+    void freeAlignedHeap(void* pMemory) {
+        if (pMemory != nullptr) {
+            const NebulaHostServices* const host = nebula_host();
+            host->heap_free(host->user, static_cast< void** >(pMemory)[-1]);
+        }
+    }
+};  // namespace
+
+bool Voices::grow() {
+    const NebulaHostServices* const host = nebula_host();
+    const u32 blocks = mCount / mBlock;
+    const u32 count = mCount + mBlock;
+    if (count < mCount || host->voices_grow == nullptr) {
+        return false;
+    }
+    NebulaVoice* const voices = static_cast< NebulaVoice* >(alignedHeap(sizeof(NebulaVoice) * count, 32));
+    Slot* const slots = static_cast< Slot* >(alignedHeap(sizeof(Slot) * count, 16));
+    SoundNote* const notes = static_cast< SoundNote* >(alignedHeap(sizeof(SoundNote) * mBlock, 16));
+    SoundNote** const noteBlocks = static_cast< SoundNote** >(host->heap_alloc(host->user, sizeof(SoundNote*) * (blocks + 1)));
+    if (voices == nullptr || slots == nullptr || notes == nullptr || noteBlocks == nullptr) {
+        freeAlignedHeap(voices);
+        freeAlignedHeap(slots);
+        freeAlignedHeap(notes);
+        if (noteBlocks != nullptr) {
+            host->heap_free(host->user, noteBlocks);
+        }
+        return false;
+    }
+    std::memcpy(voices, mVoices, sizeof(NebulaVoice) * mCount);
+    for (u32 i = 0; i < count; i++) {
+        new (&slots[i]) Slot(i < mCount ? mSlots[i] : Slot());
+    }
+    for (u32 i = 0; i < mBlock; i++) {
+        new (&notes[i]) SoundNote();
+    }
+    for (u32 i = 0; i < blocks; i++) {
+        noteBlocks[i] = mNoteBlocks[i];
+    }
+    noteBlocks[blocks] = notes;
+
+    host->voices_grow(host->user, voices, count);
+    nebula_log("audio: the voices grow to %u\n", count);
+    freeAlignedHeap(mGrownVoices);
+    freeAlignedHeap(mGrownSlots);
+    if (mNoteBlocks != mFirstNotes) {
+        host->heap_free(host->user, mNoteBlocks);
+    }
+    mVoices = voices;
+    mSlots = slots;
+    mNoteBlocks = noteBlocks;
+    mGrownVoices = voices;
+    mGrownSlots = slots;
+    mCount = count;
+    return true;
 }
 
 s32 Voices::lowestSlot(int priority) {
@@ -337,7 +421,7 @@ s32 Voices::lowestSlot(int priority) {
             }
         }
     }
-    if (mUsed < mCount) {
+    if (mUsed < mCount || grow()) {
         return static_cast< s32 >(mUsed++);
     }
     return best;
@@ -347,7 +431,7 @@ s32 Voices::lowestSlot(int priority) {
 void Voices::endNote(s32 slot) {
     Slot& rSlot = mSlots[slot];
     rSlot.mHasNote = false;
-    SoundNote& rNote = mNotes[slot];
+    SoundNote& rNote = note(slot);
     rNote.mSlot = -1;
     if (rNote.mOwner != OWNER_NONE) {
         mEngine->noteEvent(&rNote, NOTE_STOP, nullptr);
@@ -392,7 +476,7 @@ SoundNote* Voices::play(const SoundNote& rPrepared, bool force) {
     rSlot.mPriority = priority;
     rSlot.mAge = 0;
     rSlot.mHasNote = true;
-    SoundNote& rNote = mNotes[slot];
+    SoundNote& rNote = note(slot);
     rNote = rPrepared;
     rNote.mSlot = slot;
     rSlot.mFlags |= 1;
@@ -489,7 +573,7 @@ void Voices::forgetOwners(const void* pBegin, const void* pEnd) {
     const u8* const begin = static_cast< const u8* >(pBegin);
     const u8* const end = static_cast< const u8* >(pEnd);
     for (u32 i = 0; i < mUsed; i++) {
-        SoundNote& rNote = mNotes[i];
+        SoundNote& rNote = note(i);
         const u8* const owner = static_cast< const u8* >(rNote.mOwnerData);
         if (mSlots[i].mHasNote && rNote.mOwner != OWNER_NONE && owner >= begin && owner < end) {
             rNote.free();
@@ -521,8 +605,8 @@ void Voices::nameSound(s32 slot) {
         return;
     }
     NebulaVoice* voice = &mVoices[slot];
-    u32 id = 0;
-    const u8 route = mSlots[slot].mHasNote ? mEngine->noteSound(mNotes[slot], &id) : 0;
+    SoundID id;
+    const u8 route = mSlots[slot].mHasNote ? mEngine->noteSound(note(slot), &id) : 0;
     voice->named = route != 0;
     if (route != 0) {
         categoryOfSound(id, &voice->category);
@@ -530,14 +614,14 @@ void Voices::nameSound(s32 slot) {
 }
 
 s32 Voices::initialUpdate(s32 slot) {
-    SoundNote& rNote = mNotes[slot];
+    SoundNote& rNote = note(slot);
     NebulaVoice* voice = &mVoices[slot];
-    if (rNote.isDolbyMode()) {
+    if (rNote.isPannerMode()) {
         if (voice->panner) {
             voice->panner_volume = voice->panner_target;
         } else {
             voice->panner_volume = 0;
-            voice->panner = 1;
+            voice->panner = NEBULA_VOICE_PANNER;
         }
     }
     if (rNote.mOwner != OWNER_NONE) {
@@ -562,20 +646,7 @@ s32 Voices::initialUpdate(s32 slot) {
     }
     const u32 outputMode = mEngine->outputMode();
     for (u8 i = 0; i < 6; i++) {
-        u8 bus = rNote.mMixConfig[i] >> 8;
-        if (outputMode == 0) {
-            switch (bus) {
-            case 8:
-                bus = 11;
-                break;
-            case 9:
-                bus = 2;
-                break;
-            }
-        } else if (outputMode == 1 && bus == 8) {
-            bus = 11;
-        }
-        voice->sends[i].bus = bus < NEBULA_AUDIO_BUSES ? bus : static_cast< u32 >(NEBULA_AUDIO_BUS_NONE);
+        voice->sends[i].bus = SoundSends::busFor(rNote.mSends[i], outputMode);
     }
     OscEffect effect;
     for (u32 i = 0; i < 2; i++) {
@@ -592,6 +663,9 @@ s32 Voices::initialUpdate(s32 slot) {
         voice->sends[i].current = volumes[i];
         voice->sends[i].target = volumes[i];
     }
+    if (voice->panner == NEBULA_VOICE_PLACED) {
+        voice->panner_volume = voice->panner_target;
+    }
     f32 pitch = SoundMath::pow2(rNote.mParams.mBend + (rNote.mKey + rNote.mKeySweep) / 12.0f + effect.mVibrato * rNote.mVibrato.getValue());
     pitch = rNote.mSound.mPitch * effect.mPitch * pitch * rNote.mParams.mPitch;
     if (pitch < 0.0f) {
@@ -603,7 +677,7 @@ s32 Voices::initialUpdate(s32 slot) {
 }
 
 s32 Voices::update(s32 slot) {
-    SoundNote& rNote = mNotes[slot];
+    SoundNote& rNote = note(slot);
     NebulaVoice* voice = &mVoices[slot];
     if (rNote.mOwner != OWNER_NONE) {
         mEngine->noteEvent(&rNote, NOTE_PLAY, voice);
@@ -686,7 +760,7 @@ void Voices::effectorParams(SoundNote& rNote, NebulaVoice* pVoice, f32* pVolumes
     pan = SoundMath::clamp01(pan);
     fxmix = SoundMath::clamp01(fxmix);
     dolby = SoundMath::clamp01(dolby);
-    if (rNote.isDolbyMode()) {
+    if (rNote.isPannerMode()) {
         if (mEngine->outputMode() == 0) {
             volume *= 0.707f;
         }
@@ -695,92 +769,25 @@ void Voices::effectorParams(SoundNote& rNote, NebulaVoice* pVoice, f32* pVolumes
         pVoice->rear = dolby;
         pVoice->panner_send = fxmix;
         pVoice->panner_target = volume * cNoteGain;
-        pVoice->panner = 1;
+        pVoice->panner = NEBULA_VOICE_PANNER;
     } else {
         mixerVolumes(rNote, volume, pan, fxmix, dolby, pVolumes);
+        // Sends with a rear amount: the panner's pan, rear and volume too, which speakers of their own play instead.
+        if (mEngine->outputMode() == 2 && SoundSends::carriesRear(rNote.mSends)) {
+            pVoice->pan = pan;
+            pVoice->rear = dolby;
+            pVoice->panner_send = fxmix;
+            pVoice->panner_target = SoundMath::clamp01(volume) * cNoteGain;
+            pVoice->panner = NEBULA_VOICE_PLACED;
+        } else {
+            pVoice->panner = NEBULA_VOICE_SENDS;
+        }
     }
 }
 
 void Voices::mixerVolumes(const SoundNote& rNote, f32 volumeIn, f32 pan, f32 fxmix, f32 dolby, f32* pVolumes) {
     const bool flat = mEngine->outputMode() == 0;
     for (u32 i = 0; i < 6; i++) {
-        f32 volume = volumeIn;
-        const u16 config = rNote.mMixConfig[i];
-        const u8 bus = config >> 8;
-        const u8 mode0 = (config >> 4) & 0xf;
-        const u8 mode1 = config & 0xf;
-        if (bus == 0) {
-            pVolumes[i] = 0.0f;
-            continue;
-        }
-        f32 scale = 0.0f;
-        if (mode0 != 0) {
-            switch (mode0) {
-            case 1:
-                scale = pan;
-                break;
-            case 2:
-                scale = fxmix;
-                break;
-            case 3:
-                scale = dolby;
-                break;
-            case 5:
-                scale = 1.0f - pan;
-                break;
-            case 6:
-                scale = 1.0f - fxmix;
-                break;
-            case 7:
-                scale = 1.0f - dolby;
-                break;
-            }
-            switch (mode0) {
-            case 2:
-            case 6:
-                volume *= scale;
-                break;
-            default:
-                volume *= flat ? scale : Angle::sinRadian(scale * FloatUtil::PI() * 0.5f);
-                break;
-            }
-        }
-        if (mode1 != 0) {
-            switch (mode1) {
-            case 1:
-                scale = pan;
-                break;
-            case 2:
-                scale = fxmix;
-                break;
-            case 3:
-                scale = dolby;
-                break;
-            case 5:
-                scale = 1.0f - pan;
-                break;
-            case 6:
-                scale = 1.0f - fxmix;
-                break;
-            case 7:
-                scale = 1.0f - dolby;
-                break;
-            }
-            switch (mode1) {
-            case 3:
-            case 7:
-                volume *= Angle::sinRadian((scale * 0.34776f + 0.32612f) * FloatUtil::PI() * 0.5f);
-                break;
-            case 2:
-            case 6:
-                volume *= scale;
-                break;
-            default:
-                volume *= flat ? scale : Angle::sinRadian(scale * FloatUtil::PI() * 0.5f);
-                break;
-            }
-        }
-        volume = SoundMath::clamp01(volume);
-        pVolumes[i] = volume * cNoteGain;
+        pVolumes[i] = SoundSends::gain(rNote.mSends[i], volumeIn, pan, fxmix, dolby, flat) * cNoteGain;
     }
 }

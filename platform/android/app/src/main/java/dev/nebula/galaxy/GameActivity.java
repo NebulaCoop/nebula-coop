@@ -86,14 +86,20 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     static native void nativeSurfaceReturned();
     static native void nativePhoneMotion(float ax, float ay, float az, float gx, float gy, float gz, long timeNs);
     static native void nativePanelRate(float hz);
+    static native float nativeStepRate();
+    static native void nativeDisplayVaries(int sdk, boolean hasArrSupport);
+    static native void nativePlatformOffers(int gameMode, boolean powerKnown, boolean sustainedSupported);
     static native void nativeTouchSlop(float px);
     static native float nativeWantedFrameRate();
     static native void nativePadSensorDevice(int id, String name, String descriptor, int vendor, int product, boolean gyro, boolean accel);
     static native void nativePadSensorRemoved(int id);
     static native void nativePadSensor(int id, int type, long timeNs, float x, float y, float z);
-    static native void nativeFilesPicked(byte[][] paths);
+    // The copies of the chosen documents; how many could not be copied, and whether one failed for want of room.
+    static native void nativeFilesPicked(byte[][] paths, int failed, boolean storageLow);
     static native byte[] nativeSaveCopyFile();
     static native void nativeCopySaved(int result);
+    static native void nativeTouchOverlay(java.nio.ByteBuffer sheet, int width, int height, int stride, int[] pieces, int count,
+                                          int viewWidth, int viewHeight);
 
     // The settings' Import (pickFiles) and Export (saveCopy): request codes of their own beside SDL's.
     private static final int PICK_FILES_REQUEST = 0x4E42;
@@ -104,9 +110,11 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
 
     private TouchControlsView controls;
     private boolean menuOpen;
-    private String controlsMode = "auto";
     private boolean realWiimote;  // a real Wii Remote (WiimoteUsb) is in the player's hand
     private boolean controlsWanted = true;   // the player's choice in the HOME Menu
+    // The game draws into the window's own surface (G10.12: one layer for SurfaceFlinger, the touch controls drawn into the
+    // game's frame); false only for the A/B's old way (--diagnostics sf-window-above: SDL's SurfaceView under the window).
+    private boolean oneLayer;
 
     @Override
     protected String[] getLibraries() {
@@ -162,6 +170,11 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             args.add("--shipped-mods");
             args.add(shipped.getPath());
         }
+        final File facts = GameFiles.lumaFacts(this);
+        if (facts != null) {
+            args.add("--luma-facts");
+            args.add(facts.getPath());
+        }
         addDriver(args);
         return args.toArray(new String[0]);
     }
@@ -175,32 +188,26 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     }
 
     // The frame-rate setting saved last (config.ini max_fps; 0: the display's own; unlimited: infinite), before the
-    // game has read it.
+    // game has read it; with config.ini missing or unreadable, the game's step rate (FrameRates.saved).
     private float savedFrameRate() {
-        float maxFps = 60.0f;
+        final float stepRate = nativeStepRate();
         try (BufferedReader reader = new BufferedReader(new FileReader(new File(nativeData(), "config.ini")))) {
-            for (String line; (line = reader.readLine()) != null; ) {
-                if (line.startsWith("max_fps=")) {
-                    final String value = line.substring("max_fps=".length()).trim();
-                    maxFps = value.equals("unlimited") ? Float.POSITIVE_INFINITY : Float.parseFloat(value);
-                }
-            }
+            return FrameRates.saved(reader, stepRate);
         } catch (Exception e) {
-            return 60.0f;
+            return stepRate;
         }
-        return maxFps;
     }
 
     // The display mode for a frame-rate setting (max_fps; 0: the display's own; infinite: unlimited, the fastest
     // mode). Interpolated rates take the mode that
     // shows them (DisplayRate.modeFor): without the request most variable-rate panels hold the game at 60 Hz. The
-    // game's own 30 or 60 frames leave the mode to the system.
+    // game's own frames (FrameRates.own: up to the step rate) leave the mode to the system.
     private void applyDisplayRate(float maxFps) {
-        final Display display = getDisplay();
+        final Display display = windowDisplay();
         if (display == null) {
             return;
         }
-        final boolean own = maxFps > 0.0f && maxFps <= 61.0f;
+        final boolean own = FrameRates.own(maxFps, nativeStepRate());
         final Display.Mode mode = own ? null : DisplayRate.modeFor(display, maxFps);
         final int wanted = mode != null ? mode.getModeId() : 0;
         final WindowManager.LayoutParams attributes = getWindow().getAttributes();
@@ -213,12 +220,60 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
                 maxFps + " (was " + display.getMode().getRefreshRate() + " Hz)");
     }
 
-    // The panel's fastest rate, which the game's settings offer interpolation by.
+    // The panel's fastest rate, which the game's settings offer interpolation by, and whether the display varies its
+    // refresh by itself (Display.hasArrSupport, API 36; not asked below it): the game's variable-refresh answer.
     private void reportPanelRate() {
-        final Display display = getDisplay();
+        final Display display = windowDisplay();
         if (display != null) {
             nativePanelRate(DisplayRate.fastestMode(display).getRefreshRate());
+            final int sdk = android.os.Build.VERSION.SDK_INT;
+            nativeDisplayVaries(sdk, sdk >= 36 && display.hasArrSupport());
         }
+        reportPlatformOffers();
+    }
+
+    // What the platform offers the game, for its log (G10.3), at start and on each display change: the game mode the player
+    // or the system set (GameManager.getGameMode, API 31; -1 without a GameManager) and whether the device can hold
+    // sustained-performance clocks (PowerManager.isSustainedPerformanceModeSupported). The game reads the mode from it
+    // (G10.9: battery lowers the picture arbiter's resolution ceiling).
+    private void reportPlatformOffers() {
+        final android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        lastGameMode = gameMode();
+        nativePlatformOffers(lastGameMode, power != null,
+            power != null && power.isSustainedPerformanceModeSupported());
+    }
+
+    // The game mode as it changes while the game runs (G10.9). GameManager has no listener (android-36's API: getGameMode
+    // and setGameState only), and a change from the shell (`cmd game mode`) moves no focus, so it is read once a second
+    // while the game is in sight; a change is reported as at start. The Game Dashboard's change also comes with a focus
+    // change (onWindowFocusChanged reports then).
+    private int lastGameMode = -1;
+    private final android.os.Handler gameModeHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable gameModePoll = new Runnable() {
+        @Override
+        public void run() {
+            final int mode = gameMode();
+            if (mode != lastGameMode) {
+                reportPlatformOffers();
+            }
+            gameModeHandler.postDelayed(this, 1000);
+        }
+    };
+
+    // The game mode the player or the system set (GameManager, API 31); -1 below Android 12 or without a GameManager.
+    private int gameMode() {
+        if (android.os.Build.VERSION.SDK_INT < 31) {
+            return -1;
+        }
+        final android.app.GameManager games = getSystemService(android.app.GameManager.class);
+        return games != null ? games.getGameMode() : -1;
+    }
+
+    // The display the window is on: Context.getDisplay from API 30; below it the window manager's, the same display for
+    // this full-screen activity.
+    @SuppressWarnings("deprecation")
+    private Display windowDisplay() {
+        return android.os.Build.VERSION.SDK_INT >= 30 ? getDisplay() : getWindowManager().getDefaultDisplay();
     }
 
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
@@ -230,7 +285,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
 
         @Override
         public void onDisplayChanged(int displayId) {
-            final Display display = getDisplay();
+            final Display display = windowDisplay();
             if (display != null && display.getDisplayId() == displayId) {
                 reportPanelRate();
             }
@@ -248,8 +303,17 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         return new GameSurface(context);
     }
 
+    // SDL's main runs once in a process. GameActivity made again in this one (a change it does not handle, the system
+    // ending only the activity) would end the game at SDL's start (SDLActivity.onCreate exits the process): it starts
+    // again through the launcher's process instead (P-098).
+    private static boolean created;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        if (created) {
+            restartThroughLauncher();
+        }
+        created = true;
         GameFiles.lastError(this).delete();
         // The last run's picked copies were imported then.
         deleteTree(pickedFolder());
@@ -258,6 +322,15 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             return;
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // A test run's named window (Harness.window): the game draws into its SurfaceView at that size, the screen
+        // showing it stretched, as the window of the PC's run; the touch controls stay a view above it.
+        final int[] fixed = Harness.window(this);
+        oneLayer = fixed == null && !Harness.diagnosing(this, "sf-window-above");
+        if (oneLayer) {
+            ((GameSurface) mSurface).takeWindowSurface(this);
+        } else if (fixed != null) {
+            mSurface.getHolder().setFixedSize(fixed[0], fixed[1]);
+        }
         // No touch boost (Android 15): a touch would raise the panel to its fastest rate and the idle timer drop it
         // again, a refresh-rate switch each time, while the game's rate is the frame-rate setting's either way.
         if (android.os.Build.VERSION.SDK_INT >= 35) {
@@ -318,45 +391,67 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             }
         });
         controls.configure(prefs.getFloat(GameFiles.CONTROLS_OPACITY, 0.6f), prefs.getBoolean(GameFiles.CONTROLS_HAPTICS, true));
+        if (oneLayer) {
+            controls.drawIntoFrame(GameActivity::nativeTouchOverlay);
+            takeSurfaceInput();
+        }
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
+        Harness.probe(this, controls, mSurface);  // a test run's overlay probe (--diagnostics overlay-probe); nothing in a shipped build
 
         reportInputDevices();
         applyInputMode();
-        final InputManager input = getSystemService(InputManager.class);
-        input.registerInputDeviceListener(new InputManager.InputDeviceListener() {
-            @Override
-            public void onInputDeviceAdded(int deviceId) {
-                reportInputDevices();
-                if (nativeInputMode() == INPUT_AUTO && isController(InputDevice.getDevice(deviceId))) {
-                    hideControlsForController();
-                }
-            }
-
-            @Override
-            public void onInputDeviceRemoved(int deviceId) {
-                reportInputDevices();
-                if (nativeInputMode() == INPUT_AUTO && !controllerConnected()) {
-                    revealControls();
-                }
-            }
-
-            @Override
-            public void onInputDeviceChanged(int deviceId) {}
-        }, null);
+        getSystemService(InputManager.class).registerInputDeviceListener(inputDeviceListener, null);
     }
+
+    // Controllers, keyboards and mice coming and going; unregistered with the activity (onDestroy).
+    private final InputManager.InputDeviceListener inputDeviceListener = new InputManager.InputDeviceListener() {
+        @Override
+        public void onInputDeviceAdded(int deviceId) {
+            reportInputDevices();
+            if (nativeInputMode() == INPUT_AUTO && isController(InputDevice.getDevice(deviceId))) {
+                hideControlsForController();
+            }
+        }
+
+        @Override
+        public void onInputDeviceRemoved(int deviceId) {
+            reportInputDevices();
+            if (nativeInputMode() == INPUT_AUTO && !controllerConnected()) {
+                revealControls();
+            }
+        }
+
+        @Override
+        public void onInputDeviceChanged(int deviceId) {}
+    };
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        // Focus gained or lost: the display's answer is read again (G2.3.5 point 5 (b)).
+        reportPanelRate();
         if (hasFocus) {
             // The whole display for the picture; the bars come back with a swipe from the edge.
-            final WindowInsetsController insets = getWindow().getInsetsController();
-            if (insets != null) {
-                insets.hide(WindowInsets.Type.systemBars());
-                insets.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                final WindowInsetsController insets = getWindow().getInsetsController();
+                if (insets != null) {
+                    insets.hide(WindowInsets.Type.systemBars());
+                    insets.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+            } else {
+                hideBarsBelow30();
             }
         }
+    }
+
+    // Android 8 to 10: the same, by the window's flags (sticky immersive: the bars show over the picture on a swipe).
+    @SuppressWarnings("deprecation")
+    private void hideBarsBelow30() {
+        getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
     }
 
     // Out of sight, the game waits (the host stops its clocks); in multi-window it plays on while visible.
@@ -367,6 +462,8 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             nativeSetVisible(true);
             listenToPhoneMotion(true);
             padSensors.start();
+            gameModeHandler.removeCallbacks(gameModePoll);
+            gameModeHandler.postDelayed(gameModePoll, 1000);
         }
     }
 
@@ -395,7 +492,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     @Override
     public void onSensorChanged(SensorEvent event) {
         // From the phone's axes to the screen's as it is turned: x right, y up, z out of the glass.
-        final Display display = getDisplay();
+        final Display display = windowDisplay();
         final int rotation = display != null ? display.getRotation() : Surface.ROTATION_0;
         final float dx = event.values[0];
         final float dy = event.values[1];
@@ -418,6 +515,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     @Override
     protected void onStop() {
         if (!mBrokenLibraries) {
+            gameModeHandler.removeCallbacks(gameModePoll);
             listenToPhoneMotion(false);
             padSensors.stop();
             nativeSetVisible(false);
@@ -438,6 +536,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     protected void onDestroy() {
         if (!mBrokenLibraries) {
             getSystemService(DisplayManager.class).unregisterDisplayListener(displayListener);
+            getSystemService(InputManager.class).unregisterInputDeviceListener(inputDeviceListener);
         }
         super.onDestroy();
         // One game per process: the native game cannot start twice in it.
@@ -460,7 +559,9 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         boolean mouse = false;
         for (int id : InputDevice.getDeviceIds()) {
             final InputDevice device = InputDevice.getDevice(id);
-            if (device == null || device.isVirtual() || !device.isExternal()) {
+            // InputDevice.isExternal is API 29: below it every device that is not virtual counts (a phone's own
+            // buttons are neither an alphabetic keyboard nor a mouse).
+            if (device == null || device.isVirtual() || (android.os.Build.VERSION.SDK_INT >= 29 && !device.isExternal())) {
                 continue;
             }
             keyboard |= device.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC;
@@ -555,8 +656,8 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     }
 
     // Called by libmain.so: the settings' Import, Miis (kind 0), mods and texture packs (1) or a save (2), on SDL's
-    // thread. The chosen documents are copied where the game reads them by path, then handed over (nativeFilesPicked);
-    // none when the picker is cancelled or cannot open.
+    // thread. The chosen documents are copied where the game reads them by path, then handed over (nativeFilesPicked)
+    // with the count of those that could not be copied; none when the picker is cancelled or cannot open.
     public void pickFiles(int kind) {
         runOnUiThread(() -> {
             pickKind = kind;
@@ -568,7 +669,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
                 startActivityForResult(intent, PICK_FILES_REQUEST);
             } catch (android.content.ActivityNotFoundException e) {
                 Log.e(TAG, "no document picker", e);
-                nativeFilesPicked(new byte[0][]);
+                nativeFilesPicked(new byte[0][], 0, false);
             }
         });
     }
@@ -587,7 +688,8 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             }
             final Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("application/zip");
+            // A modpack is no zip to a document app (it would add ".zip"): MODQA-044.
+            intent.setType(saveCopyFile.getName().endsWith(".lumas") ? "application/octet-stream" : "application/zip");
             intent.putExtra(Intent.EXTRA_TITLE, saveCopyFile.getName());
             try {
                 startActivityForResult(intent, SAVE_COPY_REQUEST);
@@ -654,13 +756,17 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         new Thread(() -> {
             deleteTree(folder);
             final java.util.ArrayList<byte[]> paths = new java.util.ArrayList<>();
+            final boolean[] noRoom = {false};
+            int failed = 0;
             for (int i = 0; i < uris.size(); ++i) {
-                final File copy = copyDocument(uris.get(i), new File(folder, Integer.toString(i)));
+                final File copy = copyDocument(uris.get(i), new File(folder, Integer.toString(i)), noRoom);
                 if (copy != null) {
                     paths.add(copy.getPath().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } else {
+                    failed++;
                 }
             }
-            nativeFilesPicked(paths.toArray(new byte[0][]));
+            nativeFilesPicked(paths.toArray(new byte[0][]), failed, noRoom[0]);
         }, "Nebula Picked Files").start();
     }
 
@@ -669,7 +775,8 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     }
 
     // A document into `folder` under its own name; null when it cannot be read or written.
-    private File copyDocument(android.net.Uri uri, File folder) {
+    // A chosen document copied into `folder`, or null when it cannot be; noRoom[0] set when the device was full.
+    private File copyDocument(android.net.Uri uri, File folder, boolean[] noRoom) {
         String name = null;
         try (android.database.Cursor cursor = getContentResolver().query(uri,
                 new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
@@ -698,6 +805,9 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             }
         } catch (Exception e) {
             Log.e(TAG, "a picked file could not be copied", e);
+            if (GameSwap.isNoSpace(e)) {
+                noRoom[0] = true;
+            }
             copy.delete();
             return null;
         }
@@ -715,19 +825,25 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     }
 
     // Called by libmain.so (host_window.h Restart, on SDL's thread): the game starts again, straight back into the game, as
-    // `kind` asks: 1 a normal start, 2 one that records diagnostics. One game per process, so a new process takes over
-    // this one's task.
+    // `kind` asks: 1 a normal start, 2 one that records diagnostics.
     public void restartGame(int kind) {
         runOnUiThread(() -> {
-            final Intent intent = new Intent(getIntent());
             if (kind == 2) {
                 GameFiles.setRecordNextRun(this, true);
             }
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-            startActivity(intent);
-            overridePendingTransition(0, 0);
-            Process.killProcess(Process.myPid());
+            restartThroughLauncher();
         });
+    }
+
+    // One game per process: the launcher's process (RestartActivity) starts the new game in this task once this process
+    // has ended, as Play does, so the launcher stays under it and watches the new run (P-020, P-099). Does not return.
+    private void restartThroughLauncher() {
+        startActivity(new Intent(this, RestartActivity.class)
+            .putExtra(RestartActivity.EXTRA_PID, Process.myPid())
+            .putExtra(RestartActivity.EXTRA_GAME, new Intent(getIntent())));
+        overridePendingTransition(0, 0);
+        finish();
+        Process.killProcess(Process.myPid());
     }
 
     // Called by libmain.so (host_window_sdl.cpp, on SDL's thread).
@@ -800,15 +916,29 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             }
             return true;
         }
-        if (fromController(event.getSource()) && "auto".equals(controlsMode)) {
+        if (fromController(event.getSource()) && nativeInputMode() == INPUT_AUTO) {
             hideControlsForController();
         }
         return super.dispatchKeyEvent(event);
     }
 
+    // One layer: SDL's SurfaceView is not shown, so it can hold no focus; the content view takes its place for the input that
+    // goes to the focused view: keys, controller motion and captured pointer motion go to SDL's own handlers as the
+    // SurfaceView sent them (SDL captures the pointer on the content view already), and so do a mouse's presses, which the
+    // touch controls pass on.
+    private void takeSurfaceInput() {
+        mLayout.setFocusable(true);
+        mLayout.setFocusableInTouchMode(true);
+        mLayout.setOnKeyListener(mSurface);
+        mLayout.setOnTouchListener(mSurface);
+        mLayout.setOnGenericMotionListener(SDLActivity.getMotionListener());
+        mLayout.setOnCapturedPointerListener((view, event) -> mSurface.onCapturedPointerEvent(event));
+        mLayout.requestFocus();
+    }
+
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        if (fromController(event.getSource()) && "auto".equals(controlsMode)) {
+        if (fromController(event.getSource()) && nativeInputMode() == INPUT_AUTO) {
             hideControlsForController();
         }
         return super.dispatchGenericMotionEvent(event);
@@ -818,6 +948,49 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     static final class GameSurface extends SDLSurface {
         GameSurface(Context context) {
             super(context);
+        }
+
+        // The activity window's own surface once the game took it (one layer), else null: then SDL's own.
+        private volatile SurfaceHolder windowHolder;
+
+        /**
+         * The game's pictures go into the activity window's own surface (Window.takeSurface: the window's views are no longer
+         * drawn, input still reaches them), and this SurfaceView, kept INVISIBLE, makes no surface of its own: one layer of
+         * ours for SurfaceFlinger, not a window above a SurfaceView (G10.12). The touch controls are drawn into the game's
+         * frame (TouchControlsView.drawIntoFrame); keys and controller motion reach SDL through the activity.
+         */
+        void takeWindowSurface(android.app.Activity activity) {
+            setVisibility(android.view.View.INVISIBLE);
+            activity.getWindow().setFormat(android.graphics.PixelFormat.OPAQUE);
+            activity.getWindow().takeSurface(new SurfaceHolder.Callback2() {
+                @Override
+                public void surfaceCreated(SurfaceHolder holder) {
+                    windowHolder = holder;
+                    GameSurface.this.surfaceCreated(holder);
+                }
+
+                @Override
+                public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                    windowHolder = holder;
+                    GameSurface.this.surfaceChanged(holder, format, width, height);
+                }
+
+                @Override
+                public void surfaceDestroyed(SurfaceHolder holder) {
+                    GameSurface.this.surfaceDestroyed(holder);
+                    windowHolder = null;
+                }
+
+                @Override
+                public void surfaceRedrawNeeded(SurfaceHolder holder) {}
+            });
+            Log.i(TAG, "one layer: the game draws into the window's own surface");
+        }
+
+        @Override
+        protected Surface getNativeSurface() {
+            final SurfaceHolder holder = windowHolder;
+            return holder != null ? holder.getSurface() : super.getNativeSurface();
         }
 
         @Override

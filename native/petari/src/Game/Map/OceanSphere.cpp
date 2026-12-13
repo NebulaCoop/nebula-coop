@@ -1,5 +1,6 @@
 #include "Game/Map/OceanSphere.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/Render/BandStrips.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/Map/OceanSpherePoint.hpp"
@@ -649,10 +650,11 @@ void OceanSphere::draw() const {
     if (!MR::isValidDraw(this)) {
         return;
     }
+    bool faceWritten = false;
 
     if (mIsStartPosCamera && !mIsCameraInside) {
         const SiteMaterial back = loadMaterialBack();
-        TypedDraw site(back, nullptr, MR::getCameraViewMtx());
+        TypedDraw site(back, nullptr, TypedDraw::cGameCamera);
 
         if (mUseMesh) {
             mMeshBack.draw(site);
@@ -662,7 +664,7 @@ void OceanSphere::draw() const {
     }
 
     const SiteMaterial face = loadMaterialFace();
-    TypedDraw site(face, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(face, nullptr, TypedDraw::cGameCamera);
 
     if (mIsStartPosCamera) {
         if (mIsCameraInside) {
@@ -673,7 +675,7 @@ void OceanSphere::draw() const {
         if (mUseMesh) {
             mMeshFace.draw(site);
         } else {
-            drawFace(site);
+            drawFace(site, faceWritten);
         }
 
         return;
@@ -681,7 +683,7 @@ void OceanSphere::draw() const {
 
     site.setMaterial(faceMaterial(mWaterTex, sOceanSphereStageColor0Face, mStageColor1Front, sOceanSphereStageColor2Face, sOceanSphereKColor0Face,
                                   NEBULA_CULL_FRONT));
-    drawFace(site);
+    drawFace(site, faceWritten);
 
     if (mIsCameraInside) {
         return;
@@ -689,15 +691,24 @@ void OceanSphere::draw() const {
 
     site.setMaterial(faceMaterial(mWaterTex, sOceanSphereStageColor0Back, mStageColor1Back, sOceanSphereStageColor2Back, sOceanSphereKColor0Back,
                                   NEBULA_CULL_BACK));
-    drawFace(site);
+    drawFace(site, faceWritten);
 }
 
-void OceanSphere::drawFace(TypedDraw& rDraw) const {
-    writeSphere< VertexPNT2 >([&rDraw](u32 count) { return rDraw.vertices< VertexPNT2 >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, count); });
+void OceanSphere::drawFace(TypedDraw& rDraw, bool& rWritten) const {
+    // On the strips' new path the face is written once a draw into its kept mesh, handed when the waves moved it.
+    if (!rWritten) {
+        mLiveFace.begin();
+        writeSphere< VertexPNT2 >([this](u32 count) { return mLiveFace.strip(count); });
+        mLiveFace.send();
+        rWritten = true;
+    }
+    mLiveFace.draw(rDraw, 0, 0xFFFFFFFFu);
 }
 
 void OceanSphere::drawBack(TypedDraw& rDraw) const {
-    writeSphere< VertexPN >([&rDraw](u32 count) { return rDraw.vertices< VertexPN >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, count); });
+    KeptStrips< VertexPN > strips(rDraw, mLiveBack);
+    writeSphere< VertexPN >([&strips](u32 count) { return strips.strip(count); });
+    strips.finish();
 }
 
 

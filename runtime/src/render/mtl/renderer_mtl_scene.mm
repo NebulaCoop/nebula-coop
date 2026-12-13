@@ -3,6 +3,8 @@
 // pipelines. As vk/renderer_vk_frame.cpp's first half; where Vulkan changes an image's layout Metal needs nothing.
 #include "renderer_mtl_internal.h"
 
+#include "galaxy/crash_report.h"
+#include "galaxy/host_extension.h"
 #include "galaxy/display_aspect.h"
 #include "galaxy/platform_time.h"
 #include "galaxy/render/texture_store.h"
@@ -18,6 +20,7 @@
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 
 namespace galaxy::render {
 
@@ -48,18 +51,11 @@ mtl::Object RendererMtl::utility_function(mtl::UtilityShader shader) {
     if (function != nullptr) {
         return function;
     }
-    @autoreleasepool {
-        MTLCompileOptions* const options = [MTLCompileOptions new];
-        options.fastMathEnabled = NO;
-        options.languageVersion = MTLLanguageVersion2_4;
-        NSError* error = nil;
-        id<MTLLibrary> const library = [metal_device() newLibraryWithSource:@(mtl::utility_msl(shader)) options:options error:&error];
-        id<MTLFunction> const made = library != nil ? [library newFunctionWithName:@"main0"] : nil;
-        if (made == nil) {
-            throw std::runtime_error(std::string("a renderer shader did not compile: ") +
-                                     (error != nil ? error.localizedDescription.UTF8String : "no main0"));
-        }
-        function = own(made);
+    // From utility.metallib, taken at the renderer's start (prepare_renderer_functions): here a lookup.
+    function = mtl::renderer_function(mtl::utility_msl(shader));
+    if (function == nullptr) {
+        throw std::runtime_error(std::string("a renderer shader could not be made: ") +
+                                 mtl::utility_function_name(mtl::utility_msl(shader)).text);
     }
     return function;
 }
@@ -93,11 +89,79 @@ mtl::Object RendererMtl::utility_pipeline(const UtilityKey& key) {
     }
 }
 
+std::vector<unsigned> RendererMtl::scene_sample_counts() const {
+    std::vector<unsigned> counts{1u};
+    id<MTLDevice> const device = metal_device();
+    for (unsigned samples = 2u; samples <= draw_layout_.max_samples; samples *= 2u) {
+        if ([device supportsTextureSampleCount:samples]) {
+            counts.push_back(samples);
+        }
+    }
+    return counts;
+}
+
+// The pipelines a frame asks for whatever it draws, made at the start (on a worker, initialize), as Vulkan's
+// create_utility_pipelines makes its own: the present's blit into the window's format, the depth copy, the depth
+// resolve where the scene can be multisampled, and the scene pass's clears and copies (scene_pass_pipeline's keys with
+// no extra targets) for each scene pass, 8-bit and wide colour at each sample count. A key beyond these (a picture's own
+// format, a texture target's pass, a pass with extra targets) is made at its first use, from functions already taken.
+// One that cannot be made here is logged and left to its first use, which reports it as it always has.
+void RendererMtl::prepare_utility_pipelines() {
+    const auto make = [this](const UtilityKey& key) {
+        try {
+            static_cast<void>(utility_pipeline(key));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[Renderer] not made at the start: %s\n", error.what());
+        }
+    };
+    UtilityKey present;
+    present.vertex = mtl::UtilityShader::PresentVs;
+    present.fragment = mtl::UtilityShader::BlitPs;
+    present.colors[0] = layer_.format;
+    present.color_count = 1u;
+    present.write_mask = static_cast<std::uint8_t>(kWriteAll);
+    make(present);
+    UtilityKey depth_copy;
+    depth_copy.fragment = mtl::UtilityShader::DepthCopyPs;
+    depth_copy.colors[0] = depth_copy_format_;
+    depth_copy.color_count = 1u;
+    depth_copy.write_mask = static_cast<std::uint8_t>(MTLColorWriteMaskRed);
+    make(depth_copy);
+    const std::vector<unsigned> counts = scene_sample_counts();
+    if (counts.size() > 1u) {
+        UtilityKey resolve;
+        resolve.fragment = mtl::UtilityShader::DepthResolvePs;
+        resolve.depth = true;
+        make(resolve);
+    }
+    for (const unsigned samples : counts) {
+        for (const mtl::Format color : {draw_layout_.scene_color, draw_layout_.wide_color}) {
+            UtilityKey key;
+            key.vertex = mtl::UtilityShader::BlitVs;
+            key.colors[0] = color;
+            key.color_count = 1u;
+            key.samples = static_cast<std::uint8_t>(samples);
+            key.depth = true;
+            key.fragment = mtl::UtilityShader::ClearPs;
+            key.write_mask = static_cast<std::uint8_t>(kWriteAll);
+            make(key);
+            key.fragment = mtl::UtilityShader::ClearDepthPs;
+            key.write_mask = 0u;
+            make(key);
+            key.write_mask = static_cast<std::uint8_t>(kWriteAll);
+            for (const mtl::UtilityShader copy : {mtl::UtilityShader::SceneConversionPs, mtl::UtilityShader::DisplayFilterPs}) {
+                key.fragment = copy;
+                make(key);
+            }
+        }
+    }
+}
+
 mtl::Object RendererMtl::scene_pass_pipeline(mtl::UtilityShader fragment, std::uint8_t write_mask) {
     UtilityKey key;
     key.vertex = mtl::UtilityShader::BlitVs;
     key.fragment = fragment;
-    key.colors[0] = target_pass_active_ ? draw_layout_.target_color : scene_.wide ? draw_layout_.wide_color : draw_layout_.scene_color;
+    key.colors[0] = target_pass_active_ ? draw_layout_.target_color : live_->wide ? draw_layout_.wide_color : draw_layout_.scene_color;
     key.color_count = 1u;
     const unsigned aux = scene_pass_aux_;
     if (aux == 1u) {
@@ -110,7 +174,7 @@ mtl::Object RendererMtl::scene_pass_pipeline(mtl::UtilityShader fragment, std::u
         key.colors[key.color_count++] = draw_layout_.layer;
     }
     key.write_mask = write_mask;
-    key.samples = static_cast<std::uint8_t>(aux != 0u ? 1u : scene_.samples);
+    key.samples = static_cast<std::uint8_t>(aux != 0u ? 1u : live_->samples);
     key.depth = true;
     return utility_pipeline(key);
 }
@@ -246,14 +310,14 @@ bool RendererMtl::create_scene_targets(const FrameMap& map, unsigned samples) {
     if (!create_scene_set(made, map, samples)) {
         return false;
     }
-    if (scene_.color) {
-        destroy_scene_set(scene_);
+    if (live_->color) {
+        destroy_scene_set(*live_);
     }
-    scene_ = std::move(made);
+    *live_ = std::move(made);
     // Dynamic resolution starts again from the whole of the new size (apply_dynamic_resolution).
-    scene_map_ = frame_extent_ = scene_extent_ = scene_rectangle_ = map;
-    if (scene_.samples > 1u) {
-        std::cout << "[Renderer] scene target MSAA " << scene_.samples << "x\n";
+    *live_map_ = *live_extent_ = scene_extent_ = scene_rectangle_ = map;
+    if (live_->samples > 1u) {
+        std::cout << "[Renderer] scene target MSAA " << live_->samples << "x\n";
     }
     return true;
 }
@@ -269,7 +333,7 @@ unsigned RendererMtl::wanted_msaa_samples() const {
 // Before the scene target's single-sample depth is read: the multisampled depth drawn since the last resolve, each
 // pixel's first sample. The colour resolves as each scene pass ends. The scene pass is closed.
 void RendererMtl::resolve_scene_depth() {
-    SceneSet& set = scene_;
+    SceneSet& set = *live_;
     if (set.samples <= 1u || !set.depth_dirty) {
         return;
     }
@@ -288,8 +352,8 @@ void RendererMtl::resolve_scene_depth() {
         key.fragment = mtl::UtilityShader::DepthResolvePs;
         key.depth = true;
         // The drawn part (dynamic resolution's rectangle): nothing reads the depth past it.
-        const std::uint32_t width = std::min(scene_map_.width, set.depth->width);
-        const std::uint32_t height = std::min(scene_map_.height, set.depth->height);
+        const std::uint32_t width = std::min(live_map_->width, set.depth->width);
+        const std::uint32_t height = std::min(live_map_->height, set.depth->height);
         utility_draw((__bridge void*)pass, utility_pipeline(key), DepthUse::Write, width, height,
                      gpu::rect(0, 0, static_cast<std::int32_t>(width), static_cast<std::int32_t>(height)), nullptr, 0u,
                      set.ms_depth->texture);  // the shader loads each pixel's first sample
@@ -319,7 +383,7 @@ bool RendererMtl::scene_fits_memory(const FrameMap& map) const {
 
 // A changed internal resolution, between frames: the GPU finishes with the old targets and every scaled copy.
 void RendererMtl::apply_window_size() {
-    if (scene_.wide) {
+    if (live_->wide) {
         return;
     }
     if (host_window::move_size_active.load(std::memory_order_acquire)) {
@@ -338,7 +402,7 @@ void RendererMtl::apply_window_size() {
     wanted = FrameMap(render_width, render_height);
     const unsigned samples = wanted_msaa_samples();
     // Not while the output scene target holds the scene target's place (its scale is the window's).
-    if ((wanted == scene_extent_ && samples == scene_.samples) || !scene_.color || output_scene_active_) {
+    if ((wanted == scene_extent_ && samples == live_->samples) || !live_->color || output_scene_active_) {
         return;
     }
     if (wanted.width * wanted.height > scene_extent_.width * scene_extent_.height && !scene_fits_memory(wanted)) {
@@ -349,16 +413,12 @@ void RendererMtl::apply_window_size() {
         }
         return;
     }
-    wait_for_gpu_idle();
-    frame_pass_targets_.clear();
-    for (Frame& frame : frames_) {
-        frame.retired.clear();
-        frame.retired_buffers.clear();
-        for (mtl::Object& object : frame.retired_objects) {
-            mtl::release(object);
-        }
-        frame.retired_objects.clear();
+    // Frames in flight keep reading the old targets (a command buffer keeps what it names until it completes): they go with the frame slot
+    // last recorded and the new ones are made beside them, with no wait for the GPU (P-028).
+    for (auto& [key, target] : frame_pass_targets_) {
+        retire(std::move(target.texture));
     }
+    frame_pass_targets_.clear();
     const FrameMap previous = scene_extent_;
     if (!create_scene_targets(wanted, samples)) {
         return;
@@ -371,19 +431,29 @@ void RendererMtl::apply_window_size() {
 // ---- the scene pass ----
 
 mtl::Object RendererMtl::scene_pass_descriptor(unsigned aux, const SceneClearValues* clear, bool discard_color,
-                                               unsigned clear_depth) {
+                                               unsigned clears, bool store_later) {
     MTLRenderPassDescriptor* const descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
-    const bool multisampled = scene_.samples > 1u && aux == 0u;
-    // Which of the pass's targets begin cleared: everything (a whole clear), the depth alone (`clear_depth`: the
-    // colour loads, the stencil is kept), or nothing. A colour that is about to be replaced whole is not loaded.
-    const bool depth_only = clear != nullptr && clear_depth != 0u && aux == 0u && !target_pass_active_;
-    const bool drop_color = discard_color && aux == 0u && !target_pass_active_;
-    const bool clear_all = clear != nullptr && !depth_only && !drop_color;
+    const bool multisampled = live_->samples > 1u && aux == 0u;
+    // Which of the pass's targets begin cleared: everything (a whole clear), the depth or the stencil (`clears`: the
+    // colour loads), or nothing. A colour that is about to be replaced whole is not loaded; the frame's depth and
+    // stencil are not loaded where nothing needs them (set_scene_depth_needed).
+    const bool frame_depth = aux == 0u && !target_pass_active_;
+    const bool depth_cleared = clear != nullptr && (clears & kOpenDepthCleared) != 0u && frame_depth;
+    const bool stencil_cleared = clear != nullptr && (clears & kOpenStencilCleared) != 0u && frame_depth;
+    const bool drop_color = discard_color && frame_depth;
+    const bool clear_all = clear != nullptr && !depth_cleared && !stencil_cleared && !drop_color;
+    const bool drop_depth = frame_depth && !scene_depth_needed_;
+    const MTLLoadAction kept = drop_depth ? MTLLoadActionDontCare : MTLLoadActionLoad;
+    const MTLStoreAction stored = !frame_depth ? MTLStoreActionStore
+                                  : store_later ? MTLStoreActionUnknown
+                                  : drop_depth  ? MTLStoreActionDontCare
+                                                : MTLStoreActionStore;
     MTLRenderPassColorAttachmentDescriptor* const color = descriptor.colorAttachments[0];
-    color.texture = texture_of(multisampled ? scene_.ms_color : scene_.color);
+    color.texture = texture_of(multisampled ? live_->ms_color : live_->color);
     if (multisampled) {
-        color.resolveTexture = texture_of(scene_.color);
-        color.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        // The frame's pass picks at its end whether the samples are kept or only resolved (end_scene_pass).
+        color.resolveTexture = texture_of(live_->color);
+        color.storeAction = store_later ? MTLStoreActionUnknown : MTLStoreActionStoreAndMultisampleResolve;
     } else {
         color.storeAction = MTLStoreActionStore;
     }
@@ -391,15 +461,15 @@ mtl::Object RendererMtl::scene_pass_descriptor(unsigned aux, const SceneClearVal
     if (clear_all) {
         color.clearColor = MTLClearColorMake(clear->color[0], clear->color[1], clear->color[2], clear->color[3]);
     }
-    id<MTLTexture> const depth = texture_of(multisampled ? scene_.ms_depth : scene_.depth);
+    id<MTLTexture> const depth = texture_of(multisampled ? live_->ms_depth : live_->depth);
     descriptor.depthAttachment.texture = depth;
-    descriptor.depthAttachment.loadAction = clear_all || depth_only ? MTLLoadActionClear : MTLLoadActionLoad;
+    descriptor.depthAttachment.loadAction = clear_all || depth_cleared ? MTLLoadActionClear : kept;
     descriptor.depthAttachment.clearDepth = clear != nullptr ? clear->reversed_depth : 0.0;  // reversed: the far plane is 0
-    descriptor.depthAttachment.storeAction = MTLStoreActionStore;
+    descriptor.depthAttachment.storeAction = stored;
     descriptor.stencilAttachment.texture = depth;
-    descriptor.stencilAttachment.loadAction = clear_all ? MTLLoadActionClear : MTLLoadActionLoad;
+    descriptor.stencilAttachment.loadAction = clear_all || stencil_cleared ? MTLLoadActionClear : kept;
     descriptor.stencilAttachment.clearStencil = 0u;
-    descriptor.stencilAttachment.storeAction = MTLStoreActionStore;
+    descriptor.stencilAttachment.storeAction = stored;
     if (aux != 0u) {
         // A temporal scene's second target clears to zero with the scene; the layer's two keep what
         // begin_layer_window cleared them to.
@@ -426,7 +496,7 @@ void RendererMtl::begin_scene_pass(const SceneClearValues* clear, const char* ca
 }
 
 void RendererMtl::begin_scene_pass_with(unsigned aux, const SceneClearValues* clear, bool discard_color, const char* caller,
-                                        unsigned clear_depth) {
+                                        unsigned clears) {
     if (scene_pass_open_) {
         if (scene_pass_aux_ == aux) {
             return;
@@ -436,16 +506,25 @@ void RendererMtl::begin_scene_pass_with(unsigned aux, const SceneClearValues* cl
     scene_pass_aux_ = aux;
     // Loading a pass, tone mapping and occlusion compositing do not modify depth; native depth-writing draws and
     // explicit clears make the resolved depth stale.
-    scene_.depth_dirty |= clear != nullptr && scene_.samples > 1u;
+    live_->depth_dirty |= clear != nullptr && live_->samples > 1u;
     // Timed: the scene pass's draws are the scene's, whichever part begins the pass again to draw its result.
     if (profile_frame_ && list_pass_ != GpuPass::Scene) {
         next_command_buffer(GpuPass::Scene);
     }
-    pass_width_ = scene_.color->width;
-    pass_height_ = scene_.color->height;
+    pass_width_ = live_->color->width;
+    pass_height_ = live_->color->height;
     @autoreleasepool {
+        const bool frame_depth = aux == 0u && !target_pass_active_;
+        pass_store_later_ = frame_depth;
+        pass_depth_dropped_ = frame_depth && !scene_depth_needed_;
         MTLRenderPassDescriptor* const descriptor = (__bridge_transfer MTLRenderPassDescriptor*)scene_pass_descriptor(
-            aux, clear, discard_color, clear_depth);
+            aux, clear, discard_color, clears, pass_store_later_);
+        // A multisampled colour left unstored (enter_output_scene) is written whole by the list's first touch; a pass
+        // that loads it reads what no store kept.
+        if (aux == 0u && live_->samples > 1u && std::exchange(live_->samples_dead, false) &&
+            descriptor.colorAttachments[0].loadAction == MTLLoadActionLoad) {
+            note_samples_loaded(caller);
+        }
         id<MTLRenderCommandEncoder> pass = nil;
         if (parallel_scene_pass_) {
             id<MTLParallelRenderCommandEncoder> const parallel =
@@ -459,7 +538,7 @@ void RendererMtl::begin_scene_pass_with(unsigned aux, const SceneClearValues* cl
             pass = [commands_of(commands_) renderCommandEncoderWithDescriptor:descriptor];
         }
         if (pass == nil) {
-            throw std::runtime_error("the scene pass could not begin");
+            throw std::runtime_error("device lost: the scene pass could not begin");
         }
         pass.label = @(caller);
         pass_ = own(pass);
@@ -484,10 +563,10 @@ void RendererMtl::attach_scene_encoder() {
     const unsigned aux = scene_pass_aux_;
     if (bindless_ && mirrored_store_ != nullptr) {
         // Every texture a draw may read through the array is named to the pass, but those it draws into.
-        const mtl::Object targets[] = {scene_.color->texture,
-                                       scene_.depth->texture,
-                                       scene_.ms_color ? scene_.ms_color->texture : nullptr,
-                                       scene_.ms_depth ? scene_.ms_depth->texture : nullptr,
+        const mtl::Object targets[] = {live_->color->texture,
+                                       live_->depth->texture,
+                                       live_->ms_color ? live_->ms_color->texture : nullptr,
+                                       live_->ms_depth ? live_->ms_depth->texture : nullptr,
                                        aux != 0u && motion_.motion ? motion_.motion->texture : nullptr,
                                        aux != 0u && motion_.reactive ? motion_.reactive->texture : nullptr,
                                        aux == 3u && motion_.layer_color ? motion_.layer_color->texture : nullptr,
@@ -523,6 +602,38 @@ void RendererMtl::end_scene_pass(const char* caller) {
     if (mirrored_store_ != nullptr) {
         mirrored_store_->backend().set_open_pass(nullptr);
     }
+    if (pass_store_later_) {
+        // The frame's depth and stencil stored only when the walk still needs them (P-006). With MSAA the colour
+        // always resolves; its samples are stored unless the scene ends here and nothing loads them again.
+        const MTLStoreAction store = scene_depth_needed_ ? MTLStoreActionStore : MTLStoreActionDontCare;
+        const bool multisampled = live_->samples > 1u && scene_pass_aux_ == 0u;
+        const bool samples_end = multisampled && samples_end_;
+        const MTLStoreAction color_store =
+            samples_end ? MTLStoreActionMultisampleResolve : MTLStoreActionStoreAndMultisampleResolve;
+        if (scene_parallel_ != nullptr) {
+            id<MTLParallelRenderCommandEncoder> const parallel = (__bridge id<MTLParallelRenderCommandEncoder>)scene_parallel_;
+            if (multisampled) {
+                [parallel setColorStoreAction:color_store atIndex:0];
+            }
+            [parallel setDepthStoreAction:store];
+            [parallel setStencilStoreAction:store];
+        } else {
+            if (multisampled) {
+                [pass_of(pass_) setColorStoreAction:color_store atIndex:0];
+            }
+            [pass_of(pass_) setDepthStoreAction:store];
+            [pass_of(pass_) setStencilStoreAction:store];
+        }
+        if (samples_end) {
+            live_->samples_dead = true;
+            static bool noted = false;
+            if (!std::exchange(noted, true)) {
+                std::cerr << "[msaa-store] the multisampled colour is left unstored where the scene ends\n";
+            }
+        }
+    }
+    pass_store_later_ = false;
+    pass_depth_dropped_ = false;
     [pass_of(pass_) endEncoding];
     drop(pass_);
     if (scene_parallel_ != nullptr) {
@@ -556,56 +667,60 @@ void RendererMtl::bind_scene() {
     }
 }
 
-void RendererMtl::clear_scene(std::uint32_t clear_rgba, bool color_enable, bool alpha_enable, bool depth_enable,
-                              unsigned rect_x, unsigned rect_y, unsigned rect_w, unsigned rect_h, std::uint8_t pixel_format) {
+void RendererMtl::clear_scene(std::uint32_t clear_rgba, bool color, bool depth) {
     // The drawn part (dynamic resolution's rectangle; the whole target without it): nothing is read past it.
     const FrameMap part = scene_part();
-    const auto scene_w = static_cast<std::int32_t>(part.width);
-    const auto scene_h = static_cast<std::int32_t>(part.height);
-    gpu::Rect rect = gpu::rect(0, 0, scene_w, scene_h);
-    if (rect_w != 0u && rect_h != 0u) {
-        const ScaledSceneRect scaled = rect_pixels(
-            static_cast<std::int32_t>(rect_x), static_cast<std::int32_t>(rect_y), static_cast<std::int32_t>(rect_x + rect_w),
-            static_cast<std::int32_t>(rect_y + rect_h), scene_map_);
-        if (scaled.right <= scaled.left || scaled.bottom <= scaled.top) {
-            return;
-        }
-        rect = gpu::rect(scaled.left, scaled.top, scaled.right, scaled.bottom);
-    }
-    const bool whole = rect.left == 0 && rect.top == 0 && rect.right == scene_w && rect.bottom == scene_h;
-    const SceneClearValues clear = make_scene_clear_values(clear_rgba, pixel_format);
-    scene_.depth_dirty |= depth_enable && scene_.samples > 1u;
-    // The whole scene target, every channel, while the pass is closed (a copy-clear): the pass begins cleared.
-    const bool has_alpha = pixel_format == 1u;
-    const bool every_channel = color_enable && (alpha_enable || !has_alpha);
-    if (!scene_pass_open_ && every_channel && depth_enable && whole) {
+    const gpu::Rect rect = gpu::rect(0, 0, static_cast<std::int32_t>(part.width), static_cast<std::int32_t>(part.height));
+    const SceneClearValues clear = make_scene_clear_values(clear_rgba);
+    live_->depth_dirty |= depth && live_->samples > 1u;
+    // The colour and depth while the pass is closed: the pass begins cleared.
+    if (!scene_pass_open_ && color && depth) {
         begin_scene_pass(&clear);
         return;
     }
-    const char* kind = !whole ? "clear_scene(part)"
-                       : every_channel ? (depth_enable ? "clear_scene(colour+depth)" : "clear_scene(colour)")
-                       : color_enable || alpha_enable ? (depth_enable ? "clear_scene(channels+depth)" : "clear_scene(channels)")
-                       : "clear_scene(depth)";
-    // The whole depth while the pass is closed: the pass opens with the depth cleared instead of loading what the
-    // clear replaces (the stencil is kept, as the depth clear's draw keeps it); the whole colour is not loaded when
-    // the clear replaces it.
-    const bool open_cleared_depth = !scene_pass_open_ && whole && depth_enable && !target_pass_active_;
-    begin_scene_pass_with(0u, open_cleared_depth ? &clear : nullptr, !scene_pass_open_ && every_channel && whole, kind,
-                          open_cleared_depth ? 1u : 0u);
-    if (color_enable || alpha_enable) {
-        if (!has_alpha) {
-            alpha_enable = true;
-        }
-        // A full-target triangle with the channels' write mask, cut to the rectangle.
-        const NSUInteger mask = color_enable && alpha_enable ? kWriteAll : color_enable ? kWriteRgb : NSUInteger{MTLColorWriteMaskAlpha};
-        utility_draw(pass_, scene_pass_pipeline(mtl::UtilityShader::ClearPs, static_cast<std::uint8_t>(mask)), DepthUse::None,
-                     pass_width_, pass_height_, rect, clear.color.data(), sizeof(float) * 4u, nullptr);
+    const char* kind = color ? (depth ? "clear_scene(colour+depth)" : "clear_scene(colour)") : "clear_scene(depth)";
+    // The depth while the pass is closed: the pass opens with the depth and stencil cleared instead of loading what the
+    // clear replaces; the colour is not loaded when the clear replaces it.
+    const bool open_cleared_depth = !scene_pass_open_ && depth && !target_pass_active_;
+    begin_scene_pass_with(0u, open_cleared_depth ? &clear : nullptr, !scene_pass_open_ && color, kind,
+                          open_cleared_depth ? kOpenDepthCleared | kOpenStencilCleared : 0u);
+    if (color) {
+        // A full-target triangle cut to the drawn part.
+        utility_draw(pass_, scene_pass_pipeline(mtl::UtilityShader::ClearPs, static_cast<std::uint8_t>(kWriteAll)),
+                     DepthUse::None, pass_width_, pass_height_, rect, clear.color.data(), sizeof(float) * 4u, nullptr);
         reset_draw_bindings();
         bind_scene();
     }
-    if (depth_enable && !open_cleared_depth) {
+    if (depth && !open_cleared_depth) {
         clear_depth_in_pass(clear.reversed_depth, rect);
     }
+}
+
+void RendererMtl::clear_scene_stencil() {
+    live_->depth_dirty |= live_->samples > 1u;
+    if (!target_pass_active_ && (!scene_pass_open_ || scene_pass_aux_ != 0u)) {
+        // The pass opens with the stencil cleared (P-239); one with a temporal scene's second target opens again.
+        end_scene_pass("clear_scene(stencil)");
+        const SceneClearValues clear = make_scene_clear_values(0u);
+        begin_scene_pass_with(0u, &clear, false, "clear_scene(stencil)", kOpenStencilCleared);
+        return;
+    }
+    begin_scene_pass_with(0u, nullptr, false, "clear_scene(stencil)");
+    // In the open pass: a draw over the drawn part writing the stencil 0, nothing else.
+    const FrameMap part = scene_part();
+    const gpu::Rect rect = gpu::rect(0, 0, static_cast<std::int32_t>(part.width), static_cast<std::int32_t>(part.height));
+    const float value[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    utility_draw(pass_, scene_pass_pipeline(mtl::UtilityShader::ClearDepthPs, 0u), DepthUse::StencilZero, pass_width_,
+                 pass_height_, rect, value, sizeof(value), nullptr);
+    reset_draw_bindings();
+    bind_scene();
+}
+
+void RendererMtl::set_scene_depth_needed(bool needed, bool) {
+    if (needed && scene_pass_open_ && pass_depth_dropped_) {
+        end_scene_pass("depth needed again");
+    }
+    scene_depth_needed_ = needed;
 }
 
 // In the open scene pass (aux 0): the depth clear's draw, which keeps the stencil.
@@ -618,7 +733,7 @@ void RendererMtl::clear_depth_in_pass(float reversed_depth, const gpu::Rect& rec
 }
 
 FrameMap RendererMtl::output_frame_for_window() const {
-    const auto aspect = galaxy::latched_display_aspect();
+    const auto aspect = galaxy::drawn_display_aspect();
     const galaxy::ContentViewport content = galaxy::fit_content_viewport(
         static_cast<int>(host_window::backbuffer_width), static_cast<int>(host_window::backbuffer_height),
         aspect ? aspect->content_aspect : galaxy::kDesignContentAspect);
@@ -629,22 +744,38 @@ FrameMap RendererMtl::output_frame_for_window() const {
 }
 
 // The scene target and the output scene target trade places.
+void RendererMtl::note_samples_loaded(const char* caller) {
+    if (!std::exchange(samples_kept_, true)) {
+        std::cerr << "[msaa-store] " << (caller != nullptr ? caller : "a pass")
+                  << " loaded the multisampled colour left unstored: stored from here on\n";
+    }
+}
+
 void RendererMtl::swap_scene_sets() {
     end_scene_pass();
-    std::swap(scene_, alt_scene_);
-    std::swap(scene_map_, alt_scene_map_);
-    std::swap(frame_extent_, alt_scene_extent_);
+    std::swap(*live_, alt_scene_);
+    std::swap(*live_map_, alt_scene_map_);
+    std::swap(*live_extent_, alt_scene_extent_);
     output_scene_active_ = !output_scene_active_;
     reset_draw_bindings();
 }
 
-// The scene target and the target passes' set trade places (begin_target_pass).
-void RendererMtl::swap_target_set() {
+void RendererMtl::name_target_attachments(TargetSlot& slot) {
     end_scene_pass();
-    std::swap(scene_, target_scene_);
-    std::swap(scene_map_, target_scene_map_);
-    std::swap(frame_extent_, target_scene_extent_);
-    target_pass_active_ = !target_pass_active_;
+    slot.extent = slot.map;
+    live_ = &slot.set;
+    live_map_ = &slot.map;
+    live_extent_ = &slot.extent;
+    target_pass_active_ = true;
+    reset_draw_bindings();
+}
+
+void RendererMtl::name_scene_attachments() {
+    end_scene_pass();
+    live_ = &scene_set_;
+    live_map_ = &scene_set_map_;
+    live_extent_ = &scene_set_extent_;
+    target_pass_active_ = false;
     reset_draw_bindings();
 }
 
@@ -654,9 +785,11 @@ bool RendererMtl::begin_target_pass(std::uint64_t key, std::uint32_t width, std:
     if (target_pass_active_ || width == 0u || height == 0u) {
         return false;
     }
-    TargetSlot& slot = target_slots_[key];
     const FrameMap map(width, height);
-    const bool kept = slot.set.color && slot.map == map;
+    take_spare_target_slot(target_slots_, key, map, [](const TargetSlot& spare) { return spare.map; });
+    TargetSlot& slot = target_slots_[key];
+    // The test hook NEBULA_EXT_REMAKE_TARGETS makes it again at the same size, as a size change does (P-028).
+    const bool kept = slot.set.color && slot.map == map && (galaxy::extensions::flags() & NEBULA_EXT_REMAKE_TARGETS) == 0u;
     if (!kept) {
         if (slot.set.color || slot.set.depth) {
             destroy_scene_set(slot.set);
@@ -669,12 +802,15 @@ bool RendererMtl::begin_target_pass(std::uint64_t key, std::uint32_t width, std:
         slot.map = map;
         slot.width = width;
         slot.height = height;
+        if (::galaxy::diagnosing(::galaxy::kDiagnoseMemory)) {  // where target sets are made: under a load's wipe or in play
+            std::fprintf(stderr, "[target-slots] set made %ux%u %s, %llu game steps after the wipe, %zu slots\n", width, height,
+                         target_sweep_.covered() ? "under the wipe" : "uncovered",
+                         static_cast<unsigned long long>(target_sweep_.steps_since_wipe()), target_slots_.size());
+        }
     }
     slot.used = idle_clock();
     target_key_ = key;
-    std::swap(target_scene_, slot.set);
-    target_scene_map_ = target_scene_extent_ = slot.map;
-    swap_target_set();
+    name_target_attachments(slot);
     bind_scene();
     return true;
 }
@@ -683,18 +819,13 @@ void RendererMtl::end_target_pass(std::uint8_t channels, TextureStore& textures)
     if (!target_pass_active_) {
         return;
     }
-    swap_target_set();
+    name_scene_attachments();
     if (frame_pass_color_key_ != 0u || frame_pass_depth_key_ != 0u) {
         close_frame_for_pass(textures);
     }
     // The picture is sampled until the key's next pass.
     TargetSlot& slot = target_slots_[target_key_];
-    std::swap(slot.set, target_scene_);
-    slot.map = target_scene_map_;
-    target_scene_map_ = target_scene_extent_ = FrameMap{};
     (void)publish_picture(target_key_, slot.width, slot.height, slot.set.color, channels, textures);
-    // Keys unused for kIdleSteps game steps give back their render resources (their pictures stay).
-    sweep_target_slots();
     bind_scene();
 }
 
@@ -702,17 +833,24 @@ void RendererMtl::retire_target_slot(TargetSlot& slot) {
     destroy_scene_set(slot.set);
 }
 
-void RendererMtl::sweep_target_slots() {
+// The keys target_sweep_ lets go give back their render resources (their pictures stay).
+void RendererMtl::sweep_target_slots(bool swept) {
     if (target_slots_.empty()) {
         return;
     }
+    unsigned released = 0u;
     for (auto it = target_slots_.begin(); it != target_slots_.end();) {
-        if (idle_since(it->second.used) && !(target_pass_active_ && it->first == target_key_)) {
+        if (target_sweep_.goes(it->first, it->second.used, swept) && !(target_pass_active_ && it->first == target_key_)) {
             retire_target_slot(it->second);
             it = target_slots_.erase(it);
+            ++released;
         } else {
             ++it;
         }
+    }
+    if (released != 0u && ::galaxy::diagnosing(::galaxy::kDiagnoseMemory)) {
+        std::fprintf(stderr, "[target-slots] %u sets released %s, %zu left\n", released, swept ? "at the wipe" : "in play",
+                     target_slots_.size());
     }
 }
 
@@ -769,7 +907,7 @@ bool RendererMtl::publish_picture(std::uint64_t key, std::uint32_t width, std::u
                                                                              kChannel[swizzle[0]], kChannel[swizzle[1]],
                                                                              kChannel[swizzle[2]], kChannel[swizzle[3]])];
         if (view == nil) {
-            throw std::runtime_error("a picture's channel view could not be made");
+            throw std::runtime_error("device lost: a picture's channel view could not be made");
         }
         picture.sampled = own(view);
     }
@@ -778,8 +916,9 @@ bool RendererMtl::publish_picture(std::uint64_t key, std::uint32_t width, std::u
 }
 
 bool RendererMtl::publish_frame_pass(const FramePassRequest& params, gpu::TextureRef texture, TextureStore& textures) {
-    const FrameExtent size = frame_pass_extent(frame_extent_);
-    return publish_picture(params.key, size.width, size.height, std::move(texture), 0u, textures);
+    const FrameExtent size = frame_pass_extent(*live_extent_);
+    return publish_picture(params.key, size.width, size.height, std::move(texture), frame_copy_channels(params.channels),
+                           textures);
 }
 
 void RendererMtl::free_target(std::uint32_t id, TextureStore& textures) {
@@ -799,15 +938,11 @@ void RendererMtl::free_target(std::uint32_t id, TextureStore& textures) {
             ++it;
         }
     }
-    // A target pass's set for this texture: ids are not used again, so no pass draws into it after this.
-    for (auto it = target_slots_.begin(); it != target_slots_.end();) {
-        if (static_cast<std::uint32_t>(it->first) == id && !(target_pass_active_ && it->first == target_key_)) {
-            retire_target_slot(it->second);
-            it = target_slots_.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    // A target pass's set for this texture: ids are not used again, so no pass draws into it under this key after this. It
+    // waits as a spare for the next scene's target of its size (kSpareTargetSlot, idle_clock.h).
+    spare_target_slots(target_slots_, [&](std::uint64_t key) {
+        return static_cast<std::uint32_t>(key) == id && !(target_pass_active_ && key == target_key_);
+    }, spare_target_serial_);
 }
 
 // A texture the GPU may still read: released once the submissions that can name it completed.
@@ -815,21 +950,23 @@ void RendererMtl::retire(gpu::TextureRef texture) {
     if (!texture) {
         return;
     }
-    frames_[frame_slot_].retired.push_back(std::move(texture));
+    const std::uint64_t bytes = allocation_bytes(texture.get());
+    retire_ring_.retire(frame_slot_, std::move(texture), bytes);
 }
 
 void RendererMtl::retire_object(mtl::Object object) {
     if (object != nullptr) {
-        frames_[frame_slot_].retired_objects.push_back(object);
+        retire_ring_.retire(frame_slot_, [object] { mtl::release(object); });
     }
 }
 
 // ---- copies of the scene target ----
 
-// The scene target's colour drawn into `dest` through the conversion shader: `copy_format` the channels the picture
-// keeps, the source rectangle from (src_x, src_y) in steps of (step_x, step_y) frame pixels a picture pixel.
+// The scene target's colour drawn into `dest` through the conversion shader: `copy_format` its layout
+// (frame_copy_layout: kCopyLayoutDisplay for the frame shown, else every channel), the source rectangle from
+// (src_x, src_y) in steps of (step_x, step_y) frame pixels a picture pixel.
 void RendererMtl::record_conversion_blit(mtl::Texture& dest, unsigned dest_w, unsigned dest_h, std::uint8_t copy_format,
-                                         float src_x, float src_y, float step_x, float step_y) {
+                                         float src_x, float src_y, float step_x, float step_y, mtl::Texture* source) {
     end_scene_pass();
     // A display copy one scene target pixel to one picture pixel without gamma: its filter alone.
     const bool display_filter = copy_format == kCopyLayoutDisplay && step_x == 1.0f && step_y == 1.0f;
@@ -846,34 +983,34 @@ void RendererMtl::record_conversion_blit(mtl::Texture& dest, unsigned dest_w, un
     const mtl::Object pass = begin_color_pass(dest.texture, false, "scene copy");
     utility_draw(pass, pipeline, DepthUse::None, dest_w, dest_h,
                  gpu::rect(0, 0, static_cast<std::int32_t>(dest_w), static_cast<std::int32_t>(dest_h)), &constants,
-                 sizeof(constants), scene_.color->texture);
+                 sizeof(constants), source != nullptr ? source->texture : live_->color->texture);
     end_own_pass(pass);
     reset_draw_bindings();
     bind_scene();
 }
 
 bool RendererMtl::can_trade_scene() const noexcept {
-    return !frame_generation_running() && scene_.color && !output_scene_active_ && !target_pass_active_ &&
-           scene_.samples <= 1u && !scene_.wide;
+    return !frame_generation_running() && live_->color && !output_scene_active_ && !target_pass_active_ &&
+           live_->samples <= 1u && !live_->wide;
 }
 
 // The game is given the picture whole: only where the frame is all of the scene target.
 bool RendererMtl::can_take_scene() const noexcept {
-    return can_trade_scene() && scene_map_ == frame_extent_;
+    return can_trade_scene() && *live_map_ == *live_extent_;
 }
 
 void RendererMtl::apply_dynamic_resolution() {
     // 2D-only pictures and anything drawn before the scene take the whole target; the main set is bound here, or held by
     // the output scene's swap.
-    if (target_pass_active_ || scene_.wide) {
+    if (target_pass_active_ || live_->wide) {
         return;
     }
     if (output_scene_active_) {
         if (alt_scene_extent_ == scene_extent_) {
             alt_scene_map_ = alt_scene_extent_;
         }
-    } else if (frame_extent_ == scene_extent_ && scene_map_ != frame_extent_) {
-        scene_map_ = frame_extent_;
+    } else if (*live_extent_ == scene_extent_ && *live_map_ != *live_extent_) {
+        *live_map_ = *live_extent_;
         reset_draw_bindings();
         bind_scene();
     }
@@ -897,7 +1034,7 @@ unsigned RendererMtl::dynamic_resolution_floor() const {
 void RendererMtl::begin_scene_rectangle() {
     // The main scene target only, at the size the rectangle is taken from (a target pass, the output scene and the wide
     // scene are each their own size).
-    if (output_scene_active_ || target_pass_active_ || scene_.wide || frame_extent_ != scene_extent_) {
+    if (output_scene_active_ || target_pass_active_ || live_->wide || *live_extent_ != scene_extent_) {
         return;
     }
     if (rectangle_frame_ != frame_index_) {
@@ -906,6 +1043,8 @@ void RendererMtl::begin_scene_rectangle() {
         const RenderConfig cfg = get_render_config();
         const double rate = present_frame_rate(presented_max_fps(cfg), cfg.vsync_interval, display_refresh_hz_);
         const unsigned before = dynamic_resolution_.sixteenths();
+        dynamic_resolution_.set_detail_walk(::galaxy::diagnosing(::galaxy::kDiagnoseDetailSteps),
+                                            (::galaxy::extensions::flags() & NEBULA_EXT_FIXED_STEPS) != 0u);
         dynamic_resolution_.set_walk(dynamic_resolution_offered() &&
                                      ::galaxy::diagnosing(::galaxy::kDiagnoseResolutionSteps));
         scene_rectangle_ = dynamic_resolution_.update(cfg.dynamic_resolution && dynamic_resolution_offered(), scene_extent_,
@@ -920,20 +1059,20 @@ void RendererMtl::begin_scene_rectangle() {
                          dynamic_resolution_.lowest_sixteenths(), samplers_.size());
         }
     }
-    if (!(scene_rectangle_.width <= frame_extent_.width && scene_rectangle_.height <= frame_extent_.height) ||
-        scene_rectangle_.empty() || scene_map_ == scene_rectangle_) {
+    if (!(scene_rectangle_.width <= live_extent_->width && scene_rectangle_.height <= live_extent_->height) ||
+        scene_rectangle_.empty() || *live_map_ == scene_rectangle_) {
         return;
     }
     // From here the scene's viewport and scissor are the rectangle's (an open pass takes them now).
-    scene_map_ = scene_rectangle_;
+    *live_map_ = scene_rectangle_;
     reset_draw_bindings();
     bind_scene();
 }
 
 bool RendererMtl::publish_scene_depth_copy(std::uint64_t key, TextureStore& textures) {
     const GpuPassScope scope{*this, GpuPass::FramePass};
-    const FrameExtent extent = frame_pass_extent(frame_extent_);
-    if (extent.width == 0u || extent.height == 0u || !scene_.depth) {
+    const FrameExtent extent = frame_pass_extent(*live_extent_);
+    if (extent.width == 0u || extent.height == 0u || !live_->depth) {
         return false;
     }
     UtilityKey copy_key;
@@ -966,14 +1105,14 @@ bool RendererMtl::publish_scene_depth_copy(std::uint64_t key, TextureStore& text
     resolve_scene_depth();
     // The whole picture is written (the pass drops what it held), each pixel the nearest depth of the drawn part.
     const FrameMap part = scene_part();
-    const FramePassGeometry sampling = frame_pass_geometry(extent.width, extent.height, scene_map_);
+    const FramePassGeometry sampling = frame_pass_geometry(extent.width, extent.height, *live_map_);
     const SceneConversionShaderConstants constants =
         make_scene_conversion_constants(0u, sampling.src_x, sampling.src_y, sampling.step_x, sampling.step_y,
                                         static_cast<float>(part.width), static_cast<float>(part.height));
     const mtl::Object pass = begin_color_pass(dest.texture->texture, false, "scene depth picture");
     utility_draw(pass, pipeline, DepthUse::None, extent.width, extent.height,
                  gpu::rect(0, 0, static_cast<std::int32_t>(extent.width), static_cast<std::int32_t>(extent.height)), &constants,
-                 sizeof(constants), scene_.depth->texture);
+                 sizeof(constants), live_->depth->texture);
     end_own_pass(pass);
     reset_draw_bindings();
     bind_scene();
@@ -986,13 +1125,13 @@ bool RendererMtl::take_scene(std::uint64_t key, gpu::TextureRef fresh, TextureSt
         released = it->second.viewed;
     }
     gpu::TextureRef picture = swap_scene_color(std::move(fresh));
-    const FrameExtent size = frame_pass_extent(frame_extent_);
+    const FrameExtent size = frame_pass_extent(*live_extent_);
     return publish_picture(key, size.width, size.height, std::move(picture), 0u, textures);
 }
 
 void RendererMtl::open_frame_for_pass(std::uint64_t color_key, std::uint8_t channels, std::uint64_t depth_key,
                                       TextureStore& textures) {
-    if (scene_map_ != frame_extent_) {
+    if (*live_map_ != *live_extent_) {
         // Dynamic resolution's rectangle: the pass reads pictures of the whole frame at the extent's size, as at the
         // whole render size (the game samples a picture whole).
         if (color_key != 0u) {
@@ -1009,13 +1148,13 @@ void RendererMtl::open_frame_for_pass(std::uint64_t color_key, std::uint8_t chan
         return;
     }
     end_scene_pass();
-    const FrameExtent size = frame_pass_extent(frame_extent_);
+    const FrameExtent size = frame_pass_extent(*live_extent_);
     if (color_key != 0u) {
-        (void)publish_picture(color_key, size.width, size.height, scene_.color, channels, textures);
+        (void)publish_picture(color_key, size.width, size.height, live_->color, channels, textures);
     }
     if (depth_key != 0u) {
         resolve_scene_depth();
-        (void)publish_picture(depth_key, size.width, size.height, scene_.depth, 0u, textures);
+        (void)publish_picture(depth_key, size.width, size.height, live_->depth, 0u, textures);
     }
     frame_pass_color_key_ = color_key;
     frame_pass_depth_key_ = depth_key;
@@ -1040,7 +1179,7 @@ void RendererMtl::close_frame_for_pass(TextureStore& textures) {
 gpu::TextureRef RendererMtl::swap_scene_color(gpu::TextureRef fresh) {
     const GpuPassScope scope{*this, GpuPass::DisplayCopy};
     end_scene_pass();
-    const mtl::Texture& picture = *scene_.color;
+    const mtl::Texture& picture = *live_->color;
     if (fresh && (fresh->width != picture.width || fresh->height != picture.height || fresh->format != picture.format ||
                   (fresh->use & picture.use) != picture.use || fresh->samples != 1u)) {
         retire(std::move(fresh));
@@ -1049,18 +1188,18 @@ gpu::TextureRef RendererMtl::swap_scene_color(gpu::TextureRef fresh) {
         fresh = mtl::Context::get().create_texture(picture.width, picture.height, 1u, picture.format, picture.use,
                                                    mtl::Storage::Private, "scene target color");
         if (!fresh) {
-            throw std::runtime_error("scene target colour unavailable");
+            throw std::runtime_error(galaxy::crash::gpu_allocation_failure("the scene target colour", false));
         }
     }
-    gpu::TextureRef handed = std::move(scene_.color);
-    scene_.color = std::move(fresh);
+    gpu::TextureRef handed = std::move(live_->color);
+    live_->color = std::move(fresh);
     reset_draw_bindings();
     bind_scene();
     return handed;
 }
 
 gpu::TextureRef RendererMtl::take_frame_picture(gpu::TextureRef fresh) {
-    if (scene_.wide) {
+    if (live_->wide) {
         end_wide_scene();
     }
     end_scene_pass();
@@ -1068,69 +1207,52 @@ gpu::TextureRef RendererMtl::take_frame_picture(gpu::TextureRef fresh) {
 }
 
 bool RendererMtl::draw_shown_frame_pass(const FramePassRequest& params, const DisplayTexture& shown, TextureStore& textures) {
-    if (!shown.texture || output_scene_active_ || target_pass_active_ || scene_.wide) {
+    if (!shown.texture || output_scene_active_ || target_pass_active_ || live_->wide) {
         return draw_frame_pass(params, textures);
     }
-    const mtl::Texture& picture = *shown.texture;
+    mtl::Texture& picture = *shown.texture;
     const auto fits = [&](const gpu::TextureRef& color) {
         return color && color != shown.texture && color->width == picture.width && color->height == picture.height &&
                color->format == picture.format && color->samples == 1u;
     };
     // An upscaler's frame is the scene's alone at the render size here: the picture is the output scene target's size.
-    const bool output = !fits(scene_.color);
+    const bool output = !fits(live_->color);
     if (output && !fits(alt_scene_.color)) {
         return draw_frame_pass(params, textures);
     }
     if (output) {
         swap_scene_sets();
     }
-    {
-        const GpuPassScope scope{*this, GpuPass::FramePass};
-        end_scene_pass();
-        @autoreleasepool {
-            id<MTLBlitCommandEncoder> const blit = [commands_of(commands_) blitCommandEncoder];
-            blit.label = @"shown picture";
-            [blit copyFromTexture:texture_of(shown.texture)
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(picture.width, picture.height, 1)
-                        toTexture:texture_of(scene_.color)
-                 destinationSlice:0
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-            [blit endEncoding];
-        }
-    }
-    const bool made = draw_frame_pass(params, textures);
+    const bool made = draw_frame_pass(params, textures, &picture);
     if (output) {
         swap_scene_sets();
     }
     return made;
 }
 
-bool RendererMtl::draw_frame_pass(const FramePassRequest& params, TextureStore& textures) {
+bool RendererMtl::draw_frame_pass(const FramePassRequest& params, TextureStore& textures, mtl::Texture* source) {
     const GpuPassScope scope{*this, GpuPass::FramePass};
     ++gpu_window_.copies;
     // The picture is the bound target's allocated size whatever part of it the frame is drawn in (dynamic resolution's
     // rectangle, resampled into it below): its texture is not made again at each step.
-    const FrameExtent extent = frame_pass_extent(frame_extent_);
+    const FrameExtent extent = frame_pass_extent(*live_extent_);
     const unsigned w = extent.width;
     const unsigned h = extent.height;
     if (w == 0u || h == 0u) {
         return false;
     }
-    // Keyed by the texture and its channels.
-    const std::uint64_t dest_key = static_cast<std::uint64_t>(params.key) | (static_cast<std::uint64_t>(params.channels) << 48u);
+    // Keyed by the texture, the frame shown apart.
+    const std::uint8_t layout = frame_copy_layout(params.channels);
+    const std::uint64_t dest_key = static_cast<std::uint64_t>(params.key) | (static_cast<std::uint64_t>(layout) << 48u);
     FramePassTarget& dest = frame_pass_targets_[dest_key];
-    // As RendererVk::draw_frame_pass: every channel of a single-sample scene target of the capture's size and format is
+    // As RendererVk::draw_frame_pass: a single-sample scene target of the capture's size and format is
     // taken with the scene target's texture, and the scene goes on in the capture's last texture with the frame drawn back
     // into it as the pass opens (the bloom composite's kind 0). On Apple's tiled GPUs the frame is stored once and read
     // once, where the copy stored it, read it, wrote the capture and loaded the scene target again.
-    if (params.channels == 0u && can_take_scene() && scene_pass_aux_ == 0u && scene_.color->width == w &&
-        scene_.color->height == h && scene_.color->format == draw_layout_.scene_color) {
+    if (source == nullptr && layout == 0u && can_take_scene() && scene_pass_aux_ == 0u && live_->color->width == w &&
+        live_->color->height == h && live_->color->format == draw_layout_.scene_color) {
         end_scene_pass();
-        if (bloom_.prepare_draw_back(draw_layout_.scene_color, scene_.samples)) {
+        if (bloom_.prepare_draw_back(draw_layout_.scene_color, live_->samples)) {
             // The last capture's texture, or one made for it (swap_scene_color: one of another size or use is retired).
             gpu::TextureRef picture = swap_scene_color(std::move(dest.texture));
             dest.texture = picture;
@@ -1138,7 +1260,7 @@ bool RendererMtl::draw_frame_pass(const FramePassRequest& params, TextureStore& 
             dest.height = h;
             // The colour opens unloaded: the draw writes every pixel. The depth loads.
             begin_scene_pass_with(0u, nullptr, true);
-            bloom_.draw_back(pass_, draw_layout_.scene_color, scene_.samples, *picture, w, h);
+            bloom_.draw_back(pass_, draw_layout_.scene_color, live_->samples, *picture, w, h);
             reset_draw_bindings();
             bind_scene();
             return publish_frame_pass(params, std::move(picture), textures);
@@ -1161,9 +1283,9 @@ bool RendererMtl::draw_frame_pass(const FramePassRequest& params, TextureStore& 
         dest.width = w;
         dest.height = h;
     }
-    const FramePassGeometry sampling = frame_pass_geometry(w, h, scene_map_);
-    record_conversion_blit(*dest.texture, w, h, params.channels, sampling.src_x, sampling.src_y, sampling.step_x,
-                           sampling.step_y);
+    const FramePassGeometry sampling = frame_pass_geometry(w, h, *live_map_);
+    record_conversion_blit(*dest.texture, w, h, layout, sampling.src_x, sampling.src_y, sampling.step_x, sampling.step_y,
+                           source);
     return publish_frame_pass(params, dest.texture, textures);
 }
 

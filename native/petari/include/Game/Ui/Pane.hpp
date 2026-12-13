@@ -6,6 +6,8 @@
 #include "Game/Util/Color.hpp"
 #include <cstddef>
 
+struct NebulaFrameMove;
+
 namespace Ui {
     struct Rect;
 
@@ -50,6 +52,20 @@ namespace Ui {
         virtual void AnimateSelf(u32);
         virtual const Color8 GetVtxColor(u32) const;
         virtual void SetVtxColor(u32, Color8);
+        f32 GetAlpha() const {
+            return mOpacity;
+        }
+        void SetAlpha(f32 opacity) {
+            mOpacity = AlphaClamp(opacity);
+        }
+        void SetAlphaByte(u8 value) {
+            mOpacity = AlphaOfByte(value);
+        }
+        // The alpha as the draw takes it (AlphaByte).
+        u8 GetAlphaByte() const {
+            return AlphaByte(mOpacity);
+        }
+
         virtual u8 GetColorElement(u32) const;
         virtual void SetColorElement(u32, u8);
         virtual u8 GetVtxColorElement(u32) const;
@@ -72,8 +88,12 @@ namespace Ui {
             return detail::TestBit(mFlag, 1);
         }
 
+        // Flagged: the pane and its branch are square, where its parent's units are the layout's authored ones.
         bool IsLocationAdjust() const {
             return detail::TestBit(mFlag, 2);
+        }
+        void SetLocationAdjust(bool enable) {
+            detail::SetBit(&mFlag, 2, enable);
         }
 
         Pane* GetParent() const {
@@ -146,20 +166,25 @@ namespace Ui {
         Mtx34f mGlbMtx;
         // The parent's world times the local matrix, then the follow: what the children inherit.
         Mtx34f mWorldMtx;
-        u8 mAlpha;
+        // The pane's own alpha, 0 to 1, as set (a float setter keeps its value whole; P-218). The draw takes one
+        // 8-bit value from it (GetAlphaByte), as the vertex colours it multiplies are 8-bit.
+        f32 mOpacity;
         u8 mGlbAlpha;
         u8 mBasePosition;
         u8 mFlag;
         UiPaneKind mKind;  // what the pane is (PaneCast); from its record, or the class that made it in code
-        NameText< 17 > mName;
-        char mUserData[9];  // the layout file's 8-byte user data field
-        mutable u32 mDrawSlot = 0;
+        NameText< cNameInline > mName;
+        NameText< cNameInline > mUserData;  // the layout file's user data, whole; empty for a pane made in code
+        mutable u32 mDrawSlot = 0;  // given out by Init
         // Its place in its layout's tree order (Layout::GetOrder, which refreshes it); cNoListIndex outside it.
         static constexpr u32 cNoListIndex = 0xFFFFFFFFu;
         u32 mListIndex = cNoListIndex;
         Layout* mpLayout = nullptr;
         u32 mId = cNoId;
         const PaneFollow* mpFollow = nullptr;
+        // Drawn with its branch where the pointer or the finger is at the picture's moment (G2.6, Frame::moveBegin): the
+        // record its owner keeps each step; null: where the step put it.
+        const NebulaFrameMove* mpMove = nullptr;
         // Scales the pane's own screen matrix about its origin (its children keep the unscaled world).
         f32 mScreenScale = 1.0f;
         Size mDrawSize;
@@ -168,6 +193,7 @@ namespace Ui {
         Vec3f mBuiltTranslate;
         Vec3f mBuiltRotate;
         Vec2f mBuiltScale;  // with the location adjust
+        bool mAuthoredBranch = true;  // its children's units are the layout's authored ones (not square)
         u32 mWorldVersion = 0;  // moves whenever the world changes
         u32 mBuiltParentVersion = cNoVersion;
         f32 mBuiltScreenScale = 1.0f;

@@ -4,13 +4,9 @@
 #include "Game/LiveActor/ShadowController.hpp"
 #include "Game/Util/DirectDraw.hpp"
 #include "Game/Util/MathUtil.hpp"
+#include "Game/Render/FrameList.hpp"
 #include <nebula_geometry.hpp>
 #include "Game/System/LumaCore.hpp"
-
-namespace {
-    // Rim segments of the fan.
-    const u32 cSegments = 20;
-};  // namespace
 
 ShadowSurfaceCircle::~ShadowSurfaceCircle() {
 }
@@ -65,12 +61,6 @@ void ShadowSurfaceCircle::draw() const {
     circleMtx.setXYZDir(axis, quarter, down);
     circleMtx.setTrans(pos + normal);
 
-    const f32 step = 6.2831855f / static_cast< f32 >(cSegments);
-    TypedDraw site(ShadowSurfaceDrawInit::material(), circleMtx.toMtxPtr(), MR::getCameraViewMtx());
-    VertexPC* vtx = site.vertices< VertexPC >(NEBULA_PRIMITIVE_TRIANGLE_FAN, cSegments + 2);
-    *vtx++ = {0.0f, 0.0f, 0.0f, Rgba8(0x80)};
-    for (u32 i = 0; i <= cSegments; i++) {
-        const f32 angle = step * static_cast< f32 >(i);
-        *vtx++ = {MR::cos(angle), MR::sin(angle), 0.0f, Rgba8(0x80)};
-    }
+    TypedDraw site(ShadowSurfaceDrawInit::material(), circleMtx.toMtxPtr(), TypedDraw::cGameCamera);
+    ShadowSurfaceDrawInit::circle().draw(site);  // the unit circle made once (P-181)
 }

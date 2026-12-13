@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Game/System/SaveFileId.hpp"
+#include "Game/System/StoryEvent.hpp"
 
 class BinaryDataChunkHolder;
 class GameDataAllGalaxyStorage;
@@ -38,7 +39,11 @@ public:
     void incPlayerMissNum();
     s32 getPlayerMissNum() const;
     bool hasPowerStar(const char*, s32) const;
+    // Grand Stars 1 to 6 by the save, or by sShownGrandStars while it is set; the last one (7) by the save alone.
     bool hasGrandStar(int) const;
+    // The Grand Stars a mod's inspect.set_grand_stars shows the Observatory with for the session (Grand Stars 1 to it
+    // count); -1: the save answers. The save never changes for it.
+    static s32 sShownGrandStars;
     void setPowerStar(const char*, s32, bool);
     s32 getPowerStarNumOwned(const char*) const;
     s32 calcCurrentPowerStarNum() const;
@@ -59,12 +64,20 @@ public:
     s32 getStarPieceNumMaxGivingToTicoSeed(int) const;
     void addStarPieceGivingToTicoSeed(int, int);
     bool isCompleteMarioAndLuigi() const;
-    bool isPassedStoryEvent(const char*) const;
-    void followStoryEventByName(const char*);
+    bool isPassedStoryEvent(StoryEvent) const;
+    void followStoryEvent(StoryEvent);
+    // A story progress (StoryEventTable) reached.
+    bool isPassedStoryProgress(u32 progress) const;
+    const StoryEventTable& getStoryEvents() const {
+        return *mStoryEvents;
+    }
     void resetAllData();
+    // The file's records (BinaryDataChunkHolder::makeFileBinary): their size, 0 when they do not fit.
     u32 makeFileBinary(u8*, u32);
     bool loadFromFileBinary(SaveFileId, const u8*, u32);
-    // Mods' values in this file (services/save.md): its chunk, and the bytes it adds to the file, header included.
+    // A game file of the console's chunk layout, read once to convert it.
+    bool loadFromChunkBinary(SaveFileId, const u8*, u32);
+    // Mods' values in this file (services/save.md): its record, and the bytes it adds to the file, head included.
     LumaSaveChunk* getLumaChunk() const { return mLumaChunk; }
     u32 getLumaChunkRoom() const;
     SaveFileId getFileId() const {
@@ -78,6 +91,7 @@ public:
     SpinDriverPathStorage* mSpinDriverPathStorage;
     StarPieceAlmsStorage* mStarPieceAlmsStorage;
     Table* mMapInfo;
+    StoryEventTable* mStoryEvents;
     BinaryDataChunkHolder* mChunkHolder;
     // The file this holds: Mario's or Luigi's game, of user mUser.
     bool mIsMario;

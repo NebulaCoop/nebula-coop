@@ -110,6 +110,9 @@ void LiveActor::makeActorDead() {
     }
 
     mFlag.mIsDead = true;
+#if defined(NEBULA_PLAIN_MODULE)
+    sDeathCount++;
+#endif
     mFlag.mIsDrawnClipped = false;
 
     MR::removeFromClippingTarget(this);
@@ -213,7 +216,33 @@ void LiveActor::calcViewAndEntry() {
         return;
     }
 
+    setModelFar(MR::isDrawnFar(this));
     mModelManager->calcView();
+}
+
+void LiveActor::setModelFar(bool shownFar, bool again) {
+    Model* const pModel = mModelManager != nullptr ? mModelManager->getModel() : nullptr;
+    if (pModel == nullptr) {
+        return;
+    }
+    constexpr u8 kWhole = static_cast< u8 >(NEBULA_ITEM_FAR_NEAR_STEPS);
+    if (!pModel->checkFlag(ModelFlag_FarKnown)) {
+        // First seen: from drawn whole (it may have been drawn before this call), one step toward far if far.
+        pModel->onFlag(ModelFlag_FarKnown);
+        pModel->mFarNearBefore = kWhole;
+        pModel->mFarNear = static_cast< u8 >(shownFar ? kWhole - 1 : kWhole);
+    } else {
+        if (!again) {
+            pModel->mFarNearBefore = pModel->mFarNear;
+        }
+        const u8 from = pModel->mFarNearBefore;
+        pModel->mFarNear = shownFar ? static_cast< u8 >(from > 0 ? from - 1 : 0) : static_cast< u8 >(from < kWhole ? from + 1 : kWhole);
+    }
+    if (shownFar || pModel->mFarNear < kWhole) {
+        pModel->onFlag(ModelFlag_Far);
+    } else {
+        pModel->offFlag(ModelFlag_Far);
+    }
 }
 
 bool LiveActor::receiveMessage(u32 msg, HitSensor* pSender, HitSensor* pReceiver) {
@@ -305,6 +334,9 @@ MtxPtr LiveActor::getBaseMtx() const {
 }
 
 LiveActor::ClipScope LiveActor::sClipScope = LiveActor::ClipScope_All;
+#if defined(NEBULA_PLAIN_MODULE)
+u64 LiveActor::sDeathCount = 0;
+#endif
 
 void LiveActor::startClipped() {
     mFlag.mIsClipped = true;

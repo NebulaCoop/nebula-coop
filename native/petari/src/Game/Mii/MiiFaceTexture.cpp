@@ -4,7 +4,20 @@
 #include "Game/Mii/MiiParts.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/Util/DrawUtil.hpp"
 #include <ModelFileNumbers.h>
+
+namespace {
+    Frame::LightRecord sIconLight;  // the icon's light, in the face camera's eye
+
+    // The icon's camera: 600 units in front of the head, level with its middle.
+    void iconView(Mtx view) {
+        Point3d camera = {0.0f, 34.5f, 600.0f};
+        Point3d target = {0.0f, 34.5f, 0.0f};
+        Vec up = {0.0f, 1.0f, 0.0f};
+        NebulaMtxLookAt(view, &camera, &up, &target);
+    }
+}  // namespace
 
 namespace {
     // The layout's units: a 64-unit face, its parts' sizes and offsets in those units.
@@ -46,7 +59,7 @@ namespace {
     struct Quad {
         f32 x, y, width, height, angle;
         Origin origin;
-        const NebulaTextureInfo* pTexture;
+        const GameTexture* pTexture;
     };
 
     struct FaceLayout {
@@ -120,11 +133,11 @@ namespace {
         const f32 moleSize = dimension(m.mole_scale);
 
         const f32 r = unit(static_cast< f32 >(size));
-        const NebulaTextureInfo* pEye = rParts.texture(Mii::TextureEye, m.eye_type);
-        const NebulaTextureInfo* pEyebrow = rParts.texture(Mii::TextureEyebrow, m.eyebrow_type);
-        const NebulaTextureInfo* pMouth = rParts.texture(Mii::TextureMouth, m.mouth_type);
-        const NebulaTextureInfo* pMustache = rParts.texture(Mii::TextureMustache, m.mustache);
-        const NebulaTextureInfo* pMole = rParts.texture(Mii::TextureMole, m.mole_type);
+        const GameTexture* pEye = rParts.texture(Mii::TextureEye, m.eye_type);
+        const GameTexture* pEyebrow = rParts.texture(Mii::TextureEyebrow, m.eyebrow_type);
+        const GameTexture* pMouth = rParts.texture(Mii::TextureMouth, m.mouth_type);
+        const GameTexture* pMustache = rParts.texture(Mii::TextureMustache, m.mustache);
+        const GameTexture* pMole = rParts.texture(Mii::TextureMole, m.mole_type);
 
         FaceLayout f;
         f.eyeR = {r * (32.0f - eyeX), r * eyeY, r * eyeW, r * eyeH, eyeA, OriginRight, pEye};
@@ -147,19 +160,13 @@ namespace {
         if (rQuad.pTexture == nullptr) {
             return;
         }
-        SiteTexture texture;
-        SiteTextures::init(&texture, reinterpret_cast< const u8* >(rQuad.pTexture) + rQuad.pTexture->image_at, rQuad.pTexture->width,
-                           rQuad.pTexture->height, NEBULA_WRAP_CLAMP, NEBULA_WRAP_CLAMP);
-        SiteTextures::setFilter(&texture, rQuad.pTexture->min_filter, rQuad.pTexture->mag_filter, rQuad.pTexture->min_lod,
-                                rQuad.pTexture->max_lod, rQuad.pTexture->lod_bias, false, rQuad.pTexture->anisotropy);
-
         SiteMaterial material;
         material.init(NEBULA_SHADER_MII_TEXTURE, SiteMaterial::BLEND_OPAQUE, NEBULA_COMPARE_ALWAYS, false, NEBULA_CULL_NONE);
         material.takeState(rPass);
         material.setColor(0, rInk.c0.r, rInk.c0.g, rInk.c0.b, rInk.c0.a);
         material.setColor(4, rInk.c1.r, rInk.c1.g, rInk.c1.b, rInk.c1.a);
         material.constants[8] = static_cast< f32 >(rInk.form);
-        material.setTexture(0, texture);
+        material.setTexture(0, rQuad.pTexture);
 
         Mtx rot;
         Mtx pos;
@@ -173,15 +180,12 @@ namespace {
         // The quad's left edge and its texture's side: a left part is the right one mirrored.
         const f32 left = rQuad.origin == OriginCenter ? -0.5f : rQuad.origin == OriginRight ? -1.0f : 0.0f;
         const f32 s0 = rQuad.origin == OriginLeft ? 0.0f : 1.0f;
-        const f32 s1 = 1.0f - s0;
 
         TypedDraw site = TypedDraw::eyeSpace(material, pos);
-        VertexPCT* pOut = site.vertices< VertexPCT >(NEBULA_PRIMITIVE_QUADS, 4);
-        const Rgba8 black(0x000000FFu);
-        *pOut++ = {1.0f + left, -0.5f, 0.0f, black, s0, 0.0f};
-        *pOut++ = {1.0f + left, 0.5f, 0.0f, black, s0, 1.0f};
-        *pOut++ = {left, 0.5f, 0.0f, black, s1, 1.0f};
-        *pOut++ = {left, -0.5f, 0.0f, black, s1, 0.0f};
+        // The kept black square (R4.6, kind 1) from the left edge, about the middle; a left part's s mirrored.
+        Mtx place;
+        ScreenQuads::place(place, nullptr, left, -0.5f, 1.0f + left, 0.5f);
+        ScreenQuads::drawPCT(site, 0x000000FFu, s0 == 0.0f, place);
     }
 
     void drawFace(const Mii::Character& m, const FaceLayout& rFace, const PassState& rPass) {
@@ -204,6 +208,16 @@ namespace {
         drawQuad(rFace.eyeL, eyeInk, rPass);
         drawQuad(rFace.mole, moleInk, rPass);
     }
+
+    // The picture's alpha set to none, its colour kept: a fill over the whole layout writing alpha alone.
+    void clearAlpha(u32 size) {
+        SiteMaterial material;
+        material.init(NEBULA_SHADER_FLAT_COLOR, SiteMaterial::BLEND_OPAQUE, NEBULA_COMPARE_ALWAYS, false, NEBULA_CULL_NONE);
+        material.takeState(PassStates::use(NEBULA_FACTOR_ONE, NEBULA_FACTOR_ZERO, 0, NEBULA_COMPARE_ALWAYS, 0, NEBULA_CULL_NONE, 0, 1));
+        material.setColor(0, 0, 0, 0, 0);
+        TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
+        MR::fillScreenArea(site, Vec2f(0.0f, 0.0f), Vec2f(static_cast< f32 >(size), static_cast< f32 >(size)));
+    }
 }  // namespace
 
 namespace Mii {
@@ -214,28 +228,35 @@ namespace Mii {
         }
         const Character m = expressed(rMii, expression);
         const FaceLayout face = layout(m, *pParts, size);
-        f32 sx, sy, sw, sh;
-        f32 vp[6];
         Mtx44 proj;
 
-        Frame::getScissor(&sx, &sy, &sw, &sh);
-        Frame::setScissor(0.0f, 0.0f, 1.0f, 1.0f);
+        const u32 before = Frame::viewId();
         // Twice the texels the parts are laid out in, whatever the frame's size.
         Frame::targetBeginPixels(pKey, size * 2u, size * 2u, 0x00000000u);
-        Frame::getViewportv(vp);
         NebulaMtxOrtho(proj, 0.0f, static_cast< f32 >(size), 0.0f, static_cast< f32 >(size), 0.0f, 1.0f);
-        Frame::setOrthographic(proj);
-        Frame::setViewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
-        Frame::setZScaleOffset(1.0f, 0.0f);
+        Frame::View layoutView = Frame::View::whole();
+        layoutView.orthographic(proj);
+        Frame::useView(layoutView);
 
-        // The parts' colours over each other, then their alpha again on a cleared alpha channel.
+        // The parts' colours over each other, then their alpha again on an alpha channel set to none.
         drawFace(m, face, PassStates::use(NEBULA_FACTOR_INV_DST_ALPHA, NEBULA_FACTOR_DST_ALPHA, 0, NEBULA_COMPARE_LEQUAL, 0, NEBULA_CULL_BACK, 1, 1));
-        Frame::clear(0x00000000u, NEBULA_CLEAR_ALPHA | NEBULA_CLEAR_DEPTH);
+        clearAlpha(size);
         drawFace(m, face, PassStates::use(NEBULA_FACTOR_INV_DST_ALPHA, NEBULA_FACTOR_ONE, 0, NEBULA_COMPARE_LEQUAL, 0, NEBULA_CULL_BACK, 0, 1));
 
-        Frame::setViewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
         Frame::targetEnd(pKey);
-        Frame::setScissor(sx, sy, sw, sh);
+        Frame::useViewId(before);
+    }
+
+    void initIconLight() {
+        Mtx view;
+        ::iconView(view);
+        NebulaLight light = {};
+        LightValues::color(&light, NebulaColor8{255, 255, 255, 255});
+        Vec lightPos = {1600.0f, 1500.0f, 6000.0f};
+        NebulaMtxMultVec(view, &lightPos, &lightPos);
+        LightValues::pos(&light, lightPos.x, lightPos.y, lightPos.z);
+        // Fixed to the face's own camera, which never moves: a light in its eye.
+        Frame::setLightRecord(&::sIconLight, light, true);
     }
 
     void makeIcon(const void* pKey, const Character& rMii, u32 width, u32 height, const NebulaColor8* pBackground) {
@@ -247,14 +268,9 @@ namespace Mii {
 
         NebulaColor8 back = pBackground != nullptr ? *pBackground : favoriteColor(rMii.favorite_color);
         back.a = 0;
-        f32 sx, sy, sw, sh;
-        f32 vp[6];
-        Frame::getScissor(&sx, &sy, &sw, &sh);
-        Frame::setScissor(0.0f, 0.0f, 1.0f, 1.0f);
+        const u32 before = Frame::viewId();
         Frame::targetBeginPixels(pKey, width * 2u, height * 2u,
                                  (u32(back.r) << 24) | (u32(back.g) << 16) | (u32(back.b) << 8) | back.a);
-        Frame::getViewportv(vp);
-        Frame::setViewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
 
         // The head 600 units in front, its face filling the picture's height (43.2 units above and below its middle).
         const f32 aspect = static_cast< f32 >(width) / static_cast< f32 >(height);
@@ -262,21 +278,13 @@ namespace Mii {
         const f32 fovy = 2.0f * 57.29578f * NebulaAtan2(half, 500.0f);
         Mtx44 proj;
         NebulaMtxPerspective(proj, fovy, aspect, 500.0f, 700.0f);
-        Frame::setPerspective(proj);
+        Frame::View icon = Frame::View::whole();
+        icon.perspective(proj, 500.0f, 700.0f, fovy);
+        Frame::useView(icon);
 
-        Point3d camera = {0.0f, 34.5f, 600.0f};
-        Point3d target = {0.0f, 34.5f, 0.0f};
-        Vec up = {0.0f, 1.0f, 0.0f};
         Mtx view;
-        NebulaMtxLookAt(view, &camera, &up, &target);
-        NebulaLight light = {};
-        LightValues::color(&light, NebulaColor8{255, 255, 255, 255});
-        Vec lightPos = {1600.0f, 1500.0f, 6000.0f};
-        NebulaMtxMultVec(view, &lightPos, &lightPos);
-        LightValues::pos(&light, lightPos.x, lightPos.y, lightPos.z);
-        Frame::setLight(0, light);
-        // Fixed to the face's own camera, which never moves.
-        Frame::setLightFollows(0, true);
+        ::iconView(view);
+        Frame::useLight(0, ::sIconLight);
         head.setMatrix(view);
 
         Style style = {};
@@ -295,7 +303,6 @@ namespace Mii {
         head.drawXlu(style);
 
         Frame::targetEnd(pKey);
-        Frame::setViewport(vp[0], vp[1], vp[2], vp[3], vp[4], vp[5]);
-        Frame::setScissor(sx, sy, sw, sh);
+        Frame::useViewId(before);
     }
 }  // namespace Mii

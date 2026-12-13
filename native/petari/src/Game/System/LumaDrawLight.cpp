@@ -17,9 +17,9 @@
 // The draw.light service (docs/modding/reference/services/draw.md). Game thread throughout: the calls, the provider, and the
 // frame (GameScene::draw3D's begin).
 //
-// A light is a slot of one table across mods. Each frame drawn in a scene, each live light asks for the game's one point
-// light (LightPointCtrl::requestPointLightBy, keyed by its slot): lit when it is the nearest asking to the player, blended
-// to over the game's half second, as an actor's lamp.
+// A light is a slot of one table across mods. Each frame drawn in a scene, each live light asks for a point light
+// (LightPointCtrl::requestPointLightBy, keyed by its slot), as an actor's lamp: lit, faded in over the game's half second
+// when it first asks and out when it stops.
 // Intensity: the game's lamp falloff halves its light at h = 15 sqrt(b / (1 - b)) (reference distance 15); a light of
 // candela c halves at h = 100 sqrt(c / 37.5) (a surface at h well lit), so b = h^2 / (h^2 + 225), which LightPointCtrl
 // clamps to 0.95..0.999999 as it does the game's own (h 65 to 15000).
@@ -32,7 +32,7 @@ namespace luma {
             namespace {
                 const u32 kMost = LUMA_DRAW_LIGHTS_ALL_MOST;
                 const f32 cReference = 15.0f;    // LightPointCtrl's reference distance
-                const f32 cCandelaAtMetre = 37.5f; // a lamp halving at 1 m (rt_walk.cpp)
+                const f32 cCandelaAtMetre = 37.5f; // a lamp halving at 1 m
                 const f32 cFar = 3.0e38f;        // no player: as far as any
 
                 struct Light {
@@ -193,12 +193,23 @@ namespace luma {
 
                 // ---- The service ----
 
-                int32_t svcAdd(const LumaMod* pMod, const LumaDrawLightDesc* pDesc, LumaDrawLight* pOut) {
+                int32_t svcAdd(const LumaMod* pMod, const LumaDrawLightDesc* pDescGiven, LumaDrawLight* pOut) {
                     const char* const pWhere = "draw.light.add";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
                     }
-                    if (pOut == nullptr) {
+                    // The mod's desc and out through the kernel (M-029).
+                    LumaDrawLightDesc pDescCopy = {};
+                    const LumaDrawLightDesc* const pDesc = pDescGiven != nullptr ? &pDescCopy : nullptr;
+                    if (pDescGiven != nullptr) {
+                        uint32_t pDescSize = 0;
+                        if (luma_struct_size(sKernel, pMod, pDescGiven, &pDescSize) != LUMA_OK ||
+                            luma_struct_in(sKernel, pMod, pDescGiven, pDescSize, &pDescCopy) != LUMA_OK) {
+                            report(pMod, pWhere, 101u, "desc", nullptr, nullptr);
+                            return LUMA_E_ARGUMENT;
+                        }
+                    }
+                    if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                         report(pMod, pWhere, 101u, "out", nullptr, nullptr);
                         return LUMA_E_ARGUMENT;
                     }
@@ -237,14 +248,20 @@ namespace luma {
                     if (luma::modlog::facts()) {
                         lightFact("add", rLight, "");
                     }
-                    *pOut = rLight.handle;
+                    (void)luma_value_out(sKernel, pMod, pOut, rLight.handle);
                     return LUMA_OK;
                 }
 
-                int32_t svcMove(const LumaMod* pMod, LumaDrawLight light, const float* pPosition) {
+                int32_t svcMove(const LumaMod* pMod, LumaDrawLight light, const float* pPositionGiven) {
                     const char* const pWhere = "draw.light.move";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
+                    }
+                    float position[3];
+                    const float* const pPosition = pPositionGiven != nullptr ? position : nullptr;
+                    if (pPositionGiven != nullptr && sKernel->copy_in(pMod, position, pPositionGiven, sizeof(position)) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "position", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
                     }
                     Light* const pLight = lightOf(pMod, light);
                     if (pLight == nullptr) {
@@ -261,10 +278,21 @@ namespace luma {
                     return LUMA_OK;
                 }
 
-                int32_t svcSet(const LumaMod* pMod, LumaDrawLight light, const LumaDrawLightDesc* pDesc) {
+                int32_t svcSet(const LumaMod* pMod, LumaDrawLight light, const LumaDrawLightDesc* pDescGiven) {
                     const char* const pWhere = "draw.light.set";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
+                    }
+                    // The mod's desc and out through the kernel (M-029).
+                    LumaDrawLightDesc pDescCopy = {};
+                    const LumaDrawLightDesc* const pDesc = pDescGiven != nullptr ? &pDescCopy : nullptr;
+                    if (pDescGiven != nullptr) {
+                        uint32_t pDescSize = 0;
+                        if (luma_struct_size(sKernel, pMod, pDescGiven, &pDescSize) != LUMA_OK ||
+                            luma_struct_in(sKernel, pMod, pDescGiven, pDescSize, &pDescCopy) != LUMA_OK) {
+                            report(pMod, pWhere, 101u, "desc", nullptr, nullptr);
+                            return LUMA_E_ARGUMENT;
+                        }
                     }
                     Light* const pLight = lightOf(pMod, light);
                     if (pLight == nullptr) {
@@ -358,8 +386,8 @@ namespace luma {
                         pPoint->requestPointLightBy(&rLight, distance, at, colour, h2 / (h2 + cReference * cReference), -1);
                     }
                     if (facts && rLight.facts < 120u) {
-                        // Whether the game's point light is this one now (what it lights).
-                        const bool chosen = pPoint != nullptr && pPoint->mCurrentActor == &rLight;
+                        // Whether its point light is lit now.
+                        const bool chosen = pPoint != nullptr && pPoint->isLit(&rLight);
                         lightFact("", rLight, chosen ? ",\"chosen\":true" : ",\"chosen\":false");
                         rLight.facts++;
                     }

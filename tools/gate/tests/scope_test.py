@@ -7,6 +7,12 @@ graphics card or a tablet.
   repo_in_every_run         the repository checks are in every plan, whatever a row names (scope.ALWAYS)
   repo_group_is_in_every_run  the repository checks are in every plan, whatever a row names (scope.ALWAYS)
   union_of_rows             a change of several files runs the union of every row each file matches, whatever the order
+  a_change_that_can_move_a_picture_takes_the_set   the paths of the game, the engine, the host, the importer, the test driver, the runner,
+                            the tour and its recordings and PICTURES-CHANGE.txt take the group `pictures` (and the tablet's 12 stops);
+                            documents, plan data, the gate's own tools and the unit tests take none
+  the_group_brings_the_tablet_and_the_main_levels_checks  `--scope pictures` is engine3, tour3, pictures and tablet12
+  the_set_is_every_picture_check_of_the_main_level  what the group selects (every renderer, both other discs on Direct3D 12, the tablet's
+                            part, the declared check) and what it leaves out; a sibling play is taken by its name
   github_group              the group `github` (no local check: read after the move) is on the rows of code, the test driver, the
                             renderers, the importer, Android and the unit tests, and `github-first` (waited for before the move) on
                             `.github/**` and in the full run; documents, tools, test data and pictures have neither (the forms and
@@ -50,25 +56,25 @@ class Rows(unittest.TestCase):
         cases = [
             (("docs/plan/04-GATE-AND-MAIN.md", "README.md", "docs/plan/ledger.tsv"), ["repo"]),
             (("tests/pictures/approved.tsv",), ["repo"]),
-            (("PICTURES-CHANGE.txt",), ["repo"]),
+            (("PICTURES-CHANGE.txt",), ["repo", "engine3", "tour3", "pictures", "tablet12"]),
             (("tools/plan/plan.py", "tools/gate/gate.py"), ["repo", "tools"]),
-            (("native/petari/src/Game/Foo.cpp",), ["repo", "build", "unit", "start", "engine1", "tour1", "android", "github"]),
-            (("runtime/src/render/renderer_common.cpp",), ["repo", "build", "unit", "start", "engine1", "engine3", "tour1", "tour3", "validate", "android", "github"]),
-            (("runtime/include/galaxy/render/renderer.h",), ["repo", "build", "unit", "start", "engine1", "engine3", "tour1", "tour3", "validate", "android", "github"]),
-            (("runtime/src/audio/mixer.cpp",), ["repo", "build", "unit", "start", "engine1", "tour1", "android", "github"]),
-            (("platform/sdl/host.cpp",), ["repo", "build", "unit", "start", "engine1", "tour1", "android", "github"]),
-            (("crates/nebula-import/src/lib.rs",), ["repo", "import", "android", "github"]),
+            (("native/petari/src/Game/Foo.cpp",), ["repo", "build", "unit", "start", "engine3", "tour3", "pictures", "android", "tablet12", "github"]),
+            (("runtime/src/render/renderer_common.cpp",), ["repo", "build", "unit", "start", "engine3", "tour3", "pictures", "validate", "android", "tablet12", "github"]),
+            (("runtime/include/galaxy/render/renderer.h",), ["repo", "build", "unit", "start", "engine3", "tour3", "pictures", "validate", "android", "tablet12", "github"]),
+            (("runtime/src/audio/mixer.cpp",), ["repo", "build", "unit", "start", "engine3", "tour3", "pictures", "android", "tablet12", "github"]),
+            (("platform/sdl/host.cpp",), ["repo", "build", "unit", "start", "engine3", "tour3", "pictures", "android", "tablet12", "github"]),
+            (("crates/nebula-import/src/lib.rs",), ["repo", "engine3", "tour3", "pictures", "import", "android", "tablet12", "github"]),
             (("platform/android/app/build.gradle",), ["repo", "android", "tablet12", "github"]),   # repo: in every run (scope.ALWAYS)
-            (("runtime/src/render/vk/renderer_vk.cpp",), ["repo", "build", "unit", "start", "engine1", "engine3", "tour1", "tour3",
+            (("runtime/src/render/vk/renderer_vk.cpp",), ["repo", "build", "unit", "start", "engine3", "tour3", "pictures",
                                                           "validate", "android", "tablet12", "github"]),
-            (("tests/engine/boot/test.json",), ["repo", "build", "engine3"]),
+            (("tests/engine/boot/test.json",), ["repo", "build", "engine3", "tour3", "pictures", "tablet12"]),
             (("tests/android/walk/test.json",), ["repo", "android", "tablet12", "github"]),
-            (("tests/replays/stage.txt",), ["repo", "build", "tour1"]),
+            (("tests/replays/stage.txt",), ["repo", "build", "engine3", "tour3", "pictures", "tablet12"]),
             # The list of the unit-test programs: the unit tests and the build, no game group, not full (no Android build).
             (("cmake/unit_tests.cmake",), ["repo", "build", "unit", "github-first"]),
             (("tests/mods/anim/test.json",), ["repo"]),
-            (("tools/test_driver/luma_test/luma_test.c",), ["repo", "tools", "build", "unit", "start", "engine1", "tour1", "android", "github"]),
-            (("tools/lumacore/luma_test.py",), ["repo", "tools", "engine1", "tour1"]),
+            (("tools/test_driver/luma_test/luma_test.c",), ["repo", "tools", "build", "unit", "start", "engine3", "tour3", "pictures", "android", "tablet12", "github"]),
+            (("tools/lumacore/luma_test.py",), ["repo", "tools", "engine3", "tour3", "pictures", "tablet12"]),
             # The tablet's own runner: the Android build and the tablet's part, no PC tour and no GitHub part (it is no game code).
             (("tools/lumacore/luma_test_android.py",), ["repo", "tools", "android", "tablet12"]),
         ]
@@ -79,6 +85,40 @@ class Rows(unittest.TestCase):
             # Android build too (scope.measure_groups; gate_line_test.py has the cases by name).
             want = list(want) + scope.measure_groups(want)
             self.assertEqual(p.groups, [g for g in scope.GROUP_NAMES if g in want], paths)
+
+    def test_a_change_that_can_move_a_picture_takes_the_set(self):
+        """The rule of brief AF: a path that can move a picture takes the group `pictures` (and the tablet's 12 stops with it); a
+        document, plan data or a tool that is not part of the game takes none; a path no row names is full, which takes them too."""
+        moves = [("native/petari/src/Game/Foo.cpp",), ("runtime/src/audio/a.cpp",), ("runtime/src/render/a.cpp",),
+                 ("runtime/include/galaxy/render/a.h",), ("platform/sdl/a.cpp",), ("crates/nebula-import/src/a.rs",),
+                 ("tools/test_driver/luma_test/a.c",), ("tools/lumacore/luma_test.py",), ("tools/gate/gate_tour.py",),
+                 ("tools/verify/step_hash.py",), ("tools/verify/tours/tour_enterable.txt",), ("tests/engine/a/test.json",),
+                 ("tests/replays/a.tsv",), ("PICTURES-CHANGE.txt",), ("somewhere/no/row/names.bin",)]
+        for paths in moves:
+            p = plan(*paths)
+            self.assertTrue(p.takes_pictures, paths)
+            if not p.full:
+                for name in ("pictures", "engine3", "tour3", "tablet12"):
+                    self.assertIn(name, p.groups, paths)
+        stays = [("docs/plan/04-GATE-AND-MAIN.md",), ("README.md",), ("docs/plan/ledger.tsv",), ("tools/gate/gate.py",),
+                 ("tools/gate/pictures.py",), ("tools/gate/scope.tsv",), ("tools/plan/plan.py",), ("tests/pictures/approved.tsv",),
+                 ("tests/mods/a/test.json",), ("tests/measure/a.json",), ("tests/pace/a.json",), ("tests/unit/a.cpp",),
+                 ("cmake/unit_tests.cmake",), (".github/workflows/check.yml",), ("platform/android/app/a.kt",)]
+        for paths in stays:
+            p = plan(*paths)
+            self.assertFalse(p.takes_pictures, paths)
+            self.assertNotIn("pictures", p.groups, paths)
+            self.assertFalse(any(g in p.groups for g in ("engine3", "tour3")), "no PC picture is taken: %s" % (paths,))
+
+    def test_the_group_brings_the_tablet_and_the_main_levels_checks(self):
+        groups, full = scope.groups_from_text("pictures")
+        self.assertFalse(full)
+        self.assertEqual(groups, [g for g in scope.GROUP_NAMES if g in ("engine3", "tour3", "pictures", "tablet12")])
+        self.assertTrue(scope.Plan(groups, False, [], {}).takes_pictures)
+        self.assertFalse(scope.Plan(["repo"], False, [], {}).takes_pictures)
+        self.assertTrue(scope.Plan([], True, [], {}).takes_pictures, "a full run takes every picture the main level does")
+        added = scope.with_group(plan("docs/a.md"), "pictures")
+        self.assertIn("tablet12", added.groups)
 
     def test_github_group(self):
         # The group `github` switches GitHub's part of a landing on (package T8a); it stands for no local check.
@@ -120,8 +160,9 @@ class Rows(unittest.TestCase):
                       ("crates/nebula-import/src/a.rs",)):
             groups = plan(*paths).groups
             self.assertIn("android", groups, paths)
-            if paths[0] not in ("runtime/src/render/vk/a.cpp",):
-                self.assertNotIn("tablet12", groups, "the build only, not the tablet: %s" % (paths,))
+            # Every one of them can move a picture, so it takes the tablet's 12 stops with the pictures (the group `pictures`).
+            self.assertIn("tablet12", groups, paths)
+            self.assertIn("pictures", groups, paths)
         for paths in (("docs/a.md",), ("tools/gate/gate.py",), ("tests/unit/a.cpp",), ("tests/engine/a/test.json",),
                       ("tools/lumacore/luma_test.py",)):
             self.assertNotIn("android", plan(*paths).groups, paths)
@@ -132,7 +173,8 @@ class Rows(unittest.TestCase):
         paths = ["docs/a.md", "crates/nebula-import/src/x.rs", "runtime/src/audio/a.cpp", "platform/android/app/a.kt"]
         a = plan(*paths)
         self.assertEqual(a.groups, [g for g in scope.GROUP_NAMES if g in (
-            "repo", "build", "unit", "start", "engine1", "tour1", "import", "android", "tablet12", "github", "measure_pc", "measure_tablet")])
+            "repo", "build", "unit", "start", "engine3", "tour3", "pictures", "import", "android", "tablet12", "github", "measure_pc",
+            "measure_tablet")])
         self.assertEqual(plan(*reversed(paths)).groups, a.groups)
         self.assertEqual(plan("docs/a.md", "native/b.cpp").groups, plan("native/b.cpp").groups,
                          "a document beside code adds nothing of its own")
@@ -170,6 +212,23 @@ class Rows(unittest.TestCase):
     def test_paths_with_backslashes_match(self):
         self.assertEqual(plan("docs\\plan\\a.md").groups, ["repo"])
 
+    def test_the_site_is_repo_only(self):
+        """A change that holds only files of website/ (a post's pictures, a page's json) runs the repository checks and is not full;
+        beside a game file it adds nothing to what the game file brings."""
+        for paths in (("website/content/blog/x/a.jpg", "website/content/pages/home.json"), ("website/content/blog/x/index.md",),
+                      ("website/index.html", "website/scripts/render-blog.mjs", "website/package-lock.json")):
+            p = plan(*paths)
+            self.assertFalse(p.full, paths)
+            self.assertEqual(p.groups, ["repo"], paths)
+            self.assertEqual(scope.check_patterns(p.groups), ["repo/*"], paths)
+        game = plan("runtime/src/audio/mixer.cpp")
+        both = plan("website/content/pages/home.json", "runtime/src/audio/mixer.cpp")
+        self.assertEqual(both.groups, game.groups)
+        self.assertFalse(both.full)
+        self.assertTrue(plan("website/a.jpg", "installer/b.ps1").full, "a file of the site does not excuse one no row names")
+        self.assertTrue(scope.path_matches("website/content/blog/x/a.jpg", "website/**"))
+        self.assertFalse(scope.path_matches("websites/a.jpg", "website/**"))
+
     def test_patterns(self):
         self.assertTrue(scope.path_matches("docs/a/b/c.md", "docs/**"))
         self.assertTrue(scope.path_matches("a/b/c.md", "*.md"), "a pattern with no folder names a file anywhere")
@@ -188,15 +247,40 @@ class Mods(unittest.TestCase):
     def is_mod(self, name):
         return name.startswith("mods") or name == "lumalink"
 
-    def test_mods_off_keeps_the_mod_suites_out_of_full_and_the_nightly(self):
-        self.assertEqual(TABLE.mods, "off", "the tree's table says off now")
+    def test_the_table_says_full_and_off_keeps_the_mod_suites_out(self):
+        """The owner's 12-05 answer (46a2ca5664): tools/gate/scope.tsv mods = full. Each level carries its mod checks, no more;
+        --mods off still takes every one out of every level."""
+        self.assertEqual(TABLE.mods, "full", "the tree's table says full since 12-05")
         _, planned, _ = gate.read_lists()
-        for level in ("quick", "main", "long", "final"):
-            got = {n for n in self.needs(level) if self.is_mod(n) and n not in planned}
-            self.assertEqual(got, set(), level)
-        # `full` is the main level on the native game: it holds no mod check.
-        self.assertNotIn("lumalink", self.needs("main"))
-        self.assertNotIn("mods-asan/d3d12", self.needs("long"))
+        carried = {"quick": {"lumalink", "mods/d3d12"},
+                   "main": {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "two-mods", "mods/tablet-quick"},
+                   "long": {"mods-asan/d3d12", "mods/tablet"},
+                   "final": {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "two-mods", "mods-asan/d3d12", "mods/tablet-quick"}}
+        for level, want in carried.items():
+            got = {n for n in self.needs(level) if (self.is_mod(n) or n == "two-mods") and n not in planned}
+            self.assertEqual(got, want, level)
+            off = {n for n in self.needs(level, "--mods", "off") if (self.is_mod(n) or n == "two-mods") and n not in planned}
+            self.assertEqual(off, set(), "%s with --mods off" % level)
+        self.assertNotIn("mods/d3d12", self.needs("long"), "the long run's tours carry the mod tests on the sanitizer build")
+
+    def test_the_final_tablet_mods_are_a_run_of_their_own(self):
+        """The owner's split of 12-07: the final check's tablet part plays the quick set; --final --only mods/tablet plays every
+        test on the tablet, under the tablet's lock alone (no gate lock, no long lock); any other --only keeps the gate lock."""
+        known, planned, _ = gate.read_lists()
+        args = gate.parser().parse_args(["--final", "--tablet", "T", "--only", "mods/tablet"])
+        needs = set(gate.run_checks(args, known, planned, dry=True).needs)
+        self.assertIn("mods/tablet", needs)
+        self.assertNotIn("mods/tablet-quick", needs)
+        chosen = gate.select(gate.run_checks(args, known, planned, dry=True).needs, ["mods/tablet"])
+        self.assertTrue({"mods/tablet", "tablet/prepare", "tablet/remove", "build/android"} <= chosen, sorted(chosen))
+        self.assertFalse({"tour/tablet", "tour/d3d12", "mods/d3d12", "measure/full"} & chosen, sorted(chosen))
+        self.assertEqual(gate.locks_for("final", ["mods/tablet"], "G", "L"), [])
+        self.assertEqual(gate.locks_for("final", ["mods/tablet", "tour/tablet"], "G", "L"), ["G"])
+        self.assertEqual(gate.locks_for("main", ["mods/tablet"], "G", "L"), ["G"])
+        self.assertEqual(gate.locks_for("final", [], "G", "L"), ["G", "L"])
+        whole = self.needs("final")
+        self.assertIn("mods/tablet-quick", whole)
+        self.assertNotIn("mods/tablet", whole, "the final check's gate lock never waits on every mod test on the tablet")
 
     def test_the_switch_brings_them_back(self):
         main = self.needs("main", "--mods", "short")
@@ -213,17 +297,63 @@ class Mods(unittest.TestCase):
         finally:
             gate.table_mods = old
 
-    def test_a_landing_never_carries_them_by_default(self):
-        self.assertFalse(any(self.is_mod(n) for n in self.needs(gate.LAND_LEVEL)))
+    def test_a_landing_carries_the_three_renderers_mods_by_default(self):
+        """With mods = full a landing's checks hold the mods of every renderer and LumaLink's check, not the two-mod tests,
+        the sanitizer's or the tablet's; with --mods off none."""
+        got = {n for n in self.needs(gate.LAND_LEVEL) if self.is_mod(n) or n == "two-mods"}
+        self.assertEqual(got, {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11"})
+        self.assertFalse(any(self.is_mod(n) or n == "two-mods" for n in self.needs(gate.LAND_LEVEL, "--mods", "off")))
 
 
 class Groups(unittest.TestCase):
     def setUp(self):
         known, planned, _ = gate.read_lists()
         args = gate.parser().parse_args(["--main", "--tablet", "T"])
-        args.mode = gate.LAND_LEVEL
+        args.mode = "main"      # the main level registers every name a landing's level does, and the other discs' tours
+        args.paths_new = True   # and a change of switched code its paths/* (R3.2a)
         self.dry = gate.run_checks(args, known, planned, dry=True)
         self.needs = self.dry.needs
+
+    def test_paths_only_for_switched_code(self):
+        """R3.2a: paths/<renderer> (the 12 stops again with `paths new`) is in a run only when a changed file is switched code;
+        it brings the normal tour of its renderer, whose pictures it is held to."""
+        chosen = scope.select(self.needs, ["paths"])
+        self.assertEqual(chosen, {"paths/d3d12", "paths/vulkan", "paths/d3d11", "tour/d3d12", "tour/vulkan", "tour/d3d11",
+                                  "build/windows", "data/RMGE01"})
+        known, planned, _ = gate.read_lists()
+        args = gate.parser().parse_args(["--main", "--tablet", "T"])
+        args.mode = "main"
+        plain = gate.run_checks(args, known, planned, dry=True).needs
+        self.assertFalse(any(n.startswith("paths/") for n in plain), "no paths/* without switched code")
+        for path in ("native/petari/src/Game/Render/Material.cpp", "native/petari/include/Game/Render/RenderPath.hpp",
+                     "runtime/src/render/core/draw_walker.cpp", "tools/test_driver/extension/harness.cpp"):
+            self.assertTrue(scope.touches([path], scope.SWITCHED_CODE), path)
+            self.assertTrue(scope.touches(["docs/a.md", path.replace("/", "\\")], scope.SWITCHED_CODE), path)
+        for path in ("native/petari/src/Game/Foo.cpp", "runtime/src/render/renderer_d3d12.cpp", "docs/engine/FRAME-MODEL.md"):
+            self.assertFalse(scope.touches([path], scope.SWITCHED_CODE), path)
+        self.assertFalse(scope.touches([], scope.SWITCHED_CODE), "no file known: nothing added")
+
+    def test_a_landing_scope_text_plays_paths_for_switched_code(self):
+        """R3.2a: `gate.py land` gives the inner gate its groups as text (GateChecker.command), which never names `paths`: the inner
+        gate reads the changed files itself, and a change of switched code plays paths/* (with the normal tours they are held to)
+        whatever the text; other files do not, and an unknown change plays them only when the text names the group."""
+        known, planned, _ = gate.read_lists()
+        switched = ["docs/a.md", "native/petari/src/Game/Render/Material.cpp"]
+        for text, changed, want in (("tour3", switched, True), ("tour3", ["docs/a.md", "runtime/src/render/renderer_d3d12.cpp"], False),
+                                    ("tour3", None, False), ("paths", None, True), ("full", switched, True), ("auto", switched, True),
+                                    ("auto", ["docs/a.md"], False)):
+            args = gate.parser().parse_args(["--main", "--scope", text, "--tablet", "T"])
+            plan, why = gate.scope_plan(args, lambda: (changed, None if changed is not None else "no main to compare with"))
+            if text == "auto" and changed is None:
+                continue
+            self.assertIsNone(why, text)
+            self.assertEqual(args.paths_new, want, "%s with %s" % (text, changed))
+            if text == "tour3":
+                args.mode = gate.LAND_LEVEL
+                chosen = gate.landing_selection(args, plan, [], known, planned)
+                for r in ("d3d12", "vulkan", "d3d11"):
+                    self.assertEqual("paths/%s" % r in chosen, want, "%s with %s: %s" % (text, changed, sorted(chosen)))
+                    self.assertIn("tour/%s" % r, chosen)
 
     def test_groups_name_real_checks(self):
         import fnmatch
@@ -244,6 +374,25 @@ class Groups(unittest.TestCase):
         tablet = scope.select(self.needs, ["tablet12"])
         self.assertTrue({"tablet/prepare", "build/android", "tour/tablet", "tablet/remove", "tour/tablet-pc", "build/windows",
                          "data/RMGE01"} <= tablet, "the tablet's part needs the data too")
+
+    def test_the_set_is_every_picture_check_of_the_main_level(self):
+        """The group `pictures` selects the main level's picture checks and what they need, and takes a sibling play (a stop a
+        declaration names, on another disc's Direct3D 11 or Vulkan) by its name; it leaves the other checks of a landing out."""
+        chosen = scope.select(self.needs, scope.groups_from_text("pictures")[0])
+        must = {"engine/d3d12", "engine/vulkan", "engine/d3d11", "pictures/engine/vulkan", "tour/d3d12", "tour/vulkan", "tour/d3d11",
+                "pictures/tour/d3d11", "tour-RMGP01/d3d12", "tour-RMGJ01/d3d12", "pictures/tour-RMGP01/d3d12",
+                "pictures/tour-RMGJ01/d3d12", "replays/d3d12", "replays/vulkan", "replays/d3d11", "tour/tablet", "pictures/tablet",
+                "tablet/prepare", "build/android", "pictures/declared", "data/RMGP01", "data/RMGJ01", "build/windows"}
+        self.assertTrue(must <= chosen, sorted(must - chosen))
+        for left_out in ("validate/d3d12", "unit/windows", "start/vulkan", "rust", "import/collision/RMGE01", "repo/audit"):
+            self.assertNotIn(left_out, chosen)
+        needs = dict(self.needs)
+        needs["tour-RMGP01/vulkan"] = {"build/windows", "data/RMGE01", "data/RMGP01"}
+        needs["pictures/tour-RMGP01/vulkan"] = {"tour-RMGP01/vulkan"}
+        needs["pictures/declared"] = set(needs["pictures/declared"]) | {"pictures/tour-RMGP01/vulkan"}
+        again = scope.select(needs, scope.groups_from_text("pictures")[0])
+        self.assertTrue({"tour-RMGP01/vulkan", "pictures/tour-RMGP01/vulkan"} <= again)
+        self.assertNotIn("tour-RMGP01/vulkan", scope.select(needs, scope.groups_from_text("tour3")[0]), "the other groups do not")
 
     def test_validate_is_in_every_renderer_landing_and_nowhere_else(self):
         """T12: the debug layers' lane (validate/<renderer>, the 12-stop tour with the layer on) belongs to the two renderer rows."""

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The shared Vulkan device, its submissions and deferred destruction (vk_context.h).
 #include "galaxy/render/vk/vk_context.h"
+#include "galaxy/path_text.h"
 #include "galaxy/benchmark.h"
 #include "galaxy/launch_args.h"
+#include "galaxy/render/gpu_drains.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/release_worker.h"
 #include "galaxy/render/renderer_choice.h"
 #include "galaxy/runtime_settings.h"
 
@@ -15,6 +18,7 @@
 
 #if defined(_WIN32)
 #include "galaxy/windows_api.h"
+#include "galaxy/windows_later.h"
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <xess/xess_vk.h>
@@ -34,6 +38,8 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <mutex>
+#include <set>
 #include <string>
 
 #if !defined(_WIN32)
@@ -49,6 +55,8 @@ namespace galaxy::render::vk {
 
 namespace {
 std::array<std::atomic<std::int64_t>, static_cast<unsigned>(DriverCall::Count)> g_driver_cpu{};
+void count_pass_commands() noexcept;  // below: --diagnostics gpu-passes
+void count_drains() noexcept;         // below: GPU drains in play
 }  // namespace
 
 std::int64_t thread_cpu_ns() noexcept {
@@ -105,7 +113,27 @@ bool has_layer(const char* name) {
                        [name](const VkLayerProperties& layer) { return std::strcmp(layer.layerName, name) == 0; });
 }
 
+// --diagnostics vk10-min: of the extensions only those the Vulkan 1.0 path needs (an Android 8 phone's driver may list
+// no more); every other one reads as missing, so each feature takes its fallback. The debug messenger stays (it reports,
+// it changes nothing drawn), and a portability device's extension stays (it must be enabled where it is listed).
+bool vulkan_10_min() {
+    return ::galaxy::diagnosing(::galaxy::kDiagnoseVulkan10Min);
+}
+
+bool kept_at_vulkan_10_min(const char* name) {
+    for (const char* kept : {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
+                             VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_MAINTENANCE1_EXTENSION_NAME, "VK_KHR_portability_subset"}) {
+        if (std::strcmp(name, kept) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool has_instance_extension(const char* name) {
+    if (vulkan_10_min() && !kept_at_vulkan_10_min(name)) {
+        return false;
+    }
     std::uint32_t count = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> extensions(count);
@@ -122,7 +150,7 @@ std::uint32_t dxgi_subsystem(std::uint64_t luid) {
     if (luid == 0u) {
         return 0u;
     }
-    const HMODULE module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const HMODULE module = ::galaxy::win::load_system_library(L"dxgi.dll");
     using Create = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = module != nullptr ? reinterpret_cast<Create>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
@@ -150,7 +178,7 @@ std::uint32_t dxgi_subsystem(std::uint64_t luid) {
 // Windows' graphics settings), by LUID, so Vulkan takes the GPU Direct3D takes. Empty where DXGI 1.6 is missing.
 std::vector<std::uint64_t> dxgi_performance_order() {
     std::vector<std::uint64_t> order;
-    const HMODULE module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const HMODULE module = ::galaxy::win::load_system_library(L"dxgi.dll");
     using Create = HRESULT(WINAPI*)(REFIID, void**);
     const auto create = module != nullptr ? reinterpret_cast<Create>(GetProcAddress(module, "CreateDXGIFactory1")) : nullptr;
     Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
@@ -201,6 +229,9 @@ Adapter adapter_of(VkPhysicalDevice device) {
 }
 
 bool has_device_extension(VkPhysicalDevice device, const char* name) {
+    if (vulkan_10_min() && !kept_at_vulkan_10_min(name)) {
+        return false;
+    }
     std::uint32_t count = 0;
     vkEnumerateDeviceExtensionProperties(device, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> extensions(count);
@@ -222,7 +253,7 @@ VkResult load_vulkan() {
 #if defined(NEBULA_ADRENOTOOLS)
     const LaunchArgs& args = launch_args();
     if (!args.gpu_driver.empty() && !args.gpu_driver_library.empty() && !args.gpu_driver_hooks.empty()) {
-        const std::string folder = args.gpu_driver.string() + "/";
+        const std::string folder = galaxy::path_text(args.gpu_driver) + "/";
         void* vulkan = adrenotools_open_libvulkan(RTLD_NOW | RTLD_LOCAL, ADRENOTOOLS_DRIVER_CUSTOM, nullptr,
                                                   args.gpu_driver_hooks.c_str(), folder.c_str(),
                                                   args.gpu_driver_library.c_str(), nullptr, nullptr);
@@ -275,7 +306,7 @@ Texture::~Texture() {
         if (image_handle != VK_NULL_HANDLE) {
             vmaDestroyImage(allocator, image_handle, allocation_handle);
         }
-    });
+    }, true);
 }
 
 Buffer::~Buffer() {
@@ -291,7 +322,7 @@ Buffer::~Buffer() {
     context.defer([=] {
         owner->release_address(address_base);
         vmaDestroyBuffer(allocator, buffer_handle, allocation_handle);
-    });
+    }, true);
 }
 
 Context& Context::get() noexcept {
@@ -354,7 +385,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     }
 #if defined(_WIN32)
     // DLSS: what Streamline needs of the instance, where its files and an RTX adapter are here.
-    bool streamline = streamline_vk::start();
+    bool streamline = !vulkan_10_min() && streamline_vk::start();
     if (streamline) {
         for (const char* name : streamline_vk::needs().instance_extensions) {
             streamline = streamline && has_instance_extension(name);
@@ -375,7 +406,8 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
 #endif
 #if defined(_WIN32)
     // XeSS's instance needs, where its library is here.
-    if (const auto required = xess_library::get<decltype(xessVKGetRequiredInstanceExtensions)>("xessVKGetRequiredInstanceExtensions")) {
+    if (const auto required = vulkan_10_min() ? nullptr
+                              : xess_library::get<decltype(xessVKGetRequiredInstanceExtensions)>("xessVKGetRequiredInstanceExtensions")) {
         std::uint32_t count = 0u;
         const char* const* names = nullptr;
         std::uint32_t version = 0u;
@@ -391,6 +423,11 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         }
     }
 #endif
+    // --diagnostics vk10-min: the instance an Android 8 phone's loader gives (Vulkan 1.0), whatever this loader offers.
+    if (vulkan_10_min()) {
+        app.apiVersion = VK_API_VERSION_1_0;
+        std::fprintf(stderr, "[vulkan] vk10-min: a Vulkan 1.0 instance, of the extensions only the 1.0 path's\n");
+    }
     // Present modes chosen per present (VK_EXT_swapchain_maintenance1, or its KHR form): it needs the surface extension of its
     // own kind and surface capabilities 2 on the instance; the device side is decided with the device.
     if (const char* const surface_maintenance = has_instance_extension("VK_KHR_surface_maintenance1") ? "VK_KHR_surface_maintenance1"
@@ -608,7 +645,9 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     device_name_ = properties_.deviceName;
     // Vulkan 1.0 in use (a 1.0 device, or a 1.0 loader's instance): the parts of 1.1 Nebula uses come from the extensions
     // they were promoted from.
-    const bool vulkan_1_0 = std::min(app.apiVersion, properties_.apiVersion) < VK_API_VERSION_1_1;
+    // The version in use: the lower of the instance's and the device's (a device's newer core is not this instance's).
+    const std::uint32_t version_in_use = std::min(app.apiVersion, properties_.apiVersion);
+    const bool vulkan_1_0 = version_in_use < VK_API_VERSION_1_1;
     if (vulkan_1_0) {
         // Every physical-device query of 1.1 below goes to the extension's command of the same signature (spec, "Extending
         // Physical Device Core Functionality").
@@ -655,6 +694,9 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     bc_textures_ = available.textureCompressionBC == VK_TRUE;
     astc_textures_ = available.textureCompressionASTC_LDR == VK_TRUE;
     pipeline_statistics_ = available.pipelineStatisticsQuery == VK_TRUE;
+    // A secondary command buffer run while the frame's statistics query is open (RendererVk's held scene pass).
+    enabled.inheritedQueries = available.inheritedQueries;
+    inherited_queries_ = available.inheritedQueries == VK_TRUE;
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -721,11 +763,12 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         const bool room = images >= kBindlessTextureSlotsMin &&
                           limits.maxDescriptorSetUpdateAfterBindSamplers >= kBindlessSamplerSlots &&
                           limits.maxPerStageDescriptorUpdateAfterBindSamplers >= kBindlessSamplerSlots;
-        bindless_ = bits && room;
+        bindless_ = bits && room && !quirks_.bound_tables;
         texture_array_max_ = bindless_ ? static_cast<std::uint32_t>(images) : 0u;
-        indexing_note = bindless_ ? "descriptor indexing"
-                        : !bits   ? "descriptor indexing lacks a needed feature"
-                                  : "descriptor indexing limits below the texture and sampler arrays";
+        indexing_note = bindless_               ? "descriptor indexing"
+                        : !bits                 ? "descriptor indexing lacks a needed feature"
+                        : !room                 ? "descriptor indexing limits below the texture and sampler arrays"
+                                                : "the driver reads an image array to its layout's bound at each draw";
     }
     {
         // A bound table's maps: the per-stage image and sampler limits, and what maxPerStageResources leaves in the fragment
@@ -806,7 +849,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     // Timeline semaphores: the core feature of Vulkan 1.2 or the extension's, wherever the device has it. One for the graphics
     // queue's frame sync (submit, completed_value, wait) and, with a transfer-only queue family, one for that queue's copies.
     bool timeline_wanted = false;
-    if (properties_.apiVersion >= VK_API_VERSION_1_2 ||
+    if (version_in_use >= VK_API_VERSION_1_2 ||
         has_device_extension(physical_, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
         VkPhysicalDeviceTimelineSemaphoreFeatures have{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -896,7 +939,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     // its feature, and SHADER_READ_ONLY_OPTIMAL among the layouts it copies into, where the textures rest.
     VkPhysicalDeviceHostImageCopyFeaturesEXT host_copy{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT};
     if (has_device_extension(physical_, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) &&
-        (properties_.apiVersion >= VK_API_VERSION_1_3 ||
+        (version_in_use >= VK_API_VERSION_1_3 ||
          (has_device_extension(physical_, VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME) &&
           has_device_extension(physical_, VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME)))) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -918,7 +961,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         }
         if (host_image_copy_) {
             device_extensions.push_back(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
-            if (properties_.apiVersion < VK_API_VERSION_1_3) {
+            if (version_in_use < VK_API_VERSION_1_3) {
                 device_extensions.push_back(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME);
                 device_extensions.push_back(VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME);
             }
@@ -969,9 +1012,57 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         present_id2.pNext = nullptr;
         present_wait2.pNext = nullptr;
         present_timing.pNext = nullptr;
-        // Only the reports: no present at a time asked for.
-        present_timing.presentAtAbsoluteTime = VK_FALSE;
+        // A present at an absolute time where the device offers it (each picture asks the refresh it was drawn for);
+        // never at a time relative to the one before.
+        present_at_time_ = present_timing_ && present_timing.presentAtAbsoluteTime == VK_TRUE;
+        present_timing.presentAtAbsoluteTime = present_at_time_ ? VK_TRUE : VK_FALSE;
         present_timing.presentAtRelativeTime = VK_FALSE;
+    }
+    // --diagnostics present-records (G10.11's trace): the GPU's timestamps read in the presents' clock, by calibrated
+    // timestamps under either name, where present timing has not enabled them already. Off, the device is made as before.
+    if (present_timing_) {
+        gpu_calibration_ = 1;
+    } else if (::galaxy::diagnosing(::galaxy::kDiagnosePresentRecords)) {
+        if (has_device_extension(physical_, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+            device_extensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+            gpu_calibration_ = 1;
+        } else if (has_device_extension(physical_, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) {
+            device_extensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+            gpu_calibration_ = 2;
+        }
+    }
+    // --diagnostics gpu-passes (G10.11): a tiler's tiles for each framebuffer (note_tiles), where the driver offers them.
+    VkPhysicalDeviceTilePropertiesFeaturesQCOM tiles{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM};
+    if (::galaxy::diagnosing(::galaxy::kDiagnoseGpuPasses) && has_device_extension(physical_, VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        features.pNext = &tiles;
+        vkGetPhysicalDeviceFeatures2(physical_, &features);
+        tile_properties_ = tiles.tileProperties == VK_TRUE;
+        if (tile_properties_) {
+            device_extensions.push_back(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
+        }
+        tiles.pNext = nullptr;
+    }
+    // --diagnostics gpu-passes (G10.11): the GPU's own counters the driver offers through VK_KHR_performance_query, named
+    // once ([vk-counters]), so a split of the GPU's time by unit (vertex, binning, low-resolution depth, fetch) knows what it
+    // can read. Only listed: no counter is enabled or read.
+    if (::galaxy::diagnosing(::galaxy::kDiagnoseGpuPasses)) {
+        if (!has_device_extension(physical_, VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME) ||
+            vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR == nullptr) {
+            std::fprintf(stderr, "[vk-counters] VK_KHR_performance_query not offered\n");
+        } else {
+            std::uint32_t count = 0u;
+            vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(physical_, queue_family_, &count, nullptr, nullptr);
+            std::vector<VkPerformanceCounterKHR> counters(count, VkPerformanceCounterKHR{VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR});
+            std::vector<VkPerformanceCounterDescriptionKHR> names(
+                count, VkPerformanceCounterDescriptionKHR{VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR});
+            vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(physical_, queue_family_, &count, counters.data(),
+                                                                             names.data());
+            std::fprintf(stderr, "[vk-counters] %u counters on the graphics queue\n", count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                std::fprintf(stderr, "[vk-counters] %u %s / %s\n", i, names[i].category, names[i].name);
+            }
+        }
     }
     // A present mode per present (the surface side was enabled on the instance): swapchain maintenance 1 and its feature.
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT swap_maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
@@ -1129,6 +1220,10 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         pipeline_library.pNext = const_cast<void*>(device_info.pNext);
         device_info.pNext = &pipeline_library;
     }
+    if (tile_properties_) {
+        tiles.pNext = const_cast<void*>(device_info.pNext);
+        device_info.pNext = &tiles;
+    }
     if (timeline_wanted && !core_12) {
         timeline_features.pNext = const_cast<void*>(device_info.pNext);
         device_info.pNext = &timeline_features;
@@ -1274,6 +1369,10 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         return fail("vkCreateDevice failed");
     }
     volkLoadDevice(device_);
+    count_drains();
+    if (::galaxy::diagnosing(::galaxy::kDiagnoseGpuPasses)) {
+        count_pass_commands();
+    }
     fault_reported_.store(false, std::memory_order_relaxed);
     simulated_loss_.store(false, std::memory_order_relaxed);
     loss_was_simulated_ = false;
@@ -1337,8 +1436,11 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     allocator_info.instance = instance_;
     allocator_info.pVulkanFunctions = &functions;
     // Blocks of a large heap: VMA makes the first ones 1/8, 1/4 and 1/2 of this, so a device holds about what it places
-    // (8 MB first, against 32 MB with VMA's 256 MB default). Larger resources than half of it have memory of their own.
-    allocator_info.preferredLargeHeapBlockSize = VkDeviceSize{64} << 20u;
+    // (2 MB first, against 32 MB with VMA's 256 MB default). Resources larger than half of it (an RGBA8 picture from
+    // 1920x1080 on) have memory of their own, given back whole when freed: with 64 MB blocks a 19 MB picture freed left
+    // its block 45 MB empty, and VMA keeps one empty block a memory type (2A, the tablet's allocator map: 496 MB of
+    // blocks for 312 MB used, 64 + 45 + 45 MB of it in three such blocks; 16 MB blocks: 343 MB).
+    allocator_info.preferredLargeHeapBlockSize = VkDeviceSize{16} << 20u;
     if (memory_budget_) {
         allocator_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
     }
@@ -1415,6 +1517,7 @@ void Context::shutdown() noexcept {
 #if defined(_WIN32)
     streamline_vk::shutdown();
 #endif
+    release_wait();  // what collect() gave the release worker, before the allocator and the device go
     {
         std::lock_guard<std::mutex> lock(deferred_mutex_);
         for (Deferred& deferred : deferred_) {
@@ -1709,6 +1812,78 @@ bool Context::wait(std::uint64_t value, std::uint64_t timeout_ns) {
 
 namespace {
 
+// --diagnostics gpu-passes: volk's draw and attachment clear pointers wrapped to count (Context::pass_commands).
+std::atomic<std::uint64_t> g_pass_commands{0};
+PFN_vkCmdDraw g_draw = nullptr;
+PFN_vkCmdDrawIndexed g_draw_indexed = nullptr;
+PFN_vkCmdDrawIndirect g_draw_indirect = nullptr;
+PFN_vkCmdDrawIndexedIndirect g_draw_indexed_indirect = nullptr;
+PFN_vkCmdClearAttachments g_clear_attachments = nullptr;
+
+void VKAPI_PTR counted_draw(VkCommandBuffer c, std::uint32_t n, std::uint32_t i, std::uint32_t v, std::uint32_t f) {
+    g_pass_commands.fetch_add(1u, std::memory_order_relaxed);
+    g_draw(c, n, i, v, f);
+}
+void VKAPI_PTR counted_draw_indexed(VkCommandBuffer c, std::uint32_t n, std::uint32_t i, std::uint32_t x, std::int32_t v,
+                                    std::uint32_t f) {
+    g_pass_commands.fetch_add(1u, std::memory_order_relaxed);
+    g_draw_indexed(c, n, i, x, v, f);
+}
+void VKAPI_PTR counted_draw_indirect(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, std::uint32_t n, std::uint32_t s) {
+    g_pass_commands.fetch_add(1u, std::memory_order_relaxed);
+    g_draw_indirect(c, b, o, n, s);
+}
+void VKAPI_PTR counted_draw_indexed_indirect(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, std::uint32_t n,
+                                             std::uint32_t s) {
+    g_pass_commands.fetch_add(1u, std::memory_order_relaxed);
+    g_draw_indexed_indirect(c, b, o, n, s);
+}
+void VKAPI_PTR counted_clear_attachments(VkCommandBuffer c, std::uint32_t n, const VkClearAttachment* a, std::uint32_t r,
+                                         const VkClearRect* rects) {
+    g_pass_commands.fetch_add(1u, std::memory_order_relaxed);
+    g_clear_attachments(c, n, a, r, rects);
+}
+
+// After volkLoadDevice, which sets the pointers again.
+void count_pass_commands() noexcept {
+    g_draw = vkCmdDraw;
+    vkCmdDraw = counted_draw;
+    g_draw_indexed = vkCmdDrawIndexed;
+    vkCmdDrawIndexed = counted_draw_indexed;
+    g_draw_indirect = vkCmdDrawIndirect;
+    vkCmdDrawIndirect = counted_draw_indirect;
+    g_draw_indexed_indirect = vkCmdDrawIndexedIndirect;
+    vkCmdDrawIndexedIndirect = counted_draw_indexed_indirect;
+    g_clear_attachments = vkCmdClearAttachments;
+    vkCmdClearAttachments = counted_clear_attachments;
+}
+
+// GPU drains in play (gpu_drains.h): volk's two wait-idle pointers wrapped, so a drain made through either is counted
+// wherever it is made (the FFX library's through ffx_vk_forward too); none is skipped.
+PFN_vkDeviceWaitIdle g_device_wait_idle = nullptr;
+PFN_vkQueueWaitIdle g_queue_wait_idle = nullptr;
+
+VkResult VKAPI_PTR counted_device_wait_idle(VkDevice device) {
+    gpu_drains::note("vulkan", "vkDeviceWaitIdle");
+    return g_device_wait_idle(device);
+}
+VkResult VKAPI_PTR counted_queue_wait_idle(VkQueue queue) {
+    gpu_drains::note("vulkan", "vkQueueWaitIdle");
+    return g_queue_wait_idle(queue);
+}
+
+// After volkLoadDevice, which sets the pointers again.
+void count_drains() noexcept {
+    if (vkDeviceWaitIdle != counted_device_wait_idle) {
+        g_device_wait_idle = vkDeviceWaitIdle;
+        vkDeviceWaitIdle = counted_device_wait_idle;
+    }
+    if (vkQueueWaitIdle != counted_queue_wait_idle) {
+        g_queue_wait_idle = vkQueueWaitIdle;
+        vkQueueWaitIdle = counted_queue_wait_idle;
+    }
+}
+
 const char* fault_address_type(VkDeviceFaultAddressTypeEXT type) noexcept {
     switch (type) {
     case VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT: return "none";
@@ -1723,6 +1898,10 @@ const char* fault_address_type(VkDeviceFaultAddressTypeEXT type) noexcept {
 }
 
 }  // namespace
+
+std::uint64_t Context::pass_commands() noexcept {
+    return g_pass_commands.load(std::memory_order_relaxed);
+}
 
 // vkGetDeviceFaultInfoEXT twice, as the extension asks: the counts first, then the arrays sized by them (capped, so a driver
 // that reports a huge count cannot make this allocate without end).
@@ -1791,7 +1970,7 @@ void Context::report_device_fault(const char* where) noexcept {
             if (out) {
                 out.write(reinterpret_cast<const char*>(binary.data()), static_cast<std::streamsize>(sizes.vendorBinarySize));
                 std::fprintf(stderr, "[vulkan] device fault vendor binary: %llu bytes, %s\n",
-                             static_cast<unsigned long long>(sizes.vendorBinarySize), file.string().c_str());
+                             static_cast<unsigned long long>(sizes.vendorBinarySize), galaxy::path_text(file).c_str());
             }
         }
     } catch (...) {
@@ -1811,11 +1990,11 @@ std::uint64_t Context::submit_frame(std::span<const VkCommandBuffer> commands, V
     return value;
 }
 
-void Context::defer(std::function<void()> destroy) {
+void Context::defer(std::function<void()> destroy, bool on_worker) {
     // Commands recorded into the open frame may name the object: it waits for that frame's submission (a peek or
     // one-time submission in between carries none of them).
     std::lock_guard<std::mutex> lock(deferred_mutex_);
-    deferred_.push_back({0u, std::move(destroy), transfer_submitted_.load(std::memory_order_acquire)});
+    deferred_.push_back({0u, std::move(destroy), transfer_submitted_.load(std::memory_order_acquire), on_worker});
 }
 
 void Context::collect() {
@@ -1831,14 +2010,29 @@ void Context::collect() {
         due.assign(std::make_move_iterator(split), std::make_move_iterator(deferred_.end()));
         deferred_.erase(split, deferred_.end());
     }
+    // Images and buffers with their memory on the release worker: freeing an allocation takes 1 to 2 ms of driver and
+    // kernel (R-009, an upload ring's old buffer).
+    std::vector<std::function<void()>> released;
     for (Deferred& deferred : due) {
-        deferred.destroy();
+        if (deferred.on_worker) {
+            released.push_back(std::move(deferred.destroy));
+        } else {
+            deferred.destroy();
+        }
+    }
+    if (!released.empty()) {
+        release_later([released = std::move(released)] {
+            for (const std::function<void()>& destroy : released) destroy();
+        });
     }
 }
 
 std::shared_ptr<Texture> Context::create_texture(std::uint32_t width, std::uint32_t height, std::uint32_t levels,
                                                  VkFormat format, VkImageUsageFlags usage, bool render_target,
-                                                 const char* name, VkSampleCountFlagBits samples) {
+                                                 const char* name, VkSampleCountFlagBits samples, bool* no_memory) {
+    if (no_memory != nullptr) {
+        *no_memory = false;
+    }
     auto texture = std::make_shared<Texture>();
     VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image_info.imageType = VK_IMAGE_TYPE_2D;
@@ -1854,10 +2048,15 @@ std::shared_ptr<Texture> Context::create_texture(std::uint32_t width, std::uint3
     VmaAllocationCreateInfo alloc_info{};
     alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     VmaAllocationInfo allocated{};
-    if (vmaCreateImage(allocator_, &image_info, &alloc_info, &texture->image, &texture->allocation, &allocated) !=
-        VK_SUCCESS) {
+    if (const VkResult result =
+            vmaCreateImage(allocator_, &image_info, &alloc_info, &texture->image, &texture->allocation, &allocated);
+        result != VK_SUCCESS) {
+        if (no_memory != nullptr) {
+            *no_memory = result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         return {};
     }
+    name_allocation(texture->allocation, name);
     texture->format = format;
     texture->width = width;
     texture->height = height;
@@ -1988,8 +2187,76 @@ bool Context::heap_stats(HeapStats& device_local, HeapStats& other) const noexce
     return true;
 }
 
+void Context::name_allocation(VmaAllocation_T* allocation, const char* name) const noexcept {
+    // --diagnostics memory only: the allocator copies the name (a string per allocation), which allocator_map shows.
+    if (allocation != nullptr && name != nullptr && ::galaxy::diagnosing(::galaxy::kDiagnoseMemory)) {
+        vmaSetAllocationName(allocator_, allocation, name);
+    }
+}
+
+std::string Context::allocator_map() const {
+    if (allocator_ == nullptr) {
+        return {};
+    }
+    char* text = nullptr;
+    vmaBuildStatsString(allocator_, &text, VK_TRUE);
+    std::string out = text != nullptr ? text : "";
+    vmaFreeStatsString(allocator_, text);
+    for (char& c : out) {
+        if (c == '\n' || c == '\r' || c == '\t') {
+            c = ' ';
+        }
+    }
+    return out;
+}
+
+std::string Context::driver_heaps() const {
+    if (!memory_budget_ || physical_ == VK_NULL_HANDLE) {
+        return {};
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT extension{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 memory2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+    memory2.pNext = &extension;
+    vkGetPhysicalDeviceMemoryProperties2(physical_, &memory2);
+    std::string out;
+    char row[96];
+    for (std::uint32_t i = 0; i < memory2.memoryProperties.memoryHeapCount; ++i) {
+        const bool local = (memory2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u;
+        std::snprintf(row, sizeof(row), "%sh%u %s %.1f/%.0f", out.empty() ? "" : " | ", i, local ? "local" : "host",
+                      static_cast<double>(extension.heapUsage[i]) / (1024.0 * 1024.0),
+                      static_cast<double>(extension.heapBudget[i]) / (1024.0 * 1024.0));
+        out += row;
+    }
+    return out;
+}
+
+std::string Context::memory_type_stats() const {
+    if (allocator_ == nullptr) {
+        return {};
+    }
+    const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+    vmaGetMemoryProperties(allocator_, &properties);
+    VmaTotalStatistics total{};
+    vmaCalculateStatistics(allocator_, &total);
+    const auto mb = [](VkDeviceSize bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+    std::string out;
+    char row[192];
+    for (std::uint32_t i = 0; i < properties->memoryTypeCount; ++i) {
+        const VmaDetailedStatistics& type = total.memoryType[i];
+        if (type.statistics.blockCount == 0u) {
+            continue;
+        }
+        std::snprintf(row, sizeof(row), "%st%u/h%u blocks=%u %.1f used=%.1f allocations=%u free-ranges=%u largest-free=%.1f",
+                      out.empty() ? "" : " | ", i, properties->memoryTypes[i].heapIndex, type.statistics.blockCount,
+                      mb(type.statistics.blockBytes), mb(type.statistics.allocationBytes), type.statistics.allocationCount,
+                      type.unusedRangeCount, type.unusedRangeCount != 0u ? mb(type.unusedRangeSizeMax) : 0.0);
+        out += row;
+    }
+    return out;
+}
+
 MappedBuffer Context::create_mapped_buffer(std::uint64_t size, VkBufferUsageFlags usage, const char* name,
-                                           BufferPlace place) {
+                                           BufferPlace place, bool own_memory) {
     MappedBuffer out;
     VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     buffer_info.size = size;
@@ -2013,10 +2280,14 @@ MappedBuffer Context::create_mapped_buffer(std::uint64_t size, VkBufferUsageFlag
         alloc_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
         alloc_info.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
+    if (own_memory) {
+        alloc_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    }
     VmaAllocationInfo allocated{};
     if (vmaCreateBuffer(allocator_, &buffer_info, &alloc_info, &out.buffer, &out.allocation, &allocated) != VK_SUCCESS) {
         return {};
     }
+    name_allocation(out.allocation, name);
     out.mapped = static_cast<std::byte*>(allocated.pMappedData);
     out.size = size;
     if (name != nullptr) {
@@ -2026,8 +2297,8 @@ MappedBuffer Context::create_mapped_buffer(std::uint64_t size, VkBufferUsageFlag
 }
 
 std::shared_ptr<Buffer> Context::create_buffer(std::uint64_t size, VkBufferUsageFlags usage, const char* name,
-                                               BufferPlace place) {
-    MappedBuffer made = create_mapped_buffer(size, usage, name, place);
+                                               BufferPlace place, bool own_memory) {
+    MappedBuffer made = create_mapped_buffer(size, usage, name, place, own_memory);
     if (made.buffer == VK_NULL_HANDLE) {
         return {};
     }
@@ -2064,6 +2335,7 @@ std::shared_ptr<Buffer> Context::create_readback_buffer(std::uint64_t size, cons
         buffer->buffer = VK_NULL_HANDLE;
         return {};
     }
+    name_allocation(buffer->allocation, name);
     buffer->mapped = static_cast<std::byte*>(allocated.pMappedData);
     buffer->size = size;
     if (name != nullptr) {
@@ -2109,6 +2381,37 @@ void Context::release_address(std::uint64_t address) noexcept {
     free_address_ids_.push_back(static_cast<std::uint32_t>(id));
 }
 
+void Context::note_tiles(VkFramebuffer framebuffer, const char* what, std::uint32_t width, std::uint32_t height) const {
+    if (!tile_properties_ || framebuffer == VK_NULL_HANDLE || vkGetFramebufferTilePropertiesQCOM == nullptr) {
+        return;
+    }
+    static std::mutex lock;
+    static std::set<std::string> logged;
+    const std::string key = std::string(what) + " " + std::to_string(width) + "x" + std::to_string(height);
+    {
+        const std::lock_guard guard(lock);
+        if (!logged.insert(key).second) {
+            return;
+        }
+    }
+    std::uint32_t count = 0u;
+    vkGetFramebufferTilePropertiesQCOM(device_, framebuffer, &count, nullptr);
+    std::vector<VkTilePropertiesQCOM> tiles(count, VkTilePropertiesQCOM{VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM});
+    if (count != 0u) {
+        vkGetFramebufferTilePropertiesQCOM(device_, framebuffer, &count, tiles.data());
+    }
+    std::string text = "[vk-tiles] " + key + ":";
+    for (std::uint32_t s = 0; s < count; ++s) {
+        const VkTilePropertiesQCOM& t = tiles[s];
+        const std::uint32_t across = t.tileSize.width != 0u ? (width + t.tileSize.width - 1u) / t.tileSize.width : 0u;
+        const std::uint32_t down = t.tileSize.height != 0u ? (height + t.tileSize.height - 1u) / t.tileSize.height : 0u;
+        text += " subpass " + std::to_string(s) + " tile " + std::to_string(t.tileSize.width) + "x" +
+                std::to_string(t.tileSize.height) + " apron " + std::to_string(t.apronSize.width) + "x" +
+                std::to_string(t.apronSize.height) + " = " + std::to_string(across) + "x" + std::to_string(down) + " tiles;";
+    }
+    std::fprintf(stderr, "%s\n", text.c_str());
+}
+
 void Context::set_name(VkObjectType type, std::uint64_t handle, const char* name) const noexcept {
     if (!debug_names_ || vkSetDebugUtilsObjectNameEXT == nullptr) {
         return;
@@ -2136,11 +2439,19 @@ Resource* raw(const BufferRef& buffer) noexcept {
 // (vk::kMaterialConstantRange).
 constexpr std::size_t kBindingRoom = vk::kMaterialConstantRange;
 
+// Upload memory from this size has memory of its own (P-343). The rings make their buffers again at every grow and
+// quiet shrink, and a ring's chunk lives one frame slot: placed in VMA's 16 MB blocks (resources under half a block
+// share one), a 6 MB matrix ring freed left its block held by a small long-lived page placed beside it meanwhile, so
+// the next grow made a new block. Over a 60-minute Vulkan soak the host blocks went 12 -> 27 MB at the same places of
+// each lap, the device-local mapped ones 28 -> 34 MB. Smaller ones (the material slot and instance pages, the 1 MB
+// rings) stay in the blocks: a page of its own each would cost the driver's allocation count, not memory.
+constexpr std::size_t kOwnMemoryFrom = std::size_t{2} << 20u;
+
 bool device_removed(Device*) noexcept {
     return false;
 }
 
-UploadMemory create_upload_memory(Device*, std::size_t bytes, const char* name, UploadPlace place) {
+UploadMemory create_upload_memory(Device*, std::size_t bytes, const char* name, UploadPlace place, UploadUse) {
     vk::Context& context = vk::Context::get();
     if (!context.ready() || bytes == 0u) {
         return {};
@@ -2152,12 +2463,13 @@ UploadMemory create_upload_memory(Device*, std::size_t bytes, const char* name, 
         bytes + kBindingRoom,
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        name, local ? vk::BufferPlace::DeviceMapped : vk::BufferPlace::Host);
+        name, local ? vk::BufferPlace::DeviceMapped : vk::BufferPlace::Host, bytes >= kOwnMemoryFrom);
     if (!buffer) {
         return {};
     }
     UploadMemory out;
     out.local = local;
+    out.writable = true;  // a storage buffer: a compute pass writes it (the compose pass's rows)
     out.cpu = buffer->mapped;
     out.gpu = buffer->address;
     out.buffer = std::move(buffer);

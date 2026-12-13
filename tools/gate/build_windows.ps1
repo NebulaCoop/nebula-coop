@@ -32,6 +32,9 @@ param(
     # Sanitizers for the game modules (clang -fsanitize=...), e.g. address,undefined; empty for none.
     [string]$Sanitize = "",
     [switch]$Coverage,
+    # A file to write once the shader tools an Android build runs on this machine are built: they are then built before the rest of the
+    # MSVC build (gate.py starts the Android build beside this one when the file appears). Empty: no such step.
+    [string]$HostToolsReady = "",
     # The compiler cache in front of clang and cl (N-1049): one cache for every tree and build folder, keyed by the
     # paths as they are. Empty, or no such program: none.
     [string]$Sccache = "D:/NebulaWork/tools/sccache/sccache.exe",
@@ -61,6 +64,9 @@ $ninja = (Get-Command ninja).Source.Replace("\", "/")
 # The compiler cache: its server starts with the first build and reads these then (it stops after 10 idle minutes).
 $launch = ""
 $cacheBefore = $null
+# A self-test never uses the shared cache unless it names one: a server its build started would keep the test's temporary folder, which
+# is removed with the test, and every compile of the PC would fail (mend M-044).
+if ($env:NEBULA_SELF_TEST -eq "1" -and -not $PSBoundParameters.ContainsKey("Sccache")) { $Sccache = "" }
 if ($Sccache -and (Test-Path $Sccache)) {
     $Sccache = (Resolve-Path $Sccache).Path.Replace("\", "/")
     $env:SCCACHE_DIR = $SccacheDir
@@ -94,6 +100,16 @@ function Drop-Shared-Objects([string]$Folder) {
     Set-Content -Path "$Folder/sccache-own-paths" -Value "objects compiled with this folder's own paths (N-1049)" -Encoding ascii
 }
 
+# An object whose compile read another work tree's files (a folder another tree built into) is never made again when this tree's files change:
+# ninja looks at the other tree's. Those objects, and only those, go (tools/gate/foreign_objects.py, R-004); a sound folder is untouched.
+function Drop-Foreign-Objects([string]$Folder) {
+    if (-not (Test-Path "$Folder/.ninja_deps")) { return }
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $py) { return }
+    # It answers in one line and deletes nothing when it cannot tell; whatever it does, the build goes on as it would have.
+    try { & $py.Source -X utf8 -I (Join-Path $PSScriptRoot "foreign_objects.py") drop $Folder --tree $Tree } catch { "foreign_objects: not run ($_); the build goes on" }
+}
+
 . "$PSScriptRoot/build_steps.ps1"   # Start-Step, Finish-Step, Step: a step that failed in the compiler cache alone is run again
 
 # The game modules (both), the headless host, the self-description and the services list.
@@ -118,6 +134,7 @@ $gameRun = Start-Step "`"$cmake`" --build `"$game`" --target all -j $half -- -k 
 $msvc = "$Root/msvc"
 New-Item -ItemType Directory -Force $msvc | Out-Null
 Drop-Shared-Objects $msvc
+Drop-Foreign-Objects $msvc
 # The SDK's libraries are built already; building them again would rewrite the folder other trees link from.
 foreach ($stamp in "fidelityfx-fg.built", "fidelityfx-fg-vk.built") {
     if (-not (Test-Path "$msvc/$stamp")) { Set-Content -Path "$msvc/$stamp" -Value "$Ffx/sdk" -Encoding ascii }
@@ -147,6 +164,11 @@ if (-not (Test-Path "$msvc/build.ninja") -or -not (Test-Path "$msvc/CMakeCache.t
         "`"-DNEBULA_EXTRA_CMAKE=$Tree/tools/test_driver/test_driver.cmake`"") "$Root/msvc.configure.log"
 }
 if ((& $counting) -ne [bool]$Coverage) { "msvc: $msvc is not configured with NEBULA_COVERAGE=$([bool]$Coverage)"; exit 1 }
+if ($HostToolsReady) {
+    $before = $script:failed + $script:cacheOnly
+    Step "host tools" "`"$cmake`" --build `"$msvc`" -j $half --target galaxy_native_spirv galaxy_utility_spirv" "$Root/host-tools.log"
+    if ($script:failed + $script:cacheOnly -eq $before) { Set-Content -Path $HostToolsReady -Value "built" -Encoding ascii }
+}
 $msvcWatch = [Diagnostics.Stopwatch]::StartNew()
 $msvcRun = Start-Step "`"$cmake`" --build `"$msvc`" -j $half -- -k 0" "$Root/msvc.build.log"
 Finish-Step "game" $gameRun "$Root/game.build.log" $gameWatch "`"$cmake`" --build `"$game`" --target all -j $half -- -k 0"

@@ -1,5 +1,6 @@
 #include "galaxy/switch_controller.h"
-#include "galaxy/content_viewport.h"
+#include "galaxy/display_aspect.h"
+#include "galaxy/pointer_control.h"
 
 #include <algorithm>
 #include <cmath>
@@ -231,8 +232,10 @@ PadSample pad_sample_from(const DecodedState& state, ControlScheme scheme, const
         sticks[2] = normalize_stick(state.stick_raw[2], right.x);
         sticks[3] = normalize_stick(state.stick_raw[3], right.y);
     }
-    sample.axes[0] = apply_deadzone(sticks[0], stick_deadzone);
-    sample.axes[1] = apply_deadzone(sticks[1], stick_deadzone);
+    // The move stick: one radial dead zone (P-073), as the SDL hosts take it.
+    const StickVector move = apply_radial_deadzone(sticks[0], sticks[1], stick_deadzone);
+    sample.axes[0] = move.x;
+    sample.axes[1] = move.y;
     sample.axes[2] = apply_deadzone(sticks[2], pointer_deadzone);
     sample.axes[3] = apply_deadzone(sticks[3], pointer_deadzone);
     if (!state.normalized) {
@@ -686,10 +689,9 @@ SwitchMotion::Output SwitchMotion::feed(const ImuSample& sample, float dt, std::
         const float sensitivity = std::clamp(
             std::isfinite(settings.gyro_sensitivity) ? settings.gyro_sensitivity : 1.0f, 0.1f, 10.0f);
         const float gain_x = 2.0f / (kDegreesPerPictureWidth * kPi / 180.0f) * sensitivity;
-        // The picture's width over its height: the pointer's units across and down are its two half extents.
-        const float aspect = std::clamp(
-            std::isfinite(settings.picture_aspect) ? settings.picture_aspect : 16.0f / 9.0f,
-            static_cast<float>(galaxy::kNarrowestContentAspect), static_cast<float>(galaxy::kWidestContentAspect));
+        // The picture's width over its height as the game draws it, the one source for every pointer on every host: the
+        // pointer's units across and down are its two half extents.
+        const float aspect = static_cast<float>(galaxy::latched_content_aspect());
         // Yaw to the left (positive about up) moves the pointer left; pitch up
         // (positive about the right axis) moves it up.
         out.pointer_x = -yaw * dt * gain_x;

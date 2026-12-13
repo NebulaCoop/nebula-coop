@@ -8,6 +8,8 @@
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/LiveActor/ModelObj.hpp"
 #include "Game/LiveActor/Nerve.hpp"
+#include "Game/Map/CollisionCategorizedKeeper.hpp"
+#include "Game/Map/CollisionDirector.hpp"
 #include "Game/Map/CollisionParts.hpp"
 #include "Game/MapObj/WaterPressureBullet.hpp"
 #include "Game/MapObj/WaterPressureBulletHolder.hpp"
@@ -129,7 +131,8 @@ void WaterBazooka::init(const TableIter& rIter) {
 
     initNerve(GET_NERVE(WaterBazooka, WaterBazookaNrvWait));
 
-    if (MR::isEqualStageName("OceanPhantomCaveGalaxy")) {
+    mInPhantomCave = MR::isEqualStageName("OceanPhantomCaveGalaxy");
+    if (mInPhantomCave) {
         u32 isDone = 0;
         mAlreadyDoneFlag = MR::setupAlreadyDoneFlag("ウォータバズーカ撃破", rIter, &isDone);
 
@@ -630,6 +633,10 @@ void WaterBazooka::makeActorDead() {
     mCapsule->makeActorDead();
     mBreakModel->makeActorDead();
     mDemoActor->makeActorDead();
+    // The part stays in its zone, unasked: the shadows' kept drops are told (P-140).
+    if (mCannonCollisionParts->mIsValid && mCannonCollisionParts->mKeeperIndex >= 0) {
+        MR::getCollisionDirector()->getCategoryKeeper(mCannonCollisionParts->mKeeperIndex)->noteReshape();
+    }
     mCannonCollisionParts->mIsValid = false;
     LiveActor::makeActorDead();
 }
@@ -648,7 +655,7 @@ void WaterBazooka::control() {
     switchShowOrHide();
 
     if (!MR::isStageStateScenarioOpeningCamera()) {
-        if (MR::isEqualStageName("OceanPhantomCaveGalaxy")) {
+        if (mInPhantomCave) {
             if (MR::isExecScenarioStarter()) {
                 MR::playLevelMarioPinchBGM(mIsPinchBGMStarted);
                 mIsPinchBGMStarted = true;

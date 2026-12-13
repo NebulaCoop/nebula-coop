@@ -11,22 +11,22 @@ namespace MR {
     void addFilePrefix(FormattedName& rDst, const char* pChild, const char* pParent);
 
     class Text16;
+}  // namespace MR
 
-    // The date or time in the played language, whole, into rDst; returns its text.
-    const char16_t* makeDateString(Text16& rDst, s32 year, s32 month, s32 day);
-    const char16_t* makeTimeString(Text16& rDst, s32 hour, s32 minute);
-    // Minutes, seconds and centiseconds of a step count, whole, into rDst; each returns its text.
-    const char16_t* makeClearTimeString(Text16& rDst, u32 frame);
-    const char16_t* makeMinuteAndSecondString(Text16& rDst, u32 frame);
-    const char16_t* makeRaceBestTimeString(Text16& rDst, int raceId);
-    const char16_t* makeRaceCurrentTimeString(Text16& rDst);
+class TextRunBuffer;
 
-    char16_t* addNumberFontTag(char16_t* pDst, int tag);
-    char16_t* addNumberFontTag(char16_t* pDst, const char16_t* pFmt, ...);
+namespace MR {
+    // The date or time in the played language (its message with the numbers written in), added to pDst.
+    void makeDateString(TextRunBuffer* pDst, s32 year, s32 month, s32 day);
+    void makeTimeString(TextRunBuffer* pDst, s32 hour, s32 minute);
+    // Minutes, seconds and centiseconds of a step count, added to pDst.
+    void makeClearTimeString(TextRunBuffer* pDst, u32 frame);
+    void makeMinuteAndSecondString(TextRunBuffer* pDst, u32 frame);
+    void makeRaceBestTimeString(TextRunBuffer* pDst, int raceId);
+    void makeRaceCurrentTimeString(TextRunBuffer* pDst);
+
+    // A picture font code as a plain character at pDst, terminated; returns the terminator.
     char16_t* addPictureFontCode(char16_t* pDst, int code);
-    char16_t* addPictureFontTag(char16_t* pDst, int tag);
-    // Returns the new terminator.
-    char16_t* addNewLine(char16_t* pDst);
 
     void removeExtensionString(FormattedName& rDst, const char* pPath);
     const char* getBasename(const char* pPath);
@@ -34,7 +34,7 @@ namespace MR {
     // At most num - 1 characters, always terminated.
     void copyString(char* pDst, const char* pSrc, u32 num);
     void copyString(char16_t* pDst, const char16_t* pSrc, u32 num);
-    // num counts the terminator; returns the characters written without it.
+    // num counts the terminator; returns the characters written without it (none, and no terminator, when num <= 0).
     int convertUTF16ToASCII(char* pDst, const char16_t* pSrc, s32 num);
 
     int strcasecmp(const char* pStr1, const char* pStr2);
@@ -51,9 +51,6 @@ namespace MR {
     bool isDigitStringTail(const char* pStr, int digitNum);
     bool isExistString(const char* pStr, const char* const* ppStr, u32 strNum);
     bool isNullOrEmptyString(const char* pStr);
-
-    bool isMessageEditorNextTag(const char16_t*);
-    int getStringLengthWithMessageTag(const char16_t*);
 
     // When pSrc contains pSubStr, the number at the start of pSrc; pDst is left as it is otherwise.
     void scan32(const char* pSrc, const char* pSubStr, s32* pDst);

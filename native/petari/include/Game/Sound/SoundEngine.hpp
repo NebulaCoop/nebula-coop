@@ -10,6 +10,8 @@
 #include <nebula_geometry.hpp>
 
 class StreamPlayer;
+struct StreamRing;
+struct MeProgramFile;
 class SoundEngine;
 
 // One sound's sequence on the audio thread: its root track and the memory its tracks come from. The game thread makes it in memory
@@ -19,7 +21,7 @@ class SoundPlayer {
 public:
     // `named`: the root's children whose own children the game names (a sequence's reserved children, 16 tracks each).
     static u32 bytes(u32 tracks, u32 mgrCount, const TrackRoom& rRoom, u32 named);
-    static SoundPlayer* create(void* pMemory, u32 tracks, u32 mgrCount, const TrackRoom& rRoom, u32 named, u32 ownerSound,
+    static SoundPlayer* create(void* pMemory, u32 tracks, u32 mgrCount, const TrackRoom& rRoom, u32 named, SoundID ownerSound,
                                u8 ownerRoute);
     // The words of root children: every index a program's track byte or a reserved child can give.
     static u32 rootWords(u32 named) {
@@ -98,7 +100,7 @@ enum SoundCommandKind : u16 {
     SOUND_STREAM_STOP,      // stream, mArg direct release
     SOUND_STREAM_PAUSE,     // stream, mArg
     SOUND_STREAM_MIX,       // stream, StreamMixCommand
-    SOUND_STREAM_PREPARE,   // stream
+    SOUND_STREAM_PREPARE,   // stream, StreamRing* (its samples read ahead), mValue its sound
     SOUND_STREAM_CANCEL,    // stream
     SOUND_STREAM_RELEASE,   // stream
     SOUND_STREAM_ROOM,      // stream, StreamPlayer::MessageRoom*
@@ -124,18 +126,23 @@ enum SoundCommandKind : u16 {
     SOUND_COMMANDS
 };
 
+// An effect line's settings (NebulaEffectLine's): its filter's place, its delay, its two sends' buses (NEBULA_AUDIO_BUS_*)
+// and gains, its FIR's weights.
+struct EffectLineSettings {
+    u16 mFilter;
+    u16 mSubframes;
+    u16 mBusA;
+    u16 mBusB;
+    f32 mVolumeA;
+    f32 mVolumeB;
+    f32 mFir[8];
+};
+
 struct EffectLineCommand {
     u8 mLine;
     bool mRestart;
-    bool mHasConfig;
-    // An effect line's settings as the game's effect settings write them.
-    u8 mFilter;
-    u16 mBusA;
-    s16 mVolumeA;
-    u16 mBusB;
-    s16 mVolumeB;
-    u32 mSubframes;
-    s16 mFir[8];
+    // Settings that live as long as the game (null: the line off).
+    const EffectLineSettings* mSettings;
 };
 
 struct ResetCommand {
@@ -183,7 +190,7 @@ struct StreamMixCommand {
 };
 
 struct MeStartCommand {
-    const u8* mData;
+    const MeProgramFile* mFile;
     u32 mStart;
     SoundParams mSound;
 };
@@ -203,9 +210,8 @@ public:
     static const u32 cTicksPerSecond = 400;
     static const u32 cTicksPerStep = 7;
     static const u32 cMaxCatchUp = 28;
+    // The voices made at the start; a full pool grows by as many again (Voices::grow).
     static const u32 cVoices = 4096;
-    // Bank numbers are bytes in the programs (a track's bank register).
-    static const u32 cBankNumbers = 256;
 
     static SoundEngine* get() {
         return sEngine;
@@ -229,6 +235,13 @@ public:
     bool resetDone() const {
         return mResetDone;
     }
+    // A stream's blocks played as silence since the start (read by the game thread): read too late, or failed (P-225).
+    u32 streamLateBlocks() const {
+        return mStreamLate;
+    }
+    u32 streamFailedBlocks() const {
+        return mStreamFailed;
+    }
 
     // The host's clock thread (nebula_game_sound_frame).
     void frame();
@@ -248,13 +261,16 @@ public:
     }
     bool prepareNote(u32 bankNumber, s32 program, u8 key, u8 velocity, u16 priority, SoundNote* pNote);
     void noteEvent(SoundNote* pNote, u32 event, NebulaVoice* pVoice);
-    u8 noteSound(const SoundNote& rNote, u32* pId) const;
+    u8 noteSound(const SoundNote& rNote, SoundID* pId) const;
     void mixVoices(u32 used);
     void releaseHolder(NoteHolder* pHolder);
     void addJob(SoundJob* pJob);
     void removeJob(SoundJob* pJob);
+    // A stream's ring its player has let go: drained after the jobs each tick (StreamPlayer::drain).
+    void letGoStream(StreamRing* pRing);
+    void countStreamSilence(u32 late, u32 failed);
     void reportTrackBound();
-    void reportBadTarget(u32 offset);
+    void reportBadTarget(u32 target);
 
 private:
     SoundEngine() = default;
@@ -290,9 +306,11 @@ private:
     u32 mTapeRate = 1000;
     u32 mTapeAcc = 0;
 
-    // The banks by number, their oscillators, and the wave banks with their tables.
-    SoundBank mBanks[cBankNumbers];
-    bool mHasBank[cBankNumbers] = {};
+    // The banks by number (a track's 16-bit bank register; P-192: once 256, a higher one a panic), their oscillators, and
+    // the wave banks with their tables.
+    SoundBank* mBanks = nullptr;
+    bool* mHasBank = nullptr;
+    u32 mBankRoom = 0;
     WaveBank* mWaveBanks = nullptr;
     u32 mWaveBankCount = 0;
     FastRandom mInstRandom = FastRandom(0);
@@ -303,6 +321,9 @@ private:
     SoundPlayer* mLastRoot = nullptr;
     SoundJob mTracksJob;
     SoundJob* mFirstJob = nullptr;
+    StreamRing* mLetGo = nullptr;
+    NebulaAtomic< u32 > mStreamLate = 0;
+    NebulaAtomic< u32 > mStreamFailed = 0;
 
     // The reset's fade: ticks left, the level it started from.
     bool mResetting = false;

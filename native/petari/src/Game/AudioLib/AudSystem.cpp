@@ -1,4 +1,5 @@
 #include "Game/AudioLib/AudSystem.hpp"
+#include "Game/Util/Array.hpp"
 #include "Game/AudioLib/AudEffector.hpp"
 #include "Game/AudioLib/AudLimitedSound.hpp"
 #include "Game/AudioLib/AudParams.hpp"
@@ -56,6 +57,7 @@ AudSystem* AudNewAudSystem(NebulaArena* pArena, AssetFolder* pSeqArchive, AssetF
                            AssetFolder* pRemixArchive) {
     NebulaArena* previous = NebulaArena::current();
     NebulaArena* soundArena = NebulaArena::create(pArena);
+    soundArena->setName("sound");
     SoundSystem::create(soundArena, AudParams::outputGain);
     SoundArchive* audioData = new (soundArena, 0) SoundArchive(soundArena);
     soundArena->makeCurrent();
@@ -88,15 +90,18 @@ AudSystem::AudSystem(SoundArchive* pSoundArchive, AssetFolder* pChordArchive, As
     : mIsResetReady(), mIsReset(), mStopClock(), mIsPaused(), mIsTrigSeBlocked(), mIsLevelSeBlocked(), mSeMuteFrames(-1), mSoundArchive(pSoundArchive),
       mSystemSeObject(), mSystemMeObject(), mSceneMgr(), mRhythmMeSystem(), mRemixMgr(), mAudEffector(),
       mVolumeController(), mHomeButtonMenuState(), mHomeButtonToggleTime(-1), mPauseMenuState(), mPauseMenuToggleTime(-1),
-      mIsErrorWindowOpen(), mLimitedSoundInfo(), mSpkSystem() {
+      mIsErrorWindowOpen(), mLimitedSoundInfo(), mLimitedSoundRoom(), mSpkSystem() {
     msBasic = this;
-    mLimitedSoundInfo = new (mSoundArchive->getArena(), 0) AudLimitedSoundInfo[2];
+    mLimitedSoundRoom = 2;
+    mLimitedSoundInfo = new (mSoundArchive->getArena(), 0) AudLimitedSoundInfo[mLimitedSoundRoom];
     clearAllLimitedSound();
 
     SeqSource* effects = pSoundArchive->getEffectSource();
     if (effects != nullptr) {
         getSeMgr().setSeqDataMgr(effects);
     }
+    // A category for each of the data's effect groups, at least the game's own (P-224, P-192).
+    getSeMgr().setCategoryCount(pSoundArchive->getEffectGroupCount(), pSoundArchive->getArena());
     getSeqMgr().setSeqDataMgr(pSoundArchive);
 
     setAudience(&mAudience);
@@ -206,7 +211,7 @@ bool AudSystem::startSound(SoundID soundID, SoundHandle* pHandle, const Vec3f* p
     }
 
     if (NebulaMods::sWanted[NEBULA_MOD_EVENT_SOUND_START]) {
-        NebulaMods::dispatch(NEBULA_MOD_EVENT_SOUND_START, static_cast< s32 >(static_cast< u32 >(soundID)), nullptr,
+        NebulaMods::dispatch(NEBULA_MOD_EVENT_SOUND_START, static_cast< s32 >(soundID.disc()), nullptr,
                              NebulaMods::soundName(soundID));
     }
 
@@ -231,7 +236,7 @@ bool AudSystem::startSound(SoundID soundID, SoundHandle* pHandle, const Vec3f* p
     }
 
     // A mod's sound in its place (sound.md 6), after every rule that would keep the game's from starting.
-    if (LumaGameSound::replaced(static_cast< u32 >(soundID), pPos != nullptr ? &pPos->x : nullptr, false)) {
+    if (LumaGameSound::replaced(soundID, pPos != nullptr ? &pPos->x : nullptr, false)) {
         return false;
     }
 
@@ -253,7 +258,7 @@ bool AudSystem::startLevelSound(SoundID soundID, SoundHandle* pHandle, const Vec
     }
 
     if (NebulaMods::sWanted[NEBULA_MOD_EVENT_SOUND_START]) {
-        NebulaMods::dispatch(NEBULA_MOD_EVENT_SOUND_START, static_cast< s32 >(static_cast< u32 >(soundID)), nullptr,
+        NebulaMods::dispatch(NEBULA_MOD_EVENT_SOUND_START, static_cast< s32 >(soundID.disc()), nullptr,
                              NebulaMods::soundName(soundID));
     }
 
@@ -277,7 +282,7 @@ bool AudSystem::startLevelSound(SoundID soundID, SoundHandle* pHandle, const Vec
         return false;
     }
 
-    if (LumaGameSound::replaced(static_cast< u32 >(soundID), pPos != nullptr ? &pPos->x : nullptr, true)) {
+    if (LumaGameSound::replaced(soundID, pPos != nullptr ? &pPos->x : nullptr, true)) {
         return false;
     }
 
@@ -317,7 +322,7 @@ bool AudSystem::isSubmitSeByVolumeSetting(SoundID soundID) {
     }
 
     if (mVolumeController->mCurrVolumeSet < 3 && mVolumeController->mCurrVolumeSet >= 1) {
-        switch (soundID) {
+        switch (soundID.disc()) {
         case SE_SY_TIMER_A_2:
         case SE_SY_TIMER_A_1:
         case SE_SY_TIMER_A_0:
@@ -700,8 +705,8 @@ void AudSystem::resumeFromErrorWindow() {
 
 s32 AudSystem::getNumOfPlaying(SoundID soundID) {
     s32 count = 0;
-    for (s32 category = 0; category < cEffectCategoryNum; category++) {
-        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(0)->getSeList()->getEnd();
+    for (s32 category = 0; category < getSeMgr().getCategoryCount(); category++) {
+        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(category)->getSeList()->getEnd();
              it = it->getNext()) {
             if (it->getObject()->mSoundID == soundID) {
                 count++;
@@ -714,8 +719,8 @@ s32 AudSystem::getNumOfPlaying(SoundID soundID) {
 
 u32 AudSystem::getPlayCountMin(SoundID soundID) {
     u32 min = -1;
-    for (s32 category = 0; category < cEffectCategoryNum; category++) {
-        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(0)->getSeList()->getEnd();
+    for (s32 category = 0; category < getSeMgr().getCategoryCount(); category++) {
+        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(category)->getSeList()->getEnd();
              it = it->getNext()) {
             if (it->getObject()->mSoundID == soundID) {
                 if (it->getObject()->getCount() < min) {
@@ -788,15 +793,17 @@ void AudSystem::setMeResource(AssetFolder* pArchive, u16 tableIndex, u16 seqInde
         return;
     }
 
-    void* meTable = pArchive->getResource(tableIndex);
-    const void* meSeq = pArchive->getResource(seqIndex);
-    mRhythmMeSystem->mMeMgr->setMeTable(meTable);
-    mRhythmMeSystem->mMeMgr->setMeSeq(meSeq);
+    AssetFolder::Resource meTable;
+    AssetFolder::Resource meSeq;
+    pArchive->findResource(tableIndex, &meTable);
+    pArchive->findResource(seqIndex, &meSeq);
+    mRhythmMeSystem->mMeMgr->setMeTable(meTable.mData, meTable.mSize);
+    mRhythmMeSystem->mMeMgr->setMeSeq(meSeq.mData, meSeq.mSize);
 }
 
 void AudSystem::seFanfareProcess() {
     if (mBgmMgr.mBgm[AudBgmMgr::BgmType_Stage] != nullptr) {
-        switch (mBgmMgr.mBgm[AudBgmMgr::BgmType_Stage]->getSoundID()) {
+        switch ((mBgmMgr.mBgm[AudBgmMgr::BgmType_Stage]->getSoundID()).disc()) {
         case STM_BOSS_01_A:
         case STM_BOSS_02_A:
         case STM_BOSS_02_B:
@@ -817,7 +824,7 @@ void AudSystem::seFanfareProcess() {
     }
 
     if (mBgmMgr.mBgm[AudBgmMgr::BgmType_Sub] != nullptr) {
-        switch (mBgmMgr.mBgm[AudBgmMgr::BgmType_Sub]->getSoundID()) {
+        switch ((mBgmMgr.mBgm[AudBgmMgr::BgmType_Sub]->getSoundID()).disc()) {
         case BGM_MISS:
         case BGM_GAMEOVER:
         case BGM_PINCH_1:
@@ -842,8 +849,8 @@ void AudSystem::seFanfareProcess() {
 
 bool AudSystem::isFanfareSePlaying() {
     AudSoundInfo* info = AudSoundInfo::getInstance();
-    for (s32 category = 0; category < cEffectCategoryNum; category++) {
-        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(0)->getSeList()->getEnd();
+    for (s32 category = 0; category < getSeMgr().getCategoryCount(); category++) {
+        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(category)->getSeList()->getEnd();
              it = it->getNext()) {
             if (info->isFanfareSe(it->getObject()->mSoundID)) {
                 return true;
@@ -857,28 +864,33 @@ bool AudSystem::isFanfareSePlaying() {
 void AudSystem::registerLimitedSound(SoundID soundID, s32 delay) {
     stopSoundID(soundID);
 
-    for (s32 i = 0; i < 2; i++) {
+    for (u32 i = 0; i < mLimitedSoundRoom; i++) {
         if (mLimitedSoundInfo[i].mSoundID == soundID) {
             return;
         }
     }
 
-    for (s32 i = 0; i < 2; i++) {
+    for (u32 i = 0; i < mLimitedSoundRoom; i++) {
         if (mLimitedSoundInfo[i].isFree()) {
             mLimitedSoundInfo[i].set(soundID, delay);
-            break;
+            return;
         }
     }
+
+    const u32 full = mLimitedSoundRoom;
+    mLimitedSoundInfo = MR::growArray(mLimitedSoundInfo, static_cast< s32 >(full));
+    mLimitedSoundRoom = full * 2;
+    mLimitedSoundInfo[full].set(soundID, delay);
 }
 
 void AudSystem::clearAllLimitedSound() {
-    for (s32 i = 0; i < 2; i++) {
+    for (u32 i = 0; i < mLimitedSoundRoom; i++) {
         mLimitedSoundInfo[i].init();
     }
 }
 
 bool AudSystem::isRegisteredLimitedSound(SoundID soundID) {
-    for (s32 i = 0; i < 2; i++) {
+    for (u32 i = 0; i < mLimitedSoundRoom; i++) {
         if (mLimitedSoundInfo[i].mSoundID == soundID) {
             return true;
         }
@@ -888,15 +900,15 @@ bool AudSystem::isRegisteredLimitedSound(SoundID soundID) {
 }
 
 void AudSystem::updateLimitedSound() {
-    for (s32 i = 0; i < 2; i++) {
+    for (u32 i = 0; i < mLimitedSoundRoom; i++) {
         mLimitedSoundInfo[i].update();
     }
 }
 
 bool AudSystem::isAlreadyPlayingSoundNear(SoundID soundID, const Vec3f* pPos, f32 range) {
     Vec3f pos;
-    for (s32 category = 0; category < cEffectCategoryNum; category++) {
-        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(0)->getSeList()->getEnd();
+    for (s32 category = 0; category < getSeMgr().getCategoryCount(); category++) {
+        for (NebulaListLink< EffectSound >* it = getSeMgr().getCategory(category)->getSeList()->getFirst(); it != getSeMgr().getCategory(category)->getSeList()->getEnd();
              it = it->getNext()) {
             if (it->getObject()->mSoundID != soundID) {
                 continue;
@@ -927,7 +939,7 @@ bool AudSystem::isAlreadyPlayingSoundNear(SoundID soundID, const Vec3f* pPos, f3
 }
 
 void AudSystem::setVolumeZeroForce(s32 menuType) {
-    for (s32 category = 0; category < cEffectCategoryNum; category++) {
+    for (s32 category = 0; category < getSeMgr().getCategoryCount(); category++) {
         if (category == AudGroup_HomeSe) {
             continue;
         }

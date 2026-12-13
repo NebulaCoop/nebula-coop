@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // A written material: runtime/src/render/materials/<name>.hlsl includes this, defines MaterialConstants (its site's
 // SiteMaterial::constants, floats in order), `void material_vertex(NativeVertex v, inout NativeVaryings o)` (its texture
-// coordinates) and `float4 material_color(NativeVaryings i)` (its colour, alpha tested by the material itself). Bindings
+// coordinates) and `float4 material_color(NativeVaryings i)` (its colour, alpha tested by the material itself; native_ps clamps the result to 0-1). Bindings
 // and output variants are every program's (program.hlsli); b1 holds the material in both stages. NATIVE_WIDE: the vertices
 // are corners a site's line or point became. NATIVE_PARTICLE: the corners place themselves by the presented frame's time.
-// NATIVE_OWN_VERTEX: the includer writes its own vertex stage (particle_instances.hlsl).
+// NATIVE_OWN_VERTEX: the includer writes its own vertex stage (particle_shapes.hlsl).
 // NATIVE_COORDS (set by the includer before this header): how many texture coordinates the material reads and its
 // varyings carry. Any number: the device's own interpolator count is the limit.
 //
 // The coordinates come first (TEXCOORD0 up), the motion varyings after them (TEXCOORD NATIVE_COORDS and the next), as a
-// generated program's: the prepass's pixel stage (no motion varyings) reads the motion form's first outputs, so a motion
-// draw's prepass (its vertex stage's motion form) links.
+// generated program's.
 
 #include "program.hlsli"
 // NATIVE_LIT: set by a written material that sums the game's lights in its vertex stage (fur, the Mii face, the
@@ -55,10 +54,29 @@ cbuffer MaterialBlock : register(b2) {
     MaterialConstants material;
 };
 
-// How much of this pixel lies on the contour where `value` rounds to `level` (both 0-255): a line of the same share of the
-// picture at every resolution, its edge antialiased.
+#if NATIVE_TUBE
+// WarpPod's tube (warp_tube.hlsl): a corner's offset from its path point, the tube's radius (material.params.w) square to
+// the view of the picture drawn, as WarpPod's calcTubeCross made it for the step's camera: `on_screen` the path's
+// direction with the view's z taken out, the side across it as seen, the up along the view. Corner 0 and 1 the side's
+// plus and minus, 2 and 3 the up's; none where the path runs along the view.
+float3 native_tube_offset(float3 direction, uint corner, uint draw_matrix, uint instance) {
+    const uint row = instances[draw_first_instance + instance].x + draw_matrix * 6u;
+    const float3 z = -normalize(rows[row + 2u].xyz);  // MR::getCamZdir in the draw matrix's space
+    const float3 along = direction - z * dot(direction, z);
+    if (dot(along, along) == 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    const float3 on_screen = normalize(along);
+    const float3 side = normalize(cross(on_screen, z));
+    const float3 up = normalize(cross(side, on_screen));
+    return (corner < 2u ? side : up) * ((corner & 1u) != 0u ? -material.params.w : material.params.w);
+}
+#endif
+
+// How much of this pixel lies on the contour where `value` is within half a step (0.5/255) of `level` (both 0-1): a line
+// of the same share of the picture at every resolution, its edge antialiased.
 float level_line(float value, float level) {
-    return saturate((0.5 - abs(value - level)) / max(abs(ddx_fine(value)) + abs(ddy_fine(value)), 0.001) + 0.5);
+    return saturate((0.5 / 255.0 - abs(value - level)) / max(abs(ddx_fine(value)) + abs(ddy_fine(value)), 0.001 / 255.0) + 0.5);
 }
 
 static uint g_light_base;
@@ -87,7 +105,7 @@ float3 native_fog(float3 c, float4 pos, float4 fog, float4 fog_color) {
     case 7u: f = 1.0 - f; f = exp2(-8.0 * f * f); break;
     default: break;
     }
-    return program_fog_curve(c, fog_color.rgb, f, float4(fog.x, fog.y, ze, float(type)));
+    return program_fog_curve(c, fog_color.rgb, f);
 }
 
 #define NATIVE_LIT_MEMBERS
@@ -149,6 +167,39 @@ float3 native_lit_normal(NativeVertex v) {
     return dot(nt, nt) > 0.0 ? normalize(nt) : nt;
 }
 
+// A band record's side when its binormal's z is 0 (WaterPlant, FRAME-MODEL 2.12's site 23): the right axis of the view
+// the picture is drawn for, in the draw matrix's space, flat on the ground (y 0).
+float3 native_view_side(uint draw_matrix, uint instance) {
+    const float4 right = rows[instances[draw_first_instance + instance].x + draw_matrix * 6u];
+    return float3(right.x, 0.0, right.z);
+}
+
+// A band record's side and front when its binormal's z is 3 (the marine snow's flakes, R4.5): the right and up axes of
+// the view the picture is drawn for, unit length, in the draw matrix's space.
+float3 native_view_axis(uint axis, uint draw_matrix, uint instance) {
+    const float3 a = rows[instances[draw_first_instance + instance].x + draw_matrix * 6u + axis].xyz;
+    return dot(a, a) > 0.0 ? normalize(a) : a;
+}
+
+// A band record's front when its binormal's z is 2 (MarioFoo's trail head, FRAME-MODEL 2.12's sites 54-55): the way
+// along the band (the tangent) with the view's z taken out, unit length, turned a quarter about the view's z
+// (MR::getCamZdir of the picture's view, in the draw matrix's space); none where the band runs along the view.
+float3 native_turned_front(float3 along, uint draw_matrix, uint instance) {
+    const uint row = instances[draw_first_instance + instance].x + draw_matrix * 6u;
+    const float3 z = -normalize(rows[row + 2u].xyz);
+    const float3 across = along - z * dot(along, z);
+    if (dot(across, across) == 0.0) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    return cross(normalize(across), z);
+}
+
+#if NATIVE_BAND_OFFSET
+// Set by a material whose band points move as values (the whirls' spiral): the offset of the point numbered `index`
+// (the binormal's z), added to its position before the corner's side and front.
+float3 material_band_offset(float index);
+#endif
+
 #if NATIVE_WIDE
 // A spreading line's or point's texture coordinates move a whole texel-space unit on its far edges.
 void native_texcoord_spread(inout NativeVaryings v, bool right, bool bottom) {
@@ -173,10 +224,46 @@ NativeVaryings native_vs(NativeVertexIn input) {
     // A particle's corner: where it was a game frame ago (in the normal's place) and where it is, at this frame's time.
     const float3 here = lerp(input.nrm, input.pos, view_scale.y);
     const float3 before = lerp(input.nrm, input.pos, view_scale.z);
+#elif NATIVE_TUBE && !NATIVE_WIDE
+    // WarpPod's tube: the path point moved out square to the view (native_tube_offset): the corner in the first
+    // coordinate's s, the path's direction in the normal.
+    const float3 here = input.pos + native_tube_offset(input.nrm, uint(input.uv[0].x), input.draw_matrix, input.instance);
+    const float3 before = here;
 #elif NATIVE_SHELL && !NATIVE_WIDE
     // Fur: a shell's corner along its growth, by its length; a corner with no fur sinks under the skin.
     const float3 here = input.pos + input.binormal * (input.tangent.x == 0.0 ? -1.0 : material.shell.x * input.tangent.x);
     const float3 before = here;
+#elif !NATIVE_WIDE
+    // A band corner (NEBULA_ITEM_BAND, draw flag 4; FRAME-MODEL 2.12's band sites): the point's position, side (the
+    // normal) and front (the tangent) and the corner's numbers (the binormal's x and y), summed in the order the site's
+    // old draw summed them. The binormal's z: 1 the record's side and front; 0 the side the view's (native_view_side);
+    // 2 the front a way along the band turned square to the view (native_turned_front); 3 both the view's right and up
+    // (native_view_axis). A material with its own offset
+    // (NATIVE_BAND_OFFSET) reads the z as the point's number instead. Its motion: the corner's offset from the point a
+    // list before.
+    precise float3 here = input.pos;
+    if ((draw_flags & 4u) != 0u) {
+#if NATIVE_BAND_OFFSET
+        here = here + material_band_offset(input.binormal.z);
+        const float3 side = input.nrm;
+        const float3 front = input.tangent;
+#else
+        const float3 side = input.binormal.z == 0.0 ? native_view_side(input.draw_matrix, input.instance)
+                            : input.binormal.z == 3.0 ? native_view_axis(0u, input.draw_matrix, input.instance)
+                                                      : input.nrm;
+        const float3 front = input.binormal.z == 2.0 ? native_turned_front(input.tangent, input.draw_matrix, input.instance)
+                             : input.binormal.z == 3.0 ? native_view_axis(1u, input.draw_matrix, input.instance)
+                                                       : input.tangent;
+#endif
+        here = here + side * input.binormal.x;
+        here = here + front * input.binormal.y;
+        v.pos = here;
+    }
+#if NATIVE_MOTION
+    const float3 before = input.before + (here - input.pos);
+#else
+    const float3 before = here;
+#endif
 #else
     const float3 here = input.pos;
 #if NATIVE_MOTION

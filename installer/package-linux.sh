@@ -6,8 +6,13 @@
 # content/game.pak). The game ships no test parts (tools/release_check.ps1); LumaLink's Setup has the test kit.
 # The unpacked folder holds what a person starts, install.sh and README.txt, and two folders: files (the program) and
 # support (what install.sh copies to the install folder: nebula-launch, uninstall.sh, the menu entry and its icon).
+# With --appimage it also makes Nebula-Linux-<machine>.AppImage (Nebula-Beta-Linux-<machine>.AppImage for a beta;
+# machine x86_64 or aarch64), one file a person starts by a double click: the same program folder, started by AppRun
+# (installer/linux/AppRun: the data folder install.sh installs to, the first start's import of the disc image), with the
+# menu entry and the icon inside it. The game updates it in place (update_install_linux.cpp).
 #
 #   installer/package-linux.sh --bin <folder> --version <version> [--shipped <folder>] [--output <folder>] [--no-mods]
+#                              [--appimage <appimagetool> [--runtime <file>]]
 #
 # --bin      a Linux build's program folder: nebula, libsmg_game.so, libsmg_game_plain.so, libSDL3.so.0,
 #            nebula-import, libnebula_import.so, and the game's self-description (luma/ or the files it is made of)
@@ -16,6 +21,8 @@
 # --no-mods  a package with no mod support (also set by the environment variable NEBULA_MODS=OFF): no libsmg_game.so
 #            (the game module that carries the mod rows), no luma/ folder (self-description, SDK, LumaKit), no .luma file
 #            type and no nebula:// link in the menu entry
+# --appimage the program that packs an AppDir as an AppImage (appimagetool); --runtime the AppImage runtime it puts in
+#            front (else appimagetool fetches its own)
 set -eu
 
 bin=
@@ -23,6 +30,8 @@ version=
 shipped=
 output=
 nomods=
+appimagetool=
+runtime=
 [ "${NEBULA_MODS:-}" = OFF ] && nomods=1
 while [ $# -gt 0 ]; do
     case $1 in
@@ -31,6 +40,8 @@ while [ $# -gt 0 ]; do
         --shipped) shipped=${2:?}; shift 2 ;;
         --output) output=${2:?}; shift 2 ;;
         --no-mods) nomods=1; shift ;;
+        --appimage) appimagetool=${2:?}; shift 2 ;;
+        --runtime) runtime=${2:?}; shift 2 ;;
         *) echo "package-linux.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -67,7 +78,9 @@ done
 if [ -z "$nomods" ]; then
     mkdir -p "$files/luma"
     if [ -d "$bin/luma" ]; then
-        cp -R "$bin/luma/." "$files/luma/"
+        # Only the function rows and the JSON descriptions, each in its folder: beside each .rows the build keeps the
+        # unit's instrumented copy and nine side files (MODQA-013), which neither the game nor LumaLink reads.
+        (cd "$bin/luma" && find . -type f \( -name '*.rows' -o -name '*.json' \) -exec cp --parents {} "$files/luma/" \;)
     else
         for f in luma_types.json luma_functions.json luma_numbers.json smg_game.luma-placement.json smg_game.luma-self.json luma_services.json; do
             [ -f "$bin/$f" ] && cp "$bin/$f" "$files/luma/"
@@ -80,8 +93,21 @@ if [ -z "$nomods" ]; then
         mkdir -p "$files/luma/mods"
         cp "$shipped"/*.luma "$files/luma/mods/"
     fi
+    # What LumaLink matches this Nebula by (luma/target.json) and what it serves (luma/capabilities.json), read from the
+    # luma folder's own self-description and services list by the package's importer.
+    "$files/nebula-import" luma-target "$files/luma" "$version"
+    # luma/ holds rows, JSON, the SDK and the shipped mods, nothing else (no source, no build inputs).
+    stray=$(cd "$files/luma" && find . -type f ! -name '*.rows' ! -name '*.json' ! -path './sdk/*' ! -path './mods/*' | head -1)
+    if [ -n "$stray" ]; then
+        echo "package-linux: luma/ would ship a file that is no rows, description, SDK or mod: $stray" >&2
+        exit 1
+    fi
 fi
 for f in LICENSE THIRD-PARTY-NOTICES.md README.md; do cp "$repo/$f" "$files/"; done
+# The form of the game.pak this importer writes (galaxy/store_version.inc): nebula-launch, install.sh and AppRun prepare
+# a game of another form again (an update), as the game cannot read it.
+tr -d ' \r\n' < "$repo/runtime/include/galaxy/store_version.inc" > "$files/STORE_VERSION"
+printf '\n' >> "$files/STORE_VERSION"
 
 support=$pkg/support
 mkdir -p "$support"
@@ -96,6 +122,8 @@ else
         "$repo/platform/linux/dev.nebula.galaxy.desktop" > "$support/dev.nebula.galaxy.desktop"
 fi
 printf '%s\n' "$version" > "$support/VERSION"
+# The processor family the programs are built for: install.sh refuses a computer of another.
+printf '%s\n' "$arch" > "$support/ARCH"
 # The icon: the largest picture in installer/assets/nebula.ico (each is a PNG or a BMP; the PNG is taken).
 python3 - "$repo/installer/assets/nebula.ico" "$support/dev.nebula.galaxy.png" <<'EOF'
 import struct, sys
@@ -141,3 +169,34 @@ esac
 tar -C "$work" -czf "$archive" "$name"
 if command -v sha256sum >/dev/null; then sum=$(sha256sum "$archive"); else sum=$(shasum -a 256 "$archive"); fi
 echo "$archive  $(wc -c < "$archive" | tr -d ' ') bytes  SHA-256 ${sum%% *}"
+
+# The AppImage: the archive's files/ as the AppDir, AppRun to start it, the menu entry (its program is the image: Exec
+# names AppRun's game, which a desktop's AppImage integration replaces by the image's path) and the icon. Named as the
+# game's update looks for it (update_install_linux.cpp platform_asset: the machine's name).
+if [ -n "$appimagetool" ]; then
+    case $arch in
+        arm64) machine=aarch64 ;;
+        *) machine=x86_64 ;;
+    esac
+    case $version in
+        *-beta*) image=$output/Nebula-Beta-Linux-$machine.AppImage ;;
+        *) image=$output/Nebula-Linux-$machine.AppImage ;;
+    esac
+    appdir=$work/Nebula.AppDir
+    cp -R "$files" "$appdir"
+    cp "$here/linux/AppRun" "$appdir/AppRun"
+    chmod 755 "$appdir/AppRun"
+    sed -e 's#^Exec=nebula-launch#Exec=nebula#' -e '/^#/d' "$support/dev.nebula.galaxy.desktop" > "$appdir/dev.nebula.galaxy.desktop"
+    cp "$support/dev.nebula.galaxy.png" "$appdir/dev.nebula.galaxy.png"
+    ln -s dev.nebula.galaxy.png "$appdir/.DirIcon"
+    rm -f "$image"
+    # APPIMAGE_EXTRACT_AND_RUN: appimagetool is itself an AppImage, and a build machine may have no FUSE.
+    if [ -n "$runtime" ]; then
+        ARCH=$machine APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream --runtime-file "$runtime" "$appdir" "$image"
+    else
+        ARCH=$machine APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream "$appdir" "$image"
+    fi
+    [ -x "$image" ] || chmod 755 "$image"
+    if command -v sha256sum >/dev/null; then sum=$(sha256sum "$image"); else sum=$(shasum -a 256 "$image"); fi
+    echo "$image  $(wc -c < "$image" | tr -d ' ') bytes  SHA-256 ${sum%% *}"
+fi

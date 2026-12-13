@@ -216,6 +216,10 @@ ElectricRail::ElectricRail(const char* pName)
 void ElectricRail::init(const TableIter& rIter) {
     s32 railType = 0;
     MR::getPlacementArg3NoInit(rIter, &railType);
+    // Arg 3 names one of the holder's four rail models (P-246: it indexed them unchecked).
+    if (railType < 0 || railType > 3) {
+        NEBULA_PANIC("ElectricRail %s: rail type %d (arg 3 is 0 to 3)", mName, static_cast< int >(railType));
+    }
     ElectricRailFunction::registerRail(this, static_cast< ElectricRailType >(railType));
 
     MR::connectToSceneMapObjMovement(this);
@@ -279,7 +283,7 @@ void ElectricRail::drawWith(MaterialDraw& rMaterial) const {
         return;
     }
 
-    TypedDraw site(rMaterial, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(rMaterial, nullptr, TypedDraw::cGameCamera);
     if (isNerve(GET_NERVE(ElectricRail, ElectricRailNrvWait))) {
         mMesh.draw(site);
     } else {
@@ -447,8 +451,10 @@ void ElectricRail::initMesh() {
 
 // Two crossed planes of half-width `radius` along each level.
 void ElectricRail::drawRail(TypedDraw& rDraw, f32 radius) const {
-    drawPlaneQuad(rDraw, radius, radius, -radius, -radius);
-    drawPlaneQuad(rDraw, -radius, radius, radius, -radius);
+    KeptStrips< VertexPT > strips(rDraw, mVanish);
+    drawPlaneQuad(strips, radius, radius, -radius, -radius);
+    drawPlaneQuad(strips, -radius, radius, radius, -radius);
+    strips.finish();
 }
 
 void ElectricRail::drawPlane(f32 side0, f32 up0, f32 side1, f32 up1) {
@@ -457,9 +463,9 @@ void ElectricRail::drawPlane(f32 side0, f32 up0, f32 side1, f32 up1) {
     }
 }
 
-void ElectricRail::drawPlaneQuad(TypedDraw& rDraw, f32 side0, f32 up0, f32 side1, f32 up1) const {
+void ElectricRail::drawPlaneQuad(KeptStrips< VertexPT >& rStrips, f32 side0, f32 up0, f32 side1, f32 up1) const {
     for (s32 level = 0; level < mRailHeight; level++) {
-        writePlaneStrip(rDraw.vertices< VertexPT >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, 2 * mSeparatorCount), mSeparators, mSeparatorCount, level, side0, up0,
+        writePlaneStrip(rStrips.strip(2 * mSeparatorCount), mSeparators, mSeparatorCount, level, side0, up0,
                         side1, up1);
     }
 }

@@ -17,6 +17,7 @@
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/SingletonHolder.hpp"
 #include "Game/Util/StringUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include "Game/Render/Clip.hpp"
 #include "Game/Render/GameTexture.hpp"
 #include <Game/Ui/Layout.hpp>
@@ -25,6 +26,20 @@
 #include <Game/Ui/TextBox.hpp>
 
 namespace {
+    // The pane when it holds text, then every pane under it in the tree's order, each by itself (P-238): a child is not
+    // looked up again by its name, which another pane of the layout may share.
+    void executeTextBoxPane(Ui::Pane* pPane, const TextBoxRecursiveOperation& rOperation) {
+        Ui::TextBox* pTextBox = Ui::PaneCast< Ui::TextBox >(pPane);
+
+        if (pTextBox != nullptr) {
+            rOperation.execute(pTextBox);
+        }
+
+        for (Ui::Pane* pChild : pPane->GetChildList()) {
+            executeTextBoxPane(pChild, rOperation);
+        }
+    }
+
     void setInfluencedAlphaToChild(Ui::Pane* pPane) {
         pPane->SetInfluencedAlpha(true);
 
@@ -93,7 +108,7 @@ namespace {
         const Ui::TextBox* pTextBox = Ui::PaneCast< Ui::TextBox >(pPane);
 
         if (pTextBox != nullptr) {
-            u32 count = MR::countMessageLine(pTextBox->mTextBuf);
+            u32 count = MR::countMessageLine(pTextBox->GetTextRuns());
 
             if (count > max) {
                 max = count;
@@ -131,7 +146,7 @@ bool MR::isExistPaneCtrl(LayoutActor* pActor, const char* pPaneName) {
 u8 MR::getPaneAlpha(const LayoutActor* pActor, const char* pPaneName) {
     // A pane the layout lacks (a mod's layout) is fully transparent; the pane setters below leave it alone.
     const Ui::Pane* pPane = getPane(pActor, pPaneName);
-    return pPane != nullptr ? pPane->mAlpha : 0;
+    return pPane != nullptr ? pPane->GetAlphaByte() : 0;
 }
 
 void MR::setInfluencedAlphaToChild(const LayoutActor* pActor) {
@@ -139,26 +154,25 @@ void MR::setInfluencedAlphaToChild(const LayoutActor* pActor) {
 }
 
 void MR::setLayoutAlpha(const LayoutActor* pActor, u8 alpha) {
-    getRootPane(pActor)->mAlpha = alpha;
+    getRootPane(pActor)->SetAlphaByte(alpha);
 }
 
 void MR::setLayoutAlphaFloat(const LayoutActor* pActor, f32 alpha) {
-    f32 alphaFloat = clamp(alpha, 0.0f, 1.0f);
-
-    setLayoutAlpha(pActor, (s32)(alphaFloat * 255.0f));
+    getRootPane(pActor)->SetAlpha(alpha);
 }
 
 void MR::setPaneAlpha(const LayoutActor* pActor, const char* pPaneName, u8 alpha) {
     Ui::Pane* pPane = getPane(pActor, pPaneName);
     if (pPane != nullptr) {
-        pPane->mAlpha = alpha;
+        pPane->SetAlphaByte(alpha);
     }
 }
 
 void MR::setPaneAlphaFloat(const LayoutActor* pActor, const char* pPaneName, f32 alpha) {
-    f32 alphaFloat = MR::clamp(alpha, 0.0f, 1.0f);
-
-    setPaneAlpha(pActor, pPaneName, (s32)(alphaFloat * 255.0f));
+    Ui::Pane* pPane = getPane(pActor, pPaneName);
+    if (pPane != nullptr) {
+        pPane->SetAlpha(alpha);
+    }
 }
 
 void MR::executeTextBoxRecursive(LayoutActor* pActor, const char* pPaneName, const TextBoxRecursiveOperation& rOperation) {
@@ -168,15 +182,7 @@ void MR::executeTextBoxRecursive(LayoutActor* pActor, const char* pPaneName, con
         return;
     }
 
-    Ui::TextBox* pTextBox = Ui::PaneCast< Ui::TextBox >(pPane);
-
-    if (pTextBox != nullptr) {
-        rOperation.execute(pTextBox);
-    }
-
-    for (Ui::Pane* pChild : pPane->GetChildList()) {
-        executeTextBoxRecursive(pActor, pChild->mName, rOperation);
-    }
+    executeTextBoxPane(pPane, rOperation);
 }
 
 void MR::setTextBoxGameMessageRecursive(LayoutActor* pActor, const char* pPaneName, const char* pMessageId) {
@@ -191,8 +197,14 @@ void MR::setTextBoxSystemMessageRecursive(LayoutActor* pActor, const char* pPane
     setTextBoxMessageRecursive(pActor, pPaneName, getSystemMessageDirect(pMessageId));
 }
 
-void MR::setTextBoxMessageRecursive(LayoutActor* pActor, const char* pPaneName, const char16_t* pMessage) {
-    executeTextBoxRecursive(pActor, pPaneName, TextBoxRecursiveSetMessage(pMessage));
+void MR::setTextBoxMessageRecursive(LayoutActor* pActor, const char* pPaneName, const TextRuns& rText) {
+    executeTextBoxRecursive(pActor, pPaneName, TextBoxRecursiveSetMessage(rText));
+}
+
+void MR::setTextBoxMessageRecursive(LayoutActor* pActor, const char* pPaneName, const char16_t* pText) {
+    TextRunBuffer text;
+    text.addUnits(pText);
+    setTextBoxMessageRecursive(pActor, pPaneName, text.view());
 }
 
 void MR::setTextBoxFormatRecursive(LayoutActor* pActor, const char* pPaneName, const char16_t* pFormat, ...) {
@@ -210,8 +222,8 @@ void MR::setTextBoxArgNumberRecursive(LayoutActor* pActor, const char* pPaneName
     executeTextBoxRecursive(pActor, pPaneName, TextBoxRecursiveSetArgNumber(number, argIndex));
 }
 
-void MR::setTextBoxArgStringRecursive(LayoutActor* pActor, const char* pPaneName, const char16_t* pMessage, s32 argIndex) {
-    executeTextBoxRecursive(pActor, pPaneName, TextBoxRecursiveSetArgString(pMessage, argIndex));
+void MR::setTextBoxArgStringRecursive(LayoutActor* pActor, const char* pPaneName, const TextRuns& rText, s32 argIndex) {
+    executeTextBoxRecursive(pActor, pPaneName, TextBoxRecursiveSetArgString(rText, argIndex));
 }
 
 void MR::setTextBoxArgGameMessageRecursive(LayoutActor* pActor, const char* pPaneName, const char* pMessageId, s32 argIndex) {
@@ -247,13 +259,15 @@ void MR::setTextBoxHorizontalPositionCenterRecursive(LayoutActor* pActor, const 
 }
 
 void MR::updateClearTimeTextBox(LayoutActor* pActor, const char* pPaneName, u32 step) {
-    Text16 text;
-    setTextBoxMessageRecursive(pActor, pPaneName, makeClearTimeString(text, step));
+    TextRunBuffer text;
+    makeClearTimeString(&text, step);
+    setTextBoxMessageRecursive(pActor, pPaneName, text.view());
 }
 
 void MR::updateMinuteAndSecondTextBox(LayoutActor* pActor, const char* pPaneName, u32 step) {
-    Text16 text;
-    setTextBoxMessageRecursive(pActor, pPaneName, makeMinuteAndSecondString(text, step));
+    TextRunBuffer text;
+    makeMinuteAndSecondString(&text, step);
+    setTextBoxMessageRecursive(pActor, pPaneName, text.view());
 }
 
 void MR::setTextBoxFontRecursive(LayoutActor* pActor, const char* pPaneName, Ui::Font* pFont) {
@@ -581,18 +595,18 @@ f32 MR::getPaneAnimFrame(const LayoutActor* pActor, const char* pPaneName, u32 a
     return getPaneAnimCtrl(pActor, pPaneName, animLayer)->getFrame();
 }
 
-s16 MR::getAnimFrameMax(const LayoutActor* pActor, u32 animLayer) {
+f32 MR::getAnimFrameMax(const LayoutActor* pActor, u32 animLayer) {
     return getAnimCtrl(pActor, animLayer)->getEnd();
 }
 
-s16 MR::getPaneAnimFrameMax(const LayoutActor* pActor, const char* pPaneName, u32 animLayer) {
+f32 MR::getPaneAnimFrameMax(const LayoutActor* pActor, const char* pPaneName, u32 animLayer) {
     return getPaneAnimCtrl(pActor, pPaneName, animLayer)->getEnd();
 }
 
-s16 MR::getAnimFrameMax(const LayoutActor* pActor, const char* pAnimName) {
+f32 MR::getAnimFrameMax(const LayoutActor* pActor, const char* pAnimName) {
     // An animation the layout lacks (a mod's layout) has no frames.
     Ui::AnimTransform* pAnimTransform = pActor->getLayoutManager()->getAnimTransform(pAnimName);
-    return pAnimTransform != nullptr ? pAnimTransform->GetFrameSize() : 0;
+    return pAnimTransform != nullptr ? static_cast< f32 >(pAnimTransform->GetFrameSize()) : 0.0f;
 }
 
 FrameCtrl* MR::getAnimCtrl(const LayoutActor* pActor, u32 animLayer) {
@@ -668,14 +682,7 @@ bool MR::isRegisteredEffect(const LayoutActor* pActor, const char* pParam2) {
 
 void MR::copyLayoutDrawInfoWithAspect(Ui::DrawInfo* pDrawInfo, const LayoutActor* pActor, bool aspect) {
     *pDrawInfo = pActor->getLayoutManager()->mDrawInfo;
-
-    if (aspect) {
-        pDrawInfo->mFlag.locationAdjust = true;
-        pDrawInfo->mLocationAdjustScale = Vec2f(0.75f, 1.0f);
-    } else {
-        pDrawInfo->mFlag.locationAdjust = false;
-        pDrawInfo->mLocationAdjustScale = Vec2f(1.0f, 1.0f);
-    }
+    pDrawInfo->SetLocationAdjust(aspect);
 }
 
 void MR::calcAnimLayoutWithDrawInfo(const LayoutActor* pActor, const Ui::DrawInfo& rDrawInfo) {

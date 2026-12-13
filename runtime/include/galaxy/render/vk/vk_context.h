@@ -102,6 +102,9 @@ struct MappedBuffer {
 class Context {
 public:
     static Context& get() noexcept;
+    // --diagnostics gpu-passes: the draws and attachment clears recorded since the device was made, on any thread (volk's
+    // command pointers counted); 0 always otherwise. A scene pass that ends with this unchanged recorded nothing (P-053).
+    [[nodiscard]] static std::uint64_t pass_commands() noexcept;
 
     // `chosen_gpu`: the GPU chosen in Nebula Settings (RenderConfig::gpu, gpu_identity), taken first when present.
     // A discrete GPU comes first otherwise. `validation` (--gpu-validation) loads the
@@ -158,6 +161,7 @@ public:
     [[nodiscard]] bool storage_extended_formats() const noexcept { return storage_extended_formats_; }
     // pipelineStatisticsQuery: --diagnostics gpu-passes' shader invocation counts.
     [[nodiscard]] bool pipeline_statistics() const noexcept { return pipeline_statistics_; }
+    [[nodiscard]] bool inherited_queries() const noexcept { return inherited_queries_; }
     [[nodiscard]] bool depth_clamp() const noexcept { return depth_clamp_; }
     // VK_EXT_depth_clip_enable: clamping without giving up clipping (D3D's rasterizer).
     [[nodiscard]] bool depth_clip_enable() const noexcept { return depth_clip_enable_; }
@@ -185,6 +189,15 @@ public:
     // VK_EXT_present_timing with present id 2 and present wait 2 (and surface capabilities 2 on the instance), enabled:
     // a swap chain made for it reports when each present reached the display (renderer_vk.cpp report_present_times).
     [[nodiscard]] bool present_timing() const noexcept { return present_timing_; }
+    // Calibrated timestamps enabled (0 none, 1 VK_KHR_calibrated_timestamps, 2 VK_EXT_calibrated_timestamps): with present
+    // timing, or for --diagnostics present-records (the GPU's start and end of each frame in the presents' clock).
+    [[nodiscard]] int gpu_calibration() const noexcept { return gpu_calibration_; }
+    // --diagnostics gpu-passes on a device with VK_QCOM_tile_properties (G10.11's bin count): a framebuffer's tiles, logged
+    // once for each name and size as [vk-tiles]. Without the extension or the diagnostic, nothing.
+    void note_tiles(VkFramebuffer framebuffer, const char* what, std::uint32_t width, std::uint32_t height) const;
+    // Present timing's presentAtAbsoluteTime, enabled: a present may ask the refresh it is shown at, where its surface
+    // takes it (renderer_vk.cpp create_swapchain, present_swapchain_image).
+    [[nodiscard]] bool present_at_time() const noexcept { return present_at_time_; }
     // VK_EXT_swapchain_colorspace on the instance (the surface can list HDR10 formats) and VK_EXT_hdr_metadata on the device
     // (vkSetHdrMetadataEXT), each where it is here.
     [[nodiscard]] bool swapchain_colorspace() const noexcept { return swapchain_colorspace_; }
@@ -226,6 +239,19 @@ public:
     };
     // `device_local`: the largest device-local heap (device_memory_budget's); `other`: every other heap, summed. False: no allocator.
     bool heap_stats(HeapStats& device_local, HeapStats& other) const noexcept;
+    // The allocation's name for allocator_map, under --diagnostics memory only.
+    void name_allocation(VmaAllocation_T* allocation, const char* name) const noexcept;
+    // --diagnostics memory (2A): each memory type the allocator holds blocks in, as "t<type>/h<heap> blocks=<n> <MB>
+    // used=<MB> allocations=<n> free-ranges=<n> largest-free=<MB>" joined by " | ": where the blocks' unused bytes lie (a
+    // largest free range a whole block long is the empty block the allocator keeps). Empty with no allocator.
+    [[nodiscard]] std::string memory_type_stats() const;
+    // --diagnostics memory (2A): the allocator's detailed map (vmaBuildStatsString: every block and allocation with its
+    // name, type and size) as one line of JSON. Empty with no allocator.
+    [[nodiscard]] std::string allocator_map() const;
+    // --diagnostics memory (P-343): every heap's use and budget as the driver counts them (VK_EXT_memory_budget: the
+    // process's whole use, the driver's own memory too, which the allocator's figures leave out), as
+    // "h<heap> <local|host> <used MB>/<budget MB>" joined by " | ". Empty without the extension.
+    [[nodiscard]] std::string driver_heaps() const;
 
     // Submits command buffers in order (waiting on `wait_semaphore` at `wait_stage` and signalling `signal_semaphore`
     // when given; `transfer_wait`, when not 0, also waits for the transfer queue to pass that value before the fragment
@@ -245,8 +271,10 @@ public:
     bool wait(std::uint64_t value, std::uint64_t timeout_ns = UINT64_MAX);
     // Runs `destroy` once the GPU has passed the next frame submission (submit_frame), which carries any commands
     // being recorded now; other submissions in between carry none of them (one submitting thread: the
-    // render thread).
-    void defer(std::function<void()> destroy);
+    // render thread). `on_worker`: it only destroys objects of its own (an image or a buffer with its memory and views)
+    // and runs on the release worker (release_worker.h), off the render thread; others (a descriptor set freed to a pool
+    // the render thread allocates from) run in collect().
+    void defer(std::function<void()> destroy, bool on_worker = false);
     // Runs the deferred destructions the GPU has passed.
     void collect();
 
@@ -254,15 +282,20 @@ public:
     // `samples` per pixel above one: a multisampled target (one level).
     // Replaces an R8 texture's sampled view with one reading R in every channel. False if it fails.
     bool grey_view(Texture& texture) const;
+    // Null when the device refuses it; `no_memory`, when given, says whether it refused it for want of memory
+    // (VK_ERROR_OUT_OF_DEVICE_MEMORY or VK_ERROR_OUT_OF_HOST_MEMORY).
     [[nodiscard]] std::shared_ptr<Texture> create_texture(std::uint32_t width, std::uint32_t height, std::uint32_t levels,
                                                           VkFormat format, VkImageUsageFlags usage,
                                                           bool render_target, const char* name,
-                                                          VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                                                          VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                                                          bool* no_memory = nullptr);
+    // `own_memory`: memory of its own, not a place in a shared block, given back whole when the buffer goes (an upload
+    // ring's buffer: made again at each grow and shrink, so a block it shared would be held by its neighbours).
     [[nodiscard]] MappedBuffer create_mapped_buffer(std::uint64_t size, VkBufferUsageFlags usage, const char* name,
-                                                    BufferPlace place = BufferPlace::Host);
+                                                    BufferPlace place = BufferPlace::Host, bool own_memory = false);
     // A buffer with a GPU address.
     [[nodiscard]] std::shared_ptr<Buffer> create_buffer(std::uint64_t size, VkBufferUsageFlags usage, const char* name,
-                                                        BufferPlace place = BufferPlace::Host);
+                                                        BufferPlace place = BufferPlace::Host, bool own_memory = false);
     // A mapped transfer-destination buffer the CPU reads (readbacks), in cached host memory (coherent where the driver
     // reads that back faster: DeviceQuirks::coherent_readback); no GPU address. `usage` adds to transfer destination
     // (a storage buffer a compute shader writes).
@@ -302,6 +335,7 @@ private:
         std::uint64_t value;
         std::function<void()> destroy;
         std::uint64_t transfer = 0;  // the transfer queue's value at the call: it may still copy into what is released
+        bool on_worker = false;
     };
     VkInstance instance_ = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
@@ -332,6 +366,7 @@ private:
     bool sampler_anisotropy_ = false;
     bool storage_extended_formats_ = false;
     bool pipeline_statistics_ = false;
+    bool inherited_queries_ = false;
     bool bc_textures_ = false;
     bool astc_textures_ = false;
     bool memory_budget_ = false;
@@ -340,6 +375,9 @@ private:
     bool display_timing_ = false;  // VK_GOOGLE_display_timing
     bool present_wait_ = false;             // VK_KHR_present_wait and present_id, enabled
     bool present_timing_ = false;           // VK_EXT_present_timing, present_id2 and present_wait2, enabled
+    int gpu_calibration_ = 0;               // calibrated timestamps enabled: 1 the KHR name, 2 the EXT name
+    bool tile_properties_ = false;          // VK_QCOM_tile_properties, enabled for --diagnostics gpu-passes
+    bool present_at_time_ = false;          // present timing's presentAtAbsoluteTime feature, enabled
     bool surface_capabilities2_ = false;    // VK_KHR_get_surface_capabilities2 on the instance
     bool pipeline_libraries_ = false;       // VK_EXT_graphics_pipeline_library, enabled, fast linking
     bool present_mode_switching_ = false;   // swapchain maintenance 1, enabled

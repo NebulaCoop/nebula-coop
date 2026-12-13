@@ -125,6 +125,7 @@ void MarioActor::initMember() {
     mHidden = 0;
     mMorphHidden = 0;
     mModHidden = false;
+    mModHiddenCarry = nullptr;
     mThrowProbePos.zero();
     mTakingFixedPos = 0;
     mTakingWobble = 0.0f;
@@ -241,7 +242,6 @@ void MarioActor::initMember() {
         mFireBalls[i] = 0;
     }
 
-    mSwapTextures = 0;
     mEyeLidReset = 0;
     mEyeLidFrame = 0;
     mSwapImages = 0;
@@ -253,6 +253,7 @@ void MarioActor::initMember() {
     mBlurTexture = 0;
     mMaskTextures[0] = 0;
     mMaskTextures[1] = 0;
+    mWallShadeTexture = 0;
     mMaskIndex = 0;
     mNullAnimation = nullptr;
     mAnimationFrozen = 0;

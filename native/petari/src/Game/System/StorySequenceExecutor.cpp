@@ -127,7 +127,7 @@ namespace {
     };
     const Story::DemoSequenceInfo cDemoAstroDomeLecture[] = {
         {Story::Step_Demo, Story::Event_DomeLecture, "ドームレクチャー１"},
-        {Story::Step_StoryEvent, Story::Event_None, "バトラー情報Ａ"},
+        {Story::Step_StoryEvent, StoryEvent_ButlerInfoA},
         {Story::Step_End},
     };
     const Story::DemoSequenceInfo cDemoLuigiMissing[] = {
@@ -173,27 +173,27 @@ namespace {
     const DemoFortressDiscoverCheckList cDemoFortressDiscoverCheckListTable[] = {
         {
             "TriLegLv1Galaxy",
-            "クッパＪｒロボプラント発見",
+            StoryEvent_FoundKoopaJrRobotPlant,
             false,
         },
         {
             "KoopaBattleVs1Galaxy",
-            "クッパスタープラント発見",
+            StoryEvent_FoundKoopaStarPlant,
             true,
         },
         {
             "KoopaJrShipLv1Galaxy",
-            "クッパＪｒシッププラント発見",
+            StoryEvent_FoundKoopaJrShipPlant,
             false,
         },
         {
             "KoopaBattleVs2Galaxy",
-            "クッパダークマタープラント発見",
+            StoryEvent_FoundKoopaDarkMatterPlant,
             true,
         },
         {
             "FloaterOtaKingGalaxy",
-            "クッパＪｒクリーチャープラント発見",
+            StoryEvent_FoundKoopaJrCreaturePlant,
             false,
         },
     };
@@ -288,7 +288,7 @@ void StorySequenceExecutor::moveGalaxy(GalaxyMoveArgument* pMoveArgument, bool n
     }
 
     for (s32 i = 0; i < mDynamicDemoInfos.size(); i++) {
-        delete mDynamicDemoInfos[i];
+        delete[] mDynamicDemoInfos[i];
     }
 
     mDynamicDemoInfos.clear();
@@ -405,7 +405,7 @@ void StorySequenceExecutor::exePlayDemoSequence() {
         exePlayDemoSequence();
         break;
     case Story::Step_StoryEvent:
-        GameDataFunction::followStoryEventByName(pDemoInfo->mName);
+        GameDataFunction::followStoryEvent(static_cast< StoryEvent >(pDemoInfo->mEvent));
         mDemoSequences[0]++;
         exePlayDemoSequence();
         break;
@@ -683,12 +683,12 @@ void StorySequenceExecutor::decideNextEventForClearGalaxy(GalaxyMoveArgument* pM
 
 void StorySequenceExecutor::decideNextEventForMoveGalaxy(GalaxyMoveArgument* pMoveArgument) {
     if (pMoveArgument->isEqualStage("AstroDome")) {
-        if (!GameDataFunction::isPassedStoryEvent("バトラー情報Ａ")) {
+        if (!GameDataFunction::isPassedStoryEvent(StoryEvent_ButlerInfoA)) {
             prepareDemoSequence(::cDemoAstroDomeLecture);
             return;
         }
 
-        if (GameDataFunction::hasPowerStar("EggStarGalaxy", 1) && !GameDataFunction::isPassedStoryEvent("スターピースレクチャー")) {
+        if (GameDataFunction::hasPowerStar("EggStarGalaxy", 1) && !GameDataFunction::isPassedStoryEvent(StoryEvent_StarPieceLecture)) {
             prepareDemoSequence(::cDemoStarPieceLectureRetry);
             return;
         }
@@ -701,7 +701,7 @@ void StorySequenceExecutor::decideNextEventForMoveGalaxy(GalaxyMoveArgument* pMo
                 continue;
             }
 
-            if (GameDataFunction::isPassedStoryEvent(rCheckList.mStoryEventName)) {
+            if (GameDataFunction::isPassedStoryEvent(rCheckList.mStoryEvent)) {
                 continue;
             }
 
@@ -754,10 +754,10 @@ void StorySequenceExecutor::overwriteGalaxyNameAfterLoading(GalaxyMoveArgument* 
     }
     if (GameDataFunction::hasGrandStar(1)) {
         setNextStageToAstroGalaxy(pMoveArgument);
-    } else if (GameDataFunction::isPassedStoryEvent("ピーチ城浮上後") || !GameDataFunction::isDataMario()) {
+    } else if (GameDataFunction::isPassedStoryEvent(StoryEvent_AfterPeachCastleRise) || !GameDataFunction::isDataMario()) {
         pMoveArgument->mStageName = "HeavensDoorGalaxy";
         pMoveArgument->mScenarioNo = 1;
-    } else if (GameDataFunction::isPassedStoryEvent("クッパ襲来後")) {
+    } else if (GameDataFunction::isPassedStoryEvent(StoryEvent_AfterKoopaAttack)) {
         pMoveArgument->mStageName = "PeachCastleGardenGalaxy";
         pMoveArgument->mScenarioNo = 1;
         pMoveArgument->mIDInfo = PlacementId(1, 0);
@@ -854,20 +854,26 @@ void StorySequenceExecutor::prepareDemoSequence(
 
 void StorySequenceExecutor::prepareDemoSequenceButlerFortressDiscover(const GalaxyMoveArgument* pMoveArgument,
                                                                       const DemoFortressDiscoverCheckList& rCheckList) {
-    const StorySequenceExecutorType::DemoSequenceInfo* pDemoInfo =
-        addDynamicDemoSequenceInfo(Story::Step_Demo, rCheckList.mIsKoopaFortress ? Story::Event_ButlerReportKoopaFortress : Story::Event_ButlerReportFortress,
-                                   "バトラー報告");
-
-    addDynamicDemoSequenceInfo(Story::Step_StoryEvent, Story::Event_None, rCheckList.mStoryEventName);
-
+    // The report's steps side by side, its end step last: every walker steps through a sequence to its end (P-231).
+    StorySequenceExecutorType::DemoSequenceInfo steps[4];
+    u32 count = 0;
+    const auto add = [&](u16 type, u16 event, const char* pName) {
+        steps[count].mType = type;
+        steps[count].mEvent = event;
+        steps[count].mName = pName;
+        count++;
+    };
+    add(Story::Step_Demo, rCheckList.mIsKoopaFortress ? Story::Event_ButlerReportKoopaFortress : Story::Event_ButlerReportFortress,
+        "バトラー報告");
+    add(Story::Step_StoryEvent, rCheckList.mStoryEvent, nullptr);
     if (pMoveArgument->mMoveType == GalaxyMoveArgument::Type_AfterStageClear) {
-        addDynamicDemoSequenceInfo(Story::Step_EndSave, Story::Event_None, "");
+        add(Story::Step_EndSave, Story::Event_None, "");
     } else {
-        addDynamicDemoSequenceInfo(Story::Step_Fadein, Story::Event_Demo, "Fadein");
-        addDynamicDemoSequenceInfo(Story::Step_End, Story::Event_None, "");
+        add(Story::Step_Fadein, Story::Event_Demo, "Fadein");
+        add(Story::Step_End, Story::Event_None, "");
     }
 
-    prepareDemoSequence(pDemoInfo);
+    prepareDemoSequence(addDynamicDemoSequence(steps, count));
 }
 
 bool StorySequenceExecutor::tryStartDemo(const char* pDemoName) {
@@ -955,13 +961,14 @@ bool StorySequenceExecutor::tryNextDemoInfo() {
     return true;
 }
 
-const StorySequenceExecutorType::DemoSequenceInfo* StorySequenceExecutor::addDynamicDemoSequenceInfo(u16 type, u16 event, const char* pName) {
-    StorySequenceExecutorType::DemoSequenceInfo* pInfo = new StorySequenceExecutorType::DemoSequenceInfo();
-    pInfo->mType = type;
-    pInfo->mEvent = event;
-    pInfo->mName = pName;
-    mDynamicDemoInfos.push_back(pInfo);
-    return pInfo;
+const StorySequenceExecutorType::DemoSequenceInfo* StorySequenceExecutor::addDynamicDemoSequence(
+    const StorySequenceExecutorType::DemoSequenceInfo* pSteps, u32 count) {
+    StorySequenceExecutorType::DemoSequenceInfo* pSequence = new StorySequenceExecutorType::DemoSequenceInfo[count];
+    for (u32 i = 0; i < count; i++) {
+        pSequence[i] = pSteps[i];
+    }
+    mDynamicDemoInfos.push_back(pSequence);
+    return pSequence;
 }
 
 void StorySequenceExecutor::setBeforeStageScenario(const GalaxyMoveArgument& rMoveArgument, bool noScenarioBefore) {

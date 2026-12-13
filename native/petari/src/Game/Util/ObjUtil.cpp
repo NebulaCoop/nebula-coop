@@ -59,6 +59,19 @@ bool MR::isJudgedToClipFrustum300m(const Vec3f& rCenter, f32 radius) {
     return MR::getClippingJudge()->isJudgedToClipFrustum(rCenter, radius, 4);
 }
 
+bool MR::isJudgedUnseen(const Vec3f& rCenter, f32 radius) {
+    return MR::getClippingJudge()->isJudgedUnseen(rCenter, radius, 0);
+}
+
+bool MR::isJudgedUnseen100m(const Vec3f& rCenter, f32 radius) {
+    return MR::getClippingJudge()->isJudgedUnseen(rCenter, radius, 6);
+}
+
+// Seen: inside the run volume, the same on every screen (P-243), not the window's picture.
+bool MR::isSeenOnScreen(const Vec3f& rPos) {
+    return !MR::getClippingJudge()->isJudgedUnseen(rPos, 0.0f, 0);
+}
+
 namespace {
     // Scales every distance objects hide within near the camera (rocks, bullets, a grand star); 0: none hide.
     const f32 cNearClipScale = 1.0f;

@@ -6,9 +6,10 @@
                 (behind him at this start, where the game's camera is), looking at his middle, fov 50 ("camera"). k 3 set_on 0 ("off") and the camera turned to look away ("camera_off"):
                 the texture keeps its picture. k 4 set_on 1 ("on"), a WORLD rig at the player, offset (0, 150, 400), fov
                 50 ("rig"); eye_of that rig: "eye_dx", "eye_dy", "eye_dz" (the eye less the player's place, rounded),
-                "at_d2" (|at - place| squared, rounded), "eye_status". k 5 main_eye 600 to the player's side and 200 up, looking at
-                him ("main"). k 6 the game's MR::getCameraWatchPos is the point that main camera looks at ("main_watch_d2": the
-                distance squared, rounded), then main_eye null ("main_back"); k 7 the watch point is the game's camera's
+                "at_d2" (|at - place| squared, rounded), "eye_status"; main_cut while the mod holds no main camera
+                ("cut_unheld": E_STATE, not reported). k 5 main_eye 600 to the player's side and 200 up, looking at
+                him ("main"), main_cut ("cut": OK). k 6 the game's MR::getCameraWatchPos is the point that main camera looks at ("main_watch_d2": the
+                distance squared, rounded), then main_eye null ("main_back"), main_cut ("cut_back": E_STATE); k 7 the watch point is the game's camera's
                 again, away from that point ("back_watch_d2" over 100). k 7 release ("release"), again ("release2": E_HANDLE); the
                 draw of its texture after: E_HANDLE ("image_after").
    fv-args (2) 2472: the refusals at k 1, each reported: create 0 wide ("zero": E_ARGUMENT), past 1024 ("wide"), a null
@@ -19,7 +20,15 @@
                 rig 7 ("rig_unknown"), a JOINT rig on the player's joint "FvNoJoint" ("rig_joint"), a JOINT rig on
                 "Head" with near 0 ("rig_near"); eye_of with a null out ("eye_null"); main_eye with a NaN ("main_nan");
                 set_on and camera on handle 999 ("on_bad", "camera_bad": E_HANDLE); release both ("release_first",
-                "release_second"). */
+                "release_second").
+   fv-stage (3) 2471 to 2474, draw.view 1.3's stage: k 1 a 256x256 view cleared dark grey ("create"), its texture
+                drawn over the screen's top-left 360x360 at hud.after every frame ("at"), the game's Coin staged at turn 0,
+                zoom 1 ("stage"): the coin alone, its face to the camera. k 2 turned 90 about Y and zoom 2 ("turned"): its
+                edge, nearer. k 3 the refusals, each reported but the last: a size of 12 ("small"), model "" ("empty"), a
+                NaN turn ("nan"), zoom 0.05 ("zoom_low") and 11 ("zoom_high"), fov 1 ("fov_low"), handle 999
+                ("bad_handle": E_HANDLE), model "FvNoModel" ("missing": E_NOT_FOUND, Content.MissingModel); the coin
+                still shows. k 4 a camera on the player ("camera"): the scene again, not the coin; a null stage after
+                ("unstage": OK). */
 #include "../loader/lt.h"
 #include <luma_draw.h>
 #include <luma_draw_view.h>
@@ -58,7 +67,7 @@ static Vec3 player_pos(void) {
     return out;
 }
 
-static LumaActor player(void) {
+__attribute__((unused)) static LumaActor player(void) {
     void* actor = 0;
     void* args[] = {0};
     player_of->invoke(args, &actor);
@@ -68,6 +77,28 @@ static LumaActor player(void) {
 __attribute__((unused)) static long long rounded(float v) {
     return (long long)(v >= 0.0f ? v + 0.5f : v - 0.5f);
 }
+
+#if CASE == 3
+static LumaDrawViewRegion region;
+static LumaDrawTexture shown;
+
+static void paint(void* user, const LumaDrawScreen* screen) {
+    (void)user;
+    (void)screen;
+    const LumaDrawRect corner = {0.0f, 0.0f, 360.0f, 360.0f};
+    (void)draw->image(lt_mod, shown, &corner, 0, RGBA(255, 255, 255, 255));
+}
+
+static LumaDrawViewStage staged(const char* model, float turn_y, float zoom) {
+    LumaDrawViewStage s = {0};
+    s.size = (uint32_t)sizeof(s);
+    for (int i = 0; model[i] != 0 && i < (int)sizeof(s.model) - 1; i++) s.model[i] = model[i];
+    s.turn[1] = turn_y;
+    s.zoom = zoom;
+    s.colour = RGBA(255, 255, 255, 255);
+    return s;
+}
+#endif
 
 #if CASE == 1
 static LumaDrawViewRegion region;
@@ -94,6 +125,47 @@ static int32_t trigger(LumaCall* call, void* user) {
     const int32_t k = LUMA_ARG(call, 2, int32_t) - 2470;
     if (k < 1 || k > 9) return 0;
     const Vec3 p = player_pos();
+#if CASE == 3
+    if (k == 1) {
+        lt_fact("create", view->create(lt_mod, 256, 256, RGBA(40, 40, 48, 255), &region));
+        (void)view->texture(lt_mod, region, &shown);
+        lt_fact("at", draw->at(lt_mod, LUMA_DRAW_HUD_AFTER, paint, 0));
+        const LumaDrawViewStage coin = staged("Coin", 0.0f, 1.0f);
+        lt_fact("stage", view->stage(lt_mod, region, &coin));
+    }
+    if (k == 2) {
+        const LumaDrawViewStage coin = staged("Coin", 90.0f, 2.0f);
+        lt_fact("turned", view->stage(lt_mod, region, &coin));
+    }
+    if (k == 3) {
+        const float zero = 0.0f;
+        LumaDrawViewStage s = staged("Coin", 0.0f, 1.0f);
+        s.size = 12;
+        lt_fact("small", view->stage(lt_mod, region, &s));
+        s = staged("", 0.0f, 1.0f);
+        lt_fact("empty", view->stage(lt_mod, region, &s));
+        s = staged("Coin", zero / zero, 1.0f);
+        lt_fact("nan", view->stage(lt_mod, region, &s));
+        s = staged("Coin", 0.0f, 0.05f);
+        lt_fact("zoom_low", view->stage(lt_mod, region, &s));
+        s = staged("Coin", 0.0f, 11.0f);
+        lt_fact("zoom_high", view->stage(lt_mod, region, &s));
+        s = staged("Coin", 0.0f, 1.0f);
+        s.fov_y = 1.0f;
+        lt_fact("fov_low", view->stage(lt_mod, region, &s));
+        s = staged("Coin", 0.0f, 1.0f);
+        lt_fact("bad_handle", view->stage(lt_mod, 999, &s));
+        s = staged("FvNoModel", 0.0f, 1.0f);
+        lt_fact("missing", view->stage(lt_mod, region, &s));
+    }
+    if (k == 4) {
+        const LumaDrawVec3 eye = {p.x, p.y + 120.0f, p.z + 450.0f};
+        const LumaDrawVec3 at = {p.x, p.y + 80.0f, p.z};
+        const LumaDrawVec3 up = {0.0f, 1.0f, 0.0f};
+        lt_fact("camera", view->camera(lt_mod, region, &eye, &at, &up, 50.0f));
+        lt_fact("unstage", view->stage(lt_mod, region, 0));
+    }
+#endif
 #if CASE == 1
     if (k == 1) {
         lt_fact("create", view->create(lt_mod, 256, 144, RGBA(255, 0, 255, 255), &region));
@@ -129,15 +201,18 @@ static int32_t trigger(LumaCall* call, void* user) {
         const float dx = eye.at[0] - p.x, dy = eye.at[1] - p.y, dz = eye.at[2] - p.z;
         lt_fact("at_d2", rounded(dx * dx + dy * dy + dz * dz));
         lt_fact("eye_fov", rounded(eye.fov_y));
+        lt_fact("cut_unheld", view->main_cut(lt_mod));
     }
     if (k == 5) {
         const LumaDrawViewEye eye = {{p.x + 600.0f, p.y + 200.0f, p.z}, {p.x, p.y + 80.0f, p.z}, {0.0f, 1.0f, 0.0f}, 50.0f};
         main_at = (Vec3){eye.at[0], eye.at[1], eye.at[2]};
         lt_fact("main", view->main_eye(lt_mod, &eye));
+        lt_fact("cut", view->main_cut(lt_mod));
     }
     if (k == 6) {
         lt_fact("main_watch_d2", rounded(watch_d2(main_at)));
         lt_fact("main_back", view->main_eye(lt_mod, 0));
+        lt_fact("cut_back", view->main_cut(lt_mod));
     }
     if (k == 7) {
         lt_fact("back_watch_d2", rounded(watch_d2(main_at)));
@@ -198,7 +273,11 @@ static int32_t trigger(LumaCall* call, void* user) {
 
 static const LumaImport imports[] = {
     LUMA_SERVICE(draw, LUMA_DRAW_NAME, "1.0"),
-    LUMA_SERVICE(view, LUMA_DRAW_VIEW_NAME, "1.0"),
+#if CASE == 3
+    LUMA_SERVICE(view, LUMA_DRAW_VIEW_NAME, "1.3"),
+#else
+    LUMA_SERVICE(view, LUMA_DRAW_VIEW_NAME, "1.2"),
+#endif
     LUMA_FUNCTION(player_of, "MR::getPlayerDemoActor", "LiveActor *()"),
     LUMA_FUNCTION(get_player_pos, "MR::getPlayerPos", "Vec3f *()"),
     LUMA_FUNCTION(watch_pos, "MR::getCameraWatchPos", "const Vec3f &()"),

@@ -1,7 +1,6 @@
 #include "Game/Screen/WaterCameraFilter.hpp"
 #include "Game/Render/FrameList.hpp"
-#include "Game/Render/FrameList.hpp"
-#include "Game/Render/FrameList.hpp"
+#include "Game/Util/DrawUtil.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/LiveActor/Nerve.hpp"
@@ -17,6 +16,7 @@
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
+#include "Game/System/NebulaFrameClock.hpp"
 #include <nebula_geometry.hpp>
 #include "Game/System/NebulaArena.hpp"
 #include "Game/Render/GameTexture.hpp"
@@ -27,8 +27,9 @@
 
 namespace {
     // runtime/src/render/materials/water_camera.hlsl: the screen (texture 1) warped by the filter texture (texture 0,
-    // turned by `rFilterMtx`) 0.05 screen texels per indirect step, less the water's colour; blended by the filter's
-    // alpha where above zero, depth neither tested nor written.
+    // turned by `rFilterMtx`) 0.05 authored texels per indirect step, a share of the picture (the same look at every
+    // size and resolution scale), less the water's colour; blended by the filter's alpha where above zero, depth
+    // neither tested nor written.
     SiteMaterial filterMaterial(GameTexture* pFilter, GameTexture* pScreen, const Mtx34f& rFilterMtx, const Color8& rWater) {
         SiteMaterial material;
         material.init(NEBULA_SHADER_WATER_CAMERA, SiteMaterial::BLEND_OPAQUE, NEBULA_COMPARE_ALWAYS, false,
@@ -40,8 +41,8 @@ namespace {
                 material.constants[4 + row * 4 + column] = rFilterMtx.mMtx[row][column];
             }
         }
-        material.constants[12] = 0.05f / pScreen->getWidth();
-        material.constants[13] = 0.05f / pScreen->getHeight();
+        material.constants[12] = 0.05f / NebulaFrameClock::cEffectTexelsAcross;
+        material.constants[13] = 0.05f / NebulaFrameClock::cScreenHeight;
         material.setTexture(0, pFilter);
         material.setTexture(1, pScreen);
         return material;
@@ -124,7 +125,7 @@ void WaterCameraFilter::draw() const {
     }
 
     Frame::takeFrame(mScreenTex->image());
-    const SiteMaterial material = loadMaterial();
+    SiteMaterial material = loadMaterial();
     TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
     Vec2f pos;
     pos.x = 0.0f;
@@ -138,18 +139,17 @@ void WaterCameraFilter::draw() const {
     f32 centerU = 1.0f - pos.x;
     f32 centerV = 1.0f - pos.y;
 
-    VertexPT2* vtx = site.vertices< VertexPT2 >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, 4);
-    {
-        *vtx++ = {0.0f, 0.0f, 0.0f, centerU - halfSize, centerV - halfSize, 0.0f, 0.0f};
-
-        *vtx++ = {static_cast< f32 >(static_cast< u16 >(MR::getScreenWidth())), 0.0f, 0.0f, centerU + halfSize, centerV - halfSize, 1.0f, 0.0f};
-
-        *vtx++ = {0.0f, static_cast< f32 >(static_cast< u16 >(MR::getScreenHeight())), 0.0f, centerU - halfSize, centerV + halfSize, 0.0f, 1.0f};
-
-        s32 height = MR::getScreenHeight();
-        *vtx++ = {static_cast< f32 >(static_cast< u16 >(MR::getScreenWidth())), static_cast< f32 >(static_cast< u16 >(height)), 0.0f, centerU + halfSize, centerV + halfSize, 1.0f, 1.0f};
-    }
-
+    // The kept square over the screen (R4.6, kind 2): the screen's size in the matrix as floats (P-154: no 16-bit
+    // screen positions); the filter's centre in its coordinate rows (constants 4-11: coordinate 0 is the corner,
+    // moved by the centre less half the size before the rows turn it).
+    const f32 du = centerU - halfSize;
+    const f32 dv = centerV - halfSize;
+    material.constants[6] += material.constants[4] * du + material.constants[5] * dv;
+    material.constants[10] += material.constants[8] * du + material.constants[9] * dv;
+    site.setMaterial(material);
+    Mtx place;
+    ScreenQuads::place(place, nullptr, 0.0f, 0.0f, MR::getScreenWidth(), MR::getScreenHeight());
+    ScreenQuads::drawPT2(site, place);
     MR::loadProjectionMtx();
     MR::loadViewMtx();
 }
@@ -158,7 +158,7 @@ SiteMaterial WaterCameraFilter::loadMaterial() const {
     Mtx44 projection;
     s32 height = MR::getScreenHeight();
     NebulaMtxOrtho(projection, 0.0f, height, 0.0f, MR::getScreenWidth(), -10000.0f, 10000.0f);
-    Frame::setOrthographic(projection);
+    MR::useOrthographic(projection);
     Vec2f screenPos;
     screenPos.x = 0.0f;
     screenPos.y = 0.0f;

@@ -2,10 +2,11 @@
 package dev.nebula.galaxy;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
-import android.graphics.Insets;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PorterDuff;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.SystemClock;
@@ -14,6 +15,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -85,6 +87,27 @@ final class TouchControlsView extends View {
         }
     }
 
+    /**
+     * The game's frame the controls are drawn into (G10.12): the game owns the window's only surface, so this view is never
+     * drawn by the window; each change is drawn into pieces and handed to the renderer (render/touch_overlay.h).
+     */
+    interface Overlay {
+        /**
+         * `sheet`: premultiplied RGBA8 rows of `stride` bytes, `width` x `height`; `pieces`: six ints a piece (its place in the
+         * sheet, its size, its place in the view), `count` of them; the view's size. A count of 0 hides the overlay.
+         */
+        void show(ByteBuffer sheet, int width, int height, int stride, int[] pieces, int count, int viewWidth, int viewHeight);
+    }
+
+    private Overlay overlay;
+    private boolean overlayDue;
+    private Bitmap overlaySheet;
+    private Canvas overlayCanvas;
+    private ByteBuffer overlayPixels;
+    private final ArrayList<RectF> overlayRects = new ArrayList<>();
+    private int[] overlayPieces = new int[0];
+    private final Runnable overlayDraw = this::drawOverlay;
+
     private final Listener listener;
     private final float dp;
     private final List<Button> buttons = new ArrayList<>();
@@ -106,7 +129,7 @@ final class TouchControlsView extends View {
     private float scale;
     private boolean haptics;
     private boolean shown = true;
-    private Insets safe = Insets.NONE;
+    private int safeLeft, safeTop, safeRight, safeBottom;  // the room the cutout and the edge gestures take
 
     // The D-pad: centre and reach.
     private float dpadX, dpadY, dpadRadius;
@@ -159,7 +182,8 @@ final class TouchControlsView extends View {
         line.setStrokeCap(Paint.Cap.ROUND);
         line.setStrokeJoin(Paint.Join.ROUND);
         text.setTextAlign(Paint.Align.CENTER);
-        text.setTypeface(Typeface.create(Typeface.DEFAULT, 700, false));
+        text.setTypeface(android.os.Build.VERSION.SDK_INT >= 28 ? Typeface.create(Typeface.DEFAULT, 700, false)
+                                                                 : Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
         setFocusable(false);
         configure(0.6f, true);
     }
@@ -246,7 +270,23 @@ final class TouchControlsView extends View {
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout() | WindowInsets.Type.systemGestures());
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            final android.graphics.Insets safe =
+                insets.getInsetsIgnoringVisibility(WindowInsets.Type.displayCutout() | WindowInsets.Type.systemGestures());
+            safeLeft = safe.left;
+            safeTop = safe.top;
+            safeRight = safe.right;
+            safeBottom = safe.bottom;
+        } else if (android.os.Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+            // Android 9 and 10: the cutout's room (no gesture navigation's to keep clear of before Android 10's bars).
+            final android.view.DisplayCutout cutout = insets.getDisplayCutout();
+            safeLeft = cutout.getSafeInsetLeft();
+            safeTop = cutout.getSafeInsetTop();
+            safeRight = cutout.getSafeInsetRight();
+            safeBottom = cutout.getSafeInsetBottom();
+        } else {
+            safeLeft = safeTop = safeRight = safeBottom = 0;
+        }
         layoutControls(getWidth(), getHeight());
         return insets;
     }
@@ -254,6 +294,155 @@ final class TouchControlsView extends View {
     @Override
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         layoutControls(width, height);
+        if (overlay != null) {
+            invalidate();
+        }
+    }
+
+    /** From now on the controls are drawn into the game's frame through `sink` (GameActivity: the window's one layer). */
+    void drawIntoFrame(Overlay sink) {
+        overlay = sink;
+        invalidate();
+    }
+
+    // The test driver's overlay probe (OverlayProbe, test builds, G10.12): while set, what the fingers hold is kept here
+    // ({buttons, stick x, stick y}) and drawn, but not given to the game, so touching every control changes nothing in play.
+    float[] probe;
+
+    /** Each control's place in the view, {x, y, radius} each: the buttons in their order (buttonBit), the D-pad, the stick at rest. */
+    float[] places() {
+        final float[] out = new float[(buttons.size() + 2) * 3];
+        for (int i = 0; i < buttons.size(); ++i) {
+            out[i * 3] = buttons.get(i).x;
+            out[i * 3 + 1] = buttons.get(i).y;
+            out[i * 3 + 2] = buttons.get(i).radius;
+        }
+        final int d = buttons.size() * 3;
+        out[d] = dpadX;
+        out[d + 1] = dpadY;
+        out[d + 2] = dpadRadius;
+        out[d + 3] = stickRestX;
+        out[d + 4] = stickRestY;
+        out[d + 5] = stickRadius;
+        return out;
+    }
+
+    int buttonBit(int index) {
+        return buttons.get(index).bit;
+    }
+
+    // Drawn into the game's frame, a change is drawn once at the next frame of the view's thread, however many came before.
+    @Override
+    public void invalidate() {
+        if (overlay == null) {
+            super.invalidate();
+            return;
+        }
+        if (!overlayDue) {
+            overlayDue = true;
+            postOnAnimation(overlayDraw);
+        }
+    }
+
+    // The rectangles the controls cover now (each control with its outline, the stick with its knob's reach, the editor's
+    // ring), merged until none overlap, so each pixel of the overlay is drawn and blended once.
+    private void collectOverlayRects() {
+        overlayRects.clear();
+        if (!arranging && !shown) {
+            return;
+        }
+        final float margin = (arranging ? 14.0f : 3.0f) * dp;
+        for (Button button : buttons) {
+            if (pointerScreen && !arranging && button != buttons.get(HOME_BUTTON)) {
+                continue;
+            }
+            addOverlayRect(button.x, button.y, button.radius + margin);
+        }
+        if (!pointerScreen || arranging) {
+            addOverlayRect(dpadX, dpadY, dpadRadius + margin);
+            final boolean held = stickPointer >= 0 && !arranging;
+            addOverlayRect(held ? stickBaseX : stickRestX, held ? stickBaseY : stickRestY, stickRadius * 1.44f + margin);
+        }
+        for (boolean merged = true; merged; ) {
+            merged = false;
+            for (int i = 0; i < overlayRects.size() && !merged; ++i) {
+                for (int j = i + 1; j < overlayRects.size(); ++j) {
+                    final RectF a = overlayRects.get(i);
+                    final RectF b = overlayRects.get(j);
+                    if (a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom) {
+                        a.union(b);
+                        overlayRects.remove(j);
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private void addOverlayRect(float x, float y, float reach) {
+        final RectF r = new RectF((float) Math.floor(x - reach), (float) Math.floor(y - reach), (float) Math.ceil(x + reach),
+                (float) Math.ceil(y + reach));
+        if (r.intersect(0, 0, getWidth(), getHeight())) {
+            overlayRects.add(r);
+        }
+    }
+
+    // The controls as they are now, drawn into a sheet piece by piece (each piece the whole drawing, cut to its rectangle and
+    // moved to its place in the sheet: rows of pieces, the view's width wide) and handed over.
+    private void drawOverlay() {
+        overlayDue = false;
+        if (overlay == null || getWidth() <= 0 || getHeight() <= 0) {
+            return;
+        }
+        collectOverlayRects();
+        final int width = getWidth();
+        final int count = overlayRects.size();
+        if (overlayPieces.length < count * 6) {
+            overlayPieces = new int[count * 6];
+        }
+        int x = 0, y = 0, rowHeight = 0;
+        for (int i = 0; i < count; ++i) {
+            final RectF r = overlayRects.get(i);
+            final int w = (int) r.width();
+            final int h = (int) r.height();
+            if (x + w > width) {
+                x = 0;
+                y += rowHeight;
+                rowHeight = 0;
+            }
+            overlayPieces[i * 6] = x;
+            overlayPieces[i * 6 + 1] = y;
+            overlayPieces[i * 6 + 2] = w;
+            overlayPieces[i * 6 + 3] = h;
+            overlayPieces[i * 6 + 4] = (int) r.left;
+            overlayPieces[i * 6 + 5] = (int) r.top;
+            x += w;
+            rowHeight = Math.max(rowHeight, h);
+        }
+        final int height = Math.max(1, y + rowHeight);
+        if (count == 0) {
+            overlay.show(null, 0, 0, 0, overlayPieces, 0, width, getHeight());
+            return;
+        }
+        if (overlaySheet == null || overlaySheet.getWidth() != width || overlaySheet.getHeight() < height) {
+            overlaySheet = Bitmap.createBitmap(width, (height + 63) / 64 * 64, Bitmap.Config.ARGB_8888);
+            overlayCanvas = new Canvas(overlaySheet);
+            overlayPixels = ByteBuffer.allocateDirect(overlaySheet.getByteCount());
+        }
+        for (int i = 0; i < count; ++i) {
+            final int[] p = overlayPieces;
+            overlayCanvas.save();
+            overlayCanvas.clipRect(p[i * 6], p[i * 6 + 1], p[i * 6] + p[i * 6 + 2], p[i * 6 + 1] + p[i * 6 + 3]);
+            overlayCanvas.drawColor(0, PorterDuff.Mode.CLEAR);
+            overlayCanvas.translate(p[i * 6] - p[i * 6 + 4], p[i * 6 + 1] - p[i * 6 + 5]);
+            onDraw(overlayCanvas);
+            overlayCanvas.restore();
+        }
+        overlayPixels.rewind();
+        overlaySheet.copyPixelsToBuffer(overlayPixels);
+        overlay.show(overlayPixels, overlaySheet.getWidth(), overlaySheet.getHeight(), overlaySheet.getRowBytes(), overlayPieces,
+                count, width, getHeight());
     }
 
     // The size a screen starts at: controls in proportion to it, so a small phone isn't covered by them.
@@ -280,10 +469,10 @@ final class TouchControlsView extends View {
         }
         scale = Float.isNaN(layout.size) ? startingSize(width, height) : layout.size;
         final float u = dp * scale;
-        final float left = Math.max(safe.left, 0) + 20 * dp;
-        final float right = width - Math.max(safe.right, 0) - 20 * dp;
-        final float top = Math.max(safe.top, 0) + 14 * dp;
-        final float bottom = height - Math.max(safe.bottom, 0) - 18 * dp;
+        final float left = Math.max(safeLeft, 0) + 20 * dp;
+        final float right = width - Math.max(safeRight, 0) - 20 * dp;
+        final float top = Math.max(safeTop, 0) + 14 * dp;
+        final float bottom = height - Math.max(safeBottom, 0) - 18 * dp;
 
         // The right thumb's arc: A at its centre, Spin, B and Z around it.
         final float ra = 40 * u;
@@ -580,6 +769,10 @@ final class TouchControlsView extends View {
             arrangeEvent(event);
             return true;
         }
+        // A mouse is the game's mouse (its buttons, the keyboard-and-mouse bindings), not a finger: SDL's surface takes it.
+        if (event.getToolType(event.getActionIndex()) == MotionEvent.TOOL_TYPE_MOUSE) {
+            return false;
+        }
         final int action = event.getActionMasked();
         switch (action) {
         case MotionEvent.ACTION_DOWN:
@@ -630,9 +823,9 @@ final class TouchControlsView extends View {
                 target = TARGET_STICK;
                 stickPointer = id;
                 // The stick centres under the thumb, kept whole on the screen.
-                stickBaseX = Math.min(Math.max(x, stickRadius + Math.max(safe.left, 0) + 8 * dp),
-                        getWidth() - stickRadius - Math.max(safe.right, 0) - 8 * dp);
-                stickBaseY = Math.min(y, getHeight() - Math.max(safe.bottom, 0) - stickRadius - 8 * dp);
+                stickBaseX = Math.min(Math.max(x, stickRadius + Math.max(safeLeft, 0) + 8 * dp),
+                        getWidth() - stickRadius - Math.max(safeRight, 0) - 8 * dp);
+                stickBaseY = Math.min(y, getHeight() - Math.max(safeBottom, 0) - stickRadius - 8 * dp);
                 stickKnobX = x;
                 stickKnobY = y;
             }
@@ -735,6 +928,18 @@ final class TouchControlsView extends View {
     }
 
     private void publish(int bits, float sx, float sy) {
+        if (probe != null) {
+            probe[0] = bits;
+            probe[1] = sx;
+            probe[2] = sy;
+            if (bits != heldButtons || sx != stickX || sy != stickY) {
+                heldButtons = bits;
+                stickX = sx;
+                stickY = sy;
+                invalidate();
+            }
+            return;
+        }
         final int pressed = bits & ~heldButtons;
         if (pressed != 0 && haptics) {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);

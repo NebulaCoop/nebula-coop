@@ -76,12 +76,16 @@ The earlier order put four things in places that would have forced work to be do
    of S0.2, S0.3, R1, R2 or G2 landings 1 to 5 (their cards name no file those steps change but the settings' texts, which G6.7 reads as
    they stand). The owner of 11-23 ("move all android pacing issues and any dependencies on native it might have
    to before audio ... for perfect modernization") put the tablet's pacing steps before them: G2.1 to G2.5 stand at
-   orders 23 to 27 and G6.2 and G6.7 at 28 and 29 of `steps.tsv`. His reason: the tablet's uneven 120 Hz is what he
+   orders 23 to 34 and G6.2 and G6.7 at 35 and 36 of `steps.tsv`. His reason: the tablet's uneven 120 Hz is what he
    meets when he plays. R1 and R2 stand before G2.1 because a pipeline made inside a draw and a sampler table that
    starts again would be counted by the pacing measures as late moments; G1 stands after them because only G2.6
-   needs it (G1.1). The rest of G6 keeps its place and waits for the two (G6.1 at 115, G6.3 to G6.6 at 116 to 119,
-   G6.8 at 120). It does not go into a second beta: the owner (11-22): "just beta 1 so far", no second beta is
+   needs it (G1.1). The rest of G6 keeps its place and waits for the two (G6.1 at 135, G6.3 to G6.6 at 136 to 139,
+   G6.8 at 140). It does not go into a second beta: the owner (11-22): "just beta 1 so far", no second beta is
    planned.
+6. **Android pacing perfected (G10) stands directly after the surround steps, before G1.** The owner (11-25: "I will not accept 3 instead of two and just 99.8%") wants
+   the tablet's pacing perfected now, on weak devices too, ahead of other writing. G10 (twenty-one steps, places 37 to 53 and, since 11-30, the board's end group at 167 to 170) needs only G2.5, which has landed: it is its own
+   package because G2's file order would make it wait for G2.6 to G2.9, and G2.8 needs 55 renderer steps. Its first step puts the pacing measures into the gate and its
+   second makes the platform's own account of every late picture the measure, so each later step is judged by named causes, not by the game's own figure.
 
 Three smaller placements with the same reason:
 
@@ -139,7 +143,7 @@ P-260, P-214, P-261 (and the parts of P-219, P-293 and P-295 that belong to the 
 - For a player: nothing visible; slightly smaller files and frame data.
 - Proof: the cook's output and the frame list no longer hold them; pictures unchanged.
 
-**G6.2 and G6.7 stand after the tablet's pacing steps** (orders 28 and 29, after G2.1 to G2.5; their package G6 is described under Lane G). G6.2: a
+**G6.2 and G6.7 stand after the tablet's pacing steps** (orders 35 and 36, after G2.1 to G2.5; their package G6 is described under Lane G). G6.2: a
 note's sends and the sound settings as typed records. G6.7: the surround law, and one "Speakers" setting in the sound
 options (Auto, Mono, Stereo, Encoded stereo, 3.1, 5.1, 7.1; a layout the device has no speakers for is not offered).
 - For a player: real surround on a device with more speakers, chosen or automatic; two-channel sound as made.
@@ -158,7 +162,10 @@ options (Auto, Mono, Stereo, Encoded stereo, 3.1, 5.1, 7.1; a layout the device 
 
 **R2 Textures and samplers, the rest of step 2.** Rows: P-155, P-048, P-056, P-066, P-061, P-059, P-216, P-255.
 - A picture the game draws into is read through its own slot, so no texture list is copied each frame. The sampler
-  tables stop filling up and waiting for the whole graphics card. Texture records lose the console's header.
+  tables stop filling up and waiting for the whole graphics card, and the list that frees a replaced table after the
+  frame fence is written here once for the later steps (R7.7 uses it). The cook decides once whether a texture's levels
+  are authored. The console's texture header is not removed here: R4.0, R4.2, R4.6 and R10.1 take it off (P-155's parts,
+  placed in R2.5's table), and P-155 closes at the later of R4.9 and R10.2.
 - For a player: fewer rare long frames; less work per frame.
 - Design: FRAME-MODEL 2.10. Proof as written there (a counting test: each list is written once).
 
@@ -197,7 +204,7 @@ P-196, P-239, P-248, P-262, P-263, P-310, P-188.
 
 **R7 The frame planned from what each pass reads and writes.** Rows: P-006, P-007, P-021, P-025, P-027, P-031,
 P-053, P-055, P-063, P-290, P-296, P-319, P-026, P-028, P-030, P-049, P-050, P-054, P-057, P-058, N-1081,
-N-1082, P-293, P-295, P-298, P-305.
+N-1082, P-293, P-295, P-298, P-305, P-367.
 - A planner orders the passes, chooses what each keeps and throws away, and pools the targets. Size changes and
   upscaler changes stop waiting for the whole graphics card.
 - For a player: fewer graphics-card waits, less memory traffic on phones, no long frame at a resolution or
@@ -230,14 +237,23 @@ P-077, P-083, P-220, P-288.
 N-1084, P-034, P-042, P-078, P-163, P-274, P-311 to P-318, P-019, P-281, P-363, P-364.
 - For a player: even frame pacing at every refresh rate, less delay between a step and its picture, one governor
   that lowers resolution before it drops pictures, a pointer that moves at the display's rate.
-- Design: FRAME-MODEL 2.16, nine landings. Landings 1 to 5 (the tablet's pacing, orders 23 to 27) stand directly
-  after R1 and R2, before G1 and the surround steps; landings 6 and 7 stand at 35 and 36, after G1. Landing 8 comes
+- Design: FRAME-MODEL 2.16, nine landings. Landings 1 to 5 (the tablet's pacing, orders 23 to 34; landing 3 is eight steps since 11-24) stand directly
+  after R1 and R2, before G1 and the surround steps; landings 6 and 7 stand at 56 and 57, after G1 (G10, places 37 to 53 and 167 to 170, is the Android pacing package that stands between G6.7 and G1, with its last four steps at the board's end). Landing 8 comes
   with R5 and R7 landing 2. Landing 9 (the default stays 60, the owner 11-22; the settings show only where they act)
   is the last, after the measures hold.
 
-**G3 The game step on the cores.** Rows: P-040, P-146, N-1083, P-283, P-265, P-241.
-- One worker pool; results applied in list order, so the game is the same on one core or many. Loads are read
-  ahead of the step, so a drive read never happens inside a step.
+**G10 Android pacing perfected.** Rows: P-334, P-335 (the tablet's timeline events and its refresh reading; both closed at G10.2).
+- Twenty-one steps at places 37 to 53, after G6.7 and before G1, and since 11-30 at 167 to 170 before Z.1 (G10.15, G10.16, G10.10, G10.14b): the pacing measures in the gate (G10.1), FrameTimeline and SurfaceFlinger
+  attribution with a baseline report (G10.2), the first trace, row 1's method and the stored baseline, measured on the tablet (G10.2m), what the platform offers, logged (G10.3), the performance hint's target by A/B (G10.4), G10.3's tablet proofs, the classification of the late share, the baseline rows and the A/B itself, measured on the tablet (G10.4m),
+  the depth rule from ready time (G10.5), an arbiter that acts before a miss (G10.6), image count and queue bound where buffer stuffing
+  shows (G10.7), the frame-rate vote at 60 Hz (G10.8), Game Mode and sustained performance (G10.9), the one tablet session for G10.5 to G10.9 that traces the display stall to a named cause (G10.5m), the GPU's cost on the tablet cut, the scene's depth stored only where read (G10.11), the game and the touch controls in one layer on Android, with fewer jumps at 120 Hz (G10.12, narrowed on 11-29), the first start's settings from a measured probe with dynamic resolution on and two refreshes at 60 Hz after a stage load (G10.14, added 11-29; the after-load bar moved to it from G10.11), the stage load off the frame step with its files read ahead (G10.13, split out of G3.7 on 11-29), the frame's two full-screen copies cut and no jumps at 120 Hz with the first miss of each stuffing chain given a cause (G10.16, added 11-29; the 120 Hz bar moved to it from G10.12), the acceptance matrix (G10.10) and, at the end of the board since 11-29, Nebula's far drawing and curved surfaces within the GPU budget, faded so nothing pops (G10.15, split out of G10.11 on 11-29).
+- For a player: two refreshes from step to screen at 60 Hz in every frame, no late picture the game causes at 120 or 60 Hz, detail lowered
+  before a picture is late. No 30 Hz vote: a rate is the owner's choice and nothing switches by itself.
+- Design: the research and decisions of brief AB (`PLAN-2026-11-20/briefs/AB-research-android-pacing.md`, `AB-decisions.md`), held in each card; it needs G2.5 only.
+
+**G3 The game step on the cores.** Rows: P-040, P-146, P-283, P-265, P-241, N-1083 (a load's drive reads inside a step).
+- One worker pool; results applied in list order, so the game is the same on one core or many. The loads' read-ahead
+  and the stage load on the load worker are G3.7's (at G10.13 from 11-29, about 00:30, to about 16:00).
 - For a player: headroom on weak PCs and the tablet; no hitch when a stage streams in.
 - Design: FRAME-MODEL 2.17, seven landings. Landing 4 (animation) waits for R5, which changes the same file.
 
@@ -257,14 +273,14 @@ N-1084, P-034, P-042, P-078, P-163, P-274, P-311 to P-318, P-019, P-281, P-363, 
 **G6 Sound.** Rows: P-186, P-221, P-222, P-223, P-224, P-227, P-228, P-225, P-226, P-271, P-219, P-193, P-037,
 P-071, P-072, P-286.
 - In this order: sends and settings as typed records (G6.2) and then the surround law with the player's Speakers
-  choice (G6.7), both at orders 28 and 29, after the tablet's pacing steps; then sequence data in host order; look-ups by map;
+  choice (G6.7), both at orders 35 and 36, after the tablet's pacing steps; then sequence data in host order; look-ups by map;
   bounds checked at load; streams filled by a reader thread; a stream's end told by the game clock; then the
   device threads.
 - For a player: no sound hitch from a drive read, no crackle on machines that need a larger buffer, real surround
   on surround devices, chosen in the options (3.1, 5.1, 7.1) or automatic. Two-channel sound stays as made.
 
 **G7 Text.** Rows: P-202, P-215, P-237, P-275, P-187, P-201.
-- Design: the inventory's five landings (messages parsed once into runs and tag records, then 32-bit characters).
+- Design: the inventory's five landings (messages parsed once into runs and tag records, then 32-bit characters); landing 2 is two steps since 11-28 (G7.2, the writer and the tag processors on runs with the text-layout test; G7.2b, text boxes hold runs, with P-201), and landing 5 is two steps since 11-30 (G7.5, P-237's last parts; G7.5b, the message API on runs with version 1 deleted), so G7 has seven steps. P-373 (a Japanese ruby's reading from the wrong bytes) is found and fixed in G7.2.
 
 **G8 Save, tables, limits and waits.** Rows: P-205, P-232, P-272, P-189, P-233, P-192, P-148, P-204, P-235.
 - The save as named, sized records with a version (an old file is read once and converted). Table columns resolved
@@ -290,17 +306,17 @@ onto the result. (not used: one agent does every step)
 
 | File | Lane R | Lane G | Who goes first |
 | --- | --- | --- | --- |
-| The four renderers' frame and present code | R1, R2.1, R2.2, R7 | G2 landings 1 to 5 | R1 and R2 (orders 14 to 22), then G2 landings 1 to 5 (23 to 27), then R7 |
-| `render_core.cpp` | R1.2, R3, R7 | S0.2, G2 | S0.2, then R1.2 (15), then G2 (23 to 27, 35, 36), then R3, R7 |
+| The four renderers' frame and present code | R1, R2.1, R2.2, R7 | G2 landings 1 to 5 | R1 and R2 (orders 14 to 22), then G2 landings 1 to 5 (23 to 34), then R7 |
+| `render_core.cpp` | R1.2, R3, R7 | S0.2, G2, G10 | S0.2, then R1.2 (15), then G2 (23 to 34), G10 (37 to 54: the fault switch in G10.1, the arbiter in G10.6, the first start's probe in G10.14 and the detail levels in G10.15), G2.6 and G2.7 (56, 57), then R3, R7 |
 | `Model.cpp` | R1, R5 | G3 landing 4 | R5 |
-| `FrameList.cpp`, `nebula_frame_list.h` | R3.2, R4, R4v.1, R5.1, R6.1, R7.1 | G2 landings 6 and 7, G3 landing 6 | G2.6 and G2.7 (35, 36) first; different parts; whoever lands second moves |
-| `host_main.cpp` | R7 landing 7 | G2 landings 1 and 3, G6.7, G1.1 and G1.4, G3 landing 7 | G, in the order of `steps.tsv` (23, 25, 29, 30, 33, 83), then R7.7 (100) |
-| `host_window_sdl.cpp` | none | G2.3 (event pump, surface hand-over), G1.1 and G1.4, G2.9 (the vote) | G2.3 (25), then G1 (30, 33), then G2.9 (135) |
+| `FrameList.cpp`, `nebula_frame_list.h` | R3.2a, R3.2d, R4, R4v.1, R5.1, R6.1, R7.1 | G2 landings 6 and 7, G3 landing 6 | G2.6 and G2.7 (56, 57) first; different parts; whoever lands second moves |
+| `host_main.cpp` | R7 landing 7 | G2 landings 1 and 3, G6.7, G10.2 (the step loop's timeline events), G10.4 (the hint's calls) and G10.13 (the load-end hold), G1.1 and G1.4, G3 landing 7 (the read-ahead) | G, in the order of `steps.tsv` (23, 25 to 32, 36, 38, 41, 50, 53, 56, 106), then R7.7 (123) |
+| `host_window_sdl.cpp`, `GameActivity.java` | none | G2.3.6 (event pump, surface hand-over), G2.3.7 (the vote and the fall-back that read the step rate: moved from G2.9 on 11-23), G10.3, G10.8 and G10.9 (what the activity reports, the frame-rate vote, Game Mode), G1.1 and G1.4 | G2.3.6 and G2.3.7 (30, 31), then G10.3, G10.8 and G10.9 (40, 46, 47), then G1 (51, 54) |
 | The clipping files (`ClippingJudge`, `ClippingActorHolder`) | none | G3 landing 2, G5 | G3 |
 | `LensFlare.cpp`, the probe code in the renderers | none after S0.2 | S0.2 | S0.2, before R touches the renderers |
-| `native_settings.cpp`, `runtime_settings.*`, `settings_table.tsv`, `NebulaText.tsv`, `NebulaSettingsMenu.cpp`, `settings_graphics_page.cpp` | none | G2.3 and G2.5 (texts for a Linux mark and a missed target; their cards name no file), G6.7 (the Speakers row), G1.2 (the language list), G7.3, G9.5, G2.9 (P-364's text) | G2.3 and G2.5 (orders 25, 27), then G6.7 (29), then G1.2 (31); G7.3, G9.5 and G2.9 read their rows as they stand |
+| `native_settings.cpp`, `runtime_settings.*`, `settings_table.tsv`, `NebulaText.tsv`, `NebulaSettingsMenu.cpp`, `settings_graphics_page.cpp` | none | G2.3.3, G2.3.5 and G2.5 (texts for a Linux mark and a missed target; their cards name `settings_display_page.cpp`, `settings_graphics_page.cpp`, `settings_table.tsv` and `NebulaText.tsv`, and the 14 cells), G6.7 (the Speakers row), G1.2 (the language list), G7.3, G9.5, G2.9 (P-364's text) | G2.3.3, G2.3.5 and G2.5 (orders 27, 29, 34), then G6.7 (36), then G1.2 (52); G7.3, G9.5 and G2.9 read their rows as they stand |
 
-Checked against `steps.tsv` on 11-23 (the order of the tablet's pacing before the surround steps): G2 landings 1 to 5 stand at 23 to 27, before R7 (94 to 101); `render_core.cpp` goes S0.2 (6 to 11), R1.2 (15), G2 (23 to 27, 35, 36), then R3 and R7; G1.1 (30) stands before G2.6 (35); no need of any step is placed after the step itself (`plan.py` read all 138), and places 37 to 138 are the same as before.
+Checked against `steps.tsv` on 11-23 (the order of the tablet's pacing before the surround steps): G2 landings 1 to 5 stand at 23 to 34, before R7 (115 to 122); `render_core.cpp` goes S0.2 (6 to 11), R1.2 (15), G2 (23 to 34, 56, 57), then R3 and R7; G1.1 (51) stands before G2.6 (56); no need of any step is placed after the step itself (`plan.py` read all 138), and places 37 to 138 were the same as before until 11-25. On 11-24 G2.3 became eight steps (G2.3.1 to G2.3.7, then G2.3, places 25 to 32), so every place from 26 on moved up by 7 and the plan had 145 steps. On 11-25 package G10 (ten steps) was placed at 37 to 46, directly after G6.7, so every place from 37 on moved up by 10 and the plan had 155 steps. On 11-26 G10.2 was split and the step G10.2m (the first FrameTimeline trace, row 1's method, the stored baseline; a measuring step that needs the tablet and the Perfetto trace processor) was placed at 39, directly after G10.2, so every place from 39 on moved up by one and the plan had 156 steps. On 11-27 G10.4 was split and the step G10.4m (G10.3's tablet proofs, how the late share is classified, the baseline rows and the hint's target by A/B; a measuring step that needs the tablet) was placed at 42, directly after G10.4, so every place from 42 on moved up by one and the plan had 157 steps. Later on 11-27 the planner's order after G10.4m's landing added the step G10.5m (the tablet's display stall, traced to a named cause; a measuring step that needs the tablet) at 44, directly after G10.5, so every place from 44 on moved up by one and the plan had 158 steps. On 11-28 the owner's working plan of 11-27 (the Swappy variant, one tablet session for G10.5 to G10.9) placed the new step G10.9s (the Swappy variant, Android only, behind a switch; code, no tablet) at 48, directly after G10.9, and moved G10.5m from 44 to 49, directly after G10.9s, so G10.6 to G10.9 moved down by one (44 to 47), G10.10 stands at 50, every place after it moved up by one and the plan had 159 steps; G10 stands at 37 to 50 and needs only G2.5 (landed), G10.4 and every later G10 step need G10.2m, G10.5 and every later G10 step need G10.4m, G10.6 to G10.9s need G10.5 and no tablet, G10.10 needs G10.5m, and no step waits for a later one. On 11-28 the card of G7.2 was split (its writer found that it did not fit one step, decisions G7.2#1 to #8) and the step G7.2b (text boxes hold runs, with P-201; code, no tablet) was placed at 144, directly after G7.2, so every place from 144 on moved up by one (G7.3 stands at 145, Z.3 at 160) and the plan has 160 steps; G7.2b needs G7.2 and G7.3 needs G7.2b (`plan.py` reads all 160). Later on 11-28 the planner approved dropping the step G10.9s (Swappy was not taken): G10.5m moved to 48, every place from 49 on moved down by one (G10.10 at 49, Z.3 at 159) and the plan has 159 steps (`plan.py` reads all 159). On the night of 11-28 the planner's third order added G10.11 and G10.12 at 49 and 50 (G10.10 at 51) and the plan had 161 steps. On 11-29 the planner's answer of 11-29 (about 00:30) to G10.11's interim report split the load part of G3.7 (N-1083 and P-260's second half) into the new step G10.13, placed at 50 directly after G10.11, so every place from 50 on moved up by one (G10.12 at 51, G10.10 at 52, G3.7 at 106, Z.3 at 162) and the plan has 162 steps; G10.13 needs G10.11 and S0.2.1 (landed), and no step waits for a later one (`plan.py` reads all 162).
 
 ## 6. Decisions settled here, so the design has no open ends
 
@@ -325,13 +341,13 @@ The design file disagrees with itself in a few places. These are the answers the
    the two-channel output is left unchanged, including the console's surround fold on stereo devices, and only the
    real surround output is reworked. This plan uses that reading.
 2. **The default frame rate** (P-042): decided (you, 11-22: "should be 60fps."). It is 60 on every system and
-   a player chooses a higher rate. G2 landing 9 keeps the Android fall-back and the surface vote on the step rate
-   and makes each setting show only where it acts.
+   a player chooses a higher rate. The Android fall-back and the surface vote read the step rate from G2 landing 3 (G2.3.7, place 31);
+   landing 9 makes each setting show only where it acts.
 3. **S0.2 changes two answers the game gets:** what the pointer is over and whether a talk balloon is hidden are
    computed from the world instead of from the picture. You decided this on 11-19. Recorded plays are recorded
    again once after it.
-4. **Surround comes early (the owner, 11-22), after the tablet's pacing (11-23).** G6.2 and G6.7 stand at orders 28
-   and 29, directly after G2.1 to G2.5, so the Speakers setting and real 3.1, 5.1 and 7.1 output can be tried before
+4. **Surround comes early (the owner, 11-22), after the tablet's pacing (11-23).** G6.2 and G6.7 stand at orders 35
+   and 36, directly after G2.1 to G2.5, so the Speakers setting and real 3.1, 5.1 and 7.1 output can be tried before
    the rest of the sound work. Not in a second beta (his words
    of 11-22: "just beta 1 so far"). The setting replaces "Sound output" (Mono, Stereo, Surround): Surround becomes
    "Encoded stereo", the old key is read once, and a file that said `stereo` (the default every file wrote) becomes

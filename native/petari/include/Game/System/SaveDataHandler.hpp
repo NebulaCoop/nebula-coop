@@ -11,7 +11,9 @@ class SaveDataHandler {
 public:
     SaveDataHandler(const UserFile*);
 
-    // The save's file at `index`, the newest first, then its copies, then an old save's. False past the last.
+    // The save's file at `index`: Nebula.sav, then its copies. False past the last. A console save is never read here:
+    // the importer converts it (convertSave, acceptStartImport). Neither request waits: one asked while the host still
+    // has the one before is queued and started by isDone when that one ends (a later ask replaces it).
     bool requestLoadSaveData(int index);
     // What the read found: taken into memory, or not usable.
     bool acceptLoaded();
@@ -19,6 +21,12 @@ public:
     // build writes); 0 when it was not that.
     u32 getNewerFormat() const {
         return mNewerFormat;
+    }
+    // The last read save (acceptLoaded, convertSave, acceptStartImport) was of an older form, its files converted to
+    // Nebula.sav's records: a version 4 Nebula.sav or a console GameData.bin. False for a Nebula.sav of this build's
+    // form, read as it is.
+    bool wasConverted() const {
+        return mConverted;
     }
     void initializeUserFileMemory(int, const UserFile*);
     // Every user file in memory as `pUserFile` (a blank one: as the start holds them before the save is read).
@@ -29,8 +37,13 @@ public:
     void requestSaveSaveData();
     // pSrc's game data and config into pDst, as a save and a load of them would (the backup the sequence keeps).
     void copyUserFile(UserFile* pDst, const UserFile* pSrc);
+    // The request asked last is done. A write still with the host cStuckNs after it was asked (a drive that stopped
+    // answering) is done too, failed (getLastResult): the game's save flow says the save failed, and later requests
+    // wait behind it. A read is waited for as long as it takes: an unanswered read failed would be read as no save.
     bool isDone();
     SaveRequest::Result getLastResult() const;
+    // Ten seconds: a slow card or network folder writes Nebula.sav well within it.
+    static const s64 cStuckNs = 10000000000ll;
     // FORGET (services/save.md 5): `pId`'s values out of each game-data file in memory (written by the next save). True
     // when a file held some.
     bool forgetLumaMod(const char* pId);
@@ -57,10 +70,17 @@ public:
     void replaceUserFile(int user, const u8* const ppParts[], const u32 pSizes[]);
 
     // The settings' per-file import (nebula_save_import.h). Each call on the game thread, with no request with the host.
-    // `pBytes` (a Nebula.sav, or a GameData.bin of any version) read as the start reads a save, an old order's files
-    // made again in host order, and written in Nebula.sav's form into *ppSave (new[]; the caller deletes it). False:
+    // `pBytes` (a Nebula.sav, or a GameData.bin of any version) read as the start reads a save, an older form's files
+    // made again as records, and written in Nebula.sav's form into *ppSave (new[]; the caller deletes it). False:
     // neither form, damaged, or no memory.
     bool convertSave(u8* pBytes, u32 length, u8** ppSave, u32* pLength);
+    // The importer's console save for the start (nebula_save_import_start): a GameData.bin an earlier version left, which
+    // the host found with no Nebula.sav beside it. Kept by the caller for the process's life; taken once.
+    static void setStartImport(const u8* pBytes, u32 length);
+    // When the start's load found no Nebula.sav: the start's console save, if the importer gave one, converted into
+    // memory as convertSave converts it (wasConverted: the game then writes Nebula.sav at once). False: none was
+    // given, it was taken already, or it does not read.
+    bool acceptStartImport();
     // The save in memory in Nebula.sav's form, as the next save writes it (new[]; the caller deletes it). False: no
     // memory.
     bool makeSave(u8** ppSave, u32* pLength);
@@ -77,9 +97,13 @@ private:
         u32 mRoom;
     };
 
-    // A read file into `pFiles` (cFileNum of them): Nebula.sav's form, or an old save's; `pName` names it in the log.
+    // A read file into `pFiles` (cFileNum of them): a Nebula.sav, or (readOld, the importer's conversion only) a console
+    // GameData.bin; `pName` names it in the log.
     bool readNative(const u8* pBytes, u32 length, const char* pName, File* pFiles);
     bool readOld(u8* pBytes, u32 length, const char* pName, File* pFiles);
+    // A file of the console's chunk layout (in the Wii's order when oldOrder) made again as records into pFiles; one
+    // that does not load is put as it is, so its slot reads as damaged. False for that.
+    bool convertChunkFile(SaveFileId file, bool oldOrder, const u8* pData, u32 size, File* pFiles);
     // Null for a user past the last.
     File* findFile(SaveFileId) const;
     void setFile(SaveFileId, const u8*, u32);
@@ -90,9 +114,14 @@ private:
     static void makeSaveInto(const File* pFiles, u8* pOut, u32 total);
     // mMake made big enough for pUserFile's game data: the fixed part's room and its mods' values (services/save.md).
     void fitMake(const UserFile* pUserFile);
-    // A request still with the host finished first: mBuffer is the host's until then (a sequence that takes over from
-    // the quiet save starts its own request at once).
-    void waitRequest() const;
+    // mMake made at least `room` bytes.
+    void growMake(u32 room);
+    // pUserFile's game data or config made into mMake, mMake grown until the file fits: its size.
+    u32 makeGameData(const UserFile* pUserFile);
+    u32 makeConfigData(const UserFile* pUserFile);
+    // The request started now: mBuffer is the host's until it ends.
+    void startLoad(int index);
+    void startSave();
 
     SaveRequest* mSaveRequest;
     int mReadIndex;
@@ -105,4 +134,13 @@ private:
     // The room a file takes without mods' values, and room beside it.
     u32 mBaseRoom;
     u32 mNewerFormat = 0;
+    bool mConverted = false;
+    // The request asked while the host had the one before (started by isDone), when the last ask was made
+    // (NebulaClock), whether it was a write, and whether it was answered as stuck.
+    enum Queued { Queued_None, Queued_Load, Queued_Save };
+    Queued mQueued = Queued_None;
+    int mQueuedIndex = 0;
+    s64 mAskedNs = 0;
+    bool mAskedWrite = false;
+    bool mStuck = false;
 };

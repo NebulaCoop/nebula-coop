@@ -1,5 +1,6 @@
 // Mods' own classes (LumaClasses.hpp; docs/modding/reference/lumascript/defining-classes.md).
 #include "Game/System/LumaClasses.hpp"
+#include "Game/System/LumaAliasNames.hpp"
 
 #include "Game/Gravity/PlanetGravity.hpp"
 #include "Game/NameObj/NameObj.hpp"
@@ -13,21 +14,37 @@
 #include "Game/System/LumaTypes.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
 #include "Game/Util/GravityUtil.hpp"
+#include "Game/Util/SceneUtil.hpp"
+#include "Game/System/LumaGrowTable.hpp"
 
 #include <nebula_format.h>
 #include <nebula_module.h>
 #include <stdlib.h>
 
+// AddressSanitizer test builds change the compiler's thunks for member pointers to virtuals (slotOfVirtual).
+#if defined(_WIN32) && defined(__x86_64__) && defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LUMA_CLASSES_ASAN 1
+#endif
+#endif
+#ifndef LUMA_CLASSES_ASAN
+#define LUMA_CLASSES_ASAN 0
+#endif
+
 namespace luma {
     namespace classes {
         namespace {
-            constexpr u32 kMaxClasses = 1024;  // in a session; a row is never reused, so a number names one class
+            // Rows: as many as memory holds (N-3008). A row is used again once its class's mod finished and a new scene
+            // began; a number names one class in the session all the same (classCount() + its definition's serial). The
+            // first kMakerRows rows each have a creator of their own (kMakers); a row past them is made by makeNamed,
+            // which finds its class from the name the game gives the creator.
+            constexpr u32 kMakerRows = 1024;
             constexpr u32 kNameBytes = 64;
 
             struct ClassRow;
 
             // One override: a slot of the class's table (from its address point) and the mod's hook. Kept for the session
-            // (a call on another thread may still read it after the mod went; the rows are at most kMaxClasses).
+            // (a call on another thread may still read it after the mod went).
             struct Override {
                 const MethodRow* method;    // the virtual the mod named
                 const Function* original;   // method->original: the call's function, and the entry's key
@@ -69,6 +86,7 @@ namespace luma {
                 Override* overrides;
                 u32 overrideCount;
                 bool saidOther;  // the maker made another class: said once
+                bool saidThread;  // asked for off the game thread: said once
                 // With overrides: the base's table at its address point, as the first object made had it, and the
                 // class's copy (never freed: an object or a call may hold it). Null until the first object.
                 void* const* baseTable;
@@ -78,14 +96,47 @@ namespace luma {
                 bool gravity;    // its base is PlanetGravity: make_gravity makes its objects, no stage or alias
             };
 
-            ClassRow* sRows[kMaxClasses];
+            // A row: its class (a used-again row's old record stays allocated, as its table copy and overrides do: a call
+            // that began on another thread may still read it), the serial of the definition it holds, and whether it is
+            // free (its class ended and its mod finished) since which scene. The scene that asked the factory may still
+            // hold the row's creator (kMakers), so a free row is used again only in a later scene. Reserved and written
+            // under sLock, on the game thread only; sRowCount rows are in use.
+            struct RowSlot {
+                ClassRow* row;
+                u32 serial;
+                bool free;
+                u32 freeScene;
+            };
+            GrowTable<RowSlot> sRowSlots;
             u32 sRowCount = 0;
             u32 sLiveCount = 0;
+            // Each definition's row, by its serial (a number's class). Under sLock.
+            GrowTable<u32> sRowOfSerial;
+            u32 sSerialCount = 0;
+            u32 sSceneSerial = 0;  // scenes gone in the session
+
+            ClassRow* rowAt(u32 r) { return sRowSlots.at(r).row; }
+
+            s32 numberOfRow(u32 r) { return static_cast<s32>(classCount() + sRowSlots.at(r).serial); }
+
+            // The row a mod class's number names, or -1 (below the mod classes, never a class, or its row used again
+            // since). Under sLock.
+            s32 rowOfNumberLocked(s32 number) {
+                const s32 from = static_cast<s32>(classCount());
+                if (number < from) {
+                    return -1;
+                }
+                const u32 serial = static_cast<u32>(number - from);
+                if (serial >= sSerialCount) {
+                    return -1;
+                }
+                const u32 r = sRowOfSerial.at(serial);
+                return r < sRowCount && sRowSlots.at(r).serial == serial ? static_cast<s32>(r) : -1;
+            }
 
             // Aliases (classes.md, "alias"): a name the factory answers with a live class's maker, its placements'
             // arguments as the alias gives them. A dead alias's row is used again; rows are never freed (read under
             // sLock, written on the game thread only). A live alias's class is live: modGone ends both together.
-            constexpr u32 kMaxAliases = 4096;
             struct AliasRow {
                 bool live;
                 const LumaMod* mod;
@@ -93,8 +144,9 @@ namespace luma {
                 u32 row;  // the class's
                 s32 args[8];
             };
-            AliasRow* sAliases[kMaxAliases];
+            GrowTable<AliasRow*> sAliases;  // reserved under sLock
             u32 sAliasCount = 0;
+            AliasRow* aliasAt(u32 a) { return sAliases.at(a); }
             // The placements initialising objects an alias placed, innermost first (AliasPlacing).
             LUMA_THREAD AliasPlacing* tPlacing = nullptr;
 
@@ -109,7 +161,6 @@ namespace luma {
             u32 sSlotCount = 0;  // a power of two, or 0
             u32 sInstanceCount = 0;
             u32 sLock = 0;
-            u32 sMaking = 0;  // makes between the maker and `made` (modGone waits for none)
 
             // The kernel's own hooks (the factory, NameObj's destructor): an owner no mod is.
             bool sHooked = false;
@@ -263,11 +314,24 @@ namespace luma {
             // Under sLock. The live alias of the name, or null.
             AliasRow* aliasLocked(const char* pName) {
                 for (u32 a = 0; pName != nullptr && a < sAliasCount; a++) {
-                    if (sAliases[a]->live && same(sAliases[a]->name, pName)) {
-                        return sAliases[a];
+                    if (aliasAt(a)->live && same(aliasAt(a)->name, pName)) {
+                        return aliasAt(a);
                     }
                 }
                 return nullptr;
+            }
+
+            // Under sLock. The alias a placement's name makes: the live one of the name, else a pack member's kind of it.
+            // A kit names a member's kinds by its id in the mods list ("<pack id>+<mod id>/<name>"), its stage files by
+            // its own ("<mod id>/<name>"): they placed a placeholder (MODQA-045). The mods list has one copy of a mod on.
+            AliasRow* placedAliasLocked(const char* pName) {
+                AliasRow* const pExact = aliasLocked(pName);
+                for (u32 a = 0; pExact == nullptr && pName != nullptr && a < sAliasCount; a++) {
+                    if (aliasAt(a)->live && LumaAliasNames::memberAliasOf(aliasAt(a)->name, pName)) {
+                        return aliasAt(a);
+                    }
+                }
+                return pExact;
             }
 
             // A live row by the name the factory is asked for: its own name, the name it replaces, or an alias of it.
@@ -277,12 +341,12 @@ namespace luma {
                     return -1;
                 }
                 for (u32 r = 0; r < sRowCount; r++) {
-                    const ClassRow* const pRow = sRows[r];
+                    const ClassRow* const pRow = rowAt(r);
                     if (pRow->live && !pRow->gravity && (same(pRow->name, pName) || (pRow->replaces[0] != 0 && same(pRow->replaces, pName)))) {
                         return static_cast<s32>(r);
                     }
                 }
-                const AliasRow* const pAlias = aliasLocked(pName);
+                const AliasRow* const pAlias = placedAliasLocked(pName);
                 return pAlias != nullptr ? static_cast<s32>(pAlias->row) : -1;
             }
 
@@ -312,8 +376,24 @@ namespace luma {
             bool takeTable(ClassRow* pRow, void* pObject);
 
             NameObj* make(u32 r, const char* pName) {
+                if (!onGameThread()) {
+                    // The game's objects are made on the game thread only: its arenas take no lock. So no make runs
+                    // when a take-out ends a class (take-outs run on the game thread between frames' work).
+                    lock();
+                    ClassRow* const pAsked = r < sRowCount ? rowAt(r) : nullptr;
+                    const bool tell = pAsked != nullptr && !pAsked->saidThread;
+                    if (tell) {
+                        pAsked->saidThread = true;
+                    }
+                    unlock();
+                    if (tell) {
+                        nebula_log("LumaCore: %s (%s) was asked for off the game thread; the game's objects are made on the game "
+                                   "thread only, so nothing is made\n", pAsked->name, pName != nullptr ? pName : "");
+                    }
+                    return nullptr;
+                }
                 lock();
-                ClassRow* const pRow = r < sRowCount ? sRows[r] : nullptr;
+                ClassRow* const pRow = r < sRowCount ? rowAt(r) : nullptr;
                 if (pRow == nullptr || !pRow->live) {
                     unlock();
                     // The class went between the factory's answer and this call: the object it replaced, if any.
@@ -323,7 +403,6 @@ namespace luma {
                                pGame != nullptr ? "the game's object is made" : "nothing is made");
                     return pGame != nullptr ? pGame(pName) : nullptr;
                 }
-                sMaking++;
                 unlock();
                 NameObj* const pObject = pRow->maker(pRow->makerName);
                 const void* pComplete = nullptr;
@@ -357,9 +436,9 @@ namespace luma {
                             if (replaced.object != nullptr) {
                                 // The object at this address went without its destructor seen: its class's gone, then
                                 // its data.
-                                callGone(sRows[replaced.row], nullptr, replaced.data);
+                                callGone(rowAt(replaced.row), nullptr, replaced.data);
                                 if (replaced.data != nullptr) {
-                                    core()->free(sRows[replaced.row]->mod, replaced.data);
+                                    core()->free(rowAt(replaced.row)->mod, replaced.data);
                                 }
                             }
                             if (pRow->overrideCount != 0 && !takeTable(pRow, const_cast<void*>(pComplete))) {
@@ -379,9 +458,6 @@ namespace luma {
                         }
                     }
                 }
-                lock();
-                sMaking--;
-                unlock();
                 return pObject;
             }
 
@@ -390,7 +466,57 @@ namespace luma {
                 static constexpr CreatorFuncPtr kAll[sizeof...(Rows)] = {&makeRow<Rows>...};
             };
             // Row r's creator, for every row a session can have.
-            constexpr const CreatorFuncPtr* kMakers = __make_integer_seq<Makers, u32, kMaxClasses>::kAll;
+            constexpr const CreatorFuncPtr* kMakers = __make_integer_seq<Makers, u32, kMakerRows>::kAll;
+
+            // A name as the game's creators are given it: the game's objects by their Japanese names (PlacementInfoOrdered,
+            // LumaMake), so a replaced class's creator gets the Japanese name of what it replaces.
+            const char* creatorName(const char* pName) {
+                return inScene() && MR::isExistSceneObj(SceneObj_StageDataHolder) ? MR::getJapaneseObjectName(pName) : pName;
+            }
+
+            // The creator of every row past kMakerRows: the class the name the game gives names (its own name, an alias of
+            // it, or what it replaces, as is or as the game's creators are given it). A live class first; else the one
+            // that held the name last, which ended since the factory's answer (make says so and makes the object it
+            // replaced, if any).
+            NameObj* makeNamed(const char* pName) {
+                if (pName == nullptr) {
+                    return nullptr;
+                }
+                lock();
+                s32 r = rowForPlacement(pName);
+                const u32 count = sRowCount;
+                unlock();
+                if (r < 0) {
+                    s32 ended = -1;
+                    u32 latest = 0;
+                    for (u32 i = kMakerRows; i < count && r < 0; i++) {
+                        lock();
+                        const RowSlot slot = sRowSlots.at(i);
+                        const bool live = slot.row->live;
+                        unlock();
+                        // A class's names never change once it is defined (a row used again holds a new record).
+                        const ClassRow* const pRow = slot.row;
+                        const bool named = !pRow->gravity && (same(pRow->name, pName) ||
+                                                              (pRow->replaces[0] != 0 && (same(pRow->replaces, pName) ||
+                                                                                          same(creatorName(pRow->replaces), pName))));
+                        if (named && live) {
+                            r = static_cast<s32>(i);
+                        } else if (named && (ended < 0 || slot.serial > latest)) {
+                            ended = static_cast<s32>(i);
+                            latest = slot.serial;
+                        }
+                    }
+                    if (r < 0) {
+                        r = ended;
+                    }
+                }
+                if (r < 0) {
+                    nebula_log("LumaCore: a mod class's creator was given %s, which no mod class past the first %u has; nothing is "
+                               "made\n", pName, kMakerRows);
+                    return nullptr;
+                }
+                return make(static_cast<u32>(r), pName);
+            }
 
             // After NameObjFactory::getCreator: a live class's name (or the name it replaces) gets the kernel's maker.
             s32 factoryHook(Call* pCall, void*) {
@@ -402,7 +528,7 @@ namespace luma {
                 const s32 r = rowForPlacement(pName);
                 unlock();
                 if (r >= 0) {
-                    *static_cast<CreatorFuncPtr*>(pCall->result) = kMakers[r];
+                    *static_cast<CreatorFuncPtr*>(pCall->result) = r < static_cast<s32>(kMakerRows) ? kMakers[r] : &makeNamed;
                 }
                 return 0;
             }
@@ -422,9 +548,9 @@ namespace luma {
                 }
                 unlock();
                 if (gone.object != nullptr) {
-                    callGone(sRows[gone.row], gone.object, gone.data);
+                    callGone(rowAt(gone.row), gone.object, gone.data);
                     if (gone.data != nullptr) {
-                        core()->free(sRows[gone.row]->mod, gone.data);
+                        core()->free(rowAt(gone.row)->mod, gone.data);
                     }
                 }
                 return 0;
@@ -462,7 +588,7 @@ namespace luma {
                 lock();
                 bool taken = rowForPlacement(pName) >= 0;
                 for (u32 r = 0; !taken && r < sRowCount; r++) {
-                    taken = sRows[r]->live && sRows[r]->gravity && same(sRows[r]->name, pName);
+                    taken = rowAt(r)->live && rowAt(r)->gravity && same(rowAt(r)->name, pName);
                 }
                 unlock();
                 return taken;
@@ -475,6 +601,76 @@ namespace luma {
                 }
                 return value;
             }
+
+#if LUMA_CLASSES_ASAN
+            bool sameBytes(const unsigned char* p, const unsigned char* pWant, u32 count) {
+                for (u32 i = 0; i < count; i++) {
+                    if (p[i] != pWant[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            // AddressSanitizer's form of the Microsoft x64 thunk (clang -fsanitize=address): a frame (with frame pointers, push rbp
+            // first and lea rbp after), a shadow check of rcx, the slot's address in rax ("mov rax, [rcx]" then "add rax, imm8" or
+            // "sub rax, -128", or "mov eax, imm32; add rax, [rcx]"), a shadow check of it through r11, its load, the frame's end
+            // and "jmp rax".
+            bool asanThunkDisplacement(const unsigned char* p, s32* pDisplacement) {
+                static constexpr unsigned char cFrame[] = {0x48, 0x83, 0xEC};
+                static constexpr unsigned char cFramePointer[] = {0x48, 0x8D, 0x6C, 0x24};
+                static constexpr unsigned char cShadowBase[] = {0x4C, 0x8B, 0x15};
+                static constexpr unsigned char cCheckThis[] = {0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x03, 0x42, 0x80, 0x3C, 0x10, 0x00, 0x75};
+                static constexpr unsigned char cCheckSlot[] = {0x49, 0x89, 0xC3, 0x49, 0xC1, 0xEB, 0x03, 0x43, 0x80, 0x3C, 0x13, 0x00, 0x75};
+                static constexpr unsigned char cLoadEnd[] = {0x48, 0x8B, 0x00, 0x48, 0x83, 0xC4};
+                const bool framed = p[0] == 0x55;
+                p += framed ? 1 : 0;
+                if (!sameBytes(p, cFrame, sizeof(cFrame))) {
+                    return false;
+                }
+                const u8 frame = p[3];
+                p += 4;
+                if (framed) {
+                    if (!sameBytes(p, cFramePointer, sizeof(cFramePointer)) || p[4] != frame) {
+                        return false;
+                    }
+                    p += 5;
+                }
+                if (!sameBytes(p, cShadowBase, sizeof(cShadowBase)) || !sameBytes(p + 7, cCheckThis, sizeof(cCheckThis))) {
+                    return false;
+                }
+                p += 7 + sizeof(cCheckThis) + 1;
+                s32 displacement = 0;
+                if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x01) {
+                    p += 3;
+                    if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xC0) {
+                        displacement = static_cast<signed char>(p[3]);
+                        p += 4;
+                    } else if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xE8) {
+                        displacement = -static_cast<s32>(static_cast<signed char>(p[3]));
+                        p += 4;
+                    }
+                } else if (p[0] == 0xB8 && p[5] == 0x48 && p[6] == 0x03 && p[7] == 0x01) {
+                    __builtin_memcpy(&displacement, p + 1, sizeof(displacement));
+                    p += 8;
+                } else {
+                    return false;
+                }
+                if (!sameBytes(p, cCheckSlot, sizeof(cCheckSlot)) || !sameBytes(p + sizeof(cCheckSlot) + 1, cLoadEnd, sizeof(cLoadEnd))) {
+                    return false;
+                }
+                p += sizeof(cCheckSlot) + 1 + sizeof(cLoadEnd);
+                if (p[0] != frame || (framed && p[1] != 0x5D)) {
+                    return false;
+                }
+                p += framed ? 2 : 1;
+                if (!(p[0] == 0x48 && p[1] == 0xFF && p[2] == 0xE0)) {
+                    return false;
+                }
+                *pDisplacement = displacement;
+                return true;
+            }
+#endif
 
             // The slot (from the address point) a member pointer to a virtual calls through, per ABI, or -1 when it is
             // not one of the table at the object's start (an adjustment of `this`) or its code is not the compiler's
@@ -503,30 +699,35 @@ namespace luma {
                     __builtin_memcpy(&rel, p + 1, sizeof(rel));
                     p += 5 + rel;
                 }
-                if (!(p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x01)) {
-                    return -1;
-                }
-                p += 3;
                 s32 displacement = 0;
                 bool jumped = false;
-                if (p[0] == 0x48 && p[1] == 0x8B && (p[2] == 0x00 || p[2] == 0x40 || p[2] == 0x80)) {
-                    if (p[2] == 0x40) {
-                        displacement = static_cast<signed char>(p[3]);
-                        p += 4;
-                    } else if (p[2] == 0x80) {
-                        __builtin_memcpy(&displacement, p + 3, sizeof(displacement));
-                        p += 7;
-                    } else {
-                        p += 3;
+#if LUMA_CLASSES_ASAN
+                jumped = asanThunkDisplacement(p, &displacement);
+#endif
+                if (!jumped) {
+                    if (!(p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x01)) {
+                        return -1;
                     }
-                    jumped = (p[0] == 0x48 && p[1] == 0xFF && p[2] == 0xE0) || (p[0] == 0xFF && p[1] == 0xE0);
-                } else if (p[0] == 0xFF && (p[1] == 0x20 || p[1] == 0x60 || p[1] == 0xA0)) {
-                    if (p[1] == 0x60) {
-                        displacement = static_cast<signed char>(p[2]);
-                    } else if (p[1] == 0xA0) {
-                        __builtin_memcpy(&displacement, p + 2, sizeof(displacement));
+                    p += 3;
+                    if (p[0] == 0x48 && p[1] == 0x8B && (p[2] == 0x00 || p[2] == 0x40 || p[2] == 0x80)) {
+                        if (p[2] == 0x40) {
+                            displacement = static_cast<signed char>(p[3]);
+                            p += 4;
+                        } else if (p[2] == 0x80) {
+                            __builtin_memcpy(&displacement, p + 3, sizeof(displacement));
+                            p += 7;
+                        } else {
+                            p += 3;
+                        }
+                        jumped = (p[0] == 0x48 && p[1] == 0xFF && p[2] == 0xE0) || (p[0] == 0xFF && p[1] == 0xE0);
+                    } else if (p[0] == 0xFF && (p[1] == 0x20 || p[1] == 0x60 || p[1] == 0xA0)) {
+                        if (p[1] == 0x60) {
+                            displacement = static_cast<signed char>(p[2]);
+                        } else if (p[1] == 0xA0) {
+                            __builtin_memcpy(&displacement, p + 2, sizeof(displacement));
+                        }
+                        jumped = true;
                     }
-                    jumped = true;
                 }
                 if (!jumped || displacement < 0) {
                     return -1;
@@ -579,7 +780,7 @@ namespace luma {
                 }
                 lock();
                 const s32 at = findLocked(pComplete);
-                ClassRow* const pRow = at >= 0 ? sRows[sSlots[at].row] : nullptr;
+                ClassRow* const pRow = at >= 0 ? rowAt(sSlots[at].row) : nullptr;
                 unlock();
                 return pRow;
             }
@@ -690,8 +891,19 @@ namespace luma {
                 say(pMod, "define_class %s: a gravity class is made by make_gravity only: no maker, nothing it replaces", pName);
                 return -1;
             }
-            if (sRowCount == kMaxClasses) {
-                say(pMod, "define_class %s: the session's %u classes are all defined", pName, kMaxClasses);
+            s32 freeRow = -1;
+            for (u32 r = 0; freeRow < 0 && r < sRowCount; r++) {
+                if (sRowSlots.at(r).free && sRowSlots.at(r).freeScene != sSceneSerial) {
+                    freeRow = static_cast<s32>(r);
+                }
+            }
+            // Room for the row and its number before anything is made: a number is an s32, classCount() + the serial.
+            lock();
+            const bool room = sSerialCount < 0x7FFFFFFFu - classCount() && sRowOfSerial.reserve(sSerialCount) != nullptr &&
+                              (freeRow >= 0 || sRowSlots.reserve(sRowCount) != nullptr);
+            unlock();
+            if (!room) {
+                say(pMod, "define_class %s: no memory for one more class (or the session's class numbers are all used)", pName);
                 return -1;
             }
             if (nameTaken(pName)) {
@@ -784,7 +996,7 @@ namespace luma {
                 }
                 pOverrides[i] = {pVirtual, pVirtual->original, static_cast<u32>(slot), pEntry, nullptr, rWant.hook, rWant.user};
             }
-            const u32 row = sRowCount;
+            const u32 row = freeRow >= 0 ? static_cast<u32>(freeRow) : sRowCount;
             pRow->live = true;
             pRow->mod = pMod;
             copyName(pRow->name, pName);
@@ -803,8 +1015,18 @@ namespace luma {
             pRow->tableCount = pBase->vtableCount;
             pRow->gravity = gravity;
             lock();
-            sRows[row] = pRow;
-            sRowCount = row + 1;
+            RowSlot& rSlot = sRowSlots.at(row);  // reserved above
+            if (freeRow >= 0) {
+                // The ended class's own record stays allocated (RowSlot); its objects went with their scene. The row's
+                // number is new: the next serial.
+                rSlot.free = false;
+            } else {
+                sRowCount = row + 1;
+            }
+            rSlot.row = pRow;
+            rSlot.serial = sSerialCount;
+            sRowOfSerial.at(sSerialCount) = row;
+            sSerialCount++;
             sLiveCount++;
             unlock();
             if (gravity) {
@@ -815,12 +1037,14 @@ namespace luma {
                     pMakerName, pDef->replaces != nullptr ? "; in place of " : "", pDef->replaces != nullptr ? pDef->replaces : "",
                     pDef->data_size, pDef->override_count);
             }
-            return static_cast<s32>(classCount() + row);
+            lock();
+            const s32 number = numberOfRow(row);
+            unlock();
+            return number;
         }
 
         void* data(const void* pObject, s32 number) {
-            const s32 row = number - static_cast<s32>(classCount());
-            if (pObject == nullptr || row < 0 || sInstanceCount == 0) {
+            if (pObject == nullptr || number < static_cast<s32>(classCount()) || sInstanceCount == 0) {
                 return nullptr;
             }
             const void* pComplete = nullptr;
@@ -828,7 +1052,8 @@ namespace luma {
                 return nullptr;
             }
             lock();
-            const s32 at = findLocked(pComplete);
+            const s32 row = rowOfNumberLocked(number);
+            const s32 at = row >= 0 ? findLocked(pComplete) : -1;
             void* const pData = at >= 0 && sSlots[at].row == static_cast<u32>(row) ? sSlots[at].data : nullptr;
             unlock();
             return pData;
@@ -844,7 +1069,7 @@ namespace luma {
             }
             lock();
             const s32 at = findLocked(pComplete);
-            const s32 number = at >= 0 ? static_cast<s32>(classCount() + sSlots[at].row) : -1;
+            const s32 number = at >= 0 ? numberOfRow(sSlots[at].row) : -1;
             unlock();
             return number;
         }
@@ -864,8 +1089,8 @@ namespace luma {
             lock();
             s32 number = -1;
             for (u32 r = 0; r < sRowCount; r++) {
-                if (sRows[r]->live && same(sRows[r]->name, pName)) {
-                    number = static_cast<s32>(classCount() + r);
+                if (rowAt(r)->live && same(rowAt(r)->name, pName)) {
+                    number = numberOfRow(r);
                     break;
                 }
             }
@@ -889,7 +1114,7 @@ namespace luma {
             lock();
             s32 target = -1;
             for (u32 r = 0; r < sRowCount; r++) {
-                if (sRows[r]->live && same(sRows[r]->name, pClass)) {
+                if (rowAt(r)->live && same(rowAt(r)->name, pClass)) {
                     target = static_cast<s32>(r);
                     break;
                 }
@@ -900,7 +1125,7 @@ namespace luma {
                 say(pMod, "alias_class %s: %s is no live mod class", pName, pClass);
                 return -5;
             }
-            if (sRows[target]->gravity) {
+            if (rowAt(target)->gravity) {
                 say(pMod, "alias_class %s: %s is a gravity class: make_gravity makes its objects, no stage places them", pName, pClass);
                 return -5;
             }
@@ -913,24 +1138,24 @@ namespace luma {
             if (pRow == nullptr) {
                 lock();
                 for (u32 a = 0; pRow == nullptr && a < sAliasCount; a++) {
-                    pRow = sAliases[a]->live ? nullptr : sAliases[a];
+                    pRow = aliasAt(a)->live ? nullptr : aliasAt(a);
                 }
                 unlock();
             }
             if (pRow == nullptr) {
-                if (sAliasCount == kMaxAliases) {
-                    say(pMod, "alias_class %s: the session's %u aliases are all standing", pName, kMaxAliases);
-                    return -1;
-                }
                 pRow = static_cast<AliasRow*>(::calloc(1, sizeof(AliasRow)));
-                if (pRow == nullptr) {
+                lock();
+                AliasRow** const pSlot = pRow != nullptr ? sAliases.reserve(sAliasCount) : nullptr;
+                if (pSlot != nullptr) {
+                    *pSlot = pRow;
+                    sAliasCount++;
+                }
+                unlock();
+                if (pSlot == nullptr) {
+                    ::free(pRow);
                     say(pMod, "alias_class %s: no memory for the alias", pName);
                     return -1;
                 }
-                lock();
-                sAliases[sAliasCount] = pRow;
-                sAliasCount++;
-                unlock();
             }
             lock();
             pRow->mod = pMod;
@@ -939,7 +1164,7 @@ namespace luma {
             __builtin_memcpy(pRow->args, pArgs, sizeof(pRow->args));
             pRow->live = true;
             unlock();
-            say(pMod, "alias %s: places %s (arguments %d %d %d %d %d %d %d %d; -1 the placement's own)", pName, sRows[target]->name, pArgs[0],
+            say(pMod, "alias %s: places %s (arguments %d %d %d %d %d %d %d %d; -1 the placement's own)", pName, rowAt(target)->name, pArgs[0],
                 pArgs[1], pArgs[2], pArgs[3], pArgs[4], pArgs[5], pArgs[6], pArgs[7]);
             return 0;
         }
@@ -960,16 +1185,13 @@ namespace luma {
             lock();
             s32 r = -1;
             for (u32 i = 0; pClass != nullptr && i < sRowCount; i++) {
-                if (sRows[i]->live && same(sRows[i]->name, pClass)) {
+                if (rowAt(i)->live && same(rowAt(i)->name, pClass)) {
                     r = static_cast<s32>(i);
                     break;
                 }
             }
-            ClassRow* const pRow = r >= 0 ? sRows[r] : nullptr;
+            ClassRow* const pRow = r >= 0 ? rowAt(r) : nullptr;
             const bool gravity = pRow != nullptr && pRow->gravity;
-            if (gravity) {
-                sMaking++;
-            }
             unlock();
             if (!gravity) {
                 say(pMod, "make_gravity %s: %s", pShown, pRow == nullptr ? "no live mod class of that name" : "the class's base is not PlanetGravity");
@@ -1001,9 +1223,9 @@ namespace luma {
                 } else {
                     if (replaced.object != nullptr) {
                         // An object at this address went without its destructor seen: its class's gone, then its data.
-                        callGone(sRows[replaced.row], nullptr, replaced.data);
+                        callGone(rowAt(replaced.row), nullptr, replaced.data);
                         if (replaced.data != nullptr) {
-                            core()->free(sRows[replaced.row]->mod, replaced.data);
+                            core()->free(rowAt(replaced.row)->mod, replaced.data);
                         }
                     }
                     if (pRow->overrideCount != 0 && !takeTable(pRow, pGravity)) {
@@ -1033,9 +1255,6 @@ namespace luma {
                 ::operator delete(static_cast< void* >(pGravity));
                 pGravity = nullptr;
             }
-            lock();
-            sMaking--;
-            unlock();
             return pGravity;
         }
 
@@ -1045,7 +1264,7 @@ namespace luma {
                 return;
             }
             lock();
-            const AliasRow* const pAlias = aliasLocked(pName);
+            const AliasRow* const pAlias = placedAliasLocked(pName);
             if (pAlias != nullptr) {
                 __builtin_memcpy(mArgs, pAlias->args, sizeof(mArgs));
                 mSet = true;
@@ -1089,17 +1308,33 @@ namespace luma {
             return true;
         }
 
+        // A call slotCall is running on this thread: what its proceed runs (the override's code) for its object and
+        // slot, kept by the call itself. The kernel's records of the object go when its class ends (modGone), which
+        // another thread may do while an override runs here; the call's own record does not.
+        struct SlotFrame {
+            const void* object;
+            const Function* original;
+            const void* code;
+            const SlotFrame* outer;
+        };
+        LUMA_THREAD const SlotFrame* tSlotFrame = nullptr;
+
         void slotCall(const Function* pOriginal, void** args, void* result) {  // luma::slotCall
+            // Counted before the class is read: a take-out on the game thread that ends the class after this point
+            // waits for the call to leave before its mod's library closes (every mod's end waits for the grace).
+            const CodeHold hold;
             // Only the kernel's tables hold an entry, so the object's table is one: its head says the class.
             ClassRow* const pRow = rowOfTable(args[0]);
             const Override* const pOverride = overrideOf(pRow, pOriginal);
             if (pOverride == nullptr) {
                 NEBULA_PANIC("LumaCore: the entry of %s ran on an object whose table has no override of it", pOriginal->name);
             }
+            const SlotFrame frame = {args[0], pOriginal, pOverride->code, tSlotFrame};
+            tSlotFrame = &frame;
             Call call = {pOriginal, args, result, 0, 0, nullptr};
             // A class that ended (its mod gone) runs the base's code; a live class's override runs and proceeds itself, as a
             // wrap does (LumaHook proceed).
-            if (!pRow->live) {
+            if (!__atomic_load_n(&pRow->live, __ATOMIC_ACQUIRE)) {
                 proceed(&call);
             } else if (!guard::run(const_cast<LumaMod*>(pRow->mod), LUMA_GUARD_CLASS, pOriginal->name,
                                    reinterpret_cast<const void*>(pOverride->hook), reinterpret_cast<uintptr_t>(&call),
@@ -1109,11 +1344,17 @@ namespace luma {
                 // as if it had (LumaHook proceed does the same for a wrap).
                 proceed(&call);
             }
+            tSlotFrame = frame.outer;
         }
 
         const void* slotOriginal(const void* pObject, const Function* pOriginal) {  // luma::slotOriginal
-            // The object's table is the class's copy, or the base's again (its mod went while the call was in it): the
-            // kernel's records say the class then.
+            // The call on this thread that proceeds: its own record (its class may have ended since it began, M-008).
+            for (const SlotFrame* pFrame = tSlotFrame; pFrame != nullptr; pFrame = pFrame->outer) {
+                if (pFrame->object == pObject && pFrame->original == pOriginal) {
+                    return pFrame->code;
+                }
+            }
+            // Outside a slot call: the object's table is the class's copy; the kernel's records say the class.
             ClassRow* pRow = rowOfTable(pObject);
             if (pRow == nullptr) {
                 pRow = rowOfObject(pObject);
@@ -1129,46 +1370,32 @@ namespace luma {
             if (sRowCount == 0) {
                 return;
             }
-            // Its classes end first, so no new make starts for them; then a make already past the factory finishes
-            // (it calls the mod's `made`, whose library closes only after the grace). Its aliases end with them, and
-            // every alias of its classes.
+            // Its classes end first, so no new make starts for them. No make is running: makes run on the game thread
+            // (make, makeGravity), between take-outs. Its aliases end with them, and every alias of its classes.
             u32 ended = 0;
             lock();
             for (u32 r = 0; r < sRowCount; r++) {
-                if (sRows[r]->live && sRows[r]->mod == pMod) {
-                    sRows[r]->live = false;
+                if (rowAt(r)->live && rowAt(r)->mod == pMod) {
+                    __atomic_store_n(&rowAt(r)->live, false, __ATOMIC_RELEASE);
                     sLiveCount--;
                     ended++;
                 }
             }
             for (u32 a = 0; a < sAliasCount; a++) {
-                if (sAliases[a]->live && (sAliases[a]->mod == pMod || !sRows[sAliases[a]->row]->live)) {
-                    sAliases[a]->live = false;
+                if (aliasAt(a)->live && (aliasAt(a)->mod == pMod || !rowAt(aliasAt(a)->row)->live)) {
+                    aliasAt(a)->live = false;
                 }
             }
             unlock();
             if (ended == 0) {
                 return;
             }
-            for (;;) {
-                lock();
-                const u32 making = sMaking;
-                unlock();
-                if (making == 0) {
-                    break;
-                }
-#if defined(__x86_64__) || defined(__i386__)
-                __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-                __asm__ volatile("yield");
-#endif
-            }
             // Their objects are the base's again; their data is the mod's memory, freed with it after the grace.
             u32 objects = 0;
             lock();
             for (u32 at = 0; at < sSlotCount;) {
-                if (sSlots[at].object != nullptr && sRows[sSlots[at].row]->mod == pMod) {
-                    const ClassRow* const pRow = sRows[sSlots[at].row];
+                if (sSlots[at].object != nullptr && rowAt(sSlots[at].row)->mod == pMod) {
+                    const ClassRow* const pRow = rowAt(sSlots[at].row);
                     void** const pObject = static_cast<void**>(const_cast<void*>(sSlots[at].object));
                     if (pRow->table != nullptr && *pObject == static_cast<void*>(pRow->table)) {
                         *pObject = const_cast<void*>(static_cast<const void*>(pRow->baseTable));
@@ -1183,7 +1410,22 @@ namespace luma {
             say(pMod, "its %u classes ended; their %u objects are the game's own now", ended, objects);
         }
 
+        void modFinished(const LumaMod* pMod) {
+            lock();
+            for (u32 r = 0; r < sRowCount; r++) {
+                RowSlot& rSlot = sRowSlots.at(r);
+                if (!rSlot.free && !rSlot.row->live && rSlot.row->mod == pMod) {
+                    rSlot.free = true;
+                    rSlot.freeScene = sSceneSerial;
+                }
+            }
+            unlock();
+        }
+
         void sceneGone() {
+            lock();
+            sSceneSerial++;
+            unlock();
             if (sInstanceCount == 0) {
                 return;
             }
@@ -1197,9 +1439,9 @@ namespace luma {
             unlock();
             for (u32 i = 0; i < count; i++) {
                 if (pOld[i].object != nullptr) {
-                    callGone(sRows[pOld[i].row], nullptr, pOld[i].data);
+                    callGone(rowAt(pOld[i].row), nullptr, pOld[i].data);
                     if (pOld[i].data != nullptr) {
-                        core()->free(sRows[pOld[i].row]->mod, pOld[i].data);
+                        core()->free(rowAt(pOld[i].row)->mod, pOld[i].data);
                     }
                 }
             }

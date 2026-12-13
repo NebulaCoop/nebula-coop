@@ -4,11 +4,16 @@
 
 #include "galaxy/render/texture_store.h"
 #include "galaxy/benchmark.h"
+#include "galaxy/cpu_count.h"
+#include "galaxy/launch_args.h"
 
 #include "galaxy/loss_report.h"
-#include "galaxy/render/block4_astc.h"
+#include "galaxy/render/gpu_memory_error.h"
+#include "galaxy/render/texture_blocks.h"
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/idle_clock.h"
+#include "galaxy/render/release_worker.h"
+#include "galaxy/worker_pool.h"
 #include "nebula_cooked_texture.h"
 #include "nebula_game_api.h"
 
@@ -16,16 +21,70 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace galaxy::render {
 
 namespace {
+
+thread_local std::uint64_t tConvertNs = 0u;
+
+// The load workers (G3.7, N-1083): threads that write the levels of the cooked images a load registers where the GPU has
+// not their block form (each texel widened on the CPU: 35 ms of the 47 ms that the Honeyhive's biggest planet took on
+// the game's thread on the tablet, G10.11's records), so the game's step only names them. A quarter of the processors,
+// one to four, started with the first image; they wait for the next one for the process's life. The render thread
+// writes what none has started yet when it applies the images (TextureStore::apply_ops), and waits for the rest.
+class LoadWorkers {
+public:
+    void post(std::function<void()> work) {
+        {
+            const std::lock_guard guard(lock_);
+            queue_.push_back(std::move(work));
+            if (!started_) {
+                started_ = true;
+                const unsigned threads = std::clamp(galaxy::logical_cores() / 4u, 1u, 4u);
+                for (unsigned i = 0; i < threads; ++i) {
+                    std::thread([this] { run(); }).detach();
+                }
+            }
+        }
+        wake_.notify_one();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::function<void()> work;
+            {
+                std::unique_lock guard(lock_);
+                wake_.wait(guard, [this] { return !queue_.empty(); });
+                work = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            work();
+        }
+    }
+    std::mutex lock_;
+    std::condition_variable wake_;
+    std::deque<std::function<void()>> queue_;
+    bool started_ = false;
+};
+
+LoadWorkers& load_workers() {
+    static LoadWorkers* const workers = new LoadWorkers();  // never freed: its threads wait in it at the process's end
+    return *workers;
+}
+
+constexpr std::uint8_t kPendingWaiting = 0u, kPendingWriting = 1u, kPendingWritten = 2u;
 
 constexpr std::uint64_t kStagingChunkBytes = 16ull << 20u;
 constexpr std::size_t kFreeChunksKept = 4u;
@@ -36,6 +95,8 @@ constexpr std::uint64_t kStagingTrimSteps = 120u;
 
 // The bytes of the store's staging chunks that exist now (allocate_staging's), for the video memory breakdown.
 std::atomic<std::uint64_t> g_staging_bytes{0u};
+// detail::authored_levels's runs (detail::authored_judgements).
+std::atomic<std::uint64_t> g_authored_judgements{0u};
 
 std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment) {
     return (value + alignment - 1u) & ~(alignment - 1u);
@@ -84,40 +145,25 @@ void detail::expand_record_level(std::uint8_t layout, const std::uint8_t* src, s
             out[i] = RGBA8{src[i * 2u], src[i * 2u], src[i * 2u], src[i * 2u + 1u]};
         }
         break;
-    case NEBULA_TEXTURE_BLOCK4: {
-        const auto widen = [](std::uint16_t v) {
-            const auto r = static_cast<std::uint8_t>((v >> 11) & 0x1Fu);
-            const auto g = static_cast<std::uint8_t>((v >> 5) & 0x3Fu);
-            const auto b = static_cast<std::uint8_t>(v & 0x1Fu);
-            return RGBA8{static_cast<std::uint8_t>((r << 3) | (r >> 2)), static_cast<std::uint8_t>((g << 2) | (g >> 4)),
-                         static_cast<std::uint8_t>((b << 3) | (b >> 2)), 0xFFu};
-        };
+    case NEBULA_TEXTURE_BC1:
+    case NEBULA_TEXTURE_ASTC4: {
+        // As the GPU that samples the blocks shows them (texture_blocks.h, the cook's decoders).
+        const bool astc = layout == NEBULA_TEXTURE_ASTC4;
+        const std::uint32_t bytes = astc ? texture_blocks::kAstcBytes : texture_blocks::kBc1Bytes;
         const std::uint32_t blocks_x = (width + 3u) / 4u;
+        texture_blocks::Texel texels[16];
         for (std::uint32_t by = 0; by < (height + 3u) / 4u; ++by) {
             for (std::uint32_t bx = 0; bx < blocks_x; ++bx) {
-                const std::uint8_t* block = src + (static_cast<std::size_t>(by) * blocks_x + bx) * 8u;
-                const auto c0 = static_cast<std::uint16_t>(block[0] | block[1] << 8);
-                const auto c1 = static_cast<std::uint16_t>(block[2] | block[3] << 8);
-                const RGBA8 a = widen(c0);
-                const RGBA8 b = widen(c1);
-                RGBA8 entries[4] = {a, b, {}, {}};
-                if (c0 > c1) {
-                    entries[2] = {block4_interpolated_channel(a.r, b.r), block4_interpolated_channel(a.g, b.g),
-                                  block4_interpolated_channel(a.b, b.b), 0xFFu};
-                    entries[3] = {block4_interpolated_channel(b.r, a.r), block4_interpolated_channel(b.g, a.g),
-                                  block4_interpolated_channel(b.b, a.b), 0xFFu};
+                const std::uint8_t* block = src + (static_cast<std::size_t>(by) * blocks_x + bx) * bytes;
+                if (astc) {
+                    (void)texture_blocks::astc_texels(block, texels);
                 } else {
-                    entries[2] = {static_cast<std::uint8_t>((a.r + b.r) / 2u), static_cast<std::uint8_t>((a.g + b.g) / 2u),
-                                  static_cast<std::uint8_t>((a.b + b.b) / 2u), 0xFFu};
-                    entries[3] = entries[2];
-                    entries[3].a = 0u;
+                    texture_blocks::bc1_texels(block, texels);
                 }
-                const std::uint32_t indices = static_cast<std::uint32_t>(block[4]) | block[5] << 8 | block[6] << 16 |
-                                              static_cast<std::uint32_t>(block[7]) << 24;
                 for (std::uint32_t y = 0; y < 4u && by * 4u + y < height; ++y) {
                     for (std::uint32_t x = 0; x < 4u && bx * 4u + x < width; ++x) {
-                        out[static_cast<std::size_t>(by * 4u + y) * width + bx * 4u + x] =
-                            entries[(indices >> (2u * (y * 4u + x))) & 3u];
+                        const texture_blocks::Texel& t = texels[y * 4u + x];
+                        out[static_cast<std::size_t>(by * 4u + y) * width + bx * 4u + x] = RGBA8{t[0], t[1], t[2], t[3]};
                     }
                 }
             }
@@ -130,8 +176,13 @@ void detail::expand_record_level(std::uint8_t layout, const std::uint8_t* src, s
     }
 }
 
+std::uint64_t detail::authored_judgements() noexcept {
+    return g_authored_judgements.load(std::memory_order_relaxed);
+}
+
 bool detail::authored_levels(std::uint8_t layout, const std::uint8_t* texels, std::uint32_t width, std::uint32_t height,
                              std::uint32_t levels) {
+    g_authored_judgements.fetch_add(1u, std::memory_order_relaxed);
     if (texels == nullptr || levels < 2u || width == 0u || height == 0u) {
         return false;
     }
@@ -274,6 +325,15 @@ struct TextureStore::Ops {
     std::uint64_t serial = 0u;  // the operations handed out up to and with these (queued_ops)
 };
 
+bool TextureStore::updates_images(const Ops* ops) noexcept {
+    if (ops == nullptr) {
+        return false;
+    }
+    return std::any_of(ops->list.begin(), ops->list.end(), [](const Op& op) {
+        return op.kind == Op::Kind::Update || op.kind == Op::Kind::BuiltIn || (op.kind == Op::Kind::Create && op.resize);
+    });
+}
+
 bool TextureStore::initialize(gpu::Device* device, DeviceGate& gate) {
     gate_ = &gate;
     next_srv_index_ = 0u;
@@ -283,6 +343,18 @@ bool TextureStore::initialize(gpu::Device* device, DeviceGate& gate) {
 }
 
 void TextureStore::shutdown() {
+    {
+        std::unordered_map<std::uint32_t, std::shared_ptr<Pending>> pending;
+        {
+            const std::lock_guard guard(lock_);
+            pending.swap(pending_);
+        }
+        for (auto& [id, stage] : pending) {
+            Staged held;
+            held.pending = stage;
+            finish(held);
+        }
+    }
     backend_.drain();
     packs_.shutdown();
     pack_waiters_.clear();
@@ -327,13 +399,16 @@ void TextureStore::restart(gpu::Device* device) {
         Op op;
         op.kind = Op::Kind::Create;
         op.id = id;
-        if (stage_image(op, source.bytes, source.size, source.width, source.height, source.format)) {
+        if (stage_image(op, source.bytes, source.size, source.width, source.height, source.format, 0u, &source)) {
             const std::lock_guard guard(lock_);
             queued_->list.push_back(std::move(op));
         }
     }
-    for (const auto& [id, record] : built_ins_) {
-        queue_built_in(id, record);
+    // The game's larger paintings are not kept (a copy was 5.3 MB an icon sheet for as long as the game ran, P-343): the
+    // images are drawn as they are, and the game, seeing built_ins_lost change, hands the paintings again.
+    if (!built_ins_.empty()) {
+        built_ins_.clear();
+        built_ins_lost_.fetch_add(1u, std::memory_order_release);
     }
 }
 
@@ -368,8 +443,14 @@ TextureStore::ChunkRef TextureStore::allocate_staging(std::uint64_t bytes, std::
     return arena_chunk_;
 }
 
+struct TextureStore::Pending {
+    Staged staged;  // where to write (its own `pending` null)
+    const std::uint8_t* texels = nullptr;
+    std::atomic<std::uint8_t> state{kPendingWaiting};
+};
+
 TextureStore::Staged TextureStore::stage(const std::uint8_t* texels, std::uint32_t width, std::uint32_t height,
-                                         std::uint32_t levels, std::uint8_t layout) {
+                                         std::uint32_t levels, std::uint8_t layout, bool defer) {
     Staged staged;
     staged.width = width;
     staged.height = height;
@@ -378,12 +459,14 @@ TextureStore::Staged TextureStore::stage(const std::uint8_t* texels, std::uint32
     switch (layout) {
     case NEBULA_TEXTURE_L8: staged.format = TexelFormat::R8; break;
     case NEBULA_TEXTURE_LA8: staged.format = TexelFormat::Rg8; break;
-    // Without BC1: ASTC 4x4 where the GPU samples it (block4_astc.h: the colours as close as it states); without either,
-    // 16-bit R5G6B5 (each texel the nearest such colour: within 4.10 of a 255th in red and blue, 2.00 in green; the
-    // record's blocks are opaque), RGBA8 while textures are dumped (a dump holds the record's own colours).
-    case NEBULA_TEXTURE_BLOCK4:
-        staged.format = TextureBackend::supports_bc1()       ? TexelFormat::Bc1
-                        : TextureBackend::supports_astc4x4() ? TexelFormat::Astc4x4
+    // A block record's blocks as they are where the GPU samples their form (the cook wrote the cooking device's:
+    // block_forms.rs); else its texels as that form shows them, in 16-bit R5G6B5 (each texel the nearest such colour:
+    // within 4.10 of a 255th in red and blue, 2.00 in green; the record's blocks are opaque), RGBA8 while textures are
+    // dumped (a dump holds the record's own colours).
+    case NEBULA_TEXTURE_BC1:
+    case NEBULA_TEXTURE_ASTC4:
+        staged.format = layout == NEBULA_TEXTURE_BC1 && TextureBackend::supports_bc1()         ? TexelFormat::Bc1
+                        : layout == NEBULA_TEXTURE_ASTC4 && TextureBackend::supports_astc4x4() ? TexelFormat::Astc4x4
                         : TextureBackend::supports_rgb565() && !dumping_.load(std::memory_order_relaxed)
                             ? TexelFormat::Rgb565
                             : TexelFormat::Rgba8;
@@ -402,7 +485,45 @@ TextureStore::Staged TextureStore::stage(const std::uint8_t* texels, std::uint32
         bytes += static_cast<std::uint64_t>(staged.pitches[l]) * texel_rows(staged.format, lh);
     }
     staged.chunk = allocate_staging(bytes, staged.offset);
+    if (defer && expand) {
+        auto pending = std::make_shared<Pending>();
+        pending->staged = staged;
+        pending->texels = texels;
+        staged.pending = pending;
+        load_workers().post([pending = std::move(pending)] {
+            Staged held;
+            held.pending = pending;
+            finish(held);
+        });
+        return staged;
+    }
+    write_levels(staged, texels);
+    return staged;
+}
+
+void TextureStore::write_levels(const Staged& staged, const std::uint8_t* texels) {
+    const std::uint32_t width = staged.width;
+    const std::uint32_t height = staged.height;
+    const std::uint32_t levels = staged.levels;
+    const std::uint8_t layout = staged.layout;
+    const bool expand =
+        (staged.format == TexelFormat::Rgba8 && layout != NEBULA_TEXTURE_RGBA8) || staged.format == TexelFormat::Rgb565;
     std::uint8_t* const base = staged.chunk->cpu_base + staged.offset;
+    // The conversion's time on this thread (texture_convert_ns): a block image staged in another format than its own
+    // (BC1 or ASTC 4x4 blocks where the GPU has not that format).
+    struct ConvertSpan {
+        std::chrono::steady_clock::time_point start;
+        ~ConvertSpan() {
+            if (start != std::chrono::steady_clock::time_point{}) {
+                tConvertNs += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+            }
+        }
+    } const convert_span{((layout == NEBULA_TEXTURE_BC1 && staged.format != TexelFormat::Bc1) ||
+                          (layout == NEBULA_TEXTURE_ASTC4 && staged.format != TexelFormat::Astc4x4)) &&
+                                 ::galaxy::diagnosing(::galaxy::kDiagnoseSceneLoads)
+                             ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{}};
     std::vector<RGBA8> expanded;
     const std::uint8_t* source = texels;
     for (std::uint32_t l = 0; l < levels; ++l) {
@@ -430,15 +551,6 @@ TextureStore::Staged TextureStore::stage(const std::uint8_t* texels, std::uint32
                                 std::size_t{lw} * 4u);
                 }
             }
-        } else if (staged.format == TexelFormat::Astc4x4) {
-            const std::uint32_t across = (lw + 3u) / 4u;
-            const std::uint32_t rows = texel_rows(staged.format, lh);
-            for (std::uint32_t y = 0; y < rows; ++y) {
-                std::uint8_t* const row = out + std::size_t{y} * staged.pitches[l];
-                for (std::uint32_t x = 0; x < across; ++x) {
-                    block4_astc::from_block4(source + (std::size_t{y} * across + x) * 8u, row + std::size_t{x} * block4_astc::kBlockBytes);
-                }
-            }
         } else {
             const std::uint32_t row = texel_row_bytes(staged.format, lw);
             const std::uint32_t rows = texel_rows(staged.format, lh);
@@ -448,12 +560,44 @@ TextureStore::Staged TextureStore::stage(const std::uint8_t* texels, std::uint32
         }
         source += nebula_texture_level_bytes(lw, lh, 1u, layout);
     }
-    return staged;
+}
+
+void TextureStore::finish(const Staged& staged) {
+    Pending* const pending = staged.pending.get();
+    if (pending == nullptr) {
+        return;
+    }
+    std::uint8_t state = kPendingWaiting;
+    if (pending->state.compare_exchange_strong(state, kPendingWriting, std::memory_order_acquire)) {
+        write_levels(pending->staged, pending->texels);
+        pending->state.store(kPendingWritten, std::memory_order_release);
+        pending->state.notify_all();
+        return;
+    }
+    while ((state = pending->state.load(std::memory_order_acquire)) != kPendingWritten) {
+        pending->state.wait(state, std::memory_order_acquire);
+    }
+}
+
+void TextureStore::finish_pending(std::uint32_t id) {
+    std::shared_ptr<Pending> pending;
+    {
+        const std::lock_guard guard(lock_);
+        const auto it = pending_.find(id);
+        if (it == pending_.end()) {
+            return;
+        }
+        pending = std::move(it->second);
+        pending_.erase(it);
+    }
+    Staged staged;
+    staged.pending = std::move(pending);
+    finish(staged);
 }
 
 // An image as the game hands it over, staged and named.
 bool TextureStore::stage_image(Op& op, const void* bytes, std::uint32_t size, std::uint32_t width, std::uint32_t height,
-                               std::uint8_t format, std::uint32_t drop) {
+                               std::uint8_t format, std::uint32_t drop, const Source* registered, bool defer) {
     const auto* first = static_cast<const std::uint8_t*>(bytes);
     if (format >= NEBULA_TEXTURE_LINEAR_L8 && format <= NEBULA_TEXTURE_LINEAR_RGBA8) {
         const std::uint8_t layout = nebula_texture_linear_layout(format);
@@ -472,8 +616,17 @@ bool TextureStore::stage_image(Op& op, const void* bytes, std::uint32_t size, st
     }
     const std::uint8_t* const texels = first + NEBULA_TEXTURE_HEADER;
     op.generated = (record->flags & NEBULA_TEXTURE_GENERATED_LEVELS) != 0u;
-    op.authored = !op.generated &&
-                  detail::authored_levels(record->layout, texels, record->width, record->height, record->levels);
+    // Whether its levels were drawn by hand: the cook decided it once (NEBULA_TEXTURE_AUTHORED_LEVELS); a record the game
+    // made has no cook behind it and is judged here once, the answer kept with its source for every restage.
+    if (registered != nullptr) {
+        op.authored = registered->authored;
+    } else if (op.generated) {
+        op.authored = false;
+    } else if (record->source_format != NEBULA_TEXTURE_MADE) {
+        op.authored = (record->flags & NEBULA_TEXTURE_AUTHORED_LEVELS) != 0u;
+    } else {
+        op.authored = detail::authored_levels(record->layout, texels, record->width, record->height, record->levels);
+    }
     if (drop != 0u) {
         // The levels after the dropped ones, in the record's own order; the name stays with the whole texture.
         const std::uint8_t* kept = texels;
@@ -488,10 +641,13 @@ bool TextureStore::stage_image(Op& op, const void* bytes, std::uint32_t size, st
         return true;
     }
     // Levels the cook generated are not staged: a draw reads the first level alone (a quarter of such an image's memory
-    // and upload; on a GPU without BC1, a quarter of its texels expanded to RGBA8).
+    // and upload; on a GPU that samples no form of its blocks, a quarter of its texels widened).
     op.trimmed = op.generated && record->levels > 1u;
     op.full_levels = record->levels;
-    op.staged = stage(texels, record->width, record->height, op.trimmed ? 1u : record->levels, record->layout);
+    // A cooked record's bytes never change while it is registered (an image the game makes may be painted again in place
+    // before update_image): its conversion may be the load workers'.
+    op.staged = stage(texels, record->width, record->height, op.trimmed ? 1u : record->levels, record->layout,
+                      defer && record->source_format != NEBULA_TEXTURE_MADE);
     if (record->source_format != NEBULA_TEXTURE_MADE && record->name_hash != 0u) {
         op.name.format = record->source_format;
         op.name.hash = record->name_hash;
@@ -505,13 +661,16 @@ std::uint32_t TextureStore::register_image(const NebulaTextureImage& image) {
     return gate_->use([&] {
         Op op;
         op.kind = Op::Kind::Create;
-        const bool staged = stage_image(op, image.bytes, image.size, image.width, image.height, image.format);
+        const bool staged = stage_image(op, image.bytes, image.size, image.width, image.height, image.format, 0u, nullptr, true);
         const std::lock_guard guard(lock_);
         const std::uint32_t id = next_image_++;
         if (staged) {
             op.id = id;
+            if (op.staged.pending != nullptr) {
+                pending_[id] = op.staged.pending;
+            }
+            sources_[id] = Source{image.bytes, image.size, image.width, image.height, image.format, op.authored};
             queued_->list.push_back(std::move(op));
-            sources_[id] = Source{image.bytes, image.size, image.width, image.height, image.format};
             if (image.format != NEBULA_TEXTURE_IMAGE) {
                 linear_images_[id] = LinearImage{image.width, image.height, image.format};
             }
@@ -525,6 +684,7 @@ void TextureStore::update_image(std::uint32_t id, const void* bytes, std::uint32
         return;
     }
     galaxy::bench::note_texture(size);
+    finish_pending(id);
     gate_->use([&] {
         Op op;
         op.kind = Op::Kind::Update;
@@ -541,11 +701,12 @@ void TextureStore::update_image(std::uint32_t id, const void* bytes, std::uint32
             return;
         }
         const std::lock_guard guard(lock_);
-        queued_->list.push_back(std::move(op));
         if (const auto source = sources_.find(id); source != sources_.end()) {
             source->second.bytes = bytes;
             source->second.size = size;
+            source->second.authored = op.authored;
         }
+        queued_->list.push_back(std::move(op));
     });
 }
 
@@ -553,6 +714,7 @@ void TextureStore::free_image(std::uint32_t id) {
     if (id == 0u) {
         return;
     }
+    finish_pending(id);
     Op op;
     op.kind = is_target(id) ? Op::Kind::FreeTarget : Op::Kind::Free;
     op.id = id;
@@ -573,27 +735,38 @@ void TextureStore::set_built_in(std::uint32_t id, const void* record_bytes) {
     if (id == 0u || is_target(id)) {
         return;
     }
-    gate_->use([&] { queue_built_in(id, record_bytes); });
+    gate_->use([&] {
+        // Staged here, from the game's memory, as the game's API says (texture_hd): the game paints its next sheet in the
+        // same memory at once (P-216). No copy is kept: a device restart drops the painting (restart).
+        const NebulaTexture* record = nullptr;
+        if (record_bytes != nullptr) {
+            record = nebula_texture_record(record_bytes);
+            if (record == nullptr || record->layout != NEBULA_TEXTURE_RGBA8 || record->levels == 0u ||
+                record->levels > NEBULA_TEXTURE_MAX_LEVELS ||
+                NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(record->width, record->height, record->levels, record->layout) >
+                    record->size) {
+                return;
+            }
+        }
+        queue_built_in(id, record);
+        const std::lock_guard guard(lock_);
+        if (record == nullptr) {
+            built_ins_.erase(id);
+        } else {
+            built_ins_.insert(id);
+        }
+    });
 }
 
-void TextureStore::queue_built_in(std::uint32_t id, const void* record_bytes) {
+void TextureStore::queue_built_in(std::uint32_t id, const NebulaTexture* record) {
     Op op;
     op.kind = Op::Kind::BuiltIn;
     op.id = id;
-    if (const NebulaTexture* const record = nebula_texture_record(record_bytes)) {
-        if (record->layout != NEBULA_TEXTURE_RGBA8 || record->levels == 0u || record->levels > NEBULA_TEXTURE_MAX_LEVELS ||
-            NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(record->width, record->height, record->levels, record->layout) > record->size) {
-            return;
-        }
+    if (record != nullptr) {
         op.staged = stage(reinterpret_cast<const std::uint8_t*>(record) + NEBULA_TEXTURE_HEADER, record->width, record->height,
                           record->levels, record->layout);
     }
     const std::lock_guard guard(lock_);
-    if (record_bytes != nullptr) {
-        built_ins_[id] = record_bytes;
-    } else {
-        built_ins_.erase(id);
-    }
     queued_->list.push_back(std::move(op));
 }
 
@@ -620,7 +793,7 @@ std::shared_ptr<TextureStore::Ops> TextureStore::take_ops() {
         op.id = request.id;
         op.resize = true;
         op.drop = request.drop;
-        if (!stage_image(op, source.bytes, source.size, source.width, source.height, source.format, request.drop)) {
+        if (!stage_image(op, source.bytes, source.size, source.width, source.height, source.format, request.drop, &source)) {
             continue;
         }
         const std::lock_guard guard(lock_);
@@ -668,14 +841,21 @@ void TextureStore::begin_frame(unsigned frame_slot, unsigned frames_in_flight) {
     {
         // The renderer has waited for this slot's fence: what it retired and read is idle.
         const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::TextureFree);
+        std::vector<gpu::TextureRef> idle;
         for (Retired& retired : retired_[frame_slot]) {
             evicting_bytes_ -= std::min(evicting_bytes_, retired.evicted_bytes);
             if (retired.view != ~0u) {
                 backend_.release_view(retired.view);
                 free_srv_indices_.push_back(retired.view);
             }
+            idle.push_back(std::move(retired.texture));
         }
         retired_[frame_slot].clear();
+#if !defined(__APPLE__)
+        // The textures themselves on the worker (release_worker.h): a stage's change frees many, at 1 to 2 ms of driver
+        // and kernel work for a few. Metal releases its own here, where its autorelease pool is.
+        release_all_later(idle);
+#endif
     }
     frame_slot_ = frame_slot;
     for (ChunkRef& chunk : kept_[frame_slot]) {
@@ -733,7 +913,32 @@ void TextureStore::apply_ops(Ops& ops, std::vector<std::uint32_t>& freed) {
         throw std::runtime_error("[TextureStore] ops without an upload list");
     }
     release_held(freed);
+    // The deferred stages no load worker has started, written by this thread and the pool's (urgent: a picture waits).
+    std::vector<std::shared_ptr<Pending>> waiting;
+    for (const Op& op : ops.list) {
+        if (op.staged.pending != nullptr && op.staged.pending->state.load(std::memory_order_relaxed) == kPendingWaiting) {
+            waiting.push_back(op.staged.pending);
+        }
+    }
+    if (waiting.size() > 1u) {
+        galaxy::process_workers().run(
+            static_cast<std::uint32_t>(waiting.size()), 1u,
+            [](void* context, std::uint32_t first, std::uint32_t last) {
+                auto& list = *static_cast<std::vector<std::shared_ptr<Pending>>*>(context);
+                for (std::uint32_t i = first; i < last; ++i) {
+                    Staged held;
+                    held.pending = list[i];
+                    finish(held);
+                }
+            },
+            &waiting, galaxy::WorkerPool::Lane::urgent);
+    }
+    bool deferred = false;
     for (Op& op : ops.list) {
+        if (op.staged.pending != nullptr) {
+            finish(op.staged);
+            deferred = true;
+        }
         switch (op.kind) {
         case Op::Kind::Create:
             if (op.resize) {
@@ -748,6 +953,15 @@ void TextureStore::apply_ops(Ops& ops, std::vector<std::uint32_t>& freed) {
         case Op::Kind::BuiltIn: apply_built_in(op); break;
         }
         op.staged.chunk.reset();
+    }
+    if (deferred) {
+        const std::lock_guard guard(lock_);
+        for (const Op& op : ops.list) {
+            const auto it = op.staged.pending != nullptr ? pending_.find(op.id) : pending_.end();
+            if (it != pending_.end() && it->second == op.staged.pending) {
+                pending_.erase(it);
+            }
+        }
     }
     ops.list.clear();
     publish_replacements_coming();
@@ -794,36 +1008,79 @@ void TextureStore::apply_built_in(Op& op) {
     look_up(op.id, *entry);
 }
 
-void TextureStore::make_own(Entry& entry, const Op& op, bool once) {
-    std::uint64_t allocation = 0u;
-    {
-        const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::TextureCreate);
-        entry.texture = backend_.create_texture(op.staged.width, op.staged.height, op.staged.levels, allocation, op.staged.format, once);
+namespace {
+// Whether a staged image can be made with its top `less` levels left out: a level stays, at least 4 texels on its short side,
+// and a block format's top level whole blocks.
+bool can_leave_out(const std::uint32_t width, const std::uint32_t height, const std::uint32_t levels, const TexelFormat format,
+                   const std::uint32_t less) noexcept {
+    if (less >= levels || less > 15u || (std::min(width, height) >> less) < 4u) {
+        return false;
     }
+    const bool blocks = format == TexelFormat::Bc1 || format == TexelFormat::Astc4x4;
+    return !blocks || (((width >> less) | (height >> less)) & 3u) == 0u;
+}
+}  // namespace
+
+void TextureStore::make_own(Entry& entry, const Op& op, bool once) {
+    const Staged& staged = op.staged;
+    std::uint64_t allocation = 0u;
+    // Out of video memory: the texture is made with its top levels left out, as the budget leaves them out (enforce_budget),
+    // and for a while the budget makes nothing whole again and reduces what nothing names. A texture is never blank for want
+    // of memory while a smaller one fits; with no smaller one the refusal goes on to the caller.
+    std::uint32_t less = 0u;
+    for (;;) {
+        try {
+            const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::TextureCreate);
+            if (less == 0u && op.drop == 0u && ::galaxy::diagnosing(::galaxy::kDiagnoseTextureRefuse) &&
+                staged.width * staged.height >= 128u * 128u &&
+                can_leave_out(staged.width, staged.height, staged.levels, staged.format, 1u)) [[unlikely]] {
+                throw gpu::OutOfVideoMemory("out of memory: texture-refuse");
+            }
+            entry.texture = backend_.create_texture(staged.width >> less, staged.height >> less, staged.levels - less, allocation,
+                                                    staged.format, once);
+            break;
+        } catch (const gpu::OutOfVideoMemory& error) {
+            if (!can_leave_out(staged.width, staged.height, staged.levels, staged.format, less + 1u)) {
+                throw;
+            }
+            ++less;
+            ++refusals_;
+            refused_ = true;
+            refused_until_frame_ = frame_ + kRefusedHoldFrames;
+            if (refusals_ <= 8u || (refusals_ & (refusals_ - 1u)) == 0u) {
+                std::cerr << "[texture] out of video memory (" << error.what() << "): " << staged.width << 'x' << staged.height
+                          << " made " << (staged.width >> less) << 'x' << (staged.height >> less) << "; refusals " << refusals_
+                          << '\n';
+            }
+        }
+    }
+    const std::uint32_t levels = staged.levels - less;
     entry.bytes = allocation;
     // A whole texture is what the budget measures a reduced one against.
-    entry.dropped = op.drop;
+    entry.dropped = op.drop + less;
     entry.trimmed = op.trimmed;
     if (op.drop == 0u) {
-        entry.full_bytes = allocation;
+        // Made smaller than asked: the whole one's bytes as the budget reckons a level's (a quarter of the one above).
+        entry.full_bytes = allocation << (2u * less);
         // The record's levels, generated ones too: the budget leaves top levels out of those.
-        entry.full_levels = std::max(op.full_levels, op.staged.levels);
+        entry.full_levels = std::max(op.full_levels, staged.levels);
     }
     {
         const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::TextureUpload);
-        backend_.record_upload(gpu::raw(entry.texture), false, *op.staged.chunk, op.staged.offset, op.staged.width, op.staged.height,
-                               op.staged.levels, op.staged.offsets.data(), op.staged.pitches.data());
+        backend_.record_upload(gpu::raw(entry.texture), false, *staged.chunk, staged.offset, staged.width >> less, staged.height >> less,
+                               levels, staged.offsets.data() + less, staged.pitches.data() + less);
     }
-    keep(op.staged.chunk);
+    keep(staged.chunk);
     TextureHandle& own = entry.own;
     own.resource = gpu::raw(entry.texture);
     own.srv_index = allocate_srv_index();
-    own.width = static_cast<std::uint32_t>(op.staged.width);
-    own.height = static_cast<std::uint32_t>(op.staged.height);
-    own.mip_levels = static_cast<std::uint8_t>(op.staged.levels);
+    // The game's size, as a budget-reduced texture keeps it (resize_entry): packs go by it, the samplers by the texture's levels.
+    own.width = static_cast<std::uint32_t>(staged.width);
+    own.height = static_cast<std::uint32_t>(staged.height);
+    own.mip_levels = static_cast<std::uint8_t>(levels);
     own.generated_mips = op.generated;
     own.authored_levels = op.authored;
-    backend_.write_view(own.srv_index, gpu::raw(entry.texture), op.staged.levels);
+    backend_.write_view(own.srv_index, gpu::raw(entry.texture), levels);
 }
 
 void TextureStore::create_entry(Op& op) {
@@ -941,7 +1198,12 @@ void TextureStore::free_entry(std::uint32_t id) {
     }
     retire(std::move(entry.texture), entry.own.srv_index);
     entries_[id].reset();
-    blank_images_.insert(id);
+    // Below entries_.size(): a target's id (kTargetBit) is never an entry.
+    const std::size_t word = id / 64u;
+    if (freed_images_.size() <= word) {
+        freed_images_.resize(entries_.size() / 64u + 1u, 0u);
+    }
+    freed_images_[word] |= std::uint64_t{1} << (id % 64u);
     // Tables holding it read nothing from now on.
     ++revision_;
 }
@@ -974,12 +1236,7 @@ void TextureStore::dump_base_level(const Staged& staged, const PackName& name) {
         for (std::uint32_t y = 0; y < rows; ++y) {
             std::memcpy(packed.data() + std::size_t{y} * row, base + std::size_t{y} * staged.pitches[0], row);
         }
-        if (staged.format == TexelFormat::Astc4x4) {
-            // The record's blocks back, so the dump holds the texture's own colours.
-            for (std::size_t b = 0; b < packed.size() / block4_astc::kBlockBytes; ++b) {
-                block4_astc::to_block4(packed.data() + b * block4_astc::kBlockBytes, packed.data() + b * 8u);
-            }
-        }
+        // The staged bytes are the record's own (blocks copied as they are).
         detail::expand_record_level(staged.layout, packed.data(), width, height, pixels.data());
     }
     packs_.dump(name.hash, width, height, reinterpret_cast<const std::uint8_t*>(pixels.data()));
@@ -1062,6 +1319,9 @@ TextureHandle TextureStore::handle(std::uint32_t id) {
                 return movie_handles_[p];
             }
         }
+    } else if (id >= NEBULA_TEXTURE_MOVIE_Y && id <= NEBULA_TEXTURE_MOVIE_V) [[unlikely]] {
+        // The movie's quad before its first picture: black, not an image that never came.
+        return movie_black(id - NEBULA_TEXTURE_MOVIE_Y);
     }
     if (id < entries_.size() && entries_[id] != nullptr) {
         Entry& entry = *entries_[id];
@@ -1084,7 +1344,9 @@ TextureHandle TextureStore::handle(std::uint32_t id) {
         return entry.current;
     }
     // An image that never came: blank. One that went with its scene is blank too and has lost nothing.
-    if (blank_images_.insert(id).second) {
+    const std::size_t word = id / 64u;
+    const bool freed = word < freed_images_.size() && ((freed_images_[word] >> (id % 64u)) & 1u) != 0u;
+    if (!freed && blank_images_.insert(id).second) {
         galaxy::loss::note(galaxy::loss::Kind::BlankTexture);
         std::fprintf(stderr, "[texture] no image for texture %u (drawn blank)\n", id);
     }
@@ -1133,8 +1395,10 @@ void TextureStore::enforce_budget(std::uint64_t usage, std::uint64_t budget) {
         return;
     }
     // A dump wants every image whole, and an unknown budget limits nothing.
+    // Out of video memory a moment ago: nothing comes back whole for a while (it would be refused again).
+    const bool refused = frame_ < refused_until_frame_;
     if (budget == 0u || packs_.dumping()) {
-        restore_room_ = kRestoreBytesPerFrame;
+        restore_room_ = refused ? 0u : kRestoreBytesPerFrame;
         return;
     }
     // What the textures replaced earlier still hold will be gone once their frames finish: it counts as freed already.
@@ -1142,7 +1406,7 @@ void TextureStore::enforce_budget(std::uint64_t usage, std::uint64_t budget) {
     const std::uint64_t held = usage - pending;
     // Reduced textures come back while the memory in use is under 80% of the budget.
     const std::uint64_t calm = budget - budget / 5u;
-    restore_room_ = held < calm ? std::min(kRestoreBytesPerFrame, calm - held) : 0u;
+    restore_room_ = held < calm && !refused ? std::min(kRestoreBytesPerFrame, calm - held) : 0u;
     // Down to 95% of the budget when over it, so the next frame is not over again; down to 80% with the demand when walks want
     // reduced textures whole and the memory in use would pass 90% of the budget.
     std::uint64_t need = 0u;
@@ -1153,10 +1417,15 @@ void TextureStore::enforce_budget(std::uint64_t usage, std::uint64_t budget) {
     if (demand != 0u && wanted > budget - budget / 10u) {
         need = std::max(need, wanted - calm);
     }
+    // The device refused memory the budget thought it had: a batch of reductions whatever the usage says.
+    if (refused_) {
+        need = kReduceBytesPerBatch;
+    }
     need = std::min(need, kReduceBytesPerBatch);
     if (need == 0u || frame_ < reduce_after_frame_) {
         return;
     }
+    refused_ = false;
     // Not named by this frame's walks or by any frame in flight (a table writes its handles in the walk that names it).
     const std::uint64_t idle = static_cast<std::uint64_t>(retired_.size()) + 2u;
     struct Candidate {
@@ -1475,6 +1744,48 @@ void TextureStore::set_movie_override(const MovieFrameMark& mark, const MovieFra
     }
     movie_active_ = true;
     ++revision_;
+}
+
+TextureHandle TextureStore::movie_black(unsigned plane) {
+    if (!movie_black_[0].texture) {
+        if (!backend_.has_upload_list()) {
+            return {};  // no frame to write them in yet: this draw reads nothing (the frame after has them)
+        }
+        // One texel a plane, each at its own placement in one staging chunk of its own, kept with them.
+        const std::uint64_t step = TextureBackend::kPlacementAlignment;
+        auto* chunk = new TextureBackend::UploadChunk(backend_.create_upload_chunk(3u * step));
+        movie_black_staging_ = ChunkRef(chunk, [](TextureBackend::UploadChunk* gone) {
+            TextureBackend::release_upload_chunk(*gone);
+            delete gone;
+        });
+        const std::uint32_t pitch = TextureBackend::kPitchAlignment;
+        const std::uint64_t level_offset = 0u;
+        for (unsigned p = 0; p < 3u; ++p) {
+            chunk->cpu_base[p * step] = p == 0u ? 0u : 128u;
+            MoviePlane& black = movie_black_[p];
+            std::uint64_t bytes = 0;
+            black.texture = backend_.create_texture(1u, 1u, 1u, bytes, TexelFormat::R8);
+            black.width = 1u;
+            black.height = 1u;
+            black.srv_index = allocate_srv_index();
+            backend_.write_view(black.srv_index, gpu::raw(black.texture), 1u);
+            backend_.record_upload(gpu::raw(black.texture), false, *chunk, p * step, 1u, 1u, 1u, &level_offset, &pitch);
+            black.uploaded = true;
+        }
+    }
+    const MoviePlane& black = movie_black_[plane];
+    backend_.note_named(gpu::raw(black.texture));
+    TextureHandle handle{};
+    handle.resource = gpu::raw(black.texture);
+    handle.srv_index = black.srv_index;
+    handle.width = 1u;
+    handle.height = 1u;
+    handle.mip_levels = 1u;
+    return handle;
+}
+
+std::uint64_t texture_convert_ns() noexcept {
+    return tConvertNs;
 }
 
 }  // namespace galaxy::render

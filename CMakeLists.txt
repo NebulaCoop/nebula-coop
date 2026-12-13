@@ -73,6 +73,7 @@ include(cmake/archive_deps.cmake)
 # TLS (BoringSSL) and gzip answers for the net services (runtime/src/luma_net.cpp, net 1.3).
 include(third_party/boringssl.cmake)
 include(third_party/zlib_inflate.cmake)
+include(third_party/libwebp.cmake)
 
 # NVIDIA's runtime binaries (Streamline, DLSS) never enter the source tree: players install them themselves.
 file(GLOB_RECURSE GALAXY_VENDOR_BINARIES "${CMAKE_SOURCE_DIR}/runtime/*nvngx*.dll"
@@ -132,11 +133,18 @@ endfunction()
 
 # Libraries only a movie (Media Foundation, D3D11 for its decoder), a download (WinHTTP) and the XeSS library's signature
 # check (WinTrust) call: loaded at that first call instead of before main. A library a back end does not import is
-# skipped by the linker (LNK4199).
+# skipped by the linker (LNK4199). Direct3D 12 and the Windows Runtime (Bluetooth LE controllers, switch2_ble_win.cpp) are
+# delay-loaded so that the programs start on Windows 7, which has neither: renderer_d3d12.cpp says no card runs Direct3D 12
+# there before its first call (the start goes on with the next renderer), and switch2_ble_win.cpp calls the Windows
+# Runtime only where it is.
 function(nebula_host_delay_loads target)
     if(MSVC)
+        # And the FidelityFX libraries' SetThreadDescription, looked up (the file's comment; dxgi.dll is for their
+        # CreateDXGIFactory2).
+        target_sources(${target} PRIVATE native/host/windows7_imports_win32.cpp)
         target_link_options(${target} PRIVATE /DELAYLOAD:MFPlat.dll /DELAYLOAD:MFReadWrite.dll /DELAYLOAD:d3d11.dll
-            /DELAYLOAD:winhttp.dll /DELAYLOAD:wintrust.dll /IGNORE:4199)
+            /DELAYLOAD:winhttp.dll /DELAYLOAD:wintrust.dll /DELAYLOAD:d3d12.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll
+            /DELAYLOAD:api-ms-win-core-winrt-error-l1-1-1.dll /IGNORE:4199)
         target_link_libraries(${target} PRIVATE delayimp)
     endif()
 endfunction()
@@ -200,6 +208,7 @@ add_library(galaxy_native_host STATIC
     runtime/src/mii_import.cpp
     runtime/src/mod_xml.cpp
     runtime/src/luma.cpp
+    runtime/src/dev_session.cpp
     runtime/src/mod_log.cpp
     runtime/src/mod_check.cpp
     runtime/src/luma_game_store.cpp
@@ -381,11 +390,20 @@ foreach(galaxy_camera_pass meter_cs:MeterCS:cs_5_0:CAMERA_METER vs:CameraVS:vs_5
     list(APPEND galaxy_camera_headers "${galaxy_camera_header}")
 endforeach()
 
+# The compose pass (runtime/src/render/compose_rows.hlsl): a picture's rows from the list's joints and its cameras.
+set(galaxy_compose_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/render/compose_rows.hlsl")
+set(galaxy_compose_headers "${galaxy_post_dir}/compose_cs.h")
+add_custom_command(OUTPUT "${galaxy_post_dir}/compose_cs.h"
+    COMMAND "${GALAXY_FXC}" /nologo /T cs_5_0 /E ComposeCS /O3 /Ges /Vn g_compose_cs /Fh "${galaxy_post_dir}/compose_cs.h"
+        "${galaxy_compose_hlsl}"
+    DEPENDS "${galaxy_compose_hlsl}"
+    VERBATIM)
+
 # The game's bloom (runtime/src/render/game_bloom.hlsl), compiled by fxc like the post passes.
 set(galaxy_bloom_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/render/game_bloom.hlsl")
 set(galaxy_bloom_headers "")
 foreach(galaxy_bloom_pass down_cs:DownCS:cs_5_0 box_cs:BoxCS:cs_5_0 blur_cs:BlurCS:cs_5_0
-        composite_vs:CompositeVS:vs_5_0 composite_ps:CompositePS:ps_5_0)
+        composite_vs:CompositeVS:vs_5_0 composite_ps:CompositePS:ps_5_0 composite_add_ps:CompositeAddPS:ps_5_0)
     string(REPLACE ":" ";" galaxy_bloom_pair "${galaxy_bloom_pass}")
     list(GET galaxy_bloom_pair 0 galaxy_bloom_name)
     list(GET galaxy_bloom_pair 1 galaxy_bloom_entry)
@@ -447,10 +465,10 @@ runtime/src/render/host_window_win32.cpp
     runtime/src/render/renderer_d3d12.cpp
     runtime/src/render/renderer_common.cpp
     runtime/src/render/gpu_upload_ring.cpp
+    runtime/src/render/release_worker.cpp
     runtime/src/render/galaxy_select.cpp
     runtime/src/benchmark_recommend.cpp
     runtime/src/benchmark.cpp
-    runtime/src/calibration_scene.cpp
     runtime/src/benchmark_stats.cpp
     runtime/src/benchmark_results.cpp
     runtime/src/render/window_owner.cpp
@@ -474,6 +492,8 @@ runtime/src/render/host_window_win32.cpp
     ${galaxy_ao_headers}
     runtime/src/render/scene_camera.cpp
     ${galaxy_camera_headers}
+    runtime/src/render/compose_rows_d3d12.cpp
+    ${galaxy_compose_headers}
     runtime/src/render/game_bloom.cpp
     ${galaxy_bloom_headers}
     runtime/src/render/temporal_upscaler.cpp
@@ -486,9 +506,11 @@ runtime/src/render/host_window_win32.cpp
     runtime/src/render/os_hdr.cpp
     runtime/src/render/render_core.cpp
     runtime/src/render/frame_schedule.cpp
+    runtime/src/render/gpu_drains.cpp
+    runtime/src/render/present_slots.cpp
     runtime/src/render/gpu_pass_times.cpp
     runtime/src/render/affine.cpp
-    runtime/src/render/core/compose.cpp
+    runtime/src/render/core/compose_plan.cpp
     runtime/src/render/core/draw_walker.cpp
     runtime/src/render/core/pairing.cpp
     runtime/src/render/core/pipelines.cpp
@@ -523,6 +545,8 @@ endif()
 target_link_libraries(galaxy_render PRIVATE mfplat mfreadwrite mfuuid d3d11)
 # The game window's cloak until its first picture (window_owner.cpp).
 target_link_libraries(galaxy_render PRIVATE dwmapi)
+# Mods' WebP pictures (texture_pack_codecs.cpp).
+target_link_libraries(galaxy_render PRIVATE nebula_webpdec)
 target_link_libraries(galaxy_render
     PUBLIC
         galaxy_save_transfer
@@ -605,6 +629,12 @@ message(STATUS "Host Release IPO: ${nebula_host_ipo_effective}")
 # The unit tests every desktop system runs (cmake/unit_tests.cmake); the tests of Windows code and of the renderers
 # follow.
 include(cmake/unit_tests.cmake)
+# The tools' own checks: the program tools (tools/dev/dev_tools_test.py, P-308), and the text table holding every text
+# the host hands the menu, in every language (tools/nebula_text.py --check, P-160).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME galaxy_dev_tools_tests
+    COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/dev/dev_tools_test.py")
+add_test(NAME galaxy_text_check COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/nebula_text.py" --check)
 
 set(rt runtime/src)
 set(render_src runtime/src/render)
@@ -618,11 +648,50 @@ galaxy_test(galaxy_key_positions_win32_tests SOURCES ${rt}/input/key_positions_w
     ${rt}/input/key_positions_win32.cpp LIBS user32)
 galaxy_test(galaxy_windows_power_tests SOURCES ${rt}/windows_power_tests.cpp)
 galaxy_test(galaxy_windows_child_tests SOURCES ${rt}/windows_child_tests.cpp)
+# Windows Setup's file helpers (installer/native common.cpp and archive.cpp, P-121), compiled as Setup compiles them
+# (installer/build-native-setup.ps1) with a stand-in build_info.h: a tree deleted with a file held leaks no handle, an
+# archive's entry is extracted past MAX_PATH, a file's hash is streamed whole at the 1 MiB read's edges.
+set(setup_test_gen "${CMAKE_CURRENT_BINARY_DIR}/setup-tests")
+file(CONFIGURE OUTPUT "${setup_test_gen}/build_info.h" CONTENT [=[
+#pragma once
+namespace nebula::build {
+inline constexpr const wchar_t kVersion[] = L"0.0.0-test";
+inline constexpr const wchar_t kFileVersion[] = L"0.0.0.0";
+inline constexpr const wchar_t kCommit[] = L"test";
+inline constexpr const wchar_t kRepository[] = L"test/test";
+inline constexpr const wchar_t kReleasePublicKeyXml[] = L"";
+inline constexpr unsigned kStoreVersion = 0;
+}
+]=])
+add_library(nebula_setup_test_miniz STATIC third_party/miniz/miniz.c)
+target_include_directories(nebula_setup_test_miniz PUBLIC third_party/miniz)
+if(MSVC)
+    target_compile_options(nebula_setup_test_miniz PRIVATE /W0)
+endif()
+galaxy_test(galaxy_setup_helpers_tests SOURCES installer/native/setup_helpers_tests.cpp installer/native/common.cpp
+    installer/native/archive.cpp LIBS nebula_setup_test_miniz bcrypt shell32 ole32 advapi32 winhttp)
+target_include_directories(galaxy_setup_helpers_tests PRIVATE installer/native "${setup_test_gen}")
+target_compile_definitions(galaxy_setup_helpers_tests PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_options(galaxy_setup_helpers_tests PRIVATE /utf-8 /Zc:__cplusplus)
+# The x64 host's start of a program in its place, every call it makes checked (native/host/host_entry_win32.cpp
+# nebula_run_sibling, P-273).
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+    galaxy_test(galaxy_run_sibling_tests SOURCES native/host/run_sibling_tests.cpp native/host/host_entry_win32.cpp)
+endif()
+# The SDK download's inflate of one read: an exactly filled buffer is no failure (galaxy/inflate_chunk.h, P-287).
+galaxy_test(galaxy_inflate_chunk_tests SOURCES ${rt}/inflate_chunk_tests.cpp LIBS nebula_zinflate)
+# The settings menu's view per page: the same rows on every ask, and an ask's time (P-088).
+galaxy_test(galaxy_native_settings_view_tests SOURCES ${rt}/ui/native_settings_view_tests.cpp LIBS galaxy_render)
+# The MODS page with Dev Mode's toolkit: its row, the mod it stands in for, and its page without REMOVE or BLOCK.
+galaxy_test(galaxy_native_settings_mods_tests SOURCES ${rt}/ui/native_settings_mods_tests.cpp LIBS galaxy_render)
+target_compile_definitions(galaxy_native_settings_mods_tests PRIVATE MODS_FIXTURES_DIR="${galaxy_root}/runtime/tests")
+# Run benchmark: started from its question, refused with its reason under a mod's live pause.
+galaxy_test(galaxy_benchmark_menu_tests SOURCES ${rt}/ui/benchmark_menu_tests.cpp LIBS galaxy_render)
+galaxy_test(galaxy_picked_files_tests SOURCES ${rt}/ui/picked_files_tests.cpp)
 galaxy_test(galaxy_settings_graphics_page_tests SOURCES ${rt}/ui/settings_graphics_page_tests.cpp
     ${rt}/ui/settings_graphics_page.cpp ${rt}/ui/settings_model.cpp LIBS galaxy_render)
 # The HDR calibration's steps, with the renderer library's levels and patterns.
 galaxy_test(galaxy_hdr_calibration_tests SOURCES ${rt}/ui/hdr_calibration_tests.cpp LIBS galaxy_render)
-galaxy_test(galaxy_calibration_scene_tests SOURCES ${rt}/calibration_scene_tests.cpp LIBS galaxy_render)
 galaxy_test(galaxy_os_hdr_tests SOURCES ${rt}/render/os_hdr_tests.cpp LIBS galaxy_render)
 galaxy_test(galaxy_window_owner_tests SOURCES ${render_src}/window_owner_tests.cpp ${render_src}/window_owner.cpp)
 target_link_libraries(galaxy_window_owner_tests PRIVATE dwmapi)
@@ -631,9 +700,15 @@ set_tests_properties(galaxy_window_owner_tests PROPERTIES TIMEOUT 20)
 galaxy_test(galaxy_frame_telemetry_tests SOURCES ${rt}/frame_telemetry_tests.cpp ${rt}/frame_telemetry.cpp)
 # Renderer core code that reads the GPU types (galaxy/render/gpu_types.h: Direct3D 12's here, with no backend chosen).
 galaxy_test(galaxy_core_pairing_tests SOURCES ${render_src}/core/pairing_tests.cpp ${render_src}/core/pairing.cpp
+    ${render_src}/core/compose_reference.cpp
     ${render_src}/frame_interpolation.cpp ${render_src}/affine.cpp)
 target_include_directories(galaxy_core_pairing_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src" "${CMAKE_CURRENT_SOURCE_DIR}/native/include")
+# A draw pass recorded at a list's first picture and replayed by its later ones (pass_replay.h, header-only; G2.8): a
+# replay names the picture's own addresses. Its ops are the renderer's GPU types, the Windows build's; the culling rule
+# is tested on every system (galaxy_pass_cull_tests).
+galaxy_test(galaxy_pass_replay_tests SOURCES ${render_src}/core/pass_replay_tests.cpp)
+target_include_directories(galaxy_pass_replay_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src")
 
 # Additions a build asks for at configure, as a list of CMake files (-DNEBULA_EXTRA_CMAKE=<file>;...), each included
 # here after the product's targets and galaxy_test. A build that passes none builds the product and its unit tests only.
@@ -644,12 +719,24 @@ foreach(extra IN LISTS NEBULA_EXTRA_CMAKE)
 endforeach()
 
 # Tests of the renderer library.
-foreach(name render_config gpu_sampler texture_pack movie_playback frame_pass post_process render_core_host)
+foreach(name render_config gpu_sampler texture_pack movie_playback frame_pass post_process render_core_host compose_rows)
     galaxy_test(galaxy_${name}_tests SOURCES ${render_src}/${name}_tests.cpp LIBS galaxy_render)
 endforeach()
+# The CPU compose the walk made until R5.8: the reference the compose pass is held to (render/core/compose_reference.h).
+target_sources(galaxy_render_core_host_tests PRIVATE ${render_src}/core/compose_reference.cpp)
+target_sources(galaxy_compose_rows_tests PRIVATE ${render_src}/core/compose_reference.cpp)
 # The pictures the mod check reads with the same answers (crates/nebula-import cook/pack_texture.rs).
 target_compile_definitions(galaxy_texture_pack_tests PRIVATE
     NEBULA_PACK_PICTURES="${CMAKE_CURRENT_SOURCE_DIR}/crates/nebula-import/data/pack-pictures")
+# The import check of P-059 (R2.3): every texture record of a store judged by the runtime against the cook's bit. It
+# needs a disc's game.pak, so it is built with the tests and run by hand, not by ctest.
+add_executable(galaxy_authored_levels_check ${render_src}/authored_levels_check.cpp)
+target_include_directories(galaxy_authored_levels_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_compile_features(galaxy_authored_levels_check PRIVATE cxx_std_20)
+target_link_libraries(galaxy_authored_levels_check PRIVATE galaxy_runtime_abi galaxy_render)
+if(MSVC)
+    target_compile_options(galaxy_authored_levels_check PRIVATE /W4 ${NEBULA_WARNINGS_AS_ERRORS} /permissive- /EHsc)
+endif()
 # The tests compile their own small shaders; the program itself never compiles any.
 target_link_libraries(galaxy_frame_pass_tests PRIVATE d3dcompiler)
 
@@ -710,6 +797,7 @@ runtime/src/render/host_window_win32.cpp
         runtime/src/render/vblank_clock_win32.cpp
         runtime/src/render/renderer_common.cpp
         runtime/src/render/gpu_upload_ring.cpp
+        runtime/src/render/release_worker.cpp
         runtime/src/render/window_owner.cpp
         runtime/src/render/texture_store.cpp
         runtime/src/render/texture_pack.cpp
@@ -722,9 +810,10 @@ runtime/src/render/host_window_win32.cpp
         runtime/src/render/os_hdr.cpp
             runtime/src/render/render_core.cpp
             runtime/src/render/frame_schedule.cpp
+            runtime/src/render/gpu_drains.cpp
             runtime/src/render/gpu_pass_times.cpp
         runtime/src/render/affine.cpp
-        runtime/src/render/core/compose.cpp
+        runtime/src/render/core/compose_plan.cpp
         runtime/src/render/core/draw_walker.cpp
         runtime/src/render/core/pairing.cpp
         runtime/src/render/core/pipelines.cpp
@@ -735,7 +824,6 @@ runtime/src/render/host_window_win32.cpp
         runtime/src/render/galaxy_select.cpp
         runtime/src/benchmark_recommend.cpp
         runtime/src/benchmark.cpp
-        runtime/src/calibration_scene.cpp
         runtime/src/benchmark_stats.cpp
         runtime/src/benchmark_results.cpp
         runtime/src/render/frame_interpolation.cpp
@@ -771,6 +859,7 @@ runtime/src/render/host_window_win32.cpp
         runtime/src/render/vk/fsr_frame_generation_vk.cpp
         runtime/src/render/xess_library.cpp
         runtime/src/render/vk/scene_camera_vk.cpp
+        runtime/src/render/vk/compose_rows_vk.cpp
         runtime/src/render/vk/surface_win32.cpp)
     target_include_directories(galaxy_render_vk PUBLIC runtime/include)
     target_include_directories(galaxy_render_vk PUBLIC runtime/src)
@@ -786,6 +875,7 @@ runtime/src/render/host_window_win32.cpp
         target_link_libraries(galaxy_render_vk PRIVATE nebula_fidelityfx_vk)
     endif()
     target_link_libraries(galaxy_render_vk PRIVATE nebula_shader_compiler)
+    target_link_libraries(galaxy_render_vk PRIVATE nebula_webpdec)
     target_link_libraries(galaxy_render_vk
         PUBLIC
             nebula_vulkan_deps
@@ -855,6 +945,7 @@ if(NEBULA_D3D11)
         runtime/src/render/vblank_clock_win32.cpp
         runtime/src/render/renderer_common.cpp
         runtime/src/render/gpu_upload_ring.cpp
+        runtime/src/render/release_worker.cpp
         runtime/src/render/window_owner.cpp
         runtime/src/render/texture_store.cpp
         runtime/src/render/texture_pack.cpp
@@ -867,9 +958,11 @@ if(NEBULA_D3D11)
         runtime/src/render/os_hdr.cpp
         runtime/src/render/render_core.cpp
         runtime/src/render/frame_schedule.cpp
+        runtime/src/render/gpu_drains.cpp
+        runtime/src/render/present_slots.cpp
         runtime/src/render/gpu_pass_times.cpp
         runtime/src/render/affine.cpp
-        runtime/src/render/core/compose.cpp
+        runtime/src/render/core/compose_plan.cpp
         runtime/src/render/core/draw_walker.cpp
         runtime/src/render/core/pairing.cpp
         runtime/src/render/core/pipelines.cpp
@@ -879,7 +972,6 @@ if(NEBULA_D3D11)
         runtime/src/render/galaxy_select.cpp
         runtime/src/benchmark_recommend.cpp
         runtime/src/benchmark.cpp
-        runtime/src/calibration_scene.cpp
         runtime/src/benchmark_stats.cpp
         runtime/src/benchmark_results.cpp
         runtime/src/render/frame_interpolation.cpp
@@ -897,6 +989,7 @@ if(NEBULA_D3D11)
         ${galaxy_post_headers}
         ${galaxy_ao_headers}
         ${galaxy_camera_headers}
+        ${galaxy_compose_headers}
         ${galaxy_bloom_headers})
     target_include_directories(galaxy_render_d3d11 PUBLIC runtime/include runtime/src)
     target_include_directories(galaxy_render_d3d11 PRIVATE "${galaxy_utility_shader_dir}" runtime/src/render "${galaxy_post_dir}"
@@ -905,6 +998,7 @@ if(NEBULA_D3D11)
     target_compile_features(galaxy_render_d3d11 PUBLIC cxx_std_20)
     target_compile_definitions(galaxy_render_d3d11 PUBLIC NEBULA_GPU_D3D11=1)
     target_link_libraries(galaxy_render_d3d11 PRIVATE nebula_vulkan_headers)
+    target_link_libraries(galaxy_render_d3d11 PRIVATE nebula_webpdec)
     target_link_libraries(galaxy_render_d3d11
         PUBLIC
             galaxy_asset_store
@@ -946,10 +1040,39 @@ if(NEBULA_D3D11)
         LIBS galaxy_render_d3d11 d3dcompiler)
 endif()
 
-# AV1 movies (a mod's movie, NMOV codec 1): dav1d 1.5.1 built in-tree (cmake/dav1d.cmake), for every renderer.
+# Windows 7 SP1 x64: the import checker's own checks (planted Windows 8/10 imports are refused), and every host program
+# of this tree checked by it (tools/check_win7_imports.py).
+if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    add_test(NAME galaxy_win7_imports_tests
+        COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_win7_imports_test.py")
+    set(nebula_win7_programs)
+    foreach(program Nebula NebulaVk NebulaD11)
+        if(TARGET ${program})
+            list(APPEND nebula_win7_programs "$<TARGET_FILE:${program}>")
+        endif()
+    endforeach()
+    add_test(NAME galaxy_win7_imports_check
+        COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_win7_imports.py"
+                ${nebula_win7_programs})
+endif()
+
+# An Intel Mac's Metal: the renderer's Apple-GPU-only features (tile memory, tile shaders, MetalFX) stay behind the
+# device's answers (tools/check_apple_gpu_features.py, a reading of the source that runs on every system), and the
+# checker's own checks (planted faults refused).
+if(Python3_EXECUTABLE)
+    add_test(NAME galaxy_apple_gpu_features_check
+        COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_apple_gpu_features.py"
+                --root "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME galaxy_apple_gpu_features_check_tests
+        COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_apple_gpu_features_test.py")
+endif()
+
+# AV1 movies (a mod's movie, NMOV codec 1): dav1d 1.5.1 built in-tree with its kernels (cmake/dav1d.cmake), for every
+# renderer; dav1d_checkasm tests the kernels against dav1d's C functions.
 option(NEBULA_AV1 "Decode AV1 movies with dav1d" ON)
 if(NEBULA_AV1)
     include(cmake/dav1d.cmake)
+    nebula_dav1d_checkasm()
     foreach(target galaxy_render galaxy_render_vk galaxy_render_d3d11)
         if(TARGET ${target})
             target_link_libraries(${target} PRIVATE nebula_dav1d)

@@ -4,8 +4,10 @@
 // codecs; the machine's clipboard and browser are the platform layer's (luma_system_platform.h).
 
 #include "galaxy/luma_system_platform.h"
+#include "galaxy/luma_mod_memory.h"
 
 #include "galaxy/host_extension.h"
+#include "galaxy/live_pause.h"
 #include "galaxy/mod_log.h"
 #include "galaxy/mods.h"
 
@@ -63,9 +65,10 @@ constexpr std::uint32_t kSideMost = 8192u;                 // pixels a side (ite
 constexpr std::uint64_t kPixelsMost = 64ull << 20u;        // bytes of RGBA
 constexpr std::size_t kUrlMost = 2048u;                    // bytes of a link (item 7)
 constexpr std::uint64_t kLinkSpacingNs = 10'000'000'000ull; // one link a mod in 10 seconds
-constexpr std::uint32_t kFactsLeast = static_cast<std::uint32_t>(sizeof(LumaSystemFacts));    // 1.0's whole struct
+constexpr std::uint32_t kFactsLeast = 320u;                                                   // 1.0's whole struct
 constexpr std::uint32_t kDisplayLeast = static_cast<std::uint32_t>(sizeof(LumaSystemDisplay)); // 1.0's whole struct
-static_assert(sizeof(LumaSystemFacts) == 320u, "LumaSystemFacts 1.0 is 320 bytes (system.md section 2)");
+static_assert(offsetof(LumaSystemFacts, dev_mode) == kFactsLeast, "LumaSystemFacts 1.0 is 320 bytes (system.md section 2)");
+static_assert(sizeof(LumaSystemFacts) == 328u, "LumaSystemFacts 1.2 is 328 bytes");
 static_assert(sizeof(LumaSystemDisplay) == 56u, "LumaSystemDisplay 1.0 is 56 bytes (system.md section 2)");
 
 const char* const kClipboardName = LUMA_SYSTEM_CLIPBOARD_NAME;
@@ -75,6 +78,11 @@ const char* const kLinksName = LUMA_SYSTEM_LINKS_NAME;
 
 std::atomic<const Platform*> g_platform{nullptr};
 std::atomic<const LumaServiceKernel*> g_kernel{nullptr};
+
+// The kernel a call reads and writes the mod's memory through (M-029). Set while a call runs: enter checks it.
+const LumaServiceKernel* mod_kernel() noexcept {
+    return g_kernel.load(std::memory_order_acquire);
+}
 // Set by providers() on the game thread before the first mod loads, so before any request reaches a platform thread.
 void (*g_log)(const char*) = nullptr;
 std::uint64_t (*g_monotonic)() = nullptr;
@@ -281,8 +289,8 @@ LumaSystemDisplay read_display() noexcept {
     return out;
 }
 
-// A window layer that never gave a snapshot (changes 0: iOS until its host window calls apple_window_changed) cannot
-// say the game is behind another; the game runs only in front there, so it counts as in front rather than every
+// A window layer that never gave a snapshot (changes 0: a host with no window layer that calls display_changed, as an
+// iOS build has none yet, M-091) cannot say the game is behind another; the game runs only in front there, so it counts as in front rather than every
 // request answering BUSY for good.
 bool window_in_front() noexcept {
     if (deterministic()) {
@@ -549,27 +557,31 @@ std::int32_t system_facts(const LumaMod* mod, LumaSystemFacts* out) {
     if (const std::int32_t status = enter(mod, where, true); status != LUMA_OK) {
         return status;
     }
-    if (out == nullptr) {
+    std::uint32_t size = 0;
+    if (luma_struct_size(mod_kernel(), mod, out, &size) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    if (out->size < kFactsLeast) {
-        return struct_size(mod, where, "LumaSystemFacts", out->size, kFactsLeast);
+    if (size < kFactsLeast) {
+        return struct_size(mod, where, "LumaSystemFacts", size, kFactsLeast);
     }
     LumaSystemFacts facts{};
     if (const Platform* platform = g_platform.load(std::memory_order_acquire)) {
         platform->facts(facts);
     }
-    facts.size = out->size;
     facts.lumacore_major = LUMA_API;
     facts.lumacore_minor = 0;
     const std::string game_id = galaxy::mods::mods_game_id();
     copy_text(facts.game_id, sizeof(facts.game_id), game_id);
-    // Only the three releases' discs run (RMGE01, RMGP01, RMGJ01).
-    facts.region = game_id.size() > 3u && game_id[3] == 'P' ? LUMA_SYSTEM_EU
-                   : game_id.size() > 3u && game_id[3] == 'J' ? LUMA_SYSTEM_JP
-                                                              : LUMA_SYSTEM_US;
+    // The four releases' discs (RMGE01, RMGP01, RMGJ01, RMGK01).
+    const char letter = game_id.size() > 3u ? game_id[3] : 'E';
+    facts.region = letter == 'P'   ? LUMA_SYSTEM_EU
+                   : letter == 'J' ? LUMA_SYSTEM_JP
+                   : letter == 'K' ? LUMA_SYSTEM_KR
+                                   : LUMA_SYSTEM_US;
+    // 1.2: Dev Mode is on only when the host verified a LumaLink dev session at start.
+    facts.dev_mode = galaxy::mods::dev_mode() ? 1u : 0u;
     // The language the game plays, as the host set it before the mods loaded (the one their text is read in).
-    copy_text(facts.language, sizeof(facts.language), galaxy::mods::language_folder(game_id, galaxy::mods::played_language()));
+    copy_text(facts.language, sizeof(facts.language), galaxy::mods::played_language());
     copy_text(facts.game_version, sizeof(facts.game_version), NEBULA_VERSION);
     {
         const std::lock_guard<std::mutex> lock(g_renderer_lock);
@@ -586,7 +598,10 @@ std::int32_t system_facts(const LumaMod* mod, LumaSystemFacts* out) {
     } else if (facts.locale[0] == 0) {
         copy_text(facts.locale, sizeof(facts.locale), "und");
     }
-    std::memcpy(out, &facts, sizeof(facts));
+    // The mod's struct is its size (an older mod's is shorter): no more is written.
+    if (luma_struct_out(mod_kernel(), mod, out, size, facts) != LUMA_OK) {
+        return argument(mod, where, "out");
+    }
     return LUMA_OK;
 }
 
@@ -595,18 +610,43 @@ std::int32_t system_display(const LumaMod* mod, LumaSystemDisplay* out) {
     if (const std::int32_t status = enter(mod, where, false); status != LUMA_OK) {
         return status;
     }
-    if (out == nullptr) {
+    std::uint32_t size = 0;
+    if (luma_struct_size(mod_kernel(), mod, out, &size) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    if (out->size < kDisplayLeast) {
-        return struct_size(mod, where, "LumaSystemDisplay", out->size, kDisplayLeast);
+    if (size < kDisplayLeast) {
+        return struct_size(mod, where, "LumaSystemDisplay", size, kDisplayLeast);
     }
     LumaSystemDisplay display = read_display();
-    display.size = out->size;
     if (deterministic()) {
         display.focused = 1u;
     }
-    std::memcpy(out, &display, sizeof(display));
+    if (luma_struct_out(mod_kernel(), mod, out, size, display) != LUMA_OK) {
+        return argument(mod, where, "out");
+    }
+    return LUMA_OK;
+}
+
+std::int32_t system_set_live_pause(const LumaMod* mod, std::uint32_t on) {
+    const char* const where = "system.set_live_pause";
+    if (const std::int32_t status = enter(mod, where, false); status != LUMA_OK) {
+        return status;
+    }
+    if (on > 1u) {
+        return argument(mod, where, "on");
+    }
+    ModState* state = state_of(mod);
+    if (state == nullptr) {
+        return LUMA_E_CANCELLED;
+    }
+    const bool was = galaxy::live_pause::held_by(mod);
+    if (galaxy::live_pause::set(mod, on != 0u) == galaxy::live_pause::Answer::Busy) {
+        return LUMA_E_BUSY;  // a benchmark runs: an answer, not reported
+    }
+    if (g_log != nullptr && was != (on != 0u)) {
+        const std::string line = "LumaCore: " + state->id + (on != 0u ? " holds a live pause" : " lets go of its live pause");
+        g_log(line.c_str());
+    }
     return LUMA_OK;
 }
 
@@ -631,11 +671,11 @@ ModState* clipboard_enter(const LumaMod* mod, const char* where, LumaEventFn fn,
     if (*status != LUMA_OK) {
         return nullptr;
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         *status = argument(mod, where, "fn");
         return nullptr;
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         *status = argument(mod, where, "out");
         return nullptr;
     }
@@ -664,7 +704,7 @@ std::int32_t clipboard_get_text(const LumaMod* mod, LumaEventFn fn, void* user, 
     if (request == nullptr) {
         return LUMA_E_MEMORY;
     }
-    *out = request->handle;
+    (void)luma_value_out(mod_kernel(), mod, out, request->handle);
     if (!window_in_front()) {
         answer_now(request, LUMA_E_BUSY);
     } else if (deterministic()) {
@@ -713,8 +753,12 @@ int64_t clipboard_take_text(const LumaMod* mod, LumaHandle handle, char* buf, st
     }
     const std::uint64_t length = request->text.size();
     const std::uint64_t copied = std::min<std::uint64_t>(length, size - 1u);
-    std::memcpy(buf, request->text.data(), static_cast<std::size_t>(copied));
-    buf[copied] = 0;
+    const char end = 0;
+    const LumaServiceKernel* const kernel = mod_kernel();
+    if ((copied != 0u && kernel->copy_out(mod, buf, request->text.data(), copied) != LUMA_OK) ||
+        kernel->copy_out(mod, buf + copied, &end, 1u) != LUMA_OK) {
+        return argument(mod, where, "buf");  // not taken: a right buf may take it still
+    }
     request->taken = true;
     return static_cast<int64_t>(length);
 }
@@ -736,7 +780,7 @@ std::int32_t clipboard_get_image(const LumaMod* mod, LumaEventFn fn, void* user,
     if (request == nullptr) {
         return LUMA_E_MEMORY;
     }
-    *out = request->handle;
+    (void)luma_value_out(mod_kernel(), mod, out, request->handle);
     if (!window_in_front()) {
         answer_now(request, LUMA_E_BUSY);
     } else if (deterministic()) {
@@ -754,7 +798,7 @@ std::int32_t clipboard_get_image(const LumaMod* mod, LumaEventFn fn, void* user,
     } else if (const Platform* platform = g_platform.load(std::memory_order_acquire)) {
         platform->read_image([request](std::int32_t answered, Image image) {
             if (answered == LUMA_OK && image.rgba.empty()) {
-                answered = decode(image);
+                answered = decode(image);  // SDL's encoded pictures (Windows and Apple decode their own, M-090)
             }
             if (answered == LUMA_OK) {
                 const std::uint64_t bytes = std::uint64_t{image.width} * image.height * 4u;
@@ -793,7 +837,9 @@ std::int32_t clipboard_take_image(const LumaMod* mod, LumaHandle handle, std::ui
     if (size < request->image.rgba.size()) {
         return argument(mod, where, "size");
     }
-    std::memcpy(rgba, request->image.rgba.data(), request->image.rgba.size());
+    if (mod_kernel()->copy_out(mod, rgba, request->image.rgba.data(), request->image.rgba.size()) != LUMA_OK) {
+        return argument(mod, where, "rgba");  // not taken: a right buffer may take it still
+    }
     request->taken = true;
     return LUMA_OK;
 }
@@ -811,7 +857,15 @@ std::int32_t clipboard_set_text(const LumaMod* mod, const char* text, std::uint6
         report(mod, where, 101u, "bytes");  // Service.Argument: more than the contract's 16 MiB
         return LUMA_E_TOO_LARGE;
     }
-    if (!valid_text(text, bytes)) {
+    // The mod's text through the kernel (M-029), checked in the copy.
+    std::string copy;
+    try {
+        copy.resize(static_cast<std::size_t>(bytes));
+    } catch (...) {
+        return LUMA_E_MEMORY;
+    }
+    if ((bytes != 0u && mod_kernel()->copy_in(mod, copy.data(), text, bytes) != LUMA_OK) ||
+        !valid_text(copy.data(), bytes)) {
         return argument(mod, where, "text");
     }
     std::int32_t status = LUMA_OK;
@@ -819,17 +873,11 @@ std::int32_t clipboard_set_text(const LumaMod* mod, const char* text, std::uint6
     if (state == nullptr) {
         return status;
     }
-    std::string copy;
-    try {
-        copy.assign(text, static_cast<std::size_t>(bytes));
-    } catch (...) {
-        return LUMA_E_MEMORY;
-    }
     Request* request = open_request(*state, mod, false, LUMA_SYSTEM_CLIPBOARD_EVENT_SET, fn, user);
     if (request == nullptr) {
         return LUMA_E_MEMORY;
     }
-    *out = request->handle;
+    (void)luma_value_out(mod_kernel(), mod, out, request->handle);
     if (deterministic()) {
         {
             const std::lock_guard<std::mutex> lock(g_private_lock);
@@ -877,16 +925,15 @@ std::int32_t clipboard_set_image(const LumaMod* mod, const std::uint8_t* rgba, s
     Image image;
     image.width = width;
     image.height = height;
-    try {
-        image.rgba.assign(rgba, rgba + bytes);
-    } catch (...) {
-        return LUMA_E_MEMORY;
+    // The mod's pixels through the kernel (M-029).
+    if (const std::int32_t read = galaxy::mod_memory::bytes(mod_kernel(), mod, rgba, bytes, &image.rgba); read != LUMA_OK) {
+        return read == LUMA_E_MEMORY ? LUMA_E_MEMORY : argument(mod, where, "rgba");
     }
     Request* request = open_request(*state, mod, false, LUMA_SYSTEM_CLIPBOARD_EVENT_SET, fn, user);
     if (request == nullptr) {
         return LUMA_E_MEMORY;
     }
-    *out = request->handle;
+    (void)luma_value_out(mod_kernel(), mod, out, request->handle);
     if (deterministic()) {
         {
             const std::lock_guard<std::mutex> lock(g_private_lock);
@@ -942,18 +989,21 @@ std::int32_t clipboard_cancel(const LumaMod* mod, LumaHandle handle) {
 
 // ---- system.links --------------------------------------------------------------------------------------------------
 
-std::int32_t links_open(const LumaMod* mod, const char* url, LumaEventFn fn, void* user, LumaHandle* out) {
+std::int32_t links_open(const LumaMod* mod, const char* url_given, LumaEventFn fn, void* user, LumaHandle* out) {
     const char* const where = "system.links.open";
     if (const std::int32_t status = enter(mod, where, false); status != LUMA_OK) {
         return status;
     }
-    if (url == nullptr) {
+    // The mod's url, function and out through the kernel (M-029).
+    std::string url_text;
+    if (galaxy::mod_memory::text(mod_kernel(), mod, url_given, kUrlMost, &url_text) != LUMA_OK) {
         return argument(mod, where, "url");
     }
-    if (fn == nullptr) {
+    const char* const url = url_text.c_str();
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     std::string site = link_site(url);
@@ -975,7 +1025,7 @@ std::int32_t links_open(const LumaMod* mod, const char* url, LumaEventFn fn, voi
     request->site = std::move(site);
     state->linked = true;
     state->last_link_ns = now;
-    *out = request->handle;
+    (void)luma_value_out(mod_kernel(), mod, out, request->handle);
     if (g_log != nullptr) {
         const std::string line = "LumaCore: " + state->id + " opens " + url;
         g_log(line.c_str());
@@ -1023,6 +1073,14 @@ void mod_gone(void*, const LumaMod* mod) {
     }
     state->clipboard_open = 0;
     state->link_open = false;
+    // Its live pause ends with it (its stop, a crash, its take-out).
+    if (galaxy::live_pause::held_by(mod)) {
+        galaxy::live_pause::forget(mod);
+        if (g_log != nullptr) {
+            const std::string line = "LumaCore: " + state->id + "'s live pause ends with it";
+            g_log(line.c_str());
+        }
+    }
 }
 
 void mod_end(void*, const LumaMod* mod) {
@@ -1042,6 +1100,7 @@ const LumaSystemService kSystem = {
     {sizeof(LumaSystemService), LUMA_SYSTEM_MAJOR, LUMA_SYSTEM_MINOR},
     system_facts,
     system_display,
+    system_set_live_pause,
 };
 
 const LumaSystemClipboardService kClipboard = {
@@ -1080,6 +1139,10 @@ const LumaServiceProvider* const kProviders[] = {&kSystemProvider, &kClipboardPr
 
 void set_platform(const Platform* platform) noexcept {
     g_platform.store(platform, std::memory_order_release);
+}
+
+LumaSystemDisplay current_display() noexcept {
+    return read_display();
 }
 
 void display_changed(const LumaSystemDisplay& now) noexcept {

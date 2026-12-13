@@ -1,7 +1,7 @@
 //! Mods' files as the game reads them: each file a mod changes or adds is cooked as the disc's were at import and
 //! written to a store of its own, which the game reads over game.pak (runtime/src/asset_store.cpp). The plan names them,
 //! one a line: the game id, then `path<TAB>source file`; `%mods` and `%patch` lines give the patches by key
-//! (overlay_patches), whose facts go in `<store>.facts`.
+//! (overlay_patches), whose facts go in `<store>.facts`; `%facts` names the game's placement facts.
 
 use super::overlay_patches::{apply_patches, facts_text, read_patches, PlanPatches};
 use super::patch::Fact;
@@ -16,42 +16,6 @@ use std::path::{Path, PathBuf};
 /// Where the store keeps the disc's wave layout.
 pub const WAVE_LAYOUT: &str = "NebulaData/WaveLayout.txt";
 
-/// Ray tracing's tables a pack's merge/ folder may hold (lower case), each with the header its rows were read by (none:
-/// RtGlow's rows have no header). This game has no ray tracing: a table is checked as before, so a .luma 1.0 file that was
-/// valid stays valid, and written nowhere (Cook.RayData).
-const RAY_TABLES: [(&str, Option<&str>); 5] = [
-    ("nebuladata/rtmaterials.tsv", Some("model\tmaterial\tclass\troughness\tmetal\tior\tthickness\ttint keep\tbody\tshine\temission\tnote\ttraced\tkind\tthrough")),
-    ("nebuladata/rtglow.tsv", None),
-    ("nebuladata/rtwater.tsv", Some("model\tmaterial")),
-    ("nebuladata/rtstages.tsv", Some("stage\tsun\tsun gain\tsun size\tambient gain\tsky gain\texposure low\texposure high\tair\twater clear\tshadow sets\tnote")),
-    ("nebuladata/rteffects.tsv", Some("effect\tclass\tluminance\tbehaviour")),
-];
-
-/// Why a pack's ray tracing table (`path` lower case, one of RAY_TABLES) is not one the game took; None: it is. RtMaterials
-/// names its model and material and only the game's columns; RtWater is exactly model, material; RtGlow's rows are model,
-/// colour or `own`, candela; RtStages and RtEffects add rows under the game's columns.
-fn ray_table_problem(path: &str, text: &str) -> Option<String> {
-    let rows = || text.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty() && !l.starts_with('#'));
-    let column = |c: &str| c.trim().to_ascii_lowercase().replace('_', " ");
-    let head: Vec<String> = rows().next().map(|h| h.split('\t').map(column).collect()).unwrap_or_default();
-    let game = |header: &str| header.split('\t').map(str::to_string).collect::<Vec<_>>();
-    match RAY_TABLES.iter().find(|(p, _)| *p == path)? {
-        ("nebuladata/rtmaterials.tsv", Some(header)) => {
-            let game = game(header);
-            if !head.iter().any(|h| h == "model") || !head.iter().any(|h| h == "material") {
-                return Some("its header row names no model or material column".to_string());
-            }
-            head.iter().find(|h| !game.contains(*h)).map(|h| format!("the column {h:?} is not one of the game's ({})", game.join(", ")))
-        }
-        ("nebuladata/rtwater.tsv", Some(_)) => (head.len() != 2 || head[0] != "model" || head[1] != "material").then(|| "its header row is not: model, material".to_string()),
-        (_, None) => rows().find_map(|line| {
-            let fields: Vec<&str> = line.split('\t').collect();
-            (fields.len() < 3 || fields[2].trim().parse::<f32>().is_err()).then(|| format!("the row {line:?} is not: model, colour or own, candela"))
-        }),
-        (_, Some(header)) => super::merge::add_rows(format!("{header}\n").as_bytes(), text.as_bytes()).err().map(|e| format!("{e:#}")),
-    }
-}
-
 pub struct Change {
     pub path: String,
     pub source: PathBuf,
@@ -62,6 +26,20 @@ pub struct Change {
 /// The game's store a plan names (`base<TAB>path`, after the game id), if it does.
 fn plan_base(text: &str) -> Option<PathBuf> {
     text.lines().nth(1)?.strip_prefix("base\t").map(PathBuf::from)
+}
+
+/// The game's placement facts the plan names (`%facts<TAB>file`: the game knows where its package keeps them, which
+/// is not always beside the running program: a package's luma folder, an Android app's unpacked copy). None: the
+/// plan names none and the facts are read beside the running program (placement_args).
+pub fn plan_facts(text: &str) -> Result<Option<PathBuf>> {
+    let mut found = None;
+    for file in text.lines().filter_map(|line| line.strip_prefix("%facts\t")) {
+        if file.is_empty() || found.is_some() {
+            bail!("the plan's %facts line names no file, or there are two");
+        }
+        found = Some(PathBuf::from(file));
+    }
+    Ok(found)
 }
 
 /// The plan's game id and files.
@@ -397,7 +375,7 @@ fn modern_files(change: &Change, bytes: &[u8], base: Option<&Path>) -> Result<Ve
         super::refuse::record(super::refuse::CookFact::Movie { path: files[0].0.clone(), source: change.path.clone(), facts });
         return Ok(files);
     }
-    // Name.font.json in a mod's assets: a font, Luma/<id>/<path>.brfnt (the store cooks it as the game's fonts) with
+    // Name.font.json in a mod's assets: a font, Luma/<id>/<path>.brfnt (cooked as the store cooks the game's fonts) with
     // its kerning (.kern) and fallback (.fallback) beside it (screens.md section 2a). The font file it names is read
     // beside it.
     if super::font_cook::is_font_source(&lower) {
@@ -505,7 +483,8 @@ pub fn check_merges<'c>(changes: &'c [Change], base: &Path) -> Vec<(&'c Change, 
             let at = c.path.trim_start_matches('/');
             store::same_path(at, path) || at.to_ascii_lowercase().strip_suffix(".json").is_some_and(|stem| store::same_path(stem, path))
         })?;
-        let bytes = fs::read(&change.source).ok()?;
+        let _budget = super::budget::scope(super::budget::MOD_FILE);
+        let bytes = super::budget::read(&change.source).ok()?;
         let made = cook_one(change, bytes, &BTreeMap::new(), Some(base), &mut Stats::default()).ok()?;
         super::refuse::take_notes();
         super::refuse::take_facts();
@@ -529,6 +508,7 @@ fn cook_one(change: &Change, bytes: Vec<u8>, waves: &BTreeMap<String, Vec<audio_
     // A member of a mod's archive the store leaves out (a file of the tools that made the game) is said, never only
     // counted: no file of a mod is dropped without a word.
     let before = stats.left_out.len();
+    let _from_a_mod = super::refuse::mod_cook();
     let cooked = cook_one_files(change, bytes, waves, base, stats);
     for left in &stats.left_out[before..] {
         super::refuse::note("Cook.ToolFile", &[("file", left.path.clone())]);
@@ -623,7 +603,8 @@ fn write_overlay_locked(game_id: &str, changes: &[Change], patches: &PlanPatches
         waves = audio_data::parse_layout_text(&String::from_utf8_lossy(&bytes)).context("the game's wave layout")?;
     }
     for change in changes.iter().filter(|c| is_sound_archive(&c.path)) {
-        let bytes = fs::read(&change.source).with_context(|| format!("{} cannot be read", change.source.display()))?;
+        let _budget = super::budget::scope(super::budget::MOD_FILE);
+        let bytes = super::budget::read(&change.source)?;
         waves = audio_data::wave_layout(&bytes).context("the mod's sound archive")?;
     }
     let mut placed = Vec::new();
@@ -645,8 +626,9 @@ fn write_overlay_locked(game_id: &str, changes: &[Change], patches: &PlanPatches
         if let Some(file) = &progress {
             let _ = fs::write(file, format!("{done} {}\n", changes.len()));
         }
-        let result = fs::read(&change.source)
-            .with_context(|| format!("{} cannot be read", change.source.display()))
+        // Each of a mod's files cooks under its own budget, read whole only within it (M-143).
+        let _budget = super::budget::scope(super::budget::MOD_FILE);
+        let result = super::budget::read(&change.source)
             .and_then(|bytes| {
                 stats.bytes_in += bytes.len() as u64;
                 level_alone(change, changes)?;
@@ -765,28 +747,27 @@ fn run_merges<'c>(changes: &'c [Change], start: &mut dyn FnMut(&str) -> Result<V
         let path = c.path.to_ascii_lowercase();
         path.ends_with(".jpc") || path.ends_with(".jpc.json")
     });
-    let mut first_particle: BTreeMap<PathBuf, u16> = BTreeMap::new();
+    let mut first_particle: BTreeMap<PathBuf, u32> = BTreeMap::new();
     let lower = |text: &str| text.to_ascii_lowercase();
     let place_of = |text: &str| store::store_path(text.trim_start_matches('/')).to_ascii_lowercase();
     let mut outcomes = Vec::new();
     for change in merges {
         super::refuse::take_notes();
+        // One budget a merge: its file read, its rows (a table's, a message file's; ray tracing's Rt*.tsv when their
+        // merge comes back) and what it makes.
+        let _budget = super::budget::scope(super::budget::MOD_FILE);
         let result = (|| -> Result<()> {
             // What merge/ may hold is the validator's one list (L309): the branches below take each kind it allows.
             let path = lower(&change.path);
             if !luma_validate::mergeable(&path) {
-                bail!("only tables (.json; ray tracing's NebulaData/Rt*.tsv), messages (message.bmg.json, messages.json) and particles (.jpc, .jpc.json) can be added to");
+                bail!("only tables (.json; the lighting tables NebulaData/Rt*.tsv), messages (message.bmg.json, messages.json) and particles (.jpc, .jpc.json) can be added to");
             }
-            // A pack's ray tracing table: checked, written nowhere, said.
-            if RAY_TABLES.iter().any(|(p, _)| *p == path) {
-                let text = fs::read_to_string(&change.source).with_context(|| format!("{} cannot be read", change.source.display()))?;
-                if let Some(problem) = ray_table_problem(&path, &text) {
-                    bail!("{problem}");
-                }
+            // A table of the shelved ray tracing: not read, written nowhere, said.
+            if luma_validate::IGNORED_TABLES.contains(&path.as_str()) {
                 super::refuse::note("Cook.RayData", &[]);
                 return Ok(());
             }
-            let bytes = fs::read(&change.source).with_context(|| format!("{} cannot be read", change.source.display()))?;
+            let bytes = super::budget::read(&change.source)?;
             if let Some(languages) = message_languages(&change.path, has)? {
                 // Every language or none: a merge that fails in one is left out of all.
                 let mut done = Vec::new();
@@ -817,6 +798,7 @@ fn run_merges<'c>(changes: &'c [Change], start: &mut dyn FnMut(&str) -> Result<V
                     None => start(&path)?,
                 };
                 let mut rows = super::table::read_rows(&bytes)?;
+                super::budget::items(rows.len() as u64)?;
                 // A stage's placement rows may give their objects' arguments by name (stages.md section 1).
                 if lower(&change.path).contains(".arc/jmp/") && super::placement_args::any_args(&rows) {
                     let facts = super::placement_args::objects()?;
@@ -827,7 +809,9 @@ fn run_merges<'c>(changes: &'c [Change], start: &mut dyn FnMut(&str) -> Result<V
                 if table_key.ends_with("particlenames.bcsv") {
                     let folder = change.source.parent().map(Path::to_path_buf).unwrap_or_default();
                     let first = super::table::row_count(&current)?;
-                    names_start = Some((folder, u16::try_from(first).context("too many particles")?));
+                    // Every new row's number below u32::MAX, the game's none (P-188: it was the first's alone, in 16 bits).
+                    first.checked_add(rows.len()).filter(|&end| end <= u32::MAX as usize).context("too many particles")?;
+                    names_start = Some((folder, first as u32));
                     for (i, row) in rows.iter_mut().enumerate() {
                         if let Some(fields) = row.as_object_mut() {
                             fields.insert("id".to_string(), serde_json::Value::from(first + i));
@@ -854,7 +838,7 @@ fn run_merges<'c>(changes: &'c [Change], start: &mut dyn FnMut(&str) -> Result<V
                 let cooked = super::cook_file(&change.path, bytes, stats)?.context("not a particle file")?;
                 merged.insert(key, super::merge::add_particles(&current, &cooked, first)?);
             } else {
-                bail!("only tables (.json; ray tracing's NebulaData/Rt*.tsv), messages (message.bmg.json, messages.json) and particles (.jpc, .jpc.json) can be added to");
+                bail!("only tables (.json; the lighting tables NebulaData/Rt*.tsv), messages (message.bmg.json, messages.json) and particles (.jpc, .jpc.json) can be added to");
             }
             Ok(())
         })();
@@ -1142,6 +1126,9 @@ fn cook_plan_inner(plan: &Path, output: &Path, facts: &mut Vec<Fact>) -> Result<
     let text = fs::read_to_string(plan).with_context(|| format!("{} cannot be read", plan.display()))?;
     let (game_id, changes) = read_plan(&text)?;
     let patches = read_patches(&text)?;
+    if let Some(file) = plan_facts(&text)? {
+        super::placement_args::use_file(&file);
+    }
     let mut stats = Stats::default();
     let mut written = BTreeMap::new();
     for line in text.lines().filter_map(|line| line.strip_prefix("=material\t")) {
@@ -1181,43 +1168,39 @@ fn cook_plan_inner(plan: &Path, output: &Path, facts: &mut Vec<Fact>) -> Result<
 mod tests {
     use super::*;
 
-    /// A pack's ray tracing tables (merge/NebulaData/Rt*.tsv): checked as the game took them, then written nowhere and
-    /// said once each (Cook.RayData); one the game would not have taken is refused as before.
+    /// A pack that still carries the shelved ray tracing's tables (merge/NebulaData/Rt*.tsv, RtStages and RtEffects
+    /// among them) loads with them ignored: each is taken whatever it holds, even when its file cannot be read, said
+    /// once (Cook.RayData) and written nowhere.
     #[test]
-    fn a_packs_ray_tables_are_checked_and_written_nowhere() {
+    fn a_packs_ray_tables_load_ignored() {
         let _reading = super::super::refuse::reading();
         let dir = tempfile::tempdir().unwrap();
-        let table = |name: &str, text: &str| {
+        let table = |name: &str, text: Option<&str>| {
             let source = dir.path().join(name);
-            fs::write(&source, text).unwrap();
+            if let Some(text) = text {
+                fs::write(&source, text).unwrap();
+            }
             Change { path: format!("NebulaData/{name}"), source, merge: true }
         };
         let changes = vec![
-            table("RtMaterials.tsv", "model\tmaterial\troughness\nkuribo\tbody\t0.5\n"),
-            table("RtGlow.tsv", "kuribo\town\t40\n"),
-            table("RtWater.tsv", "model\tmaterial\nsea\twater\n"),
-            table("RtStages.tsv", "stage\tsun gain\nBattleShipGalaxy\t2\n"),
-            table("RtEffects.tsv", "effect\tluminance\nSpark\t3\n"),
+            table("RtStages.tsv", Some("stage\tsun gain\nBattleShipGalaxy\t2\n")),
+            table("RtEffects.tsv", Some("effect\tluminance\nSpark\t3\n")),
+            table("RtMaterials.tsv", Some("model\tmaterial\tsparkle\nkuribo\tbody\t1\n")),
+            table("RtWater.tsv", Some("model\nsea\n")),
+            table("RtGlow.tsv", Some("kuribo\town\tbright\n")),
+            table("rtstages.tsv", Some("not a table")),
+            table("RtEffects.tsv", None),
         ];
         let mut start = |path: &str| -> Result<Vec<u8>> { bail!("{path} is not read") };
         let (mut merged, mut cased) = (BTreeMap::new(), BTreeMap::new());
         let outcomes = run_merges(&changes, &mut start, &|_| false, &mut merged, &mut cased, &mut Stats::default());
-        assert_eq!(outcomes.len(), 5);
+        assert_eq!(outcomes.len(), changes.len());
         for (change, outcome) in &outcomes {
             let MergeOutcome::Applied(notes) = outcome else { panic!("{} refused", change.path) };
             let said: Vec<bool> = notes.iter().map(|f| f.args.first().is_some_and(|(_, a)| *a == luma_validate::Arg::Phrase("Cook.RayData"))).collect();
             assert_eq!(said, [true], "{}", change.path);
         }
         assert!(merged.is_empty(), "{:?}", merged.keys());
-        let bad = vec![
-            table("RtMaterials.tsv", "model\tmaterial\tsparkle\nkuribo\tbody\t1\n"),
-            table("RtWater.tsv", "model\nsea\n"),
-            table("RtGlow.tsv", "kuribo\town\tbright\n"),
-            table("RtStages.tsv", "stage\tsparkle\nA\t1\n"),
-        ];
-        for (change, outcome) in run_merges(&bad, &mut start, &|_| false, &mut merged, &mut cased, &mut Stats::default()) {
-            assert!(matches!(outcome, MergeOutcome::Refused(_)), "{} taken", change.path);
-        }
     }
 
     /// A game store holding `files` (path, bytes) at their store paths.
@@ -1426,10 +1409,9 @@ mod tests {
         let _ = take_facts();
         let made = modern_files(&change, br#"{"file": "Title.ttf", "size": 32}"#, None).unwrap();
         let places: Vec<(&str, bool)> = made.iter().map(|(p, _, done)| (p.as_str(), *done)).collect();
-        assert_eq!(places, [("Luma/my.mod/fonts/Title.brfnt", false), ("Luma/my.mod/fonts/Title.kern", true), ("Luma/my.mod/fonts/Title.fallback", true)]);
-        // The store's cook makes the BRFNT the game's font form.
-        let items = super::super::cook_entry(&made[0].0, made[0].1.clone(), &mut Stats::default()).unwrap();
-        assert!(items.iter().any(|i| i.bytes.as_deref().is_some_and(|b| b.starts_with(b"NFNT"))));
+        assert_eq!(places, [("Luma/my.mod/fonts/Title.brfnt", true), ("Luma/my.mod/fonts/Title.kern", true), ("Luma/my.mod/fonts/Title.fallback", true)]);
+        // The game's font layout, as the store cooks the game's fonts.
+        assert!(made[0].1.starts_with(b"NFNT"));
         let facts = take_facts();
         assert!(facts.iter().any(|f| matches!(f, CookFact::Font { path, facts, .. } if path == "Luma/my.mod/fonts/Title.brfnt" && facts.glyphs == 3)), "{facts:?}");
         // A font is a mod's asset, never a game file.
@@ -1678,6 +1660,14 @@ mod tests {
         assert_eq!(changes[1].source, PathBuf::from("/m/B.arc"));
         assert!(read_plan("").is_err());
         assert!(read_plan("short\n").is_err());
+        // The game's placement facts: one %facts line, which the files and the patches pass over.
+        let with_facts = "RMGE01\nObjectData/B.arc\t/m/B.arc\n%facts\t/data/app/luma/smg_game.luma-placement.json\n";
+        assert_eq!(plan_facts(with_facts).unwrap(), Some(PathBuf::from("/data/app/luma/smg_game.luma-placement.json")));
+        assert_eq!(read_plan(with_facts).unwrap().1.len(), 1);
+        assert!(super::super::overlay_patches::read_patches(with_facts).is_ok());
+        assert_eq!(plan_facts("RMGE01\nObjectData/B.arc\t/m/B.arc\n").unwrap(), None);
+        assert!(plan_facts("RMGE01\n%facts\t\n").is_err());
+        assert!(plan_facts("RMGE01\n%facts\ta\n%facts\tb\n").is_err());
         let with_base = "RMGE01\nbase\tD:/g/game.pak\nStageData/A.arc\t/m/A.arc\n";
         assert_eq!(plan_base(with_base), Some(PathBuf::from("D:/g/game.pak")));
         assert_eq!(read_plan(with_base).unwrap().1.len(), 1);
@@ -1828,6 +1818,7 @@ mod tests {
             merge(at, "column.json", r#"{"change":[{"where":{"name":"Game"},"set":{"nope":1}}]}"#),
             merge(at, "text.json", r#"{"change":[{"where":{"name":"Game"},"set":{"name":3}}]}"#),
             merge(at, "whole.json", r#"{"change":[{"where":{"name":"Game"},"set":{"speed":"fast"}}]}"#),
+            merge(at, "range.json", r#"{"change":[{"where":{"name":"Game"},"set":{"speed":5000000000}}]}"#),
             merge(at, "remove.json", r#"{"remove":[3]}"#),
             merge(at, "change.json", r#"{"change":[{"set":{"speed":3}}]}"#),
             merge(at, "norow.json", r#"{"remove":[{"name":"Nobody"}],"change":[{"where":{"name":"Nobody"},"set":{"speed":4}}],"rows":[{"name":"B"}]}"#),
@@ -1864,6 +1855,7 @@ mod tests {
                 ("column.json", "Cook.Merge.NoColumn", true),
                 ("text.json", "Cook.Cell.Text", true),
                 ("whole.json", "Cook.Cell.Whole", true),
+                ("range.json", "Cook.Cell.Range", true),
                 ("remove.json", "Cook.Merge.RemoveForm", true),
                 ("change.json", "Cook.Merge.ChangeForm", true),
                 ("norow.json", "Cook.Merge.RemoveNoRow", false),
@@ -1937,7 +1929,7 @@ mod tests {
         let base = things_store(dir.path());
         let source = dir.path().join("x");
         fs::write(&source, b"x").unwrap();
-        let mut paths: Vec<String> = luma_validate::MERGE_TABLES.iter().map(|p| p.to_string()).collect();
+        let mut paths: Vec<String> = luma_validate::IGNORED_TABLES.iter().map(|p| p.to_string()).collect();
         paths.extend(["a/b.bcsv.json", "a/b.jpc", "a/b.jpc.json", "a/b.png", "a/b.jpg", "a/b.tsv", "NebulaData/RtOther.tsv", "a/b.txt", "a/b.bcsv"].map(String::from));
         for path in paths {
             let changes = [Change { path: path.clone(), source: source.clone(), merge: true }];

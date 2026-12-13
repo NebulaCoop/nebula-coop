@@ -219,7 +219,12 @@ s32 StageDataHolder::getStartPosNum() const {
 }
 
 s32 StageDataHolder::getCurrentStartZoneId() const {
-    return findPlacedStageDataHolder(makeCurrentMarioTableIter())->mZoneID;
+    const StageDataHolder* pHolder = findPlacedStageDataHolder(makeCurrentMarioTableIter());
+    // The start's row is in a placed zone (P-259: a row of no holder was read through null).
+    if (pHolder == nullptr) {
+        NEBULA_PANIC("the start position's row is in no placed zone");
+    }
+    return pHolder->mZoneID;
 }
 
 s32 StageDataHolder::getCurrentStartCameraId() const {
@@ -409,8 +414,8 @@ void* StageDataHolder::getStageArchiveResource(const char* pName) {
     return mArchive->getResource(pName);
 }
 
-s32 StageDataHolder::getStageArchiveResourceSize(void* pData) {
-    return mArchive->getResSize(pData);
+bool StageDataHolder::findStageArchiveResource(const char* pName, AssetFolder::Resource* pOut) {
+    return mArchive->findResource(pName, pOut);
 }
 
 void StageDataHolder::initPlacementMario() {
@@ -427,6 +432,10 @@ void StageDataHolder::initPlacementMario() {
     const char* objName = "";
     MR::getObjectName(&objName, iter);
     CreationFuncPtr funcPtr = NameObjFactory::getCreator(objName);
+    // The start object is made by its name's creator (P-259: an unknown name, or one a mod made into nothing, had none).
+    if (funcPtr == nullptr) {
+        NEBULA_PANIC("the start object %s has no creator (an unknown name, or one a mod removed)", objName);
+    }
 
     NameObj* obj = funcPtr("マリオアクター");
     obj->init(iter);
@@ -611,6 +620,9 @@ void StageDataHolder::initPlacementInfoOrderedCommon() {
 
     mCommonPriorityOrder->sort();
     mCommonNormalOrder->sort();
+    // The common layers' objects are known while the star is chosen: their archives are read ahead from here (G10.13).
+    mCommonPriorityOrder->readAheadArchives();
+    mCommonNormalOrder->readAheadArchives();
 }
 
 void StageDataHolder::initPlacementInfoOrderedScenario() {
@@ -635,6 +647,10 @@ void StageDataHolder::initPlacementInfoOrderedScenario() {
     mScenarioPriorityOrder->sort();
     mScenarioNormalOrder->sort();
     mAfterScenarioOrder->sort();
+    // The chosen scenario's objects, then the common ones made after it (G10.13).
+    mScenarioPriorityOrder->readAheadArchives();
+    mScenarioNormalOrder->readAheadArchives();
+    mAfterScenarioOrder->readAheadArchives();
 }
 
 const Table* StageDataHolder::findJmpInfoFromArray(const MR::AssignableArray< Table >* pInfoArr, const char* pName) const {

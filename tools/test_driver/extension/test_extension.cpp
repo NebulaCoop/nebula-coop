@@ -3,12 +3,15 @@
 // (LUMA_HARNESS_PLAN, harness.cpp), which drives the controls, menu keys, window sizes, device losses, pictures and the
 // fixed-step clock, and keeps the run's sound (GALAXY_AUDIO_WAV_DUMP). Without a plan it declines, so a run never
 // goes on without the checks it was started for. A few test hooks stay in the environment because the host reads
-// them when it starts (GALAXY_TEST_VRAM_BUDGET_MB, GALAXY_TEST_DISC_DELAY_US, GALAXY_TEST_SAVE_DELAY_US,
-// GALAXY_TEST_MODS_SCREEN, GALAXY_TEST_MODS_CHANGED, GALAXY_TEST_REMAKE_TARGETS, GALAXY_TEST_REBUILD_DELAY_MS), and
+// them when it starts (GALAXY_TEST_VRAM_BUDGET_MB, GALAXY_TEST_DISC_DELAY_US, GALAXY_TEST_READ_DELAY_STEPS,
+// GALAXY_TEST_SAVE_DELAY_US,
+// GALAXY_TEST_MODS_SCREEN, GALAXY_TEST_MODS_CHANGED, GALAXY_TEST_REMAKE_TARGETS, GALAXY_TEST_REBUILD_DELAY_MS,
+// GALAXY_TEST_WORKERS, GALAXY_TEST_RUN_ALL), and
 // GALAXY_TEST_CPU_LOAD is the extension's own; luma_test.py's TEST_HOOKS lists them.
 #include <nebula_host_extension.h>
 
 #include "harness.h"
+#include "luma_test_services.h"
 #include "test_services.h"
 
 #include <algorithm>
@@ -357,6 +360,7 @@ CpuLoad g_cpu_load;
 // The host's process end, a start-again's too: the dump complete, the load stopped.
 void process_ending(void*, std::uint32_t) {
     g_wav.end();
+    harness::join_threads();
     g_cpu_load.end();
 }
 
@@ -430,15 +434,25 @@ NEBULA_EXTENSION_EXPORT const NebulaHostExtension* nebula_extension_attach(const
     e.ending = process_ending;
     e.vram_budget_mb = static_cast<std::uint32_t>(env_u64("GALAXY_TEST_VRAM_BUDGET_MB", 0u));
     e.disc_read_delay_us = static_cast<std::uint32_t>(env_u64("GALAXY_TEST_DISC_DELAY_US", 0u));
+    e.read_ahead_delay_steps = static_cast<std::uint32_t>(env_u64("GALAXY_TEST_READ_DELAY_STEPS", 0u));
     e.save_write_delay_us = static_cast<std::uint32_t>(env_u64("GALAXY_TEST_SAVE_DELAY_US", 0u));
     e.device_rebuild_delay_ms = static_cast<std::uint32_t>(env_u64("GALAXY_TEST_REBUILD_DELAY_MS", 0u));
+    // The worker threads a run plays with (0: every pass on its caller), the field one more.
+    if (env("GALAXY_TEST_WORKERS").has_value()) {
+        e.worker_threads = static_cast<std::uint32_t>(std::min<std::uint64_t>(env_u64("GALAXY_TEST_WORKERS", 0u), 1024u)) + 1u;
+    }
+    // G5's switch (every actor runs; the rules' seen asked of the reference volume).
+    e.run_all = env_u64("GALAXY_TEST_RUN_ALL", 0u) != 0u ? 1u : 0u;
     g_cpu_load.start(env_u64("GALAXY_TEST_CPU_LOAD", 0u));
     e.log_line = [](void*, const char* tag, const char* text) { harness::log_line(tag, text); };
     e.service = [](void*, const char* name, std::uint32_t major, std::uint32_t minor) { return harness::service(name, major, minor); };
     // The registry's test services (services/registry.md 14).
-    e.luma_providers = test_services::providers(&e.luma_provider_count);
+    e.luma_providers = test_services::providers(
+        static_cast<std::uint32_t>(std::min<std::uint64_t>(env_u64("GALAXY_TEST_EXTRA_SERVICES", 0u), LUMA_TEST_EXTRA_MOST)),
+        &e.luma_provider_count);
     e.motor = [](void*, std::uint8_t strength) { harness::motor(strength); };
     e.holds_menus = [](void*) -> std::uint32_t { return harness::holds_menus() ? 1u : 0u; };
+    e.render_paths = [](void*, std::uint64_t game_frame, std::uint32_t* new_groups) { return harness::render_paths(game_frame, new_groups); };
     log("test extension attached");
     return &e;
 }

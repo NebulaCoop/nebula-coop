@@ -4,13 +4,13 @@ use super::*;
 pub(crate) fn game() -> (Vec<u8>, Vec<u8>) {
     let mut nmsg = Nmsg::default();
     for (i, words) in ["First", "Second"].iter().enumerate() {
-        nmsg.messages.push(Message { text: nmsg.text.len() as u32, camera_set: 7, bytes: [3, 0, 4, 5, 1, i as u8] });
+        nmsg.messages.push(Message::from_disc(nmsg.text.len() as u32, 7, &[3, 0, 4, 5, 1, i as u8]));
         nmsg.text.extend(words.encode_utf16());
         nmsg.text.push(0);
     }
     nmsg.nodes.push(Node { kind: 1, group: 0, index: 0, next: NONE, next_group: 0 });
     let table = TableIr::from_json(br#"{"columns":{"MessageId":"string","Index":"int"},"rows":[{"MessageId":"Game_A","Index":0},{"MessageId":"Game_B","Index":1}]}"#).unwrap();
-    (nmsg.to_bytes(), table.to_ntbl())
+    (nmsg.to_bytes().unwrap(), table.to_ntbl())
 }
 
 pub(crate) fn words(nmsg: &Nmsg, index: usize) -> String {
@@ -29,10 +29,10 @@ fn lines_change_and_join_the_game_with_their_talk() {
     assert_eq!(nmsg.messages[1].camera_set, 7, "a game line keeps its talk");
     let new = ids.by_id["Mod_New"] as usize;
     assert_eq!(words(&nmsg, new), "Salut [player] !");
-    assert_eq!(nmsg.messages[new].bytes, [3, 0, 4, 9, 1, 0], "like Game_A, its balloon set");
+    assert_eq!(nmsg.messages[new].disc_form().unwrap().1, [3, 0, 4, 9, 1, 0], "like Game_A, its balloon set");
     let order: Vec<_> = ids.table.rows.iter().map(|r| if let Cell::Text(t) = &r[ids.id_at] { String::from_utf8_lossy(t).into_owned() } else { String::new() }).collect();
     assert_eq!(order, ["AAA_First", "Game_A", "Game_B", "Mod_New"], "in the byte order the game searches");
-    assert_eq!(nmsg.messages[ids.by_id["AAA_First"] as usize].bytes, ordinary_talk().bytes);
+    assert_eq!(Message { text: 0, ..nmsg.messages[ids.by_id["AAA_First"] as usize] }, ordinary_talk());
 }
 
 #[test]

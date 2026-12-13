@@ -44,6 +44,11 @@ class SetupForm : public Form, public Progress {
 public:
     explicit SetupForm(const Options& options);
     bool Working() const { return working_; }
+    // Setup's end while work runs (Windows ending the session, a quit the window did not ask): the work is cancelled
+    // where it can stop, and waited for: without a limit while it is in a part that must end (a switch of versions, its
+    // undoing, an uninstall), else at most kWorkStopMs. The job object then ends nebula-import (INST-04).
+    void EndWork();
+    static constexpr DWORD kWorkStopMs = 15000;
 
     void Report(double fraction, const wstring& text, double stepFraction) override {
         Post([this, fraction, text, stepFraction] {
@@ -105,6 +110,18 @@ private:
     std::unique_ptr<CancelToken> cancel_;
     std::unique_ptr<InstallEngine> engine_;
     std::atomic<bool> working_{false};
+    // The work threads still running (each counts itself out at its end, before it posts to the window).
+    std::atomic<int> threads_{0};
+    class ThreadRun {
+    public:
+        explicit ThreadRun(std::atomic<int>& count) : count_(count) { ++count_; }
+        ThreadRun(const ThreadRun&) = delete;
+        ThreadRun& operator=(const ThreadRun&) = delete;
+        ~ThreadRun() { --count_; }
+
+    private:
+        std::atomic<int>& count_;
+    };
     // An uninstall runs on its thread: it cannot stop half way, so the window stays open until it ends.
     bool uninstalling_ = false;
     bool finished_ = false;
@@ -145,6 +162,20 @@ SetupForm::SetupForm(const Options& options)
         SetText(step_, Of(L"Canceling…"));
         return false;
     };
+    // Windows ending the session asks first: while a part that must end runs, it is asked to wait (the reason shown).
+    onEndSession = [this] {
+        if (!working_ || !cancel_ || !cancel_->InCriticalPart()) {
+            ShutdownBlockReasonDestroy(Handle());
+            return true;
+        }
+        ShutdownBlockReasonCreate(Handle(), Of(L"Nebula Setup is switching versions. It takes a moment.").c_str());
+        return false;
+    };
+}
+
+void SetupForm::EndWork() {
+    CancelToken none;
+    (void)WaitForWorkEnd(threads_, cancel_ ? *cancel_ : none, kWorkStopMs);
 }
 
 void SetupForm::ShowChoose(bool visible) {
@@ -190,7 +221,7 @@ void SetupForm::UpdateKind() {
 void SetupForm::BuildChoosePage() {
     HWND form = Handle();
     HWND title = Add(choose_, Label(form, paths::kProductName, 20, 14, 700, 34));
-    SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(ui::Font(17, FW_SEMIBOLD)), TRUE);
+    SetFont(title, ui::Font(17, FW_SEMIBOLD));
     Add(choose_, Label(form, Of(L"Unofficial PC port of Super Mario Galaxy"), 20, 50, 720, 40));
 
     int y = 98;
@@ -285,7 +316,7 @@ void SetupForm::BuildChoosePage() {
         y += 28;
     }
 
-    Add(choose_, Label(form, Of(L"Requires Windows 10 or 11 (64-bit), 8 GB of RAM and {0} of free space.",
+    Add(choose_, Label(form, Of(L"Requires Windows 7 SP1 or later (64-bit), 4 GB of RAM and {0} of free space.",
                                 {FormatBytes(InstallEngine::kRequiredFreeBytes)}),
                        20, y, 720, std::max(40, 590 - y)));
     start_ = Add(choose_, Button(form, Of(L"Install"), 530, 596, 100, 32, [this] { OnStart(); }));
@@ -296,12 +327,12 @@ void SetupForm::BuildChoosePage() {
 void SetupForm::BuildWorkPage() {
     HWND form = Handle();
     step_ = Add(work_, Label(form, L"", 20, 20, 720, 24));
-    SendMessageW(step_, WM_SETFONT, reinterpret_cast<WPARAM>(ui::Font(10.5, FW_SEMIBOLD)), TRUE);
+    SetFont(step_, ui::Font(10.5, FW_SEMIBOLD));
     overall_ = Add(work_, Form::Progress(form, 20, 50, 720, 22));
     stepBar_ = Add(work_, Form::Progress(form, 20, 80, 720, 14));
     elapsed_ = Add(work_, Label(form, L"", 20, 100, 720, 22));
     log_ = Add(work_, Edit(form, L"", 20, 126, 720, 460, true, true));
-    SendMessageW(log_, WM_SETFONT, reinterpret_cast<WPARAM>(ui::Font(8.5, FW_NORMAL, L"Consolas")), TRUE);
+    SetFont(log_, ui::Font(8.5, FW_NORMAL, L"Consolas"));
     SendMessageW(log_, EM_SETLIMITTEXT, 0, 0);
     cancelButton_ = Add(work_, Button(form, Of(L"Cancel"), 640, 596, 100, 32, [this] { Close(); }));
     launch_ = Add(work_, Button(form, Of(L"Play Nebula"), 530, 596, 100, 32, [this] {
@@ -331,8 +362,12 @@ void SetupForm::OnStart() {
             return;
         }
         if (installed_ && modeRestore_ && Checked(modeRestore_)) {
-            wstring version = integration::Rollback(layout_);
-            Message(this, Of(L"Nebula {0} was restored.", {version}), (wstring(paths::kProductName) + L" Setup"));
+            std::vector<wstring> failures;
+            wstring version = integration::Rollback(layout_, &failures);
+            // The shortcuts that could not be written, by their file names and the system's own words.
+            wstring said = Of(L"Nebula {0} was restored.", {version});
+            for (const wstring& failure : failures) said += L"\n" + failure;
+            Message(this, said, (wstring(paths::kProductName) + L" Setup"));
             Close();
             return;
         }
@@ -416,7 +451,7 @@ void SetupForm::StartWork(InstallMode mode) {
         return;
     }
     working_ = true;
-    std::thread([this] {
+    std::thread([this, run = std::make_shared<ThreadRun>(threads_)] {
         std::optional<wstring> failure;
         bool canceled = false;
         try {
@@ -479,9 +514,12 @@ void SetupForm::Uninstall() {
     uninstalling_ = true;
     working_ = true;
     const bool removeData = choice == UninstallChoice::RemoveData;
-    std::thread([this, removeData] {
+    cancel_ = std::make_unique<CancelToken>();
+    std::thread([this, removeData, run = std::make_shared<ThreadRun>(threads_)] {
         std::optional<wstring> failure;
         try {
+            // An uninstall cannot stop half way: Setup's end waits for it.
+            const CriticalPart critical(*cancel_);
             integration::Uninstall(layout_, removeData);
         } catch (const std::exception& error) {
             failure = ErrorText(error);
@@ -515,7 +553,7 @@ void SetupForm::CheckForUpdate() {
     SetProgress(overall_, 0);
     cancel_ = std::make_unique<CancelToken>();
     working_ = true;
-    std::thread([this] {
+    std::thread([this, run = std::make_shared<ThreadRun>(threads_)] {
         std::optional<ReleaseInfo> release;
         std::optional<wstring> failure;
         try {
@@ -549,7 +587,7 @@ void SetupForm::CheckForUpdate() {
             SetMarquee(stepBar_, release->SetupSize <= 0);
             working_ = true;
             const ReleaseInfo info = *release;
-            std::thread([this, info] {
+            std::thread([this, info, run = std::make_shared<ThreadRun>(threads_)] {
                 std::optional<wstring> exe, error;
                 bool canceled = false;
                 try {
@@ -693,8 +731,12 @@ static int Main() {
         ui::SaveSnapshot(form.Handle(), PathCombine(ModuleDirectory(), L"setup-choose.bmp"));
 #else
         ui::Run(form);
-        // Closed during work: the job object ends nebula-import as the process leaves.
-        if (form.Working()) ExitProcess(0);
+        // Ended during work: what can stop is cancelled and what must end is waited for (EndWork); the job object then
+        // ends nebula-import as the process leaves.
+        if (form.Working()) {
+            form.EndWork();
+            ExitProcess(0);
+        }
 #endif
     } catch (const std::exception& error) {
         MessageBoxW(nullptr, ErrorText(error).c_str(), (wstring(paths::kProductName) + L" Setup").c_str(), MB_OK | MB_ICONERROR);

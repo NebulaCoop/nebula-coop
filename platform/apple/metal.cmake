@@ -22,9 +22,46 @@ else()
     set(nebula_apple_utility_msl_tool "${NEBULA_HOST_TOOLS}/utility_msl")
     set(nebula_apple_utility_msl_dependency "${NEBULA_HOST_TOOLS}/utility_msl")
 endif()
-add_custom_command(OUTPUT "${nebula_apple_utility_msl_dir}/utility_msl_data.h"
-    COMMAND "${nebula_apple_utility_msl_tool}" "${nebula_apple_utility_msl_dir}/utility_msl_data.h" ${nebula_apple_msl_platform}
+set(nebula_apple_utility_texts "${nebula_apple_utility_msl_dir}/utility_msl.bin")
+add_custom_command(OUTPUT "${nebula_apple_utility_msl_dir}/utility_msl_data.h" "${nebula_apple_utility_texts}"
+    COMMAND "${nebula_apple_utility_msl_tool}" "${nebula_apple_utility_msl_dir}/utility_msl_data.h"
+            "${nebula_apple_utility_texts}" ${nebula_apple_msl_platform}
     DEPENDS ${nebula_apple_utility_msl_dependency} VERBATIM)
+# The texts the tool filed are the texts the runtime makes, each under the name it asks utility.metallib for
+# (tools/utility_msl_check.cpp, over runtime/src/render/mtl/utility_msl.cpp): run at every build that makes the tools.
+set(nebula_apple_utility_check_stamp)
+if(nebula_apple_builds_tools)
+    add_executable(nebula_apple_utility_msl_check
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/utility_msl_check.cpp"
+        "${nebula_root}/runtime/src/render/mtl/utility_msl.cpp"
+        "${nebula_apple_utility_msl_dir}/utility_msl_data.h")
+    target_compile_features(nebula_apple_utility_msl_check PRIVATE cxx_std_20)
+    target_include_directories(nebula_apple_utility_msl_check PRIVATE "${nebula_root}/runtime/include" "${nebula_apple_utility_msl_dir}")
+    set_target_properties(nebula_apple_utility_msl_check PROPERTIES
+        OUTPUT_NAME utility_msl_check RUNTIME_OUTPUT_DIRECTORY "${NEBULA_HOST_TOOLS}")
+    set(nebula_apple_utility_check_stamp "${nebula_apple_utility_msl_dir}/utility_msl_check.stamp")
+    add_custom_command(OUTPUT "${nebula_apple_utility_check_stamp}"
+        COMMAND "$<TARGET_FILE:nebula_apple_utility_msl_check>" "${nebula_apple_utility_texts}" "${nebula_apple_utility_check_stamp}"
+        DEPENDS nebula_apple_utility_msl_check "${nebula_apple_utility_texts}" VERBATIM)
+endif()
+# With Apple's Metal compiler (CMakeLists.txt) the texts are compiled here into the app's utility.metallib
+# (tools/compile_metallib.py --utility): the renderer takes each function from it, and compiles a text only in a build
+# without the compiler.
+set(nebula_apple_utility_library)
+if(NOT nebula_apple_no_metal_compiler)
+    set(nebula_apple_utility_library "${CMAKE_BINARY_DIR}/generated/utility.metallib")
+    add_custom_command(OUTPUT "${nebula_apple_utility_library}"
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
+                --utility "${nebula_apple_utility_texts}"
+                --out-dir "${CMAKE_BINARY_DIR}/generated" --work "${CMAKE_BINARY_DIR}/generated/metallib-utility"
+                --sdk ${nebula_apple_metal_sdk} --min-os ${nebula_apple_metal_min_os}
+                ${nebula_apple_metal_developer_argument}
+        DEPENDS "${nebula_apple_utility_texts}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
+        USES_TERMINAL VERBATIM)
+    list(APPEND nebula_apple_program_libraries "${nebula_apple_utility_library}")
+endif()
+add_custom_target(nebula_apple_utility_files DEPENDS "${nebula_apple_utility_msl_dir}/utility_msl_data.h"
+    ${nebula_apple_utility_check_stamp} ${nebula_apple_utility_library})
 
 # Every source of the Vulkan library that is not Vulkan's: what other lanes add to the renderer comes along.
 get_target_property(nebula_apple_vk_sources galaxy_render_vk SOURCES)
@@ -64,8 +101,8 @@ target_include_directories(galaxy_render_mtl PRIVATE "${nebula_root}/third_party
 target_link_libraries(galaxy_render_mtl PRIVATE nebula_msl)
 # As platform/sdl gives galaxy_render_vk: TLS and gzip for the net services (luma_net.cpp), the save import's AES,
 # hashes and inflate (save_transfer.cpp), and the game's GameData.bin check (a source property is its folder's, so
-# platform/sdl's does not reach this folder's target).
-target_link_libraries(galaxy_render_mtl PRIVATE nebula_bssl_ssl nebula_zinflate)
+# platform/sdl's does not reach this folder's target); mods' WebP pictures (texture_pack_codecs.cpp).
+target_link_libraries(galaxy_render_mtl PRIVATE nebula_bssl_ssl nebula_zinflate nebula_webpdec)
 set_property(SOURCE "${nebula_root}/runtime/src/save_transfer.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES
     "${nebula_root}/native/petari/include")
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -75,14 +112,29 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
 endif()
 target_link_libraries(galaxy_render_mtl PUBLIC "-framework Metal" "-framework QuartzCore" "-framework Foundation"
     "-framework CoreGraphics" "-framework IOSurface")
-# MetalFX is asked for at run time (macOS 13, iOS 16): the program starts without it.
-target_link_libraries(galaxy_render_mtl PUBLIC "-weak_framework MetalFX")
+# MetalFX is asked for at run time (macOS 13, iOS 16): the program starts without it. The iOS Simulator's SDK has none
+# (metalfx_mtl.mm makes no scaler there).
+if(EXISTS "${CMAKE_OSX_SYSROOT}/System/Library/Frameworks/MetalFX.framework")
+    target_link_libraries(galaxy_render_mtl PUBLIC "-weak_framework MetalFX")
+endif()
+# AV1 movies (a mod's movie, NMOV codec 1), as the other renderers decode them (P-116): the SDL folder's dav1d.
+if(NEBULA_AV1 AND TARGET nebula_dav1d)
+    target_link_libraries(galaxy_render_mtl PRIVATE nebula_dav1d)
+    target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_AV1=1)
+endif()
 set_source_files_properties(${nebula_apple_mtl_backend} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+# LumaCore's microphone and camera (runtime/src/luma_capture.cpp): AVFoundation's engine input and capture session.
+# Only this renderer's library has them: luma_capture.cpp answers ABSENT where NEBULA_CAPTURE_APPLE is not defined.
+set(nebula_apple_capture "${nebula_root}/runtime/src/luma_capture_apple.mm")
+target_sources(galaxy_render_mtl PRIVATE "${nebula_apple_capture}")
+set_source_files_properties("${nebula_apple_capture}" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_CAPTURE_APPLE=1)
+target_link_libraries(galaxy_render_mtl PUBLIC "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo")
 # The programs' file in this library is Metal's (core/program_table.cpp includes it): the texts, or with Apple's
 # compiler on the build machine the names of the functions in the app's Metal libraries (CMakeLists.txt).
 set_source_files_properties("${nebula_root}/runtime/src/render/core/program_table.cpp" PROPERTIES
     COMPILE_DEFINITIONS "GALAXY_PROGRAM_BLOB=\"${nebula_apple_programs_blob}\"" OBJECT_DEPENDS "${nebula_apple_programs_blob}")
-add_dependencies(galaxy_render_mtl nebula_apple_programs_msl_file)
+add_dependencies(galaxy_render_mtl nebula_apple_programs_msl_file nebula_apple_utility_files)
 
 # The game API's and online play's fingerprints (cmake/nebula_fingerprint.cmake) for both hosts' host_main.cpp, as
 # platform/sdl's own host has them.
@@ -98,8 +150,24 @@ target_include_directories(nebula_metal PRIVATE "${nebula_root}/native/include" 
     "${nebula_root}/platform/sdl" "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/generated")
 target_compile_definitions(nebula_metal PRIVATE NEBULA_HOST_RENDERER=1 NEBULA_HOST_SDL=1 NEBULA_HOST_APPLE=1)
 set_source_files_properties(${nebula_apple_host_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_link_libraries(nebula_metal PRIVATE galaxy_render_mtl SDL3::SDL3
-    "-framework AppKit" "-framework CoreAudio" "-framework CoreVideo")
+target_link_libraries(nebula_metal PRIVATE galaxy_render_mtl SDL3::SDL3 "-framework CoreVideo")
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    target_link_libraries(nebula_metal PRIVATE "-framework AppKit" "-framework CoreAudio")
+else()
+    # The iPhone and iPad app (platform/ios/build_ios.sh): SDL's UIKit window and lifecycle. The game module is in the
+    # app's Frameworks folder, the program at the bundle's top.
+    target_link_libraries(nebula_metal PRIVATE "-framework UIKit")
+    # The iOS host's own pieces beside SDL's (platform/ios/ios_host.mm).
+    set(nebula_ios_host_sources "${nebula_root}/platform/ios/ios_host.mm" "${nebula_root}/platform/ios/ios_setup.mm"
+        "${nebula_root}/platform/ios/ios_touch.mm")
+    target_sources(nebula_metal PRIVATE ${nebula_ios_host_sources})
+    set_source_files_properties(${nebula_ios_host_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_include_directories(nebula_metal PRIVATE "${nebula_root}/platform/ios")
+    target_link_libraries(nebula_metal PRIVATE "-framework UniformTypeIdentifiers" "-framework AVFAudio")
+    # The program alone (CMake makes an iOS program an app bundle of its own by default): build_ios.sh packs the app.
+    set_target_properties(nebula_metal PROPERTIES MACOSX_BUNDLE OFF
+        BUILD_RPATH "@executable_path;@executable_path/Frameworks")
+endif()
 
 # The game as Apple's systems run it: the Metal renderer and Apple's own host (host_window_apple.mm,
 # audio_device_apple.mm, display_clock_apple.mm): AppKit, Game Controller, Core Haptics, Core Audio. No SDL.
@@ -109,22 +177,33 @@ add_executable(nebula_native
     "${nebula_root}/platform/sdl/native_game_host_sdl.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/host_window_apple.mm"
     "${CMAKE_CURRENT_SOURCE_DIR}/luma_system_apple.mm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/pasteboard_image_apple.mm"
     "${CMAKE_CURRENT_SOURCE_DIR}/audio_device_apple.mm"
     "${CMAKE_CURRENT_SOURCE_DIR}/display_clock_apple.mm"
+    "${nebula_root}/runtime/src/frame_phase.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/apple_host.mm"
-    "${CMAKE_CURRENT_SOURCE_DIR}/setup_apple.mm")
+    "${CMAKE_CURRENT_SOURCE_DIR}/setup_apple.mm"
+    # A real Wii Remote (wiimote_hid.h) through IOKit's HID manager: a DolphinBar, or one paired over Bluetooth.
+    "${CMAKE_CURRENT_SOURCE_DIR}/wiimote_link_apple.mm"
+    "${nebula_root}/runtime/src/wiimote_hid.cpp"
+    "${nebula_root}/runtime/src/wiimote_protocol.cpp"
+    "${nebula_root}/runtime/src/input/wiimote_input.cpp"
+    "${nebula_root}/runtime/src/input/wiimote_motion_pointer.cpp")
 set_target_properties(nebula_native PROPERTIES OUTPUT_NAME Nebula)
 target_include_directories(nebula_native PRIVATE "${nebula_root}/native/include" "${nebula_root}/runtime/include"
     "${nebula_root}/platform/sdl" "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/generated")
 target_compile_definitions(nebula_native PRIVATE NEBULA_HOST_RENDERER=1 NEBULA_HOST_SDL=1 NEBULA_HOST_APPLE=1
     NEBULA_HOST_NATIVE_APPLE=1)
-set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/host_window_apple.mm" "${CMAKE_CURRENT_SOURCE_DIR}/luma_system_apple.mm" "${CMAKE_CURRENT_SOURCE_DIR}/audio_device_apple.mm"
-    "${CMAKE_CURRENT_SOURCE_DIR}/setup_apple.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/host_window_apple.mm" "${CMAKE_CURRENT_SOURCE_DIR}/luma_system_apple.mm" "${CMAKE_CURRENT_SOURCE_DIR}/pasteboard_image_apple.mm" "${CMAKE_CURRENT_SOURCE_DIR}/audio_device_apple.mm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/setup_apple.mm" "${CMAKE_CURRENT_SOURCE_DIR}/wiimote_link_apple.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 
 # The importer (crates/nebula-import), linked into each program for the first start's setup, the mods' cooker and
 # the refusals' words: its static library for this processor, made by cargo (the crate's own manifest builds a shared
 # library for the launcher; this asks for the archive without touching it).
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+if(NEBULA_APPLE_PLATFORM STREQUAL "ios-simulator")
+    # The Simulator's own target: its objects name the Simulator's platform, which the linker checks.
+    set(nebula_apple_rust_triple "aarch64-apple-ios-sim")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(nebula_apple_rust_triple "aarch64-apple-ios")
 elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
     set(nebula_apple_rust_triple "aarch64-apple-darwin")
@@ -136,6 +215,7 @@ set(nebula_apple_importer "${nebula_root}/target/${nebula_apple_rust_triple}/dis
 file(GLOB_RECURSE nebula_apple_importer_sources CONFIGURE_DEPENDS "${nebula_root}/crates/nebula-import/src/*.rs")
 add_custom_command(OUTPUT "${nebula_apple_importer}"
     COMMAND "${CMAKE_COMMAND}" -E env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
+            "IPHONEOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
             "${NEBULA_CARGO}" rustc --profile dist --target "${nebula_apple_rust_triple}" -p nebula-import --lib --crate-type staticlib
     WORKING_DIRECTORY "${nebula_root}"
     DEPENDS ${nebula_apple_importer_sources} "${nebula_root}/crates/nebula-import/Cargo.toml"
@@ -150,7 +230,7 @@ foreach(program IN ITEMS main nebula_metal nebula_native)
 endforeach()
 target_link_libraries(nebula_native PRIVATE galaxy_render_mtl
     "-framework AppKit" "-framework GameController" "-framework CoreHaptics" "-framework AudioToolbox"
-    "-framework CoreAudio" "-framework CoreVideo" "-framework IOKit")
+    "-framework CoreAudio" "-framework CoreVideo" "-framework IOKit" "-framework ColorSync" "-framework ImageIO")
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     # The update check and install of the home screen (runtime/include/galaxy/update.h); iOS updates through its store.
     set(nebula_apple_update_objc "${nebula_root}/runtime/src/update/update_transport_apple.mm"

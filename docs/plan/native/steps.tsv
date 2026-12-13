@@ -10,130 +10,165 @@ order	step	package	title	package_needs	card_file	state	commit
 9	S0.2.4	S0.2	Landing B, part 2: the talk balloon	S0.1	03-NATIVE-STAGE-0.md	landed	2423dde4f
 10	S0.2.5	S0.2	Landing B, part 3: the lens flare	S0.1	03-NATIVE-STAGE-0.md	landed	21ccecf7b
 11	S0.2.6	S0.2	Landing B, part 4: the question-and-answer path is deleted	S0.1	03-NATIVE-STAGE-0.md	landed	3eaa95375
-12	S0.3.1	S0.3	Search main for what the rows name	S0.1	03-NATIVE-STAGE-0.md	open	
-13	S0.3.2	S0.3	Remove what is left	S0.1	03-NATIVE-STAGE-0.md	open	
-14	R1.1	R1	P-052: the renderers' own pipelines at start	S0.2	04-NATIVE-LANE-R.md	open	
-15	R1.2	R1	P-010: a stage's pipelines made while it loads, a draw never compiles	S0.2	04-NATIVE-LANE-R.md	open	
-16	R1.3	R1	N-1067: the present gate waits only on a load screen	S0.2	04-NATIVE-LANE-R.md	open	
-17	R1.4	R1	P-065 (Metal): the renderer's own shader texts compiled at build	S0.2	04-NATIVE-LANE-R.md	open	
-18	R2.1	R2	A target is read through its own slot; the walk-level counting test	S0.1	04-NATIVE-LANE-R.md	open	
-19	R2.2	R2	The sampler tables stop filling: P-048, P-056, P-066, P-061	S0.1	04-NATIVE-LANE-R.md	open	
-20	R2.3	R2	P-059: the cook decides "authored levels" once	S0.1	04-NATIVE-LANE-R.md	open	
-21	R2.4	R2	The player's swapped images	S0.1	04-NATIVE-LANE-R.md	open	
-22	R2.5	R2	P-216 and P-255's first part	S0.1	04-NATIVE-LANE-R.md	open	
-23	G2.1	G2	Landing 1: a sequence starts at its arrival; the step keeps its due times	S0.2	05-NATIVE-LANE-G.md	open	
-24	G2.2	G2	Landing 2: the lead at whole multiples of 60 Hz	S0.2	05-NATIVE-LANE-G.md	open	
-25	G2.3	G2	Landing 3: a display model, one platform at a time	S0.2	05-NATIVE-LANE-G.md	open	
-26	G2.4	G2	Landing 4: no closing spin where a display time is asked	S0.2	05-NATIVE-LANE-G.md	open	
-27	G2.5	G2	Landing 5: one arbiter, the clock held, the heat input	S0.2	05-NATIVE-LANE-G.md	open	
-28	G6.2	G6	Sends and sound settings as typed records (P-221, P-222)	S0.1	05-NATIVE-LANE-G.md	open	
-29	G6.7	G6	The surround law (P-193)	S0.1	05-NATIVE-LANE-G.md	open	
-30	G1.1	G1	The record: the device's own motion, a pointer in the picture's terms, one fixed space for speed	S0.2	05-NATIVE-LANE-G.md	open	
-31	G1.2	G1	Connection, language, rumble and battery, behaviour by input	S0.2	05-NATIVE-LANE-G.md	open	
-32	G1.3	G1	Sticks: one radial dead zone, the Nunchuk's centre	S0.2	05-NATIVE-LANE-G.md	open	
-33	G1.4	G1	Presses latched between reads	S0.2	05-NATIVE-LANE-G.md	open	
-34	G1.5	G1	Windows: the controller worker and the pointer buttons; the parts of P-244 left	S0.2	05-NATIVE-LANE-G.md	open	
-35	G2.6	G2	Landing 6: the pointer and the menu cursor at the picture's moment	S0.2,G1	05-NATIVE-LANE-G.md	open	
-36	G2.7	G2	Landing 7: every camera cut and warp stated; `camera_epoch` read by the host	S0.2,G1	05-NATIVE-LANE-G.md	open	
-37	R3.1	R3	The cook writes `CBLK` and `CROW`; a load-time check proves them	R2,S0.3	04-NATIVE-LANE-R.md	open	
-38	R3.2	R3	The engine; group "plain unlit"; P-173	R2,S0.3	04-NATIVE-LANE-R.md	open	
-39	R3.3	R3	Group "plain lit"	R2,S0.3	04-NATIVE-LANE-R.md	open	
-40	R3.4	R3	Group "alpha-tested"	R2,S0.3	04-NATIVE-LANE-R.md	open	
-41	R3.5	R3	Group "blended"	R2,S0.3	04-NATIVE-LANE-R.md	open	
-42	R3.6	R3	Group "water and indirect"	R2,S0.3	04-NATIVE-LANE-R.md	open	
-43	R3.7	R3	Group "billboard materials"	R2,S0.3	04-NATIVE-LANE-R.md	open	
-44	R3.8	R3	The replacing passes (P-309)	R2,S0.3	04-NATIVE-LANE-R.md	open	
-45	R3.9	R3	Shader forms: the cooked programs (P-303, P-304)	R2,S0.3	04-NATIVE-LANE-R.md	open	
-46	R3.10	R3	Shader forms: the 19 hand-written programs (P-299)	R2,S0.3	04-NATIVE-LANE-R.md	open	
-47	R3.11	R3	Sources take the clips' floats as given	R2,S0.3	04-NATIVE-LANE-R.md	open	
-48	R3.12	R3	Direct3D 11: P-060 and P-064 measured again; P-297's first part	R2,S0.3	04-NATIVE-LANE-R.md	open	
-49	R3.13	R3	The last landing: the old path is deleted	R2,S0.3	04-NATIVE-LANE-R.md	open	
-50	R4.0	R4	The frame	R3	04-NATIVE-LANE-R.md	open	
-51	R4.1	R4	Quads, then fans	R3	04-NATIVE-LANE-R.md	open	
-52	R4.2	R4	Strips	R3	04-NATIVE-LANE-R.md	open	
-53	R4.3	R4	Shadows	R3	04-NATIVE-LANE-R.md	open	
-54	R4.4	R4	Particles	R3	04-NATIVE-LANE-R.md	open	
-55	R4.5	R4	Widened lines and points	R3	04-NATIVE-LANE-R.md	open	
-56	R4.6	R4	2-D gauges and glows	R3	04-NATIVE-LANE-R.md	open	
-57	R4.7	R4	The seven mod draw-service sites	R3	04-NATIVE-LANE-R.md	open	
-58	R4.8	R4	Draw lists	R3	04-NATIVE-LANE-R.md	open	
-59	R4.9	R4	The last landing	R3	04-NATIVE-LANE-R.md	open	
-60	R4v.1	R4v	A view is one record	R4	04-NATIVE-LANE-R.md	open	
-61	R4v.2	R4v	Translucent draws are ordered per view at the picture's camera (done in R7.2)	R4	04-NATIVE-LANE-R.md	open	
-62	R5.1	R5	The game writes a block's joints once a step; the list's joints uploaded once; the shared compute pass; group "one joint"	R4v	04-NATIVE-LANE-R.md	open	
-63	R5.2	R5	Many rigid joints	R4v	04-NATIVE-LANE-R.md	open	
-64	R5.3	R5	Weighted (skinned) blocks	R4v	04-NATIVE-LANE-R.md	open	
-65	R5.4	R5	Billboard and calc mode 1	R4v	04-NATIVE-LANE-R.md	open	
-66	R5.5	R5	Calc mode 2	R4v	04-NATIVE-LANE-R.md	open	
-67	R5.6	R5	Eye-space blocks; fog per view (P-239's fog part); the sky follows each view (P-156's sky line)	R4v	04-NATIVE-LANE-R.md	open	
-68	R5.7	R5	Culling by a bound over both steps; ring runs through an instance row (P-046); P-255's skeleton part	R4v	04-NATIVE-LANE-R.md	open	
-69	R5.8	R5	The last landing: the CPU compose is deleted	R4v	04-NATIVE-LANE-R.md	open	
-70	R6.1	R6	The actors' lights	R5	04-NATIVE-LANE-R.md	open	
-71	R6.2	R6	Point lights	R5	04-NATIVE-LANE-R.md	open	
-72	R6.3	R6	The player's light	R5	04-NATIVE-LANE-R.md	open	
-73	R6.4	R6	The map's lights	R5	04-NATIVE-LANE-R.md	open	
-74	R6.5	R6	The game half, replay identical: an actor tests its own area first (P-152); a shadow keeps its drop (P-140)	R5	04-NATIVE-LANE-R.md	open	
-75	R6.6	R6	P-190: the normal map final at the cook, found once at load, lit per pixel from the light table	R5	04-NATIVE-LANE-R.md	open	
-76	R6.7	R6	The last landing: the numbered places and `MaterialAmbient` are deleted	R5	04-NATIVE-LANE-R.md	open	
-77	G3.1	G3	The pool and the fork-and-join call; the run lists made safe	S0.2,R6	05-NATIVE-LANE-G.md	open	
-78	G3.2	G3	Visibility's judge	S0.2,R6	05-NATIVE-LANE-G.md	open	
-79	G3.3	G3	Collision queries with caller buffers; shadows on workers	S0.2,R6	05-NATIVE-LANE-G.md	open	
-80	G3.4	G3	Animation without callbacks	S0.2,R6	05-NATIVE-LANE-G.md	open	
-81	G3.5	G3	Particles without callbacks	S0.2,R6	05-NATIVE-LANE-G.md	open	
-82	G3.6	G3	The frame list's recorders	S0.2,R6	05-NATIVE-LANE-G.md	open	
-83	G3.7	G3	Loads read ahead; the stage load on the load worker	S0.2,R6	05-NATIVE-LANE-G.md	open	
-84	G4.0	G4	Take the step-speed commits already written	G3	05-NATIVE-LANE-G.md	open	
-85	G4.1	G4	Collision	G3	05-NATIVE-LANE-G.md	open	
-86	G4.2	G4	Gravity, sensors, the judge	G3	05-NATIVE-LANE-G.md	open	
-87	G4.3	G4	Arenas, pools, emitters	G3	05-NATIVE-LANE-G.md	open	
-88	G4.4	G4	Small walks	G3	05-NATIVE-LANE-G.md	open	
-89	G5.1	G5	Landing 1: the "seen" judge on the reference volume	G4,R4	05-NATIVE-LANE-G.md	open	
-90	G5.2	G5	Landing 2: running split from the judge	G4,R4	05-NATIVE-LANE-G.md	open	
-91	G5.3	G5	Landing 3: drawing culled per picture	G4,R4	05-NATIVE-LANE-G.md	open	
-92	G5.4	G5	Landing 4: the actors' own skips	G4,R4	05-NATIVE-LANE-G.md	open	
-93	G5.5	G5	Landing 5: the measure and the choice	G4,R4	05-NATIVE-LANE-G.md	open	
-94	R7.1	R7	Landing 1: each pass states its reads and writes; the recorded-list fixtures	R6	04-NATIVE-LANE-R.md	open	
-95	R7.2	R7	Landing 2: the planner; the mirror's own target; the capture's late answer; translucent order per view	R6	04-NATIVE-LANE-R.md	open	
-96	R7.3	R7	Landing 3: instances, loads and stores, resolves, transient attachments; clears as load actions; copies read through a swizzle	R6	04-NATIVE-LANE-R.md	open	
-97	R7.4	R7	Landing 4: barriers from the plan; each backend's set trade deleted	R6	04-NATIVE-LANE-R.md	open	
-98	R7.5	R7	Landing 5: one instance under parallel recording	R6	04-NATIVE-LANE-R.md	open	
-99	R7.6	R7	Landing 6: the after-scene instance; the cover's single draw; the phone's bloom setting	R6	04-NATIVE-LANE-R.md	open	
-100	R7.7	R7	Landing 7: targets beside the old at a size change; upscalers and frame generation made ahead; the game no longer waits for the queue at a window change	R6	04-NATIVE-LANE-R.md	open	
-101	R7.8	R7	Renderer stability left after landings 1 to 7	R6	04-NATIVE-LANE-R.md	open	
-102	G2.8	G2	Landing 8: the cost of a picture	G2a,R5,R7	05-NATIVE-LANE-G.md	open	
-103	R8.1	R8	P-300: passes read the depth target by name; masks in a target of their own	R7	04-NATIVE-LANE-R.md	open	
-104	R8.2	R8	P-198: depth of field reads depth at full precision and weighs the blur from the two distances	R7	04-NATIVE-LANE-R.md	open	
-105	R8.3	R8	P-213: image-effect constants as floats written once a step	R7	04-NATIVE-LANE-R.md	open	
-106	R8.4	R8	P-185 and P-301: the blur's vertical factor from the frame's aspect; the Gaussian's taps capped	R7	04-NATIVE-LANE-R.md	open	
-107	R8.5	R8	P-207: the underwater warp as a share of the picture	R7	04-NATIVE-LANE-R.md	open	
-108	R8.6	R8	P-289: the glow draws into its own target and the composite only adds; HDR bloom from the real brightness	R7	04-NATIVE-LANE-R.md	open	
-109	R9.1	R9	P-291: each texture cooked in the forms devices sample	S0.1	04-NATIVE-LANE-R.md	open	
-110	R9.2	R9	P-292: the movie file gets a frame table in its header	S0.1	04-NATIVE-LANE-R.md	open	
-111	R10.1	R10	The layout file's next version, cooked beside the old	S0.1	04-NATIVE-LANE-R.md	open	
-112	R10.2	R10	The readers move to the new version; the old version is deleted	S0.1	04-NATIVE-LANE-R.md	open	
-113	R10.3	R10	P-199, P-200, P-210: the dummy image by name, language marks sized to the pane, the A button's pictures by name	S0.1	04-NATIVE-LANE-R.md	open	
-114	R10.4	R10	P-197: square layout units; the 0.75 code and Nebula's own undoing of it go	S0.1	04-NATIVE-LANE-R.md	open	
-115	G6.1	G6	Sound sequences in host order (P-186)	S0.1	05-NATIVE-LANE-G.md	open	
-116	G6.3	G6	Sound lookups by map (P-223)	S0.1	05-NATIVE-LANE-G.md	open	
-117	G6.4	G6	Checked sound data and handles (P-224, P-227, P-228)	S0.1	05-NATIVE-LANE-G.md	open	
-118	G6.5	G6	Streams read ahead; a stream's end by the step clock (P-225, P-226)	S0.1	05-NATIVE-LANE-G.md	open	
-119	G6.6	G6	Movie sound rate and volume (P-271, P-219's movie half)	S0.1	05-NATIVE-LANE-G.md	open	
-120	G6.8	G6	The audio device (P-037, P-071, P-072, P-286)	S0.1	05-NATIVE-LANE-G.md	open	
-121	G7.1	G7	Landing 1: `NMSG` version 2 beside version 1	S0.1	05-NATIVE-LANE-G.md	open	
-122	G7.2	G7	Landing 2: the tag processors on runs (with P-201)	S0.1	05-NATIVE-LANE-G.md	open	
-123	G7.3	G7	Landing 3: the screens, the host and the mod surface on runs	S0.1	05-NATIVE-LANE-G.md	open	
-124	G7.4	G7	Landing 4: code points through the font (P-187)	S0.1	05-NATIVE-LANE-G.md	open	
-125	G7.5	G7	Landing 5: version 1 and the in-text format deleted	S0.1	05-NATIVE-LANE-G.md	open	
-126	G8.1	G8	The save as named, sized records with a version (P-205, P-232)	S0.1	05-NATIVE-LANE-G.md	open	
-127	G8.2	G8	Bounded waits on the game thread (P-272, P-235)	S0.1	05-NATIVE-LANE-G.md	open	
-128	G8.3	G8	Table fields by index, a resource's size by its handle (P-189, P-233)	S0.1	05-NATIVE-LANE-G.md	open	
-129	G8.4	G8	Limits that grow, names without 16-bit hashes (P-192, P-148, P-204)	S0.1	05-NATIVE-LANE-G.md	open	
-130	G9.1	G9	Movie cues fire when the movie's place crosses them (P-203)	G6	05-NATIVE-LANE-G.md	open	
-131	G9.2	G9	The staff roll placed from the music's position (P-206)	G6	05-NATIVE-LANE-G.md	open	
-132	G9.3	G9	The Mii library's own identity (P-268)	G6	05-NATIVE-LANE-G.md	open	
-133	G9.4	G9	Fixed counts in the 2D screens, and a picture size cap (P-208, P-211)	G6	05-NATIVE-LANE-G.md	open	
-134	G9.5	G9	The host's menus: stability (P-306)	G6	05-NATIVE-LANE-G.md	open	
-135	G2.9	G2	Landing 9: the default rate	G2b	05-NATIVE-LANE-G.md	open	
-136	Z.1	Z	Profiles taken again	everything	05-NATIVE-LANE-G.md	open	
-137	Z.2	Z	The end check	everything	05-NATIVE-LANE-G.md	open	
-138	Z.3	Z	The statement and the two builds	everything	05-NATIVE-LANE-G.md	open	
+12	S0.3.1	S0.3	Search main for what the rows name	S0.1	03-NATIVE-STAGE-0.md	landed	d0c611857
+13	S0.3.2	S0.3	Remove what is left	S0.1	03-NATIVE-STAGE-0.md	landed	c975566fd
+14	R1.1	R1	P-052: the renderers' own pipelines at start	S0.2	04-NATIVE-LANE-R.md	landed	6ded5f481
+15	R1.2	R1	P-010: a stage's pipelines made while it loads, a draw never compiles	S0.2	04-NATIVE-LANE-R.md	landed	d0c08ad67
+16	R1.3	R1	N-1067: the present gate waits only on a load screen	S0.2	04-NATIVE-LANE-R.md	landed	4fcf535b2
+17	R1.4	R1	P-065 (Metal): the renderer's own shader texts compiled at build	S0.2	04-NATIVE-LANE-R.md	landed	292b3cc4d
+18	R2.1	R2	A target is read through its own slot; the walk-level counting test	S0.1	04-NATIVE-LANE-R.md	landed	9519e05d7
+19	R2.2	R2	The sampler tables stop filling: P-048, P-056, P-066, P-061	S0.1	04-NATIVE-LANE-R.md	landed	63c679c5f
+20	R2.3	R2	P-059: the cook decides "authored levels" once	S0.1	04-NATIVE-LANE-R.md	landed	720958ef9
+21	R2.4	R2	The player's swapped images	S0.1	04-NATIVE-LANE-R.md	landed	d034370b1
+22	R2.5	R2	P-216 and P-255's first part	S0.1	04-NATIVE-LANE-R.md	landed	884be1caa
+23	G2.1	G2	Landing 1: a sequence starts at its arrival; the step keeps its due times	S0.2	05-NATIVE-LANE-G.md	landed	428c84f7d
+24	G2.2	G2	Landing 2: the lead at whole multiples of 60 Hz	S0.2	05-NATIVE-LANE-G.md	landed	71aa23551
+25	G2.3.1	G2	Landing 3a: the display model; Windows	S0.2	05-NATIVE-LANE-G.md	landed	bc751e350
+26	G2.3.2	G2	Landing 3b: Vulkan and Android present at the asked time	S0.2	05-NATIVE-LANE-G.md	landed	4e97053c9
+27	G2.3.3	G2	Landing 3c: Linux's display clock	S0.2	05-NATIVE-LANE-G.md	landed	b5b205311
+28	G2.3.4	G2	Landing 3d: Apple's display link	S0.2	05-NATIVE-LANE-G.md	landed	bfba5ffa0
+29	G2.3.5	G2	Landing 3e: variable refresh, told by the system or proved from the presents	S0.2	05-NATIVE-LANE-G.md	landed	07beb002c
+30	G2.3.6	G2	Landing 3f: P-281, the Android and Linux host's four faults	S0.2	05-NATIVE-LANE-G.md	landed	771aae085
+31	G2.3.7	G2	Landing 3g: the Android fall-back and the surface vote read the step rate	S0.2	05-NATIVE-LANE-G.md	landed	ee6eeda4d
+32	G2.3	G2	Landing 3h: the picture interval published; P-313's restart hitch	S0.2	05-NATIVE-LANE-G.md	landed	3c62eee29
+33	G2.4	G2	Landing 4: no closing spin where a display time is asked	S0.2	05-NATIVE-LANE-G.md	landed	fdc86be24
+34	G2.5	G2	Landing 5: one arbiter, the clock held, the heat input	S0.2	05-NATIVE-LANE-G.md	landed	54e37d4fe
+35	G6.2	G6	Sends and sound settings as typed records (P-221, P-222)	S0.1	05-NATIVE-LANE-G.md	landed	c8820d8be
+36	G6.7	G6	The surround law (P-193)	S0.1	05-NATIVE-LANE-G.md	landed	b07bdbde8
+37	G10.1	G10	Pacing in the gate: the PC's match run on every landing, the tablet's at 60 and 120 Hz	S0.2	05-NATIVE-LANE-G.md	landed	e687fdc7a
+38	G10.2	G10	FrameTimeline attribution and the baseline report	S0.2	05-NATIVE-LANE-G.md	landed	d6f15dcd1
+39	G10.2m	G10	The first FrameTimeline trace, row 1's method, the stored baseline	S0.2	05-NATIVE-LANE-G.md	landed	91282cc48
+40	G10.3	G10	What the platform and the device offer, logged	S0.2	05-NATIVE-LANE-G.md	landed	4a5719722
+41	G10.4	G10	The performance hint's target, by A/B	S0.2	05-NATIVE-LANE-G.md	landed	c08a9b8cd
+42	G10.4m	G10	G10.3's tablet proofs, how the late share is classified, the baseline rows, the hint's target by A/B	S0.2	05-NATIVE-LANE-G.md	landed	12ec266de
+43	G10.5	G10	The depth rule from ready time, stepping back down by trying	S0.2	05-NATIVE-LANE-G.md	landed	711bf652f
+44	G10.6	G10	The arbiter acts before a miss: ready-time percentile and thermal forecast	S0.2	05-NATIVE-LANE-G.md	landed	13d449671
+45	G10.7	G10	Image count and queue bound, where G10.2 shows buffer stuffing	S0.2	05-NATIVE-LANE-G.md	landed	bacf96561
+46	G10.8	G10	The frame-rate vote at 60 Hz	S0.2	05-NATIVE-LANE-G.md	landed	d4b84e276
+47	G10.9	G10	Game Mode, sustained performance, and the weak-device heat tests	S0.2	05-NATIVE-LANE-G.md	landed	49ff73818
+48	G10.5m	G10	The tablet session for G10.5 to G10.9: the display stall traced to a named cause, and the Swappy A/B	S0.2	05-NATIVE-LANE-G.md	landed	e1cbb2080
+49	G10.11	G10	The GPU's cost on the tablet cut: the scene's depth stored only where a later pass reads it	S0.2	05-NATIVE-LANE-G.md	landed	61d7e2f02
+50	G10.12	G10	120 Hz on Android: the game and the touch controls in one layer, fewer jumps	S0.2	05-NATIVE-LANE-G.md	landed	ea01c0331
+51	G10.14	G10	The first start's settings from a measured probe, dynamic resolution on, and two refreshes at 60 Hz after a stage load	S0.2	05-NATIVE-LANE-G.md	landed	43e33ed6d
+52	G10.13	G10	A load's end: the step clock held until the scene's pictures show, a still picture's misses counted apart	S0.2	05-NATIVE-LANE-G.md	landed	f4aa48f95
+53	G10.14c	G10	The display reports on every device: present timing judged, display timing or none where it fails	S0.2	05-NATIVE-LANE-G.md	landed	2d168dcbb
+54	G1.1	G1	The record: the device's own motion, a pointer in the picture's terms, one fixed space for speed	S0.2	05-NATIVE-LANE-G.md	landed	e986bcc89
+55	G1.2	G1	Connection, language, rumble and battery, behaviour by input	S0.2	05-NATIVE-LANE-G.md	landed	ea54907a6
+56	G1.3	G1	Sticks: one radial dead zone, the Nunchuk's centre	S0.2	05-NATIVE-LANE-G.md	landed	ea54907a6
+57	G1.4	G1	Presses latched between reads	S0.2	05-NATIVE-LANE-G.md	landed	ea54907a6
+58	G1.5	G1	Windows: the controller worker and the pointer buttons; the parts of P-244 left	S0.2	05-NATIVE-LANE-G.md	landed	c536da614
+59	G2.6	G2	Landing 6: the pointer and the menu cursor at the picture's moment	S0.2,G1	05-NATIVE-LANE-G.md	landed	faf850f0d
+60	G2.7	G2	Landing 7: every camera cut and warp stated; `camera_epoch` read by the host	S0.2,G1	05-NATIVE-LANE-G.md	landed	faf850f0d
+61	R3.1	R3	The cook writes `CBLK` and `CROW`; a load-time check proves them	R2,S0.3	04-NATIVE-LANE-R.md	landed	08bf224fe
+62	R3.2a	R3	The switch and `paths new`: both paths of a group in two runs of one build	R2,S0.3	04-NATIVE-LANE-R.md	landed	13f5be4bc
+63	R3.2b	R3	`FORM`'s kind written at the cook	R2,S0.3	04-NATIVE-LANE-R.md	landed	4ada045a1
+64	R3.2c	R3	The game's sources: floats behind setters that mark a change; getters that read mark nothing	R2,S0.3	04-NATIVE-LANE-R.md	landed	a22daa471
+65	R3.2d	R3	The engine; group "plain unlit"; P-173	R2,S0.3	04-NATIVE-LANE-R.md	landed	37766651f
+66	R3.3	R3	Group "plain lit"	R2,S0.3	04-NATIVE-LANE-R.md	landed	37766651f
+67	R3.4	R3	Group "alpha-tested"	R2,S0.3	04-NATIVE-LANE-R.md	landed	37766651f
+68	R3.5	R3	Group "blended"	R2,S0.3	04-NATIVE-LANE-R.md	landed	09f052b48
+69	R3.6	R3	Group "water and indirect"	R2,S0.3	04-NATIVE-LANE-R.md	landed	09f052b48
+70	R3.7	R3	Group "billboard materials"	R2,S0.3	04-NATIVE-LANE-R.md	landed	09f052b48
+71	R3.8	R3	The replacing passes (P-309)	R2,S0.3	04-NATIVE-LANE-R.md	landed	09f052b48
+72	R3.9	R3	Shader forms: the cooked programs (P-303, P-304)	R2,S0.3	04-NATIVE-LANE-R.md	landed	45a619f00
+73	R3.10	R3	Shader forms: the 19 hand-written programs (P-299)	R2,S0.3	04-NATIVE-LANE-R.md	landed	45a619f00
+74	R3.11	R3	Sources take the clips' floats as given	R2,S0.3	04-NATIVE-LANE-R.md	landed	45a619f00
+75	R3.12	R3	Direct3D 11: P-060 and P-064 measured again; P-297's first part	R2,S0.3	04-NATIVE-LANE-R.md	landed	45a619f00
+76	R3.13	R3	The last landing: the old path is deleted	R2,S0.3	04-NATIVE-LANE-R.md	landed	45a619f00
+77	R4.0	R4	The frame	R3	04-NATIVE-LANE-R.md	landed	93911ea83
+78	R4.1	R4	Quads, then fans	R3	04-NATIVE-LANE-R.md	landed	b04120a55
+79	R4.2	R4	Strips	R3	04-NATIVE-LANE-R.md	landed	b04120a55
+80	R4.3	R4	Shadows	R3	04-NATIVE-LANE-R.md	landed	8feb862ce
+81	R4.4	R4	Particles	R3	04-NATIVE-LANE-R.md	landed	fc0b68e8b
+82	R4.5	R4	Widened lines and points	R3	04-NATIVE-LANE-R.md	landed	b04120a55
+83	R4.6	R4	2-D gauges and glows	R3	04-NATIVE-LANE-R.md	landed	34c7eaea1
+84	R4.7	R4	The seven mod draw-service sites	R3	04-NATIVE-LANE-R.md	landed	0a7df9fda
+85	R4.8	R4	Draw lists	R3	04-NATIVE-LANE-R.md	landed	2c2425832
+86	R4.9	R4	The last landing	R3	04-NATIVE-LANE-R.md	landed	05f92a82a
+87	R4v.1	R4v	A view is one record	R4	04-NATIVE-LANE-R.md	landed	86d269b7a
+88	R4v.2	R4v	Translucent draws are ordered per view at the picture's camera (done in R7.2)	R4	04-NATIVE-LANE-R.md	landed	96d97ef63
+89	R5.1	R5	The game writes a block's joints once a step; the list's joints uploaded once; the shared compute pass; group "one joint"	R4v	04-NATIVE-LANE-R.md	landed	dbc770585
+90	R5.2	R5	Many rigid joints	R4v	04-NATIVE-LANE-R.md	landed	dbc770585
+91	R5.3	R5	Weighted (skinned) blocks	R4v	04-NATIVE-LANE-R.md	landed	dbc770585
+92	R5.4	R5	Billboard and calc mode 1	R4v	04-NATIVE-LANE-R.md	landed	dbc770585
+93	R5.5	R5	Calc mode 2	R4v	04-NATIVE-LANE-R.md	landed	ebdb2d146
+94	R5.6	R5	Eye-space blocks; fog per view (P-239's fog part); the sky follows each view (P-156's sky line)	R4v	04-NATIVE-LANE-R.md	landed	ebdb2d146
+95	R5.7	R5	Culling by a bound over both steps; ring runs through an instance row (P-046); P-255's skeleton part	R4v	04-NATIVE-LANE-R.md	landed	ca7d0e13f
+96	R5.8	R5	The last landing: the CPU compose is deleted	R4v	04-NATIVE-LANE-R.md	landed	696f998c9
+97	R6.1	R6	The actors' lights	R5	04-NATIVE-LANE-R.md	landed	ba21111df
+98	R6.2	R6	Point lights	R5	04-NATIVE-LANE-R.md	landed	716fcac9f
+99	R6.3	R6	The player's light	R5	04-NATIVE-LANE-R.md	landed	ba21111df
+100	R6.4	R6	The map's lights	R5	04-NATIVE-LANE-R.md	landed	ba21111df
+101	R6.5	R6	The game half, replay identical: an actor tests its own area first (P-152); a shadow keeps its drop (P-140)	R5	04-NATIVE-LANE-R.md	landed	0a4614033
+102	R6.6	R6	P-190: the normal map final at the cook, found once at load, lit per pixel from the light table	R5	04-NATIVE-LANE-R.md	landed	56b17d063
+103	R6.7	R6	The last landing: the numbered places and `MaterialAmbient` are deleted	R5	04-NATIVE-LANE-R.md	landed	f0fba1c17
+104	G3.1	G3	The pool and the fork-and-join call; the run lists made safe	S0.2,R6	05-NATIVE-LANE-G.md	landed	42f7b849a
+105	G3.2	G3	Visibility's judge	S0.2,R6	05-NATIVE-LANE-G.md	landed	42f7b849a
+106	G3.3	G3	Collision queries with caller buffers; shadows on workers	S0.2,R6	05-NATIVE-LANE-G.md	landed	42f7b849a
+107	G3.4	G3	Animation without callbacks	S0.2,R6	05-NATIVE-LANE-G.md	landed	958845b59
+108	G3.5	G3	Particles without callbacks	S0.2,R6	05-NATIVE-LANE-G.md	landed	058f50b5d
+109	G3.6	G3	The frame list's recorders	S0.2,R6	05-NATIVE-LANE-G.md	landed	46e4372bf
+110	G3.7	G3	First-call stores; the shared state closed	S0.2,R6	05-NATIVE-LANE-G.md	landed	c2bbc981f
+111	G4.0	G4	Take the step-speed commits already written	G3	05-NATIVE-LANE-G.md	landed	041e10ddc
+112	G4.1	G4	Collision	G3	05-NATIVE-LANE-G.md	landed	041e10ddc
+113	G4.2	G4	Gravity, sensors, the judge	G3	05-NATIVE-LANE-G.md	landed	041e10ddc
+114	G4.3	G4	Arenas, pools, emitters	G3	05-NATIVE-LANE-G.md	landed	bf2aea053
+115	G4.4	G4	Small walks	G3	05-NATIVE-LANE-G.md	landed	bf2aea053
+116	G5.1	G5	Landing 1: the "seen" judge on the reference volume	G4,R4	05-NATIVE-LANE-G.md	landed	d047f8c28
+117	G5.2	G5	Landing 2: running split from the judge	G4,R4	05-NATIVE-LANE-G.md	landed	d047f8c28
+118	G5.3	G5	Landing 3: drawing culled per picture	G4,R4	05-NATIVE-LANE-G.md	landed	90ea454a3
+119	G5.4	G5	Landing 4: the actors' own skips	G4,R4	05-NATIVE-LANE-G.md	landed	59a5cfefe
+120	G5.5	G5	Landing 5: the measure and the choice	G4,R4	05-NATIVE-LANE-G.md	landed	c2bbc981f
+121	R7.1	R7	Landing 1: each pass states its reads and writes; the recorded-list fixtures	R6	04-NATIVE-LANE-R.md	landed	1b3dd2247
+122	R7.2	R7	Landing 2: the planner; the mirror's own target; the capture's late answer; translucent order per view	R6	04-NATIVE-LANE-R.md	landed	96d97ef63
+123	R7.3	R7	Landing 3: instances, loads and stores, resolves, transient attachments; clears as load actions; copies read through a swizzle	R6	04-NATIVE-LANE-R.md	landed	37d3e2203
+124	R7.4	R7	Landing 4: barriers from the plan; each backend's set trade deleted	R6	04-NATIVE-LANE-R.md	landed	987ec486b
+125	R7.5	R7	Landing 5: one instance under parallel recording	R6	04-NATIVE-LANE-R.md	landed	db1ebd52d
+126	R7.6	R7	Landing 6: the after-scene instance; the cover's single draw; the phone's bloom setting	R6	04-NATIVE-LANE-R.md	landed	aed8804e6
+127	R7.7	R7	Landing 7: targets beside the old at a size change; upscalers and frame generation made ahead; the game no longer waits for the queue at a window change	R6	04-NATIVE-LANE-R.md	landed	7cc69bd06
+128	R7.8	R7	Renderer stability left after landings 1 to 7	R6	04-NATIVE-LANE-R.md	landed	7cc69bd06
+129	G2.8	G2	Landing 8: the cost of a picture	G2a,R5,R7	05-NATIVE-LANE-G.md	landed	409aedbba
+130	R8.1	R8	P-300: passes read the depth target by name; masks in a target of their own	R7	04-NATIVE-LANE-R.md	landed	adfaa3571
+131	R8.2	R8	P-198: depth of field reads depth at full precision and weighs the blur from the two distances	R7	04-NATIVE-LANE-R.md	landed	adfaa3571
+132	R8.3	R8	P-213: image-effect constants as floats written once a step	R7	04-NATIVE-LANE-R.md	landed	28b51d1ab
+133	R8.4	R8	P-185 and P-301: the blur's vertical factor from the frame's aspect; the Gaussian's taps capped	R7	04-NATIVE-LANE-R.md	landed	28b51d1ab
+134	R8.5	R8	P-207: the underwater warp as a share of the picture	R7	04-NATIVE-LANE-R.md	landed	28b51d1ab
+135	R8.6	R8	P-289: the glow draws into its own target and the composite only adds; HDR bloom from the real brightness	R7	04-NATIVE-LANE-R.md	landed	0c30a0cc6a
+136	R9.1	R9	P-291: each texture cooked in the forms devices sample	S0.1	04-NATIVE-LANE-R.md	landed	5a3092677
+137	R9.2	R9	P-292: the movie file gets a frame table in its header	S0.1	04-NATIVE-LANE-R.md	landed	b8b02d46c
+138	R10.1	R10	The layout file's next version, cooked beside the old	S0.1	04-NATIVE-LANE-R.md	landed	d752d6a6f
+139	R10.2	R10	The readers move to the new version; the old version is deleted	S0.1	04-NATIVE-LANE-R.md	landed	50ca8eab5
+140	R10.3	R10	P-199, P-200, P-210: the dummy image by name, language marks sized to the pane, the A button's pictures by name	S0.1	04-NATIVE-LANE-R.md	landed	dab08d77e
+141	R10.4	R10	P-197: square layout units; the 0.75 code and Nebula's own undoing of it go	S0.1	04-NATIVE-LANE-R.md	landed	dab08d77e
+142	G6.1	G6	Sound sequences in host order (P-186)	S0.1	05-NATIVE-LANE-G.md	landed	58be50011
+143	G6.3	G6	Sound lookups by map (P-223)	S0.1	05-NATIVE-LANE-G.md	landed	2b387a2eb
+144	G6.4	G6	Checked sound data and handles (P-224, P-227, P-228)	S0.1	05-NATIVE-LANE-G.md	landed	2757921f8
+145	G6.5	G6	Streams read ahead; a stream's end by the step clock (P-225, P-226)	S0.1	05-NATIVE-LANE-G.md	landed	a91887afe
+146	G6.6	G6	Movie sound rate and volume (P-271, P-219's movie half)	S0.1	05-NATIVE-LANE-G.md	landed	ee3ae8e4e
+147	G6.8	G6	The audio device (P-037, P-071, P-072, P-286)	S0.1	05-NATIVE-LANE-G.md	landed	2479a5c59
+148	G7.1	G7	Landing 1: `NMSG` version 2 beside version 1	S0.1	05-NATIVE-LANE-G.md	landed	75022c7a0
+149	G7.2	G7	Landing 2: the writer and the tag processors on runs, and the text-layout test	S0.1	05-NATIVE-LANE-G.md	landed	0208b4a74
+150	G7.2b	G7	Landing 2b: text boxes hold runs (with P-201)	S0.1	05-NATIVE-LANE-G.md	landed	8853ff9bf
+151	G7.3	G7	Landing 3: the screens, the host and the mod surface on runs	S0.1	05-NATIVE-LANE-G.md	landed	7c0df1de2
+152	G7.4	G7	Landing 4: code points through the font (P-187)	S0.1	05-NATIVE-LANE-G.md	landed	71ed2fd37
+153	G7.5	G7	Landing 5a: P-237's last parts, the shared helpers bounded and checked	S0.1	05-NATIVE-LANE-G.md	landed	1d5e43ba4
+154	G7.5b	G7	Landing 5b: the message API on runs; version 1 and the in-text format deleted	S0.1	05-NATIVE-LANE-G.md	landed	8a4cedcdb
+155	G8.1a	G8	The save's faults in today's form: the value chunk's size, a chunk's failure, archive names, allocations, a taken flag hash refused (P-232's items)	S0.1	05-NATIVE-LANE-G.md	landed	7356f8e3f
+156	G8.1b	G8	The save as named, sized records with a version; Nebula.sav version 4 converted once (P-232, P-205's records)	S0.1	05-NATIVE-LANE-G.md	landed	799a765f4
+157	G8.1c	G8	Console saves only through the importer; GameData.bin converted once and kept (P-205)	S0.1	05-NATIVE-LANE-G.md	landed	9d9f775ff
+158	G8.2	G8	Bounded waits on the game thread (P-272, P-235)	S0.1,G2a	05-NATIVE-LANE-G.md	landed	43ae2d4da
+159	G8.3	G8	Table fields by index, a resource's size by its handle (P-189, P-233)	S0.1	05-NATIVE-LANE-G.md	landed	69f161334
+160	G8.4	G8	Limits that grow, names without 16-bit hashes (P-192, P-148, P-204)	S0.1	05-NATIVE-LANE-G.md	landed	4c48f8902
+161	G9.1	G9	Movie cues fire when the movie's place crosses them (P-203)	G6	05-NATIVE-LANE-G.md	landed	7fa775e96
+162	G9.2	G9	The staff roll placed from the music's position (P-206)	G6	05-NATIVE-LANE-G.md	landed	7fa775e96
+163	G9.3	G9	The Mii library's own identity (P-268)	G6	05-NATIVE-LANE-G.md	landed	7fa775e96
+164	G9.4	G9	Fixed counts in the 2D screens, and a picture size cap (P-208, P-211)	G6	05-NATIVE-LANE-G.md	landed	7fa775e96
+165	G9.5	G9	The host's menus: stability (P-306)	G6	05-NATIVE-LANE-G.md	landed	7fa775e96
+166	G2.9	G2	Landing 9: the default rate	G2b	05-NATIVE-LANE-G.md	open	
+167	G10.15	G10	Nebula's far drawing and curved surfaces within the GPU budget, faded so nothing pops	S0.2	05-NATIVE-LANE-G.md	landed	eec8d2c07
+168	G10.16	G10	The frame's two full-screen copies cut: the draw-back gone, the last passes drawn into the swap chain image	S0.2	05-NATIVE-LANE-G.md	open	
+169	G10.10	G10	Pacing invisible on every device	S0.2	05-NATIVE-LANE-G.md	open	
+170	G10.14b	G10	Two refreshes at 60 Hz after a stage load: the depth's way back down predicted, its overheads read at every depth	S0.2	05-NATIVE-LANE-G.md	open	
+171	Z.1	Z	Profiles taken again	everything	05-NATIVE-LANE-G.md	landed	b1103768a
+172	Z.2	Z	The end check	everything	05-NATIVE-LANE-G.md	open	
+173	Z.3	Z	The statement and the two builds	everything	05-NATIVE-LANE-G.md	open	

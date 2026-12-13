@@ -52,6 +52,9 @@ NEVER_TRACED = ("build/windows-asan", "unit/game-asan", "tour-asan/*", "mods-asa
 # What a run alone can play: the suites of the game's runner (the engine's tests and the tours of every disc and renderer).
 TRACEABLE = ("engine/*", "tour/d3d12", "tour/vulkan", "tour/d3d11", "tour-RMG*/*")
 RENDERERS = ("d3d12", "vulkan", "d3d11")
+# A repair of these checks is not traced by a played run, but names the landings since the last long run that passed the check: the
+# repair's work bisects them (the planner's order of 11-30; plan.py gives such a repair first, live.FIRST_CHECKS).
+BISECT_CHECKS = ("speed/anchor",)
 # A check the long run no longer has (B15 point 7): its old rows are read and nothing is done.
 GONE = ("measure/route",)
 NEVER_TEXT = "%s is one of the checks never traced to a landing (the sanitizer, coverage, soak, measure, stress, tablet and GitHub checks)"
@@ -362,6 +365,15 @@ def traced_text(t, work_of_move):
     return "Not traced: %s.%s" % (t.why, (" Landings between: %s." % between) if between else "")
 
 
+def bisect_text(found, work_of_move):
+    """The words of a drift's repair about the landings to bisect: `found` is candidates()' (moves, why none can be)."""
+    moves, why = found
+    if not moves:
+        return "Bisect the day's landings: the record names none (%s)." % why
+    return "Bisect these landings since the last long run that passed it, oldest first: %s." % "; ".join(
+        "%s (%s)" % (m["commit"][:9], work_of_move(m)) for m in moves)
+
+
 def results(run, ctx):
     """The step. Returns the report's data: {"opened", "counted", "faults", "confirmed", "pictures", "lines", "traces"}; with ctx.dry it
     changes nothing and `lines` says what it would do."""
@@ -429,6 +441,8 @@ def results(run, ctx):
                 commit = t.landing["commit"]
                 items = [ctx.branch_item(b) for b in t.landing["branches"]]
                 step = next((i[1] for i in items if i and i[0] == "step"), "-")
+        if check in BISECT_CHECKS:
+            traced = bisect_text(candidates(run.commit, run.started, check, rows, moves), move_work)
         note = note_for(run, row, tests, traced, again)
         what = {"fail": "fail", "stress": "stress", "worse": "worse"}[kind]
         say("  %-28s %-7s %s repair of kind %s: %s" % (check, row["state"], "would open a" if ctx.dry else "opens a", what, note[:200]))
@@ -530,11 +544,39 @@ def write_report(run, out, ctx):
 
 # ---- the newest long run, for plan.py status and the owner's page ---------------------------------------------------
 
+def hold_file(lock):
+    """The hold on the automatic long start (gate.py long-hold): long-hold.txt beside the long lock."""
+    return pathlib.Path(lock).parent / "long-hold.txt"
+
+
+def long_hold(lock):
+    """(since, who, why) of the hold, None when the automatic long start is not held. A file that cannot be read as three cells
+    holds too."""
+    path = hold_file(lock)
+    if not path.exists():
+        return None
+    cells = path.read_text(encoding="utf-8", errors="replace").strip().split("\t", 2)
+    return tuple(cells + ["?"] * (3 - len(cells)))
+
+
+def held_starts(work, since):
+    """[(time, commit)] of the automatic starts the hold that stands since `since` stopped (<work>/long-held.tsv)."""
+    try:
+        lines = (pathlib.Path(work) / "long-held.tsv").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [(c[0], c[1]) for c in (line.split("\t") for line in lines) if len(c) >= 3 and c[2] == since]
+
+
 def newest_long(work, now=None, alive=None, lock="D:/NebulaWork/plan/long.lock"):
     """One line about the newest whole long run: when, commit, verdict, the repairs it opened; `running since HH:MM` while one runs."""
     import lockholder
     alive = alive or (lambda pid: False)
     parts = []
+    hold = long_hold(lock)
+    if hold is not None:
+        parts.append("automatic start HELD since %s by %s (%s), %d held" % (hold[0].replace("T", " "), hold[1], hold[2],
+                                                                            len(held_starts(work, hold[0]))))
     holder = pathlib.Path(lock) / "holder.txt"
     if holder.exists():
         text = holder.read_text(encoding="utf-8", errors="replace").strip()
@@ -671,7 +713,9 @@ def land_pictures_for(gate, args, ctx):
             done = sh(*a)
             if done.returncode != 0:
                 return "not landed: git %s: %s" % (a[0], (done.stderr or done.stdout).strip()[-200:])
-        sha, why = picture_tool.approve_landing(tree, run.folder, picture_tool.STORE, picture_rechecker(run, tree), gate.GIT)
+        # carry: PICTURES-CHANGE.txt on main holds the lines of steps landed since the last section's check (mend M-006); the
+        # nightly approval marks the lines its pictures used and leaves the file to that check.
+        sha, why = picture_tool.approve_landing(tree, run.folder, picture_tool.STORE, picture_rechecker(run, tree), gate.GIT, carry=True)
         if why:
             return "not landed: " + why
         if sha is None:

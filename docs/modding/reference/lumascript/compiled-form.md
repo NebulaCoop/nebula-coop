@@ -22,13 +22,13 @@ LumaLink compiles LumaScript to C, then to machine code in your mod's own librar
   , `lum/mod.c` (`luma_mod`, `start`, `stop`). The C is C17, no compiler extensions but those named
    here, so any clang of the pinned version compiles it the same way.
 3. Each platform of `code.platforms` is compiled and linked with LumaLink's own clang and lld (one pinned LLVM
-   version per LumaLink release; LLVM 22.1.6 now, the version `crates/luma-validate/tests/data/build.sh` uses), with
+   version per LumaLink release; LLVM 22.1.6 now), with
    the run-time support and the mod's C sources, into `code/<platform>/mod.<ending>`.
 4. The validator runs on the result before packing; a finding stops the pack, as for any mod.
 
 ## Targets and flags
 
-LumaLink's flags (`crates/lumascript/src/emit.rs` `C_FLAGS`, `crates/lumalink-core/src/build.rs` `TARGETS`).
+The flags LumaLink compiles a mod's C with:
 
 Common: `-std=c17 -O2 -nostdlib -ffreestanding -fno-stack-protector -fvisibility=hidden -fno-builtin-malloc
 -fno-common -Wall -Werror=implicit-function-declaration -Wframe-larger-than=4096 -Werror=frame-larger-than
@@ -47,18 +47,27 @@ the Windows targets each object also takes `-mno-incremental-linker-compatible`.
 |---|---|---|
 | `windows-x64` | `x86_64-pc-windows-msvc` | lld-link `-shared /NOENTRY /NODEFAULTLIB /NOIMPLIB /Brepro` |
 | `windows-arm64` | `aarch64-pc-windows-msvc` | the same |
-| `linux-x64`, `linux-arm64` | `x86_64-` / `aarch64-unknown-linux-gnu`, `-fPIC -fno-use-init-array` | ld.lld `-shared --build-id=none --hash-style=gnu -z defs -z noexecstack -T luma_ctors.ld` |
+| `linux-x64`, `linux-arm64` | `x86_64-` / `aarch64-unknown-linux-gnu`, `-fPIC -fno-use-init-array`; arm64 also `-mno-outline-atomics` | ld.lld `-shared --build-id=none --hash-style=gnu -z defs -z noexecstack --script luma_ctors.ld` |
 | `android-arm64`, `android-x64` | `aarch64-` / `x86_64-linux-android24`, `-fPIC -fno-use-init-array`; arm64 also `-mno-outline-atomics` | the same and `-z max-page-size=16384` |
 | `macos-arm64`, `macos-x64` | `arm64-` / `x86_64-apple-macos12.0`, `-fPIC` | ld64.lld `-dynamiclib -undefined error -adhoc_codesign -install_name @rpath/mod.dylib -platform_version macos 12.0 12.0` |
-| `ios-arm64` | `arm64-apple-ios15.0`, `-fPIC` | the same with `-platform_version ios 15.0 15.0`; the device signs it again when the mod is installed |
+| `ios-arm64` | `arm64-apple-ios15.0`, `-fPIC` | the same with `-platform_version ios 15.0 15.0`; an iPhone or iPad never runs it (iOS runs only code signed with the app); the iOS Simulator does |
+
+On arm64 Linux and Android, atomics are inline: clang's own default there depends on the machine
+that builds (it calls `__aarch64_*` helpers when it finds a GCC 9.3.1 or newer), and those helpers
+live in a runtime a mod does not link.
+
+`lumalink build` with no `--platform` builds every platform the game runs on and every platform the
+mod's `luma.json` lists already. Windows on ARM runs the game's x64 build, which loads a mod's
+`windows-x64` code, and iOS lets no app load code it did not come with, so `windows-arm64` and
+`ios-arm64` are built only when named with `--platform` or listed.
 
 - The libraries import nothing but what `luma.h` and the loader allow (the compiler's `memcpy`,
   `memset`, `memmove` and, on the MSVC targets, the stack probe, all given by `luma.h`'s freestanding helpers; F,
   1.1). A LumaScript mod with C sources is held to the same: its C may not call the C library either (no `malloc`,
   no `printf`); it has the run-time support's functions and `luma.h`.
-- The gate builds one mod for all nine and reads each library as its platform's loader will
-  (`tools/lumacore/check_luma_platforms.py`: its form, `luma_mod` exported, no import from the system, no executable
-  stack, constructors out of `.init_array`, 16 KiB pages on Android, the Mach-O platform and signature).
+- Each library is checked as its platform's loader will read it: its form, `luma_mod` exported, no import from the
+  system, no executable stack, constructors out of `.init_array`, 16 KiB pages on Android, the Mach-O platform and
+  signature.
 - On Windows the validator reads a library's unwind tables as the system's unwinder will, in a crash too: every
   `.pdata` entry in code, in order, and the unwind data it names in the library, of a known form, any chain ending.
   A library whose tables do not hold is a damaged PE file (L502) and is not loaded.
@@ -78,6 +87,7 @@ bytes.
 | struct `S`, enum `E` of module `m` | `lm_m__S`, `lm_m__E` |
 | a hook | `lm_hook_<n>` (n: the hook's place in the module, from 0) |
 | a task | `lm_task_<n>` and its frame struct `lm_task_<n>_frame` |
+| `==` on a struct or an enum with values | `lm_eq_<n>` in `lm.h`, one function per type, calling those of the types it holds |
 | `export c fn f` | `f`, hidden visibility: callable from the mod's own C, never from the game |
 | run-time support | `lumart_*` |
 
@@ -92,7 +102,7 @@ Every game name the script uses is one `LumaImport` row, built by the compiler, 
 | a class in a test `is_a`, a `ref<C>`, a `class X : C` | `LUMA_IMPORT_CLASS`; slot `int32_t lm_class_<n>` |
 | a size (`class X : C`, game structs by value) | `LUMA_IMPORT_SIZE` |
 | `hook` / `wrap` / `replace` | `LUMA_IMPORT_HOOK` with kind 0 / 2 / 3; `after` is kind 1 |
-| `optional MR::foo` | the row with `LUMA_OPTIONAL`; a null slot is `none` to the script |
+| `optional MR::foo(..)` | the row with `LUMA_OPTIONAL` when no plain call needs it; the slot tested before the call, a null slot `none` (`false` for no result) |
 | a service `use svc.net.local` | a `LUMA_IMPORT_SERVICE` row (`LUMA_OPTIONAL` with `use optional`) |
 
 Rows are sorted (name, kind); one name used many times is one row. The overload a script call chooses
@@ -127,25 +137,25 @@ script names are `LUMA_ARG(call, n, T)` (n from 1; `call->args[0]` is `this`, `s
 - Constructors and destructors: before and after only (luma.h; validator L512 refuses a wrap); `call->result` is null.
 - A script error inside a hook: the hook's body returns early through the status path: a
   `before` returns 0 (no skip), an `after` leaves the result as the game made it, a wrap that has not proceeded calls
-  `core->proceed(call)`, a `replace` that has not written its result writes the game's: it calls
-  `call->function->invoke` with the mod's flag for that function set (so it does not re-enter itself). A non-void
+  `core->proceed(call)`, a `replace` gives the game's result by `core->proceed(call)` with the mod's flag for that
+  function down (the wraps after it, then the function; not by `invoke`, which would run every hook twice). A non-void
   `replace` with no result to give is a compile error ("a replace must give a result on every path").
 
 ## Values across the boundary
 
-| Language type (language 3, 7.2) | C in the generated code | To or from the game |
+| Language type | C in the generated code | To or from the game |
 |---|---|---|
 | `bool` | `uint8_t` | the game's `bool` (1 byte on every target of 1.1.1) |
 | integers, `f32`, `f64` | `int8_t` ... `uint64_t`, `float`, `double` | the same |
-| `vec2 vec3 vec4 quat` | `struct { float x, y(, z(, w)); }` | `TVec3f` / `Vec3f` by value or `const &`: the address of a copy; a `Vec3f *` result: copied when the call returns |
-| `mat34` | `float[3][4]` | `MtxPtr`, `const TPos3f &` |
-| `color` | `struct { float r, g, b, a; }` | not a game type; converted by the service that takes it |
+| `vec2 vec3 vec4 quat` | `lm_vec2` ... `lm_quat`: `struct { float x, y(, z(, w)); }` | `TVec3f` / `Vec3f` by value or `const &`: the address of a copy; a `Vec3f *` result: copied when the call returns |
+| `mat34` | `lm_mat34`: `struct { float m[3][4]; }` | `MtxPtr`, `const TPos3f &` |
+| `color` | `lm_color`: `struct { float r, g, b, a; }` | not a game type; converted by the service that takes it |
 | `text` | `lumart_text` (pointer to a counted, NUL-ended UTF-8 buffer) | `const char *`: the buffer's bytes for the call; a `const char *` result: copied into a new `text` |
 | `bytes`, containers | `lumart_bytes`, `lumart_list` ... (pointer to counted storage, copy on write) | do not cross to the game |
 | `T?` | `struct { uint8_t some; T value; }`; a view's `none` is a null pointer | a game pointer that may be null |
 | a view of a game class | `void *` | the object's address; fields at `base + lm_off_<n>` |
-| `ref<C>` | `lumart_ref` | never crosses; `get` gives a view |
-| tuples, structs, enums of the mod | C structs and tagged unions in source order | `c struct` only |
+| `ref<C>` | `lumart_ref` | never crosses to the game; `get` gives a view; to the mod's own C as it is |
+| tuples, structs, enums of the mod | C structs and tagged unions in source order | do not cross; a `c struct` is the C struct of its name as written, in `lm_exports.h`, and crosses to the mod's own C by value |
 
 A game function is called through its slot: the compiler fills `void* args[1 + n]` with `this` (or null) and the
 address of each argument (a copy for values), calls `lm_fn_<n>->invoke(args, &result)`, and converts the result.
@@ -172,18 +182,14 @@ depends on another mod's), freestanding: no C library, no OS call, nothing impor
 
 ## Memory
 
-- Where it comes from: LumaCore has no allocator today, and a library that imports nothing cannot reach the
-  system's. LumaCore gives `void* (*alloc)(const LumaMod* mod, uint64_t size, uint64_t align)` and
-  `void (*free)(const LumaMod* mod, void* p)` at the end of `LumaCore` (its `size` field makes the addition safe),
-  counted per mod so the **Mods** page can show each mod's memory and the kernel frees what is left when a mod is
-  taken out. Until then a LumaScript mod cannot be built: the compiler refuses with
-  "the game gives no memory to mods yet (lumascript-abi 7.1)".
-- `lumart` keeps its own small-block pools on top (sizes 16 to 512 bytes in steps), taking 64 KiB pages from
-  `alloc`; larger blocks go straight to `alloc`.
-- Out of memory (`alloc` returns null) is a script error ("out of memory: <n> bytes") at the line that asked;
-  inside `lumart` with no line to give (growing the scratch) it is reported against the hook or task
-  running, and if even the report cannot be made, `__builtin_trap`: a fault, which the guard catches and
-  turns into "the mod was switched off", naming it.
+- Where it comes from: a library that imports nothing imports none of the system's allocators. LumaCore gives
+  `void* (*alloc)(const LumaMod* mod, uint64_t size, uint64_t align)` and `void (*free)(const LumaMod* mod, void* p)`
+  (luma.h), counted per mod so the **Mods** page can show each mod's memory and the kernel frees what is left when
+  a mod is taken out.
+- `lumart` keeps its own small-block pools on top (16, 32, 48, 64, 96, 128, 192, 256, 384 and 512 bytes), taking
+  64 KiB pages from `alloc`; larger blocks go straight to `alloc`.
+- Out of memory (`alloc` returns null) is script error S0911 ("out of memory: <n> bytes") at the line that
+  asked, growing the scratch included; the mod goes on.
 - Counted values (text, bytes, containers): a count in the block; copy on write; no cycles can be
   made, so no collector.
 
@@ -198,8 +204,8 @@ before a use, `lumart_scratch_release` once the text is used (logged, copied int
 call it went to), and every generated function that uses the scratch gives back to its own mark on its way out and at
 a task's park, so a script error between loses nothing and a mod with no frame handler never grows it. A builder being
 written is the top; one left below bytes a script error kept moves past them. Uses: every log and fact line, an
-interpolated text before its copy (one allocation, not two), and a `const char *` C-6 marks `in` (`FnTy::transient`:
-that text is never kept).
+interpolated text before its copy (one allocation, not two), and a `const char *` the self-description marks `in`
+(that text is never kept).
 
 ## Handles (`ref<C>`)
 
@@ -211,7 +217,7 @@ that text is never kept).
   the object's slot and bumps its generation. Removing a hook after loading needs a call luma.h does not have today,
   `int32_t (*unhook)(const LumaMod*, const LumaFunction*, uint32_t kind, LumaHook, void* user)`; until
   then the hook stays once added and returns at once when the table is empty.
-- `get` on an empty handle gives `none`; `h!.get` on one is a script error.
+- `get` on an empty handle gives `none`; `h!.get()` on one is a script error.
 
 ## Tasks (`task`, `wait`, states)
 
@@ -227,17 +233,20 @@ that text is never kept).
 
 ## Start and stop
 
-`luma_mod.start(core, mod)`: stores `core` and `mod`; for each service the script uses, `core->service(name,
-major, minor)` (until 1.1's import rows), a null result returning non-zero after `core->log` names the service and
-the version wanted; runs the module-level `let`s and every `on start` in module order. A script error in `on start`
-returns non-zero (the mod stays off, the log line names the line). `stop`: stops every task, removes every hook it
-added with `core->hook` (1.1's `unhook`), releases every value (the kernel then frees what `alloc` gave, 7.1).
+The services a script uses and its hooks are rows of its import list, which the loader binds before `start` (an
+optional service's slot is null when it is not given). `luma_mod.start(core, mod)`: stores `core` and `mod`; a
+script with frames, steps or tasks asks for `time` with `core->service` and does not start without it; runs the
+module-level `let`s and every `on start` in module order. A script error in `on start` returns non-zero (the mod
+stays off, the log line names the line). The kernel takes the mod's hooks out before `stop`. `stop`: ends the
+frame, step, option and draw handlers it gave, stops every task, runs every `on stop` (the last module's first),
+and releases every value it holds; the kernel then frees what `alloc` gave.
 
 ## C in the same mod
 
 The mod's C and C++ sources are compiled with the same flags (C++: `-std=c++20 -fno-exceptions -fno-rtti`, no
 standard library), linked into the same library. They see `luma.h`, `lumart.h` (text and bytes as `(const char*,
-uint64_t)`, `lumart_ref_get`, `lumart_alloc`) and the header the compiler writes for every `export c fn`. A fault in
+uint64_t)`, the value types, `lumart_ref_get`, `lumart_alloc`) and `lm_exports.h`, the header the compiler writes: every
+`c struct`, a getter `lm_ref_get_<C>` for each handle type that crosses, and every `export c fn`. A fault in
 that C is the guard's, not a script error.
 
 ## Run-time error codes
@@ -253,7 +262,7 @@ different order in another language (Japanese puts S0904's `{1}` first).
 
 | Code | Raised when | Arguments | English |
 |---|---|---|---|
-| S0901 | a hook was called off the game thread | hook name | `{0} was called off the game thread, so this hook did not run there` |
+| S0901 | a hook, an `export c fn` or a library's export was called off the game thread | function name | `{0} was called off the game thread, so the mod's script did not run there` |
 | S0902 | `list[i]` out of range | index, length | `index {0} is outside a list of {1}` |
 | S0903 | `h!` or a call through an empty `ref<C>` | class name | `the handle to {0} is empty` |
 | S0904 | integer overflow (`__builtin_*_overflow`) | type, expression source | `{0} overflow in {1}` |
@@ -263,15 +272,18 @@ different order in another language (Japanese puts S0904's `{1}` first).
 | S0908 | `as` that does not fit (`n as u8`) | value, target type | `{0} does not fit in {1}` |
 | S0909 | `text.slice` off a code point boundary | byte offset | `byte {0} is inside a character of the text` |
 | S0910 | `bytes.read_*`/`write_*` out of range | first, end, length | `bytes {0} to {1} are outside {2} bytes` |
-| S0911 | lumart's heap cannot give a block (7.1; the mod goes on) | size | `out of memory: {0} bytes` |
+| S0911 | the run-time heap cannot give a block (the mod goes on) | size | `out of memory: {0} bytes` |
 | S0912 | a call that needs a value that is `none` now | function, the needed name in code (`player`) | `{0} needs {1}, which is none now, so it was not called` |
 | S0913 | a call on an ended LumaKit handle | handle's kind (`kit.hud.meter`) | `{0} was ended, so it can no longer be used` |
 | S0914 | a LumaKit call with an argument outside what it takes | function, parameter, value, condition (`>= 1`, `1..=100`, `!= ""`) | `{0}: {1} is {2}; it must be {3}` |
+| S0917 | a float that is NaN or an infinity written as JSON | expression source | `{0} is not a finite number (NaN or an infinity)` |
+| S0918 | a text with a zero byte passed where the game reads a C string | function, parameter number | `{0}: the text for {1} holds a zero byte, which the game cannot take` |
 
 - S0914 replaces the prose form in lumakit.md's examples ("kit.hud.meter: max is 0; a meter needs max of 1 or more"):
   `kit.hud.meter: max is 0; it must be >= 1`. A LumaKit module raises it through lumart, never its own text.
 - S0911 is the script heap's refusal, which the script can meet and go on from. `Hook.OutOfMemory` ({mod}, {size}) is
-  luma.h's C++ `new` with no memory left, which stops the game; the row is written in the same batch.
+  luma.h's C++ `new` with no memory left, which then traps: a fault in the mod's own code, which the guard turns the
+  mod off for while the game goes on. The row is written in the same batch.
 - A new code is added here and in the table together; the compiler test checks that every code lumart can
   raise has a row with the same number of arguments in every language.
 
@@ -333,7 +345,7 @@ different order in another language (Japanese puts S0904's `{1}` first).
    with a default keeps the binding, and the old caller sees the default. A removed field stops the library's build,
    named. A script error in the library is reported at the caller's line, once. A closure's error is reported for
    its owner.
-9. The runtime layout. Text blocks, lists and closures cross between two mods' libraries as lumart's own blocks, so
+9. The runtime layout. Text blocks, lists and closures cross between two mods' libraries as the run-time support's own blocks, so
    two libraries built with different layouts of them must never bind. The layout is 2 since a text block may be a
    row of the game's messages, and 1 for every build before. Every signature is taken over it (item 3): a bind
    between two layouts is refused at load as L505 `Name.FunctionSig`, both ways. The build of a mod whose needed
@@ -344,7 +356,7 @@ different order in another language (Japanese puts S0904's `{1}` first).
 ## Reference and pointer arguments
 
 - `args[n]` of a reference parameter (`T &`, `const T &`) is the object's address, a `T *`, as for a value parameter
-  (the copy's address). Of a pointer parameter (`T *`) it is the address of the pointer, a `T `. This is what the
+  (the copy's address). Of a pointer parameter (`T *`) it is the address of the pointer, a `T **`. This is what the
   game's instrumented code reads (`(void*)&param`) and what luma.h says; the compiler and lumart use nothing else.
 - Calling: a script value given to a `const T &` parameter is copied into a temporary of the calling
   function and `args[n]` is its address; given to a `T &` parameter it must be written `var x` and
@@ -353,16 +365,14 @@ different order in another language (Japanese puts S0904's `{1}` first).
 - Hooks: `LUMA_ARG(call, n, T)` of a reference parameter is the caller's object itself. A written argument
   of a value parameter changes the copy the function receives; of a `T &` parameter, the caller's object. A `const T &`
   parameter is read-only to the script: writing it is a compile error.
-- Tested in 4.8: a call and a hook each on a `const Vec3f &`, a `Vec3f &` and a `Vec3f *` parameter.
 
 - A `T &&` parameter is as `T &` (luma_hook.h's Bare strips both): `args[n]` is the object's address. A script
   call gives it a temporary of the calling function, as for `const T &` (it needs no `var`); a hook may read and write
   it as the caller's object.
-- `args[n]` is a `T `, and a call takes a pointer value for it. The game's rows keep the parameter as written
+- An array parameter: `args[n]` is a `T **`, and a call takes a pointer value for it. The game's rows keep the parameter as written
   (`ParticleEmitter::setGlobalSRTMatrix "void(const Mtx)"`, `Mtx` being `f32[3][4]`), so the checker reads a parameter
   whose type names an array, through any alias, as a pointer to its element: `const Mtx` there is `const f32 (*)[4]`.
   The same holds for a hook's `LUMA_ARG` of it.
-- Tested in 4.8 with the cases of addition 3: a call and a hook on a `T &&` parameter and on `const Mtx`.
 
 ## Imports for globals and bit-fields
 
@@ -377,7 +387,7 @@ on another that has the same names and types.
 
 - A const global is read only; writing it is a compile error.
 - A bit-field read gives its declared type, zero- or sign-extended by that type; a write keeps the low `width` bits
-  and is a script error when the value does not fit (`wrap(...)` keeps the low bits on purpose, as for `as`).
+  and is a script error when the value does not fit (`low_bits<T>(...)` keeps the low bits on purpose).
 
 ## Text across the boundary
 
@@ -398,18 +408,14 @@ on another that has the same names and types.
 - Text the game gives a script (a `const char *` result, field or global read as `text`) is copied into a script
   `text` when read: the script never holds a pointer into the game's memory, so text the game frees later is never
   read.
-- Addition 5, corrected: a bit-field write that should keep the low bits uses `low_bits<T>(...)`;
-  `wrap(...)` is not a conversion.
 
-The scratch is only for a parameter C-6 marks not kept. When 1.11 adds
-unloading, the loader frees a reloaded mod's image and text store only at the next stage change (where the game's
-objects are rebuilt) or at the game's end, never at the unload itself; the reload test reads a kept label after the
-reload.
+The scratch is only for a parameter the self-description marks not kept. A literal and the text store live until
+the mod's library is closed.
 
 ## Marked pointer parameters
 
-C-6 says what LumaScript does with a marked parameter; this is how the checker types it and how the compiler and
-lumart pass it. Unmarked and `kept` pointer parameters stay refused (S0060 with why PointerToValue or Kept).
+The self-description marks some pointer parameters `in`, `out`, `inout`, `count`, `fixed` or `nullable`; this is how
+the checker types such a parameter and how the compiler and lumart pass it. Unmarked and `kept` pointer parameters stay refused (S0060 with why PointerToValue or Kept).
 
 - Typing (checker, `Game::call_signature`). A row's marks come from the functions file (luma_functions.json); a build
   without it has none. A marked parameter must be a pointer (or an array parameter) to a number, value (vector, quat,
@@ -423,8 +429,7 @@ lumart pass it. Unmarked and `kept` pointer parameters stay refused (S0060 with 
     (S0060, S0062, S0063, S0133) number the parameter by its place in the row's text, so the number matches the
     signature the build report lists.
   - S0133 (build time): a list literal (`[a, b]`) for a `fixed` parameter with another number of elements.
-- Passing (compiler 4.3, lumart). `args[n]` of a pointer parameter is the address of a local holding the pointer
-  (addition 3); the local holds:
+- Passing. `args[n]` of a pointer parameter is the address of a local holding the pointer; the local holds:
   - `in`: the address of a copy of the value in the calling function's frame; `out`: the address of a frame local of
     the pointee's type, zero-filled before the call (a function that writes on some paths only leaves zero), copied
     into `x` after the call; `inout`: the same local, first filled from `x`, copied back after.
@@ -436,8 +441,8 @@ lumart pass it. Unmarked and `kept` pointer parameters stay refused (S0060 with 
     length works and holds the n values after). `in` and `inout`: a list of another length is S0915 and the call is
     not made (a literal of another length is S0133 at build time).
   - `nullable` and `none`: a null pointer, and a count of 0.
-  - Nothing of the script's is kept: every address is valid only during the call, which C-6's `in`, `out`, `inout`
-    promise.
+  - Nothing of the script's is kept: every address is valid only during the call, which the marks `in`, `out` and
+    `inout` promise.
 - Run-time codes (in the table of run-time error codes):
 
 | Code | Raised when | Arguments | English |
@@ -445,12 +450,17 @@ lumart pass it. Unmarked and `kept` pointer parameters stay refused (S0060 with 
 | S0915 | a list of another length for a `fixed` in or inout parameter | function, parameter number, n, length | `{0}: parameter {1} takes exactly {2} elements; the list has {3}, so it was not called` |
 | S0916 | a list longer than its count parameter's type holds | function, parameter number, length, count type | `{0}: parameter {1}'s list has {2} elements, more than its count, a {3}, holds, so it was not called` |
 
-- Text (addition 6): C-6 marks no `const char *`, so made text still goes through `lumart_text_keep`.
-- Tested in 4.8 with C-6's first marks: `MR::getPlayerFrontVec(var front)` (out), `MR::calcScreenPosition`
-  (out, both overloads), and once the headers mark them, one count, one fixed and one nullable function; each
-  S0915 and S0916 raised once. The checker's half is tested now (tests/body.rs: marked_pointer_parameters,
-  a_fixed_counts_list_literal_is_that_many, a_hidden_count_keeps_the_parameters_numbers). Written, not yet proven
-  in a run.
+- Text: a `const char *` is marked `in` when the game's code proves it read during the call only: the
+  function lets the address out nowhere (no member, global, static, return, lambda or initializer list holds it),
+  and every function it hands it to reads it only, as does every override of each. A function with no row of its own
+  (defined in a header, inline or static) is read where a unit sees its body, and so is an override defined in a
+  header, and so is a class template instance's member (its instantiated body). A text handed past a game variadic
+  function's named parameters is followed into its `...`: the va_list va_start fills may be read by va_arg (a
+  pointer followed as the text is), va_copy and va_end, or handed to a va_list parameter, proven the same way. The
+  C library's functions are known by name, and so are the game module's own formatters (nebula_snprintf,
+  nebula_log, nebula_panic and their va_list forms). luma_texts.left, beside the functions file, lists each text parameter
+  left unmarked and why, and each of a function with no row that lets one out ("(no row)"). A made text given to an `in` one goes to the scratch; any
+  other still goes through `lumart_text_keep`.
 
 ## Further reading
 

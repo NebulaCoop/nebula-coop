@@ -15,7 +15,7 @@
 //! about	<id>	<version>
 //! conflict	<id>
 //! need	<id>
-//! touch	replaces|cells|adds|removes|assets|functions|links|scenarios|services|after_start|kit_schemas|exports|runtime_layouts	<value>
+//! touch	replaces|cells|adds|removes|assets|functions|links|scenarios|services|after_start|kit_schemas|exports|runtime_layouts|export_permissions	<value>
 //! finding	<code>	<file>	<line>|-	<column>|-	<pointer>|-	<mod id>|-	(<name>=T:<text> | <name>=P:<phrase id>)...
 //! not-checked	<code>	<phrase id>	<places>
 //! end	<SHA-1 of every byte before this line, hex>
@@ -37,6 +37,8 @@ pub struct About {
     pub conflicts: Vec<String>,
     /// The ids its `needs` names, in its order (L800's cycle).
     pub needs: Vec<String>,
+    /// The ids its `takes_over` names (L213 reads whether one is on): what another check of it reads (cross.rs).
+    pub takes_over: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,9 +55,9 @@ pub struct Saved {
 }
 
 const MAGIC: &str = "luma-saved";
-// 2: `need` lines; 3: `touch kit_schemas`; 4: `touch exports`; 5: `touch runtime_layouts`. A report of an earlier form does not read, so a mod
-// checked before is checked in full again.
-const FORM: u32 = 5;
+// 2: `need` lines; 3: `touch kit_schemas`; 4: `touch exports`; 5: `touch runtime_layouts`; 6: `takes` lines; 7: `touch
+// export_permissions`. A report of an earlier form does not read, so a mod checked before is checked in full again.
+pub const FORM: u32 = 7;
 const MAX_SAVED: usize = 64 << 20;
 
 fn esc(s: &str) -> String {
@@ -100,7 +102,7 @@ fn opt(v: Option<&str>) -> String {
     v.map_or_else(|| "-".to_string(), esc)
 }
 
-fn touch_lists(t: &Touches) -> [(&'static str, &Vec<String>); 13] {
+fn touch_lists(t: &Touches) -> [(&'static str, &Vec<String>); 14] {
     [
         ("replaces", &t.replaces),
         ("cells", &t.cells),
@@ -115,6 +117,7 @@ fn touch_lists(t: &Touches) -> [(&'static str, &Vec<String>); 13] {
         ("kit_schemas", &t.kit_schemas),
         ("exports", &t.exports),
         ("runtime_layouts", &t.runtime_layouts),
+        ("export_permissions", &t.export_permissions),
     ]
 }
 
@@ -142,6 +145,9 @@ impl Saved {
             }
             for n in &a.needs {
                 out += &format!("need\t{}\n", esc(n));
+            }
+            for id in &a.takes_over {
+                out += &format!("takes\t{}\n", esc(id));
             }
         }
         for (kind, list) in touch_lists(&self.touches) {
@@ -207,10 +213,11 @@ impl Saved {
                     seen_game = true;
                 }
                 ("about", 3) => {
-                    s.about = Some(About { id: unesc(f[1])?, version: crate::semver::Version::parse(&unesc(f[2])?)?, conflicts: Vec::new(), needs: Vec::new() });
+                    s.about = Some(About { id: unesc(f[1])?, version: crate::semver::Version::parse(&unesc(f[2])?)?, conflicts: Vec::new(), needs: Vec::new(), takes_over: Vec::new() });
                 }
                 ("conflict", 2) => s.about.as_mut()?.conflicts.push(unesc(f[1])?),
                 ("need", 2) => s.about.as_mut()?.needs.push(unesc(f[1])?),
+                ("takes", 2) => s.about.as_mut()?.takes_over.push(unesc(f[1])?),
                 ("touch", 3) => {
                     let v = unesc(f[2])?;
                     let t = &mut s.touches;
@@ -228,6 +235,7 @@ impl Saved {
                         "kit_schemas" => t.kit_schemas.push(v),
                         "exports" => t.exports.push(v),
                         "runtime_layouts" => t.runtime_layouts.push(v),
+                        "export_permissions" => t.export_permissions.push(v),
                         _ => return None,
                     }
                 }

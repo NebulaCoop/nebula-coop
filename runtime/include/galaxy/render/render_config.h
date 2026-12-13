@@ -16,7 +16,9 @@
 #include <vector>
 
 #include "galaxy/game_step.h"
+#include "galaxy/step_lock.h"
 #include "galaxy/render/renderer_choice.h"
+#include "galaxy/render/variable_refresh.h"
 
 namespace galaxy::render {
 
@@ -126,6 +128,11 @@ struct RenderConfig {
     unsigned paper_white         = 200;
     unsigned hdr_peak            = 0;
     unsigned hdr_black           = 0;
+    // 10 bits a channel to an SDR display (RenderFeatureCaps::ten_bit_output): the window's buffers R10G10B10A2 in the
+    // sRGB colour space, the last write rounding to 1023 levels with triangular noise; 8 bits where the display or the
+    // swap chain does not take it, or frame generation holds the 8-bit chain. An HDR picture is 10 bits already. Captures
+    // stay 8-bit.
+    bool     ten_bit_output      = false;
 
     // Texture packs (texture_pack.h): replacements from the mods'
     // textures/ folders. preload loads the whole pack at start instead of each texture at its first
@@ -179,6 +186,19 @@ inline double present_frame_rate(float max_fps, unsigned vsync_interval, double 
                                  : (refresh_hz > 1.0 ? std::max(refresh_hz, kGameStepRate) : kGameStepRate);
     if (vsync_interval != 0u && refresh_hz > 1.0) rate = std::min(rate, refresh_hz);
     return rate;
+}
+
+// The frame rate a first start takes (brief AD point 3, G10.8): the picture rate a player gets by default is even. The
+// game's own 60 is even on a display that shows a whole number of refreshes a step (step_lock.h, to 0.2%) and on one whose
+// refresh varies; on a fixed display at any other rate (144, 165, 75, 50 Hz) 60 cannot be, so there the default is the
+// display's own rate (0): in-between pictures on, a new picture each refresh, the game still stepping at 60. Any rate but
+// the default, and a display whose kind is not known yet, stays as it is.
+[[nodiscard]] constexpr float even_first_frame_rate(float max_fps, double refresh_hz, RefreshKind kind) noexcept {
+    if (max_fps != static_cast<float>(kGameStepsPerSecond) || kind != RefreshKind::kFixed || !(refresh_hz > 1.0)) {
+        return max_fps;
+    }
+    const auto refresh_ns = static_cast<std::int64_t>(1e9 / refresh_hz + 0.5);
+    return step_lock_refreshes(kGameStepNs, refresh_ns, false, false) > 0 ? max_fps : 0.0f;
 }
 
 // Interpolated frames between two game frames with no bound: an unlimited present rate, where the GPU and the next game
@@ -308,6 +328,12 @@ struct RenderFeatureCaps {
     std::array<char, 128> adapter_description{};
     bool streamline_bridge_built = false;
     RenderFeatureStatus msaa;
+    // The most samples the scene target takes (1: none); 0 before a renderer has a device.
+    unsigned msaa_max_samples = 0;
+    // The renderer writes HDR10 to a display in HDR (the DISPLAY page offers HDR only then).
+    RenderFeatureStatus hdr_output;
+    // The renderer can present SDR at 10 bits a channel (the DISPLAY page's 10-BIT OUTPUT).
+    RenderFeatureStatus ten_bit_output;
     RenderFeatureStatus taa;
     RenderFeatureStatus streamline;
     RenderFeatureStatus reflex;
@@ -362,6 +388,15 @@ void note_frame_generation_allowed(bool allowed) noexcept;
         return max_fps > 0.0f ? max_fps : refresh;
     }
     return max_fps > 0.0f ? std::min(max_fps, refresh) : refresh;
+}
+// While the presents' proof runs (`probe_hz` above 0; render/variable_refresh.h) the pacer holds presents at the probe
+// rate, or at the rate above where that is lower (the player's limit is never passed).
+[[nodiscard]] inline float paced_proof_rate(float paced, double probe_hz) noexcept {
+    if (probe_hz <= 0.0) {
+        return paced;
+    }
+    const auto probe = static_cast<float>(probe_hz);
+    return paced > 0.0f && std::isfinite(paced) ? std::min(paced, probe) : probe;
 }
 void set_render_config(const RenderConfig& cfg);
 

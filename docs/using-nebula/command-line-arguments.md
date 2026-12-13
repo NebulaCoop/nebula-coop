@@ -11,6 +11,8 @@ Every Nebula executable takes the same arguments: `Nebula.exe` (Direct3D 12), `N
 
 The Start menu shortcut on Windows and `nebula-launch` on Linux pass `--pak` and `--saves` for you. The Android app also passes `--data` and `--module`.
 
+`Nebula.exe --help` prints the arguments for players and modders and exits. `Nebula.exe --version` prints the version, the LumaCore version and the build's commit, for example `Nebula 2.0.0, LumaCore 1.5 (commit 0da99ff706)`, and exits. Neither starts the game or writes a log.
+
 ## Files and folders
 
 | Argument | Value | Default |
@@ -22,6 +24,7 @@ The Start menu shortcut on Windows and `nebula-launch` on Linux pass `--pak` and
 | `--settings FOLDER` | The folder that holds `config.ini` and `runtime_settings.ini`, with `Movies`, `TextureDumps` and `mods` beside them. | The data folder |
 | `--crash-dumps FOLDER` | Crash dumps and crash reports. | `crashes` in the data folder |
 | `--shipped-mods FOLDER` | The `.luma` files that come with the game. Nebula installs each one at start. The Android app passes the folder it unpacks them to. | `luma/mods` in the program folder (in the Mac app, `Contents/Resources/luma/mods`) |
+| `--luma-facts FILE` | The game's placement facts (`smg_game.luma-placement.json`), which a mod's stage patch needs to give an object's arguments by name. The Android app passes the copy it unpacks. | `luma/smg_game.luma-placement.json` in the program folder, else the file beside the cooker |
 
 ## Starting and renderer
 
@@ -31,7 +34,8 @@ The Start menu shortcut on Windows and `nebula-launch` on Linux pass `--pak` and
 | `--home 1` or `--home 0` | `1` shows the home screen (**Play**, **Settings**, **Benchmark**, **Quit** and an update notice) before the title screen. `0`, the default, goes straight into the game. |
 | `--safe-start 1` | Turns every mod off for this start only. Your choices on the **Mods** page stay as they are for the next start. Holding <kbd>Shift</kbd> while Nebula starts does the same. |
 | `--seconds N` | Ends the game after N seconds. |
-| `--start-check N` | Checks that the program starts, without the game's files. Opens the window and the renderer, draws and shows N frames of a blank picture, then exits. Exits with 0 when at least one picture was shown, 3 when the renderer did not start, 4 when no picture was shown, and 5 when the renderer stopped taking frames. Only this check may use a software renderer, and only when no graphics card runs the renderer. `--pak` and `--saves` are not needed. |
+| `--start-check N` | Checks that the program starts, without the game's files. Opens the window and the renderer, draws and shows N frames of a blank picture, then exits. Exits with 0 when at least one picture was shown, 3 when the renderer did not start, 4 when no picture was shown, 5 when the renderer stopped taking frames, 6 (Mac) when the display clock misbehaved while held or let go, and 7 (Linux) when the swap chain's size is not the window's size in pixels at the end. Only this check may use a software renderer, and only when no graphics card runs the renderer. `--pak` and `--saves` are not needed. |
+| `--start-check-resize WxH` | With `--start-check` on Linux: sets the window to W x H points at the check's middle frame, as a player dragging its edge, so that exit 7 covers a resize. |
 | `--module-check 1` | Checks that the program finds its game module and the system loads it, as a start does: no game files, no window, no renderer. Prints `module check: FILE loaded (...)` and exits with 0. When the module is not there or the system refuses it, it stops with the reason (exit 3, and the report's NEB-S03). Packages are checked with it (`platform/apple/check_module.sh`). |
 | `--hidden 1` | Linux and macOS. Starts without a window and never reads your keyboard, mouse or controllers. Test tools use it. On Windows, a start with a hidden window does the same. |
 | `--no-focus 1` | Windows. The game window never asks for the keyboard focus: it is shown without being made the active window, and the game runs as it does with the focus (it never pauses, mutes or slows down because another program is in front). Test tools use it for runs with a visible window, so a run does not take your keys. Other systems accept it and ignore it. |
@@ -48,10 +52,28 @@ After a crash with mods turned on, the next start is a safe start. If only mod c
 
 | Argument | Value |
 |---|---|
-| `--import FILE-OR-FOLDER` | Imports a mod the same way as dropping it on the window, then shows the result: the validator's findings. Nothing is added when the validator finds an error. Repeat the argument for each mod. **Open with** and the `.luma` file type use this argument. If Nebula is already running with the same settings folder, the running game takes the files and comes to the front. |
+| `--import FILE-OR-FOLDER` | Imports a mod (`.luma`) or a modpack (`.lumas`) the same way as dropping it on the window, then shows the result: the validator's findings. Nothing is added when the validator finds an error. Repeat the argument for each mod. **Open with** and the `.luma` file type use this argument. If Nebula is already running with the same settings folder, the running game takes the files and comes to the front. |
 | `--import-mod FOLDER-OR-ARCHIVE` | Imports one or more mods into the `mods` folder of the settings folder. The validator checks each package first, and nothing is added when it finds an error. Prints the result as JSON: for each mod, `checked`, `refused` and `findings` (each with `code`, `error`, `file` and `text`). |
 | `--remove-mod MOD-ID` | Removes an imported mod. Replace MOD-ID with the mod's `id` from its `luma.json`. |
 | `--list-mods` | Prints the imported mods as JSON. |
+
+## Dev Mode
+
+LumaLink passes these arguments when `lumalink run` starts the game with a mod you are making. You do not need to pass them yourself. For what Dev Mode does, see [Reloading a mod while playing](../modding/how-tos/reloading-a-mod-while-playing.md).
+
+| Argument | Value |
+|---|---|
+| `--dev-mode 1` | Starts in Dev Mode. It needs `--dev-session`. |
+| `--dev-session FILE` | The session file LumaLink wrote for this start: the mods it tests and how the game reaches LumaLink. |
+| `--mandatory-mod FILE` | A `.luma` kept on and first in the mod list for this session, such as the dev toolkit. Repeat the argument for each one. |
+| `--dev-save NAME` | The saves this session uses: `isolated` (saves of the session's own, so yours are not written), `main` (your own saves) or `preset:120stars` (a file with all 120 stars, for testing late-game content). The default is `isolated`. |
+| `--mod-dev MOD-ID` | A mod whose reload requests the game takes while it runs. Repeat the argument for each one. |
+
+## Achievements
+
+| Argument | Value |
+|---|---|
+| `--achievement-hook TARGET` | Sends each achievement as you earn it, as a line of JSON, to `jsonl:FILE`, `pipe:NAME` or `socket:PORT` (127.0.0.1 only). For more information, see [Achievements hook](../achievements-hook.md). |
 
 ## Diagnostics
 
@@ -59,6 +81,8 @@ After a crash with mods turned on, the next start is a safe start. If only mod c
 |---|---|
 | `--diagnostics WHAT` | What this run records, in the log and in the `diagnostics` folder of the data folder. Separate several values with commas. `1` records what **Record** on the **SYSTEM** page of the settings records: the frame timeline, the frame and pointer monitors, present statistics, and GPU time for each pass. For more information, see [Diagnostics](diagnostics.md). |
 | `--timeline FILE` | Where the recorded timeline goes. The default is `diagnostics/timeline-PROCESS-ID.bin` in the data folder. |
+| `--version` | Prints the version, the LumaCore version and the build's commit, and exits. |
+| `--help` | Prints the arguments for players and modders, and exits. |
 | `--console-log 1` | Writes the log to the terminal Nebula was started from, or to a console window of its own, instead of `logs/latest.log` in the settings folder. When the output already goes to a pipe or a file, the log stays there without this argument. |
 | `--gpu-validation 1` or `--gpu-validation 2` | Turns on the graphics API's validation layer. `1` is the Direct3D 12 debug layer, or the Khronos validation layer when it is installed. `2` also turns on Direct3D 12 GPU-based validation. After a lost Direct3D 12 device, the log lists the objects that were still alive (`[D3D12-LIVE-OBJECT]`). The game runs much slower with validation on. |
 | `--software-device 1` | Runs on a software graphics device, with no graphics card. Direct3D 12 and Direct3D 11 take Microsoft's software adapter and no other, and Vulkan takes a device of the processor type. A computer that has none ends the start with the line `[gpu] --software-device: no software device for RENDERER` and a non-zero exit code; no other renderer is tried in its place. Metal has no software device and always ends this way. The game is much slower on a software device. Test tools use it to play recorded plays without a graphics card. |

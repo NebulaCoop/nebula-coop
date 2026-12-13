@@ -1,4 +1,5 @@
 #include "Game/Effect/ParticleResourceHolder.hpp"
+#include "Game/Effect/SingleEmitter.hpp"
 #include "Game/Util/FileUtil.hpp"
 #include "Game/Util/Table.hpp"
 #include "Game/System/NebulaArena.hpp"
@@ -21,7 +22,8 @@ ParticleResourceHolder::ParticleResourceHolder(const char* pArchiveName)
     const s32 column = rows > 0 ? mParticleNames->searchItemInfo("name") : -1;
     mUserIndices.reset(column >= 0 ? static_cast< u32 >(rows) : 0);
     u32 heldTwice = 0;
-    for (s32 row = 0; column >= 0 && row < rows && row < 0xFFFF; row++) {
+    // Every row is named (P-188: the index is 32 bits to the emitter, SingleEmitter::cNoResource its none).
+    for (s32 row = 0; column >= 0 && row < rows; row++) {
         const char* pName = "";
         mParticleNames->getValueFast(row, column, &pName);
         if (!mUserIndices.add(pName, static_cast< u32 >(row))) {
@@ -42,9 +44,9 @@ const char* ParticleResourceHolder::getParticleName(u32 index) const {
     return pName;
 }
 
-u16 ParticleResourceHolder::getUserIndex(const char* pName) const {
+u32 ParticleResourceHolder::getUserIndex(const char* pName) const {
     const u32 row = mUserIndices.find(pName);
-    return row != MR::NameIndex::cNoValue ? static_cast< u16 >(row) : 0xFFFF;
+    return row != MR::NameIndex::cNoValue ? row : SingleEmitter::cNoResource;
 }
 
 // One pass: at most one group per row.
@@ -83,14 +85,14 @@ void ParticleResourceHolder::countAutoEffectNum() {
     }
 }
 
-void ParticleResourceHolder::swapTexture(const ResTIMG* pImage, const char* pName) {
-    mResourceMgr->swapTexture(pImage, pName);
+void ParticleResourceHolder::swapTexture(const GameTexture& rTexture, const char* pName) {
+    mResourceMgr->swapTexture(rTexture, pName);
 }
 
-bool ParticleResourceHolder::isExistInResource(const char* pName, u16* pIndex) const {
-    const u16 index = getUserIndex(pName);
+bool ParticleResourceHolder::isExistInResource(const char* pName, u32* pIndex) const {
+    const u32 index = getUserIndex(pName);
 
-    if (index == 0xFFFF) {
+    if (index == SingleEmitter::cNoResource) {
         return false;
     }
 

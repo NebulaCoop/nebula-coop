@@ -1,6 +1,6 @@
 """plan_test.py: tools/plan/plan.py, the step tool of the native plan (package T13).
 
-Two kinds of test. The plan's own files (docs/plan/native: 138 steps, their cards) are read as they are: every step has
+Two kinds of test. The plan's own files (docs/plan/native: 173 steps, their cards) are read as they are: every step has
 its card, every need names something, and ten and more real cards give the rows they must give. The commands run in a
 temporary git tree made here (a bare origin, a plan tree, work folders, a small ledger with CRLF line ends) with the
 landing step replaced by a fake: no game, no build, no network, not the real ledger, no gate run.
@@ -68,9 +68,9 @@ class RealPlanTest(unittest.TestCase):
     def setUpClass(cls):
         cls.steps = open_steps(TREE)
 
-    def test_the_plan_is_138_steps_in_one_order_with_every_step_open_at_the_start(self):
-        self.assertEqual(len(self.steps), 138)
-        self.assertEqual([int(s["order"]) for s in self.steps], list(range(1, 139)))
+    def test_the_plan_is_165_steps_in_one_order_with_every_step_open_at_the_start(self):
+        self.assertEqual(len(self.steps), 173)  # 172 until 11-30 (R3.2c split in two: R3.2c, R3.2d), 170 until 11-30 (G8.1 split in three: G8.1a, G8.1b, G8.1c), 168 until 11-30 (R3.2 split in three: R3.2a, R3.2b, R3.2c), 167 until 11-30 (G7.5b split out of G7.5), 166 until 11-29 (G10.14c added), 165 until 11-29 (G10.14b added), 164 until 11-29 (G10.16 added), 163 until 11-29 (G10.14 added), 162 until 11-29 (G10.15 split out of G10.11), 161 until 11-29 (G10.13 split out of G3.7), 159 until the night of 11-28 (G10.11 and G10.12 added), 160 until 11-28 (G10.9s dropped); before: 138 until 11-24 (G2.3 became eight steps), 145 until 11-25 (package G10, ten steps), 155 until 11-26 (G10.2m), 156 until 11-27 (G10.4m), 157 until 11-27 (G10.5m), 158 until 11-28 (G10.9s), 159 until 11-28 (G7.2b)
+        self.assertEqual([int(s["order"]) for s in self.steps], list(range(1, 174)))
         self.assertEqual(self.steps[0]["step"], "S0.1.1")
         self.assertEqual({s["state"] for s in self.steps}, {"open"})
         self.assertEqual({s["commit"] for s in self.steps}, {""})
@@ -87,7 +87,7 @@ class RealPlanTest(unittest.TestCase):
             for line in (plan.native(TREE) / name).read_text(encoding="utf-8").splitlines():
                 if line.startswith("### ") and not line.startswith("### Rows of this package"):
                     headings += 1
-        self.assertEqual(headings, 138, "a card with no step, or a step with no card")
+        self.assertEqual(headings, 173, "a card with no step, or a step with no card")
 
     def test_every_need_names_steps_and_a_step_never_needs_a_later_one_of_a_different_package_unless_the_plan_says(self):
         ids = {s["step"] for s in self.steps}
@@ -147,7 +147,8 @@ class RealPlanTest(unittest.TestCase):
         "G2.5": (["I-010", "P-315", "P-316", "P-318", "P-019"], []),    # P-069 is named inside a bracket only
         "G2.8": (["I-003"], []),                                         # "(R5's row; it closes here)"
         "G3.1": (["P-265"], ["P-040", "P-146"]),
-        "G3.7": (["N-1083", "P-283", "P-260", "P-040", "P-146", "P-241"], []),
+        "G3.7": (["P-283", "P-040", "P-146", "P-241", "N-1083"], []),   # P-260 closed 12-02 (plan decision 7b3d5745db): G3.7 no longer closes it
+        "G10.13": ([], []),                                              # narrowed on 11-29 to the load-end hold
         "G5.3": (["P-248"], ["P-191"]),                                  # three "(part)" and "The row closes here"
         "R7.3": (["P-006", "P-055", "P-031", "P-053", "P-025", "P-063", "P-290", "P-296"], ["P-239", "P-297"]),
         "R7.7": (["P-054", "P-030", "P-049", "P-050", "P-057", "N-1081", "P-305", "P-297"], ["P-028"]),
@@ -174,8 +175,8 @@ class RealPlanTest(unittest.TestCase):
         for s in self.steps:
             r = plan.card_rows(plan.card_text(TREE, s))
             missing |= {i for i in r.closes + r.advances if i not in ledger}
-        # P-332 is opened by package T1; P-326 on are rows the plan's own packages open.
-        self.assertLessEqual(missing, {"P-332"}, "rows named on cards and absent from the ledger: %s" % sorted(missing))
+        # P-332 is opened by package T1; P-326 on are rows the plan's own packages open. P-373 is found and fixed by G7.2 (its ledger row lands with that step; the card names it before).
+        self.assertLessEqual(missing, {"P-332", "P-373"}, "rows named on cards and absent from the ledger: %s" % sorted(missing))
 
     def test_the_package_row_table_of_each_real_package(self):
         for s in self.steps:
@@ -656,7 +657,7 @@ class LandTest(LandBase):
         self.assertIn("could not be read", text)
         self.assertIn("plan.py blocked A.1 \"tool: the card's Rows line cannot be read\", then plan.py next.", text)
 
-    def test_a_failed_landing_is_not_landed_keeps_its_state_commit_and_is_counted(self):
+    def test_a_failed_landing_is_not_landed_takes_its_state_commit_off_and_is_counted(self):
         code_commit = self.ready()
         self.verdict = plan.Verdict(False, [("repo/code", "PASS", "ok"), ("tour/d3d12", "FAIL", "replay step 0 differs")],
                                     [("tour/d3d12", "FAIL", "replay step 0 differs")])
@@ -666,8 +667,8 @@ class LandTest(LandBase):
         self.assertIn("FAIL  tour/d3d12: replay step 0 differs", text)
         self.assertIn("1 time in a row", text)
         folder = self.t.folder("A.1")
-        self.assertEqual(self.t.git("rev-parse", "--short=9", "HEAD~1", cwd=folder), code_commit, "nothing is undone: the state commit stays")
-        self.assertEqual(plan.find(plan.read_base(folder), "A.1")["state"], "landed", "the branch holds the state commit")
+        self.assertEqual(self.t.git("rev-parse", "--short=9", "HEAD", cwd=folder), code_commit, "the state commit is off: the branch is at the code")
+        self.assertEqual(plan.find(plan.read_base(folder), "A.1")["state"], "open", "the branch says nothing is landed")
         self.assertEqual(plan.find(plan.read_steps(self.t.tree), "A.1")["state"], "started")
         self.assertEqual(lv.read_landings(self.t.live), [])
         self.assertEqual(failures.Store(self.t.store).count("native/A.1"), 1)
@@ -1345,10 +1346,10 @@ class StatusTest(unittest.TestCase):
             self.assertIn("- none yet", text)
             self.assertIn("- A.1 First step", text)
 
-    def test_status_of_the_real_plan_says_138(self):
+    def test_status_of_the_real_plan_says_165(self):
         with at_the_start()[0], at_the_start()[1]:
             text = plan.status_text(TREE)
-        self.assertIn("Steps landed: 0 of 138.", text)
+        self.assertIn("Steps landed: 0 of 173.", text)
         self.assertIn("- S0.1.1 Land `rows/p022c` and `rows/p022d` as one batch", text)
 
 
@@ -1429,7 +1430,7 @@ class ScopeTest(unittest.TestCase):
 
     def test_the_union_of_several_rows(self):
         out = self.checks("native/petari/a.cpp", "runtime/src/render/a.cpp", "crates/nebula-import/src/x.rs")
-        self.assertEqual([l.split(":")[0] for l in out[:-1]], ["repo", "build", "unit", "start", "engine1", "engine3", "tour1", "tour3", "validate", "import", "android", "github", "measure_pc", "measure_tablet"])
+        self.assertEqual([l.split(":")[0] for l in out[:-1]], ["repo", "build", "unit", "start", "engine3", "tour3", "pictures", "validate", "import", "android", "tablet12", "github", "measure_pc", "measure_tablet"])
         self.assertIn("tour/vulkan", out[-1])
 
     def test_a_path_no_row_names_runs_everything(self):

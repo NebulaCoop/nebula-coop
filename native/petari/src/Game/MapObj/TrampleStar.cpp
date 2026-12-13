@@ -613,8 +613,10 @@ void TrampleStar::drawSelf() const {
     material.setTexture(0, mTexture);
     material.setTexture(1, MR::getMarioShadowTexForLoad());
 
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
-    VertexPNT* pOut = site.vertices< VertexPNT >(NEBULA_PRIMITIVE_TRIANGLES, mNumDrawVtxs);
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
+    // On the strips' new path the triangles go into the kept mesh, handed when they change.
+    mDrawMesh.begin();
+    VertexPNT* pOut = mDrawMesh.list(mNumDrawVtxs);
     {
         Vec3f* pos = mDrawPos;
         Vec3f* norm = mDrawNorm;
@@ -627,5 +629,7 @@ void TrampleStar::drawSelf() const {
             tex++;
         }
     }
+    mDrawMesh.send();
+    mDrawMesh.draw(site, 0, 0xFFFFFFFFu);
 
 }

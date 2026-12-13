@@ -70,8 +70,8 @@ pub fn read_patches(text: &str) -> Result<PlanPatches> {
                     source: PathBuf::from(source),
                 });
             }
-            // A texture pack picture, read by overlay::texture_facts.
-            "%texture" => {}
+            // A texture pack picture, read by overlay::texture_facts; the game's placement facts, by overlay::plan_facts.
+            "%texture" | "%facts" => {}
             other => bail!("the plan's line {line:?}: {other} is no line this cooker knows (a plan of another version)"),
         }
     }
@@ -249,7 +249,8 @@ pub fn apply_patches(plan: &PlanPatches, base: Option<&Path>, pak: &mut File, te
         if json.contains_key(&p.source) || is_layout(&p.path) {
             continue;
         }
-        match fs::read(&p.source) {
+        let _budget = super::budget::scope(super::budget::MOD_FILE);
+        match super::budget::read(&p.source) {
             Ok(bytes) => {
                 let value = serde_json::from_slice(&bytes).ok();
                 if value.is_none() {

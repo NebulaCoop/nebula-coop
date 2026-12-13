@@ -21,8 +21,6 @@ extern "C" {
    layout for every mod whose LumaModInfo.api is 1; a game that changes one reads and writes the old layout for
    such a mod. Enum values and LumaCore's order never change. */
 #define LUMA_API 1u
-/* The most mods with code that may be on at once (docs/modding/concepts/how-nebula-loads-mods.md). */
-#define LUMA_MAX_MODS 256u
 
 /* A function of the game. `invoke` calls it: args[0] is `this` (null for a function without one), args[1..] point at
    the arguments, and `result` is where what it returns is put. Hooks on the function run. A parameter of reference
@@ -38,7 +36,9 @@ typedef struct LumaFunction {
 /* One call of a hooked function. */
 typedef struct LumaCall {
     const LumaFunction* function;
-    void** args;  /* as LumaFunction.invoke takes them; a hook may change what they point at */
+    void** args;  /* as LumaFunction.invoke takes them; a hook may change what they point at. A `const char *` the
+                     functions file marks `in` may be a caller's text that lives only during the call: a hook that
+                     keeps it keeps a copy */
     void* result; /* where the result is, or goes; null for a constructor or destructor. Zero (a class: as its
                      default constructor makes it; a reference: a null pointer) until a hook or the function writes it
                      (lumalink/loader.md) */
@@ -232,7 +232,10 @@ typedef struct LumaCore {
        out; -1: this mod has no such hook; -3: not on the game thread (nothing changes). */
     int32_t (*unhook)(const LumaMod* mod, const LumaFunction* function, uint32_t kind, LumaHook hook, void* user);
     /* Memory for the mod, `size` bytes aligned to `align` (a power of two up to 65536), counted on the Mods screen and
-       freed when the mod is taken out. Null: none left (the mod says so). From any thread. */
+       freed when the mod is taken out. Null: none left (the mod says so), or the mod would hold more than
+       LUMA_MEMORY_MOST bytes at once (said once in the game's log). From any thread. A write in front of a block
+       or past its end is found when the block is freed or the mod taken out: the mod is turned off (MEMORY, the mod
+       log's Memory.WrittenBefore or Memory.WrittenAfter) and the game goes on. */
     void* (*alloc)(const LumaMod* mod, uint64_t size, uint64_t align);
     /* Gives back what `alloc` gave this mod; null does nothing. */
     void (*free)(const LumaMod* mod, void* p);
@@ -246,7 +249,8 @@ typedef struct LumaCore {
     /* Objects (objects contract). The object's own class (the most derived), from the object or any of its
        polymorphic subobjects: its number (class_of's). -1: object is null. -2: its class has no row (no name a mod
        can write). -3: not a game object the kernel can read (the object or its vtable pointer not aligned as a
-       pointer; on Windows, a locator that is not one). -2 and -3 are reported for `mod`, once each. Any thread. */
+       pointer, memory that is not there, as for an object kept past its scene; on Windows, a locator that is not
+       one). -2 and -3 are reported for `mod`, once each. Any thread. */
     int32_t (*own_class)(const LumaMod* mod, const void* object);
     /* The address of the object's `class_number` subobject when its own class is that class or derives from it, else
        null. Null too when the class is in the object twice (an ambiguous base), reported. Any thread. */
@@ -261,7 +265,8 @@ typedef struct LumaCore {
        the object pointer at neither (reported, ambiguous). Any thread. */
     const LumaFunction* (*overrider)(const LumaMod* mod, const void* object, const char* name, const char* signature);
     /* method() with the adjustment done: sets args[0] to `object` as the declaring class, then invokes (args may be
-       null for a virtual with no parameters). 0: called; -1: no such virtual, or args null for one with parameters;
+       null for a virtual with no parameters, result null for one that returns void). 0: called; -1: no such virtual,
+       args null for one with parameters, or result null for one with a result;
        -2: the object is not of that class (or ambiguous, reported); -3: not readable (reported). The thread the call
        may run on is the called function's. */
     int32_t (*call_method)(const LumaMod* mod, const void* object, const char* name, const char* signature, void** args,
@@ -321,7 +326,7 @@ typedef struct LumaCore {
        and live as long as the scene; made inside another object's init, they join that placement's view group. Flags: LUMA_MAKE_DEAD. Each object's address in objects[i] (objects may be null).
        Returns the count made (fewer when a creator makes nothing, said), or -1 the factory makes nothing by that
        name, -2 its files are not in this game, -3 not on the game thread, no scene, or the scene is starting,
-       -4 a bad argument (count not 1 to 1024, a place smaller than LumaMakePlace or not finite, an unknown flag) or no
+       -4 a bad argument (count not 1 to 29826104, a place smaller than LumaMakePlace or not finite, an unknown flag) or no
        memory. Every refusal is said in the log with the name. */
     int32_t (*make)(const LumaMod* mod, const char* name, uint32_t count, const LumaMakePlace* place, uint32_t flags,
                     void** objects);
@@ -361,6 +366,39 @@ typedef struct LumaCore {
        the log; not called). Any thread. Its cost per call is in docs/plan/PROGRESS-AGENT-2.md. */
     int32_t (*call_mod)(const LumaMod* mod, const void* fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                         uint64_t* result);
+
+    /* Whether everything a game function needs is there now (its scene objects, the player, the save files: the game's
+       self-description, luma_functions.json "needs"), so a mod's call of it made now, on the game thread, is made. 1:
+       all there; 0: one is missing (the call would give its type's empty value and say Call.NotNow), or not on the
+       game thread, or `function` is not one of the game's function rows (null, or not from function or function_at).
+       Nothing is said. LumaScript's `can(F)` (docs/modding/reference/lumascript/lifecycle.md). */
+    int32_t (*can_call)(const LumaFunction* function);
+    /* Whether a set of needs that handlers prove holds now (luma_functions.json "guarantees": "system", "stage",
+       "player"; lifecycle.md). 1: every need of the set is there (and for "stage" and "player" the game scene's
+       making is finished); 0: not, or not on the game thread; -1: no set has that name, or a null name. */
+    int32_t (*holds)(const char* set);
+
+    /* Weak references to the game's objects: one table in the kernel for every mod, emptied as an object goes (its
+       NameObj's destructor, NebulaArena::free of its block, or its arena's end), so a mod that refers to objects adds
+       no hook of its own. weak: a handle for `object` (any subobject of a game object; the table keeps its NameObj),
+       nonzero and the same for every mod while the object lives; 0 for null, an object that is no NameObj, or no
+       memory (said in the log). weak_get: the object, as its NameObj, while it lives; null once it went, for 0, or for
+       a handle never given. Any thread. */
+    uint64_t (*weak)(const LumaMod* mod, const void* object);
+    const void* (*weak_get)(uint64_t handle);
+
+    /* A mod's text in the game's runs, the form every text of the game takes (TextRuns, Game/Util/TextRuns.hpp: a
+       message's, a name plate's, a talk's): utf8 (size bytes; the game's message tags written in brackets,
+       luma_text_tags.h) parsed once and kept while the mod runs, so the same text of a mod gives the same runs and the
+       game may hold them as it holds a message file's. *out, the game's TextRuns, is written. 0: written; -2: not on the
+       game thread; -4: a null mod or out, or a null text with a size; -6: no memory. LumaScript gives a `text` so
+       where the game takes runs (docs/modding/language/compiled-form.md). */
+    int32_t (*text_runs)(const LumaMod* mod, const char* utf8, uint64_t size, void* out);
+    /* The game's runs at `runs` (a TextRuns) as UTF-8 with the tags in brackets: "[[" for a '[', a tag the table has
+       no word for as "[tag G T u...]", a tag's argument set while playing as its own text in place. Its first room - 1
+       bytes and a NUL go to out when room is not 0; returns the bytes of the whole text, without the NUL (0 for none).
+       Any thread: it reads only the runs. LumaScript reads the game's runs as a `text` so. */
+    uint64_t (*runs_text)(const void* runs, char* out, uint64_t room);
 } LumaCore;
 
 /* What a mod's `cut` is told (LumaModInfo.cut; docs/modding/concepts/when-a-mod-fails.md, "Code cut short"): a fault in
@@ -383,9 +421,16 @@ typedef struct LumaCut {
 
 /* This luma.h has LumaCore.call_mod and LumaModInfo.cut (code that also builds against an older one tests it). */
 #define LUMA_CALL_MOD 1
+/* This luma.h has LumaCore.can_call and LumaCore.holds. */
+#define LUMA_CAN_CALL 1
+
+/* The most memory one mod holds from `alloc` at once: 512 MiB. Past it `alloc` gives null, so a mod that allocates
+   without end runs out of its own memory, not the game's. */
+#define LUMA_MEMORY_MOST (512ull * 1024ull * 1024ull)
 
 /* report's own codes (docs/modding/concepts/how-nebula-loads-mods.md, `report`). */
-#define LUMA_REPORT_OUT_OF_MEMORY 1u /* Hook.OutOfMemory: args[0] the size; luma.h's `new` then stops the game */
+#define LUMA_REPORT_OUT_OF_MEMORY 1u /* Hook.OutOfMemory: args[0] the size; luma.h's `new` then traps, a fault the
+                                        guard turns the mod off for (the game goes on) */
 /* The kernel's own, said for a mod by LumaCore (not passed to report): 2 Hook.NoResult and 3 Hook.SkipRefused (a hook's
    result), 4 Hook.ServiceNotGranted, and the objects contract's 5 Object.NoRow (found: the class's type_info name as
    the ABI writes it), 6 Object.NotReadable (where: the call), 7 Object.Ambiguous (where, found: the class), 8 Call.NotNow (found: the function,
@@ -407,8 +452,10 @@ typedef struct LumaModInfo {
     uint32_t import_count;
     /* After every slot is filled. Non-zero: the mod could not start and is left off. May be null. */
     int32_t (*start)(const LumaCore* core, const LumaMod* mod);
-    /* When the mod is taken out, after its hooks are: other threads may still be inside one until the game's grace
-       ends, so it frees nothing they read (memory from `alloc` and its globals go after the grace). From stop and
+    /* When the mod is taken out (a reload, the player turning it off, or the game ending: its own quit or restart, or its
+       window closed, N-2020), after its hooks are: other threads may still be inside its code (a hook, an override
+       of its class, a library's call_mod of a function it gave) until the game's grace ends, so it frees nothing they
+       read (memory from `alloc`, its globals and its library go after the grace). From stop and
        finish (and after a start that refused), hook, define_class, alias_class, set_number, set_table and make_gravity
        refuse (-1, or null), said in the log: what the mod added then would outlive it. May be null. */
     void (*stop)(void);
@@ -748,8 +795,8 @@ typedef void (*LumaCtor)(void);
 /* C++'s `new` and `delete` over the core's memory, in a mod's library (built freestanding, lumalink/loader.md;
    the game's own code, built hosted, includes luma.h for its types only). Include <new> before luma.h or not at all:
    without it, luma.h declares what `new` needs. `new` of 0 bytes takes 1; alignments go up to 65536. A throwing `new`
-   the system has no memory for logs and stops the game (no exceptions); the nothrow forms give null. Placement `new`
-   is the usual one. */
+   the system has no memory for logs Hook.OutOfMemory and traps (no exceptions): in code the guard watches, the mod is
+   turned off and the game goes on. The nothrow forms give null. Placement `new` is the usual one. */
 #if !__STDC_HOSTED__
 #if !defined(_NEW_) && !defined(_LIBCPP_NEW) && !defined(_NEW) && !defined(__NEW__) && !defined(__NOTHROW_T_DEFINED)
 namespace std {

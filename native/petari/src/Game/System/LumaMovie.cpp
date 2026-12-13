@@ -15,6 +15,7 @@
 #include "Game/Util/HashUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/SingletonHolder.hpp"
+#include "Game/System/LumaTable.hpp"
 #include "Game/Util/Table.hpp"
 #include <luma_modlog.h>
 #include <luma_movie.h>
@@ -223,21 +224,6 @@ namespace luma {
                 return true;
             }
 
-            // The cook's table checked against its file's length before a cell is read: its columns, rows and words
-            // inside, each text cell inside the words and the words ending with a NUL.
-            bool tableFits(const TableData* pData, u32 length) {
-                if (length < sizeof(TableData) || pData->mColumns > 64u ||
-                    sizeof(TableData) + pData->mColumns * sizeof(TableColumn) > length) {
-                    return false;
-                }
-                const u64 cells = static_cast< u64 >(pData->mRows) * pData->mColumns * sizeof(u32);
-                if (pData->mRowsAt > length || cells > length - pData->mRowsAt || pData->mTextAt > length ||
-                    pData->mTextSize > length - pData->mTextAt || (pData->mRowsAt & 3u) != 0u) {
-                    return false;
-                }
-                return pData->mTextSize == 0u || pData->text()[pData->mTextSize - 1u] == '\0';
-            }
-
             // The .subs beside pMovie read into sSubs*. A file that is not the cook's table, or lacks its columns, is
             // named in the log once a movie and shows nothing.
             void readSubtitles(const MoviePlayerSimple* pPlayer, const char* pMovie) {
@@ -260,8 +246,7 @@ namespace luma {
                     return;
                 }
                 const void* const pFile = GameAssets::map(entry);
-                const TableData* const pData = static_cast< const TableData* >(pFile);
-                if (pFile == nullptr || file.mLength < 4u || std::memcmp(pFile, "NTBL", 4) != 0 || !tableFits(pData, file.mLength)) {
+                if (!luma::tableFits(pFile, file.mLength)) {  // every cell inside the file (M-088)
                     nebula_log("movie: %s is not a cooked table; the movie's subtitles are not shown\n", path);
                     return;
                 }
@@ -295,16 +280,24 @@ namespace luma {
 
             // ---- Calls ----
 
-            int32_t svcPlay(const LumaMod* pMod, const char* pName, LumaEventFn fn, void* pUser, LumaMovie* pOut) {
+            int32_t svcPlay(const LumaMod* pMod, const char* pNameGiven, LumaEventFn fn, void* pUser, LumaMovie* pOut) {
                 const char* const pWhere = "movie.play";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                if (pName == nullptr || pName[0] == '\0') {
+                // The mod's memory through the kernel (M-029): a name or out that cannot be read or written, or an fn in
+                // no code of the mod's, is a wrong argument, and nothing is done.
+                char name[sizeof(sPath)];
+                const char* const pName = name;
+                if (luma_text_in(sKernel, pMod, pNameGiven, name) != LUMA_OK || name[0] == '\0') {
                     report(pMod, pWhere, 101u, "name");
                     return LUMA_E_ARGUMENT;
                 }
-                if (pOut == nullptr) {
+                if (fn != nullptr && sKernel->mod_code(pMod, reinterpret_cast<const void*>(fn)) != 1) {
+                    report(pMod, pWhere, 101u, "fn");
+                    return LUMA_E_ARGUMENT;
+                }
+                if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                     report(pMod, pWhere, 101u, "out");
                     return LUMA_E_ARGUMENT;
                 }
@@ -352,7 +345,7 @@ namespace luma {
                 sPlaying.user = pUser;
                 sPlaying.loop = loop;
                 sPlaying.frames = static_cast< s32 >(frames);
-                *pOut = sPlaying.handle;
+                (void)luma_value_out(sKernel, pMod, pOut, sPlaying.handle);
                 if (luma::modlog::facts()) {
                     char mod[160];
                     luma::modlog::jsonString(mod, sizeof(mod), sKernel->mod_id(pMod));
@@ -392,11 +385,13 @@ namespace luma {
                     report(pMod, pWhere, 102u, nullptr);
                     return LUMA_E_HANDLE;
                 }
-                if (pFrame != nullptr) {
-                    *pFrame = sPlaying.player->getCurrentFrame();
+                if (pFrame != nullptr && luma_value_out(sKernel, pMod, pFrame, s32(sPlaying.player->getCurrentFrame())) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "frame");
+                    return LUMA_E_ARGUMENT;
                 }
-                if (pFrames != nullptr) {
-                    *pFrames = sPlaying.frames;
+                if (pFrames != nullptr && luma_value_out(sKernel, pMod, pFrames, s32(sPlaying.frames)) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "frames");
+                    return LUMA_E_ARGUMENT;
                 }
                 return LUMA_OK;
             }
@@ -521,16 +516,15 @@ namespace luma {
             // The words as the game finds a message: a mod's text row first (in the played language), Nebula's, the
             // game's own (with any mod's cooked message rows).
             TalkMessageInfo info = TalkMessageInfo();
-            const char16_t* const pWords =
-                pKey != nullptr && pKey[0] != '\0' && MessageSystem::getLayoutMessageDirect(&info, pKey) ? info.mMessage : nullptr;
-            if (pWords == nullptr) {
+            const bool found = pKey != nullptr && pKey[0] != '\0' && MessageSystem::getLayoutMessageDirect(&info, pKey);
+            if (!found || info.mText.isNone()) {
                 if (sSubsMissing != row) {
                     sSubsMissing = row;
                     nebula_log("movie: %s's subtitle %s is no message; it is not shown\n", sSubsMovie, pKey != nullptr ? pKey : "");
                 }
                 return;
             }
-            luma::draw::subtitle(pWords);
+            luma::draw::subtitle(info.mText);
         }
 
         bool hasSubtitles(const char* pMovieName) {

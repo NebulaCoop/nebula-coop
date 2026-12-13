@@ -1,12 +1,15 @@
 // MR::FormattedName, MR::Text16 and the name helpers built on them: names far longer than their inline room; and
 // MR::GrowBuffer, the room of the achievement pop-up queue, past the 40 entries its old fixed array held; and
-// MR::utf8ToText16 and nebula_utf8.h, the one set of UTF-8 rules of the game's 16-bit text.
-// StringUtil.cpp is linked with the few game functions it calls given below.
+// MR::utf8ToText16 and nebula_utf8.h, the one set of UTF-8 rules of the game's 16-bit text; and TextRunBuffer's tags
+// (the number font's text, whole). StringUtil.cpp and TextRunBuffer.cpp are linked with the few game functions they
+// call given below.
 #include "Game/Screen/ReplaceTagProcessor.hpp"
 #include "Game/Util/Array.hpp"
 #include "Game/Util/DueRing.hpp"
 #include "Game/Util/StringUtil.hpp"
 #include "Game/Util/MessageUtil.hpp"
+#include "Game/Util/MessageTag.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/Util/TextString.hpp"
 #include <nebula_utf8.h>
@@ -32,16 +35,16 @@ void* NebulaArena::alloc(u32 size, int, NebulaArena*) {
     return ::operator new[](size);
 }
 
-// StringUtil.cpp's time strings fill a message's tags; no test here reaches them.
-namespace ReplaceTagFunction {
-    u32 ReplaceArgs(char16_t*, s32, const char16_t*, u32, ...) {
-        NEBULA_PANIC("the test reached the message system (ReplaceArgs), which it leaves out");
+// StringUtil.cpp's time strings fill a message's number tags; no test here reaches them.
+namespace ReplaceTagProcessor {
+    void ReplaceNumbers(TextRunBuffer*, const TextRuns&, const s32*, u32) {
+        NEBULA_PANIC("the test reached the message system (ReplaceNumbers), which it leaves out");
     }
-}  // namespace ReplaceTagFunction
+}  // namespace ReplaceTagProcessor
 
 namespace MR {
-    const char16_t* getGameMessageDirect(const char*) {
-        return u"";
+    TextRuns getGameMessageDirect(const char*) {
+        return TextRuns::none();
     }
 
     u32 getRaceBestTime(int) {
@@ -291,6 +294,37 @@ int main() {
         check(nebula_utf8::put_utf16(0x1F600u, pair) == 2u && pair[0] == 0xD83Du && pair[1] == 0xDE00u &&
                   nebula_utf8::put_utf16(0x41u, nullptr) == 1u,
               "a code as UTF-16 units");
+    }
+
+    {
+        // A number font tag holds its whole text as its parameters and its string (no byte length cuts it, P-237), and
+        // a text built of runs reads back item by item.
+        TextRunBuffer text;
+        char16_t digits[201];
+        for (u32 i = 0; i < 200; i++) {
+            digits[i] = static_cast< char16_t >(u'0' + i % 10);
+        }
+        digits[200] = 0;
+        text.addCode(U'a');
+        text.addTag(MessageTagGroup_Font, 0, reinterpret_cast< const u16* >(digits), 200);
+        text.addUnits(u"\U0001F600b");
+        const TextRuns view = text.view();
+        check(view.mRunNum == 3 && view.mRuns[1].mKind == MessageRunKind_Tag, "a character, a tag, a text run");
+        const MessageTagRecord& rTag = view.getTag(view.mRuns[1]);
+        bool whole = rTag.mParamNum == 200 && rTag.mStringNum == 200 && view.getString(rTag)[200] == 0;
+        for (u32 i = 0; whole && i < 200; i++) {
+            whole = view.getParams(rTag)[i] == digits[i] && view.getString(rTag)[i] == static_cast< char32_t >(digits[i]);
+        }
+        check(whole, "a number font tag of 200 figures holds them all, as parameters and as its string");
+        check(view.mRuns[2].mCount == 2 && view.getText(view.mRuns[2])[0] == 0x1F600, "a pair is one code point");
+        MR::Text16 plain;
+        check(MR::getPlainText(plain, view) == 4 && plain.c_str()[0] == u'a' && plain.c_str()[1] == 0xD83D && plain.c_str()[3] == u'b',
+              "the plain text leaves the tag out");
+
+        char ascii[2] = {'x', 'y'};
+        check(MR::convertUTF16ToASCII(ascii, u"ab", 0) == 0 && MR::convertUTF16ToASCII(ascii, u"ab", -1) == 0 && ascii[0] == 'x',
+              "convertUTF16ToASCII with no room writes nothing");
+        check(MR::convertUTF16ToASCII(ascii, u"ab", 2) == 1 && ascii[0] == 'a' && ascii[1] == 0, "convertUTF16ToASCII in its room");
     }
 
     if (sFailures != 0) {

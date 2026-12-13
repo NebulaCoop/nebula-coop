@@ -296,6 +296,13 @@ fn a_new_galaxy_s_table_and_other_mods_cells_say_which_layers_are_on_together() 
     assert_eq!(back.touches, r.touches);
     let kept = luma_validate::Saved::from_report(&run(&[file(on_mine, &patch(9))], &[], None), "RMGE01").to_bytes();
     assert_eq!(luma_validate::Saved::parse(&kept).unwrap().touches.scenarios, patcher.touches.scenarios);
+
+    // A mod off at the top moves nothing (M-103): the galaxy's mod (9) below this one, this mod's 10 stands; above, 9.
+    let mut off_top = other("off.mod");
+    off_top.on = false;
+    let with_off = [off_top, galaxy_mod.clone()];
+    assert_eq!(in_group(&run(&mine, &with_off, Some(1))), 1, "the mod off above is not counted");
+    assert_eq!(in_group(&run(&mine, &with_off, Some(2))), 0);
 }
 
 /// Table-keys T-4: a start or generalpos key is new among Common and the layers a scenario turns on together, by the
@@ -503,6 +510,12 @@ fn every_rule_has_a_broken_mod() {
         (801, luma(&[], &[]), Setup { installed: std::slice::from_ref(&conflicting), ..NO_GAME }),
         (802, luma(&[], &[]), Setup { installed: std::slice::from_ref(&same_id), ..NO_GAME }),
         (803, luma(&[("nebula", r#"">=9.0.0""#)], &[]), with_game_ref(&game)),
+        // Format 1.1 (CONTRACT-M1-M2 3-5): a 1.1 key under "format": "1.0", a description that is not Nebula Rich Text,
+        // a pure asset pack built for an earlier release losing one file, a mod built for a release below this one.
+        (222, luma(&[("tags", r#"["hd"]"#)], &[]), NO_GAME),
+        (223, luma(&[("format", r#""1.1""#), ("description", r#""a <b>bold</b> claim""#)], &[]), NO_GAME),
+        (310, luma(&[layer[0], ("nebula", r#"">=1.0.0""#)], &[file("layers/base/files/ObjectData/Nothing.arc", b"x")]), with_game_ref(&game)),
+        (809, luma(&[("nebula", r#"">=1.0.0 <2.0.0""#)], &[]), with_game_ref(&game)),
     ];
 
     let mut failures = Vec::new();
@@ -553,12 +566,28 @@ fn every_rule_has_a_broken_mod() {
             failures.push(format!("case {i}: the start's check differs: {:?} {:?} {:?}
   full: {:?} {:?} {:?}", start.findings, start.not_checked, start.touches, report.findings, report.not_checked, report.touches));
         }
+        if start.tier != report.tier {
+            failures.push(format!("case {i}: the start's check gives tier {:?}, the full {:?}", start.tier, report.tier));
+        }
         if start.full != report.fingerprint.is_none() {
             failures.push(format!("case {i}: the start's check ran in full: {}", start.full));
         }
     }
     // The rules no broken mod here can reach yet, each with why (`libraries.rs` covers the code rules on libraries).
-    let elsewhere: [(u16, &str); 13] = [
+    let elsewhere: [(u16, &str); 28] = [
+        (900, "packs.rs"),
+        (901, "packs.rs"),
+        (902, "packs.rs"),
+        (903, "packs.rs"),
+        (904, "packs.rs"),
+        (905, "packs.rs"),
+        (906, "packs.rs"),
+        (907, "packs.rs"),
+        (908, "packs.rs"),
+        (909, "packs.rs"),
+        (910, "packs.rs"),
+        (911, "packs.rs"),
+        (912, "packs.rs"),
         (407, "table_keys.rs"),
         (503, "libraries.rs"),
         (504, "libraries.rs"),
@@ -571,6 +600,8 @@ fn every_rule_has_a_broken_mod() {
         (805, "libraries.rs"),
         (511, "libraries.rs"),
         (806, "renderer.rs"),
+        (807, "nebula-import's validate_c.rs: a_panic_refuses_the_mod, and its self-description cases"),
+        (808, "table_keys.rs: a_selector_past_the_budget_is_refused; schema.rs: branches_that_reach_their_node_again_cost_once_a_value"),
         (804, "the cook's refusals: a_cook_refusal_says_its_reason_as_its_text and nebula-import's overlay tests"),
     ];
     for code in luma_validate::CODES {
@@ -693,6 +724,10 @@ fn a_start_takes_the_whole_file_findings_from_the_kept_report_and_runs_the_rest(
     // Nor a form 4 report (before `runtime_layouts` touches): a library mod's runtime layout would be read as none.
     let form4 = String::from_utf8(kept_form(&full, 4)).unwrap();
     assert!(Saved::parse(form4.as_bytes()).is_none());
+    // Nor a form 6 report (before `export_permissions` touches): a library's functions' permissions would be read as
+    // none (MODQA-049).
+    let form6 = String::from_utf8(kept_form(&full, 6)).unwrap();
+    assert!(Saved::parse(form6.as_bytes()).is_none());
     assert!(Saved::parse(b"not a kept report").is_none());
     // Cut at any byte, or any byte changed: it does not read.
     let kept = Saved::from_report(&full, "game").to_bytes();
@@ -707,8 +742,8 @@ fn a_start_takes_the_whole_file_findings_from_the_kept_report_and_runs_the_rest(
 /// `full`'s kept report written in form 1, signed as that form was.
 fn kept_form1(full: &Report) -> Vec<u8> {
     let text = String::from_utf8(Saved::from_report(full, "game").to_bytes()).unwrap();
-    let body: String = text.lines().filter(|l| !l.starts_with("end\t") && !l.starts_with("need\t")).map(|l| format!("{l}\n")).collect();
-    let body = body.replacen("luma-saved\t5\n", "luma-saved\t1\n", 1);
+    let body: String = text.lines().filter(|l| !l.starts_with("end\t") && !l.starts_with("need\t") && !l.starts_with("takes\t")).map(|l| format!("{l}\n")).collect();
+    let body = body.replacen(&format!("luma-saved\t{}\n", luma_validate::KEPT_FORM), "luma-saved\t1\n", 1);
     sign(body)
 }
 
@@ -716,7 +751,7 @@ fn kept_form1(full: &Report) -> Vec<u8> {
 fn kept_form(full: &Report, form: u32) -> Vec<u8> {
     let text = String::from_utf8(Saved::from_report(full, "game").to_bytes()).unwrap();
     let body: String = text.lines().filter(|l| !l.starts_with("end\t")).map(|l| format!("{l}\n")).collect();
-    sign(body.replacen("luma-saved\t5\n", &format!("luma-saved\t{form}\n"), 1))
+    sign(body.replacen(&format!("luma-saved\t{}\n", luma_validate::KEPT_FORM), &format!("luma-saved\t{form}\n"), 1))
 }
 
 fn sign(body: String) -> Vec<u8> {
@@ -1179,4 +1214,149 @@ fn a_text_that_ends_its_own_sentence_takes_no_second_stop() {
     assert!(asked.ends_with("did you mean 'speed'?"), "{asked}");
     let plain = luma_validate::message_of(804, &[("mod", "m"), ("file", "a.hlsl"), ("text", "no such name")], "UsEnglish");
     assert!(plain.ends_with("no such name."), "{plain}");
+}
+
+/// M-103: a mod checked against only the installed mods its plan says it reads (luma_validate::cross) gets the
+/// findings it gets against the whole list, in the same order: random lists of up to 40 mods, on and off, of the
+/// ids it needs, conflicts with and takes over, of its own id, needing it in a circle, declaring a conflict with it,
+/// replacing its file, setting its cell, adding or removing its row, and giving scenario cells, at every place in the
+/// list.
+#[test]
+fn a_check_against_the_mods_it_reads_answers_as_against_all() {
+    use luma_validate::cross;
+    let store = FakeStore { case_insensitive: false };
+    let game = Game { nebula: Version::parse("2.0.0").unwrap(), region: Some("RMGE01"), extra_languages: &[], device_features: None, names: None, store: Some(&store) };
+    let bytes = luma(
+        &[
+            ("layers", r#"[{"name": "base"}]"#),
+            ("needs", r#"[{"id": "b.mod"}]"#),
+            ("conflicts", r#"[{"id": "c.mod", "why": "Both move the camera."}]"#),
+            ("takes_over", r#"["d.mod"]"#),
+        ],
+        &[
+            file("layers/base/files/ObjectData/Kuribo.arc", b"x"),
+            file(
+                "layers/base/patches/stage/table.bcsv.json",
+                br#"{"patch": 1, "key": ["name"], "set": [{"where": {"name": "Alpha"}, "values": {"count": 1}}], "add": [{"name": "Beta", "count": 2}]}"#,
+            ),
+        ],
+    );
+    let alone = check(&bytes, &Setup { game: Some(&game), ..NO_GAME });
+    let own = cross::Facts::of(&Saved::from_report(&alone, "game")).expect("its kept report names it");
+    assert_eq!(own.takes_over, vec!["d.mod".to_string()], "takes_over goes through the kept report");
+    assert!(!own.touches.replaces.is_empty() && !own.touches.cells.is_empty() && !own.touches.adds.is_empty(), "{:?}", own.touches);
+    let ids = ["a.mod", "b.mod", "c.mod", "d.mod", "e.mod", "f.mod", "test.mod", "g.mod", "h.mod", "i.mod", "j.mod", "k.mod", "l.mod", "m.mod", "n.mod", "o.mod", "p.mod", "q.mod", "r.mod", "s.mod", "t.mod", "u.mod", "v.mod", "w.mod"];
+    let mut seed = 0x2545F4914F6CDD1Du64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let said = |r: &Report| r.findings.iter().map(|f| (f.code, message(f, "UsEnglish"))).collect::<Vec<_>>();
+    let (mut cases, mut left_out, mut cross_findings) = (0usize, 0usize, 0usize);
+    for _ in 0..300 {
+        let count = 1 + next(40);
+        let mut installed: Vec<Installed> = Vec::new();
+        for k in 0..count {
+            let mut o = other(ids[next(ids.len())]);
+            o.file = format!("{}-{k}.luma", o.id);
+            o.on = next(4) != 0;
+            let pick = |next: &mut dyn FnMut(usize) -> usize, most: usize, from: &[&str]| -> Vec<String> {
+                let n = next(most);
+                (0..n).map(|_| from[next(from.len())].to_string()).collect()
+            };
+            o.needs = pick(&mut next, 3, &ids);
+            o.conflicts = if next(6) == 0 { vec!["test.mod".into()] } else { pick(&mut next, 2, &["x.mod", "y.mod"]) };
+            o.touches.replaces = pick(&mut next, 2, &["objectdata/kuribo.arc", "objectdata/other.arc", "objectdata/a.arc", "objectdata/b.arc", "objectdata/c.arc"]);
+            o.touches.cells = pick(&mut next, 2, &["stage/table.bcsv\u{1f}Alpha\u{1f}count", "stage/table.bcsv\u{1f}Gamma\u{1f}count", "stage/table.bcsv\u{1f}Eta\u{1f}count", "stage/table.bcsv\u{1f}Iota\u{1f}count"]);
+            o.touches.adds = pick(&mut next, 2, &["stage/table.bcsv\u{1f}Beta", "stage/table.bcsv\u{1f}Delta"]);
+            o.touches.removes = pick(&mut next, 2, &["stage/table.bcsv\u{1f}Beta", "stage/table.bcsv\u{1f}Delta"]);
+            if next(30) == 0 {
+                o.touches.scenarios = vec!["moongalaxy\u{1f}1\u{1f}DandelionHillZone\u{1f}10\u{1f}whole".into()];
+            }
+            installed.push(o);
+        }
+        let position = next(count + 1);
+        // The plan's list: the installed mods in order, this one at its place.
+        let mut facts: Vec<Option<cross::Facts>> = installed
+            .iter()
+            .map(|o| Some(cross::Facts { id: o.id.clone(), conflicts: o.conflicts.clone(), needs: o.needs.clone(), takes_over: Vec::new(), touches: o.touches.clone() }))
+            .collect();
+        facts.insert(position, Some(own.clone()));
+        let reads = &cross::plan(&facts)[position];
+        let read: Vec<Installed> = reads.iter().map(|&j| installed[if (j as usize) < position { j as usize } else { j as usize - 1 }].clone()).collect();
+        let above = reads.iter().filter(|&&j| (j as usize) < position).count();
+        let all = check(&bytes, &Setup { game: Some(&game), installed: &installed, position: Some(position), ..NO_GAME });
+        let some = check(&bytes, &Setup { game: Some(&game), installed: &read, position: Some(above), ..NO_GAME });
+        assert_eq!(said(&all), said(&some), "{count} mods, at {position}, reading {reads:?}");
+        assert_eq!(all.not_checked, some.not_checked);
+        cases += 1;
+        left_out += count - read.len();
+        cross_findings += all.findings.iter().filter(|f| matches!(f.code, 213 | 305 | 404 | 800 | 801 | 802)).count();
+    }
+    assert!(cases == 300 && left_out > 1000 && cross_findings > 1000, "{cases} cases, {left_out} mods left out, {cross_findings} findings");
+}
+
+/// M-103 at 300 installed mods sharing a little (each a few of 400 files and cells, a need now and then): the plan is
+/// made in milliseconds and leaves out most mods, and the check against the mods it reads finds what the check
+/// against all finds. Says the times.
+#[test]
+fn three_hundred_mods_are_planned_and_checked_against_what_they_share() {
+    use luma_validate::cross;
+    let store = FakeStore { case_insensitive: false };
+    let game = Game { nebula: Version::parse("2.0.0").unwrap(), region: Some("RMGE01"), extra_languages: &[], device_features: None, names: None, store: Some(&store) };
+    let bytes = luma(
+        &[("layers", r#"[{"name": "base"}]"#), ("needs", r#"[{"id": "m7.mod"}]"#)],
+        &[file("layers/base/files/ObjectData/Kuribo.arc", b"x")],
+    );
+    let own = cross::Facts::of(&Saved::from_report(&check(&bytes, &Setup { game: Some(&game), ..NO_GAME }), "game")).unwrap();
+    let mut seed = 0x9E3779B97F4A7C15u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let mut installed: Vec<Installed> = Vec::new();
+    for k in 0..300 {
+        let mut o = other(&format!("m{k}.mod"));
+        if next(10) == 0 {
+            o.needs = vec![format!("m{}.mod", next(300))];
+        }
+        for _ in 0..4 {
+            o.touches.replaces.push(format!("objectdata/f{}.arc", next(400)));
+            o.touches.cells.push(format!("stage/table.bcsv\u{1f}R{}\u{1f}count", next(400)));
+        }
+        if k % 50 == 0 {
+            o.touches.replaces.push("objectdata/kuribo.arc".into());
+        }
+        installed.push(o);
+    }
+    let position = 150;
+    let mut facts: Vec<Option<cross::Facts>> = installed
+        .iter()
+        .map(|o| Some(cross::Facts { id: o.id.clone(), conflicts: o.conflicts.clone(), needs: o.needs.clone(), takes_over: Vec::new(), touches: o.touches.clone() }))
+        .collect();
+    facts.insert(position, Some(own));
+    let began = std::time::Instant::now();
+    let plan = cross::plan(&facts);
+    let planned = began.elapsed();
+    let pairs: usize = plan.iter().map(Vec::len).sum();
+    let reads = &plan[position];
+    let read: Vec<Installed> = reads.iter().map(|&j| installed[if (j as usize) < position { j as usize } else { j as usize - 1 }].clone()).collect();
+    let above = reads.iter().filter(|&&j| (j as usize) < position).count();
+    let began = std::time::Instant::now();
+    let all = check(&bytes, &Setup { game: Some(&game), installed: &installed, position: Some(position), ..NO_GAME });
+    let against_all = began.elapsed();
+    let began = std::time::Instant::now();
+    let some = check(&bytes, &Setup { game: Some(&game), installed: &read, position: Some(above), ..NO_GAME });
+    let against_some = began.elapsed();
+    println!(
+        "301 mods: planned in {planned:?}, {pairs} reads of {} pairs; the checked mod reads {} of 300; its check {against_all:?} against all, {against_some:?} against those",
+        301 * 300,
+        read.len()
+    );
+    assert_eq!(all.findings, some.findings);
+    assert!(read.len() < 30 && pairs < 301 * 300 / 4, "{} read, {pairs} pairs", read.len());
 }

@@ -1,10 +1,12 @@
 // Camera-space model blocks must stay fixed in the world under camera rotation.
+#include "render/core/compose_reference.h"
 #include "render/core/frame_core.h"
 #include <cstdio>
 #include <cmath>
 #include <cstring>
 using namespace galaxy::render;
 using namespace galaxy::render::core;
+using namespace galaxy::render::core::reference;
 Affine34 view(float yaw) { float c=std::cos(yaw),s=std::sin(yaw); return {c,0,s,0,0,1,0,0,-s,0,c,0}; }
 int main() {
  auto a=view(0), b=view(.1f); Affine34 world={1,0,0,500,0,1,0,200,0,0,1,-10000};
@@ -102,6 +104,29 @@ int main() {
   ListData same_cameras{};same_cameras.list=&lb;Pairing same_pair;same_pair.pair(same_cameras,&da);
   if (same_cameras.camera_before[1] != 1u || same_cameras.camera_before[2] != 2u) return 20;
  }
+ // A run's lists as RenderCore::list_arrived links them: each list's before is the list that arrived just before it, so no two
+ // lists share one before, and one Pairing pairs each list once, in order. Two blocks of one slot in every list: each pairs
+ // with its own of the list before (the slot table's stamp, before->serial + 1, is new at each pairing), and pairing a list
+ // again (a second walk of it) leaves its pairs as they were.
+ {
+  NebulaFrameBlock chain[4][2]{};
+  NebulaFrameList lists[4]{};
+  ListData data[4]{};
+  Pairing run_pair;
+  for (std::uint32_t n=0;n<4u;++n) {
+   for (std::uint32_t k=0;k<2u;++k) {
+    chain[n][k].slot=9;chain[n][k].generation=1;chain[n][k].joint_count=k+1u;chain[n][k].camera=NEBULA_NONE32;chain[n][k].calc_mode=1;
+   }
+   lists[n].blocks=chain[n];lists[n].block_count=2;
+   data[n].list=&lists[n];data[n].serial=n+1u;
+   run_pair.pair(data[n],n==0u?nullptr:&data[n-1u]);
+   if (n!=0u&&(data[n].block_before[0]!=0u||data[n].block_before[1]!=1u)) return 22;
+  }
+  data[3].block_before[0]=data[3].block_before[1]=NEBULA_NONE32;
+  run_pair.pair(data[3],&data[2]);
+  if (data[3].block_before[0]!=NEBULA_NONE32||data[3].block_before[1]!=NEBULA_NONE32) return 23;
+ }
+ std::puts("PASS: a run's lists pair each with the one before it, once, the slot stamp new at each pairing.");
  std::puts("PASS: other-role cameras pair by the nearest view matrix, the game camera by its role.");
  std::puts("PASS: ring items pair by part number and blend vertices only at an unchanged shape.");
  std::puts("PASS: explicit light camera survives camera reorder and rejects the wrong camera.");

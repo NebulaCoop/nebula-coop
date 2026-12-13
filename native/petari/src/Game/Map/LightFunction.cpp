@@ -11,21 +11,10 @@
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
 
-void LightFunction::initLightRegisterAll() {
-    Color8 c(255, 255, 255, 255);
-
-    for (s32 i = 0; i < 8; i++) {
-        NebulaLight obj = {};
-        LightValues::color(&obj, c);
-        LightValues::pos(&obj, 0.0f, 0.0f, 0.0f);
-        LightValues::dir(&obj, 0.0f, -1.0f, 0.0f);
-        LightValues::attn(&obj, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        LightValues::specularDir(&obj, 0.0f, -1.0f, 0.0f);
-        LightValues::specularDirHA(&obj, 0.0f, -1.0f, 0.0f, 0.0f, -1.0f, 0.0f);
-        LightValues::attn(&obj, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f);
-        Frame::setLight(i, obj);
-    }
-}
+namespace {
+    // The lights at the eye that loadAllLightWhite takes for every number (FRAME-MODEL 2.14's eye records): white.
+    Frame::LightRecord sWhiteLight;
+}  // namespace
 
 void LightFunction::initLightData() {
     MR::getSceneObj< LightDirector >(SceneObj_LightDirector)->initData();
@@ -107,8 +96,8 @@ void LightFunction::registerLightAreaHolder(LightAreaHolder* pHolder) {
     MR::getSceneObj< LightDirector >(SceneObj_LightDirector)->mAreaHolder = pHolder;
 }
 
-bool LightFunction::tryFindNewAreaLightID(const Vec3f& rPos, ZoneLightID* pId) {
-    return MR::getSceneObj< LightDirector >(SceneObj_LightDirector)->mAreaHolder->tryFindLightID(rPos, pId);
+bool LightFunction::tryFindNewAreaLightID(const Vec3f& rPos, ZoneLightID* pId, AreaFindMemo* pMemo) {
+    return MR::getSceneObj< LightDirector >(SceneObj_LightDirector)->mAreaHolder->tryFindLightID(rPos, pId, pMemo);
 }
 
 AreaLightInfo* LightFunction::getAreaLightInfo(const ZoneLightID& rId) {
@@ -146,86 +135,74 @@ void LightFunction::blendActorLightInfo(ActorLightInfo* pResult, const ActorLigh
 }
 
 namespace {
-    void loadLightDiffuse(NebulaColor8 color, const Vec3f& rPos, u8 light) {
-        NebulaLight lightObj = {};
-
-        LightValues::pos(&lightObj, rPos.x, rPos.y, rPos.z);
-        LightValues::attn(&lightObj, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-
-        NebulaColor8 new_color(color);
-        LightValues::color(&lightObj, new_color);
-        Frame::setLight(light, lightObj);
+    NebulaLight diffuseLight(NebulaColor8 color, const Vec3f& rPos) {
+        NebulaLight light = {};
+        LightValues::pos(&light, rPos.x, rPos.y, rPos.z);
+        LightValues::attn(&light, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        LightValues::color(&light, color);
+        return light;
     }
 
-    inline void loadCameraLight(const LightInfo& rInfo, u8 light) {
-        Vec3f position(rInfo.mPos);
-        ::loadLightDiffuse(NebulaColor8(rInfo.mColor), position, light);
-    }
-
-    void loadLightInfoDiffuse(const LightInfo& rInfo, u8 light) {
-        if (rInfo.mIsFollowCamera) {
-            ::loadCameraLight(rInfo, light);
-        } else {
-            Vec3f viewPos(rInfo.mPos);
-            MR::getCameraViewMtx().mult(viewPos, viewPos);
-            ::loadLightDiffuse(NebulaColor8(rInfo.mColor), viewPos, light);
-        }
+    // A light of the light data as a record: in the world, or in the eye for one that follows the camera. No view is
+    // applied here: the compose pass takes a world light into each picture's (FRAME-MODEL 2.14).
+    void recordLightInfo(Frame::LightRecord* pRecord, const LightInfo& rInfo) {
+        Frame::setLightRecord(pRecord, ::diffuseLight(NebulaColor8(rInfo.mColor), Vec3f(rInfo.mPos)), rInfo.mIsFollowCamera);
     }
 };  // namespace
 
-// Each loader marks only the lights it writes (Frame::setLightFollows): a light another loader wrote keeps its own mark,
-// so the host carries every light across a camera move as what it is, fixed to the camera or to the world.
-void LightFunction::loadActorLightInfo(const ActorLightInfo* pInfo) {
-    Frame::setLightFollows(0, pInfo->mInfo0.mIsFollowCamera);
-    Frame::setLightFollows(1, pInfo->mInfo1.mIsFollowCamera);
+void LightFunction::recordActorLightInfo(const ActorLightInfo* pInfo) {
+    ::recordLightInfo(&pInfo->mRecords[0], pInfo->mInfo0);
+    ::recordLightInfo(&pInfo->mRecords[1], pInfo->mInfo1);
     // Light 2 (the alpha light) sits at the eye.
-    Frame::setLightFollows(2, true);
-    ::loadLightInfoDiffuse(pInfo->mInfo0, 0);
-    ::loadLightInfoDiffuse(pInfo->mInfo1, 1);
-
-    u8 alpha = pInfo->mAlpha2;
-    NebulaColor8 c = {0, 0, 0, alpha};
-    ::loadLightDiffuse(c, Vec3f(0.0f, 0.0f, 0.0f), 2);
-    MaterialAmbient::set(0, NebulaColor8(pInfo->mColor));
+    const NebulaColor8 alpha = {0, 0, 0, pInfo->mAlpha2};
+    Frame::setLightRecord(&pInfo->mRecords[2], ::diffuseLight(alpha, Vec3f(0.0f, 0.0f, 0.0f)), true);
 }
 
-void LightFunction::loadLightInfoCoin(const LightInfoCoin* pInfo) {
-    Frame::setLightFollows(0, pInfo->base.mIsFollowCamera);
+void LightFunction::loadActorLightInfo(const ActorLightInfo* pInfo) {
+    for (u32 i = 0; i < 3; i++) {
+        Frame::useLight(i, pInfo->mRecords[i]);
+    }
+    Frame::useAmbient(0, NebulaColor8(pInfo->mColor));
+}
+
+void LightFunction::recordLightInfoCoin(const LightInfoCoin* pInfo) {
+    ::recordLightInfo(&pInfo->mRecords[0], pInfo->base);
     // The shine: a direction fixed in view space.
-    Frame::setLightFollows(3, true);
-    ::loadLightInfoDiffuse(pInfo->base, 0);
     NebulaLight obj = {};
     f32 shininess = pInfo->mShininess;
     LightValues::color(&obj, NebulaColor8(pInfo->mSpecularColor));
     LightValues::specularDir(&obj, 0.0f, 0.0f, -1.0f);
     LightValues::attn(&obj, 0.0f, 0.0f, 1.0f, (shininess / 2.0f), 0.0f, (1.0f - (shininess / 2.0f)));
-    Frame::setLight(3, obj);
+    Frame::setLightRecord(&pInfo->mRecords[1], obj, true);
 }
 
-void LightFunction::loadPointLightInfo(const PointLightInfo* pInfo) {
-    // A world point (moved into view space below).
-    Frame::setLightFollows(4, false);
-    Vec3f viewPos(pInfo->mPos);
-    MR::getCameraViewMtx().mult(viewPos, viewPos);
+void LightFunction::loadLightInfoCoin(const LightInfoCoin* pInfo) {
+    Frame::useLight(0, pInfo->mRecords[0]);
+    Frame::useLight(3, pInfo->mRecords[1]);
+}
+
+void LightFunction::recordPointLight(Frame::LightRecord* pRecord, const PointLightInfo& rInfo) {
     NebulaLight obj = {};
-    LightValues::pos(&obj, viewPos.x, viewPos.y, viewPos.z);
-    LightValues::distAttn(&obj, pInfo->mRefDistance, pInfo->mRefBrightness, pInfo->mDistAttnFn);
+    LightValues::pos(&obj, rInfo.mPos.x, rInfo.mPos.y, rInfo.mPos.z);
+    LightValues::distAttn(&obj, rInfo.mRefDistance, rInfo.mRefBrightness, rInfo.mDistAttnFn);
     LightValues::noSpot(&obj);
-    LightValues::color(&obj, pInfo->mColor);
-    Frame::setLight(4, obj);
+    LightValues::color(&obj, rInfo.mColor);
+    Frame::setLightRecord(pRecord, obj, false);
+}
+
+void LightFunction::initFixedLights() {
+    // At the eye.
+    NebulaLight lightObj = {};
+    LightValues::pos(&lightObj, 0.0f, 0.0f, 0.0f);
+    NebulaColor8 color = {255, 255, 255, 255};
+    LightValues::color(&lightObj, color);
+    Frame::setLightRecord(&::sWhiteLight, lightObj, true);
 }
 
 void LightFunction::loadAllLightWhite() {
-    // All eight at the eye.
-    Frame::setLightFollowsCamera(0xffu);
-
+    // All eight.
     for (u32 i = 0; i < 8; i++) {
-        NebulaLight lightObj = {};
-        LightValues::pos(&lightObj, 0.0f, 0.0f, 0.0f);
-
-        NebulaColor8 color = {255, 255, 255, 255};
-        LightValues::color(&lightObj, color);
-        Frame::setLight(i, lightObj);
+        Frame::useLight(i, ::sWhiteLight);
     }
 }
 

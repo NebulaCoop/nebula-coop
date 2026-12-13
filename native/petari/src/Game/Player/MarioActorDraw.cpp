@@ -12,6 +12,11 @@
 #include "Game/Render/Model.hpp"
 #include "Game/Render/ModelData.hpp"
 #include "Game/Player/MarioActor.hpp"
+#include "Game/Player/MarioAccess.hpp"
+#include "Game/Util/SceneUtil.hpp"
+#include "Game/LiveActor/HitSensor.hpp"
+#include "Game/Scene/SceneObjHolder.hpp"
+#include <nebula_module.h>
 #include "Game/Player/NebulaCharacters.hpp"
 #include "Game/Player/MarioAnimator.hpp"
 #include "Game/Player/MarioParts.hpp"
@@ -122,6 +127,8 @@ void MarioActor::initDrawAndModel() {
             mMaskTextures[i] = new GameTexture(8, 8, NEBULA_TEXTURE_LINEAR_LA8);
             mMaskTextures[i]->setSampling(1, 1, 0, 0);
         }
+        mWallShadeTexture = new GameTexture(8, 8, NEBULA_TEXTURE_LINEAR_LA8);
+        mWallShadeTexture->setSampling(1, 1, NEBULA_FILTER_LINEAR, NEBULA_FILTER_LINEAR);
 
         mMaskIndex = 0;
         updateRandomTexture(1000.0f);
@@ -427,13 +434,14 @@ void MarioActor::calcViewAndEntry() {
     }
 
     // A mod's hidden body (player.set_drawn): his attachments hidden each frame (the game shows new ones as they come:
-    // a morph's wings, a taken shell), shown once when the body is drawn again.
+    // a morph's wings, a taken shell), what leaves his hand shown at once, the rest when the body is drawn again.
     if ((mModHidden & kModHiddenBody) != 0) {
-        hideBeeFur();
+        const HitSensor* const pCarry = getCarrySensor();
+        hideModAttached(pCarry != nullptr ? pCarry->mHost : nullptr);
         mModHidden |= kModHiddenAttached;
     } else if ((mModHidden & kModHiddenAttached) != 0) {
         mModHidden &= static_cast< u8 >(~kModHiddenAttached);
-        showBeeFur();
+        showModAttached();
     }
 
     switch (mCurrModel) {
@@ -599,56 +607,39 @@ static u32 findEyeLidTexture(ModelData* pModelData, u32 textureNum, u32 texNo) {
     return texNo;
 }
 
+// The model's texture `texNo` + `k`'s image, or none (the eyelid stays as drawn) where the model has no texture there: a
+// model without its eyelid texture takes the index the one before found, which can lie past its own textures (as Luigi).
+static const void* eyeLidImage(ModelData* pModelData, u32 texNo, u32 k) {
+    return texNo + k < pModelData->getTextureCount() ? MR::getModelTexture(pModelData, static_cast< int >(texNo + k))->mImage : nullptr;
+}
+
+// Each model's four eyelid pictures, read from that model's own textures (P-250: the bee's and the hopper's were written
+// into a table sized for Mario's model). A model without its eyelid texture uses the index the one before found.
 void MarioActor::swapTextureInit() {
-    ModelData* actorData = MR::getModelData(this);
-    const u32 textureCount = actorData->getTextureCount();
-    mSwapTextures = new const ModelTexture*[textureCount];
     mEyeLidFrame = 0;
-
-    for (u32 i = 0; i < textureCount; i++) {
-        mSwapTextures[i] = MR::getModelTexture(this, i);
-    }
-
     mSwapImages = new const void*[12]();
 
-    u32 texNo = findEyeLidTexture(actorData, textureCount, 0);
-
+    ModelData* actorData = MR::getModelData(this);
+    u32 texNo = findEyeLidTexture(actorData, actorData->getTextureCount(), 0);
     mEyeLidTexBase = texNo;
-    mSwapImages[0] = mSwapTextures[texNo]->mImage;
-    mSwapImages[1] = mSwapTextures[texNo + 1]->mImage;
-    mSwapImages[2] = mSwapTextures[texNo + 2]->mImage;
-    mSwapImages[3] = mSwapTextures[texNo + 3]->mImage;
+    for (u32 k = 0; k < 4; k++) {
+        mSwapImages[k] = eyeLidImage(actorData, texNo, k);
+    }
 
     if (mBeeModel != nullptr) {
         ModelData* beeData = MR::getModelData(mBeeModel);
-        const u32 textureNum = beeData->getTextureCount();
-
-        texNo = findEyeLidTexture(beeData, textureNum, texNo);
-
-        for (u32 i = 0; i < textureNum; i++) {
-            mSwapTextures[i] = MR::getModelTexture(mBeeModel, i);
+        texNo = findEyeLidTexture(beeData, beeData->getTextureCount(), texNo);
+        for (u32 k = 0; k < 4; k++) {
+            mSwapImages[4 + k] = eyeLidImage(beeData, texNo, k);
         }
-
-        mSwapImages[4] = mSwapTextures[texNo]->mImage;
-        mSwapImages[5] = mSwapTextures[texNo + 1]->mImage;
-        mSwapImages[6] = mSwapTextures[texNo + 2]->mImage;
-        mSwapImages[7] = mSwapTextures[texNo + 3]->mImage;
     }
 
     if (mHopperModel != nullptr) {
         ModelData* hopperData = MR::getModelData(mHopperModel);
-        const u32 textureNum = hopperData->getTextureCount();
-
-        texNo = findEyeLidTexture(hopperData, textureNum, texNo);
-
-        for (u32 i = 0; i < textureNum; i++) {
-            mSwapTextures[i] = MR::getModelTexture(mHopperModel, i);
+        texNo = findEyeLidTexture(hopperData, hopperData->getTextureCount(), texNo);
+        for (u32 k = 0; k < 4; k++) {
+            mSwapImages[8 + k] = eyeLidImage(hopperData, texNo, k);
         }
-
-        mSwapImages[8] = mSwapTextures[texNo]->mImage;
-        mSwapImages[9] = mSwapTextures[texNo + 1]->mImage;
-        mSwapImages[10] = mSwapTextures[texNo + 2]->mImage;
-        mSwapImages[11] = mSwapTextures[texNo + 3]->mImage;
     }
 
     initBlink();
@@ -908,10 +899,15 @@ void MarioActor::drawReflectModel() const {
     model->mDrawPasses = 0;
 
     if (mShadowMode == 2) {
-        Frame::setZScaleOffset(1.0f, 0.00001f);
+        // The depth a hair farther, so the pass after it draws over its own depth.
+        const u32 plain = Frame::viewId();
+        Frame::View farther = Frame::view();
+        farther.depth(1.0f, 0.00001f);
+        Frame::useView(farther);
         model->mDrawPasses |= PlayerModel::Pass_DepthOnly;
         model->setDrawView(3);
         model->directDraw();
+        Frame::useViewId(plain);
         model->mDrawPasses &= ~PlayerModel::Pass_DepthOnly;
         model->mDrawPasses |= PlayerModel::Pass_AddTexture;
         model->setDynamicList(&mAlphaTint);
@@ -923,7 +919,6 @@ void MarioActor::drawReflectModel() const {
         model->mDrawPasses |= PlayerModel::Pass_Reflection;
     }
 
-    Frame::setZScaleOffset(1.0f, 0.0f);
     model->setDrawView(3);
     model->directDraw();
     model->mDrawPasses = 0;
@@ -1039,3 +1034,48 @@ void MarioActor::copyMaterial(Model* pModel, u32 materialNo, s32 packetIndex) {
         shapePacket->mMaterial = matPacket->mMaterial;
     }
 }
+
+namespace MR {
+    u32 checkModHiddenCarry() {
+        MarioActor* const pMario = MR::isExistSceneObj(SceneObj_MarioHolder) ? MarioAccess::getPlayerActor() : nullptr;
+        if (pMario == nullptr || pMario->mSpinTico == nullptr || pMario->mTurtleShadow == nullptr) {
+            return 0xffffffffu;
+        }
+        LiveActor* const pFirst = pMario->mSpinTico;
+        LiveActor* const pSecond = pMario->mTurtleShadow;
+        const bool firstHidden = MR::isNoEntryDrawBuffer(pFirst);
+        const bool secondHidden = MR::isNoEntryDrawBuffer(pSecond);
+        LiveActor* const pBefore = pMario->mModHiddenCarry;
+        MR::showModel(pFirst);
+        MR::showModel(pSecond);
+        u32 failed = 0;
+        const auto expect = [&failed](bool good, const char* pWhat) {
+            if (!good) {
+                failed++;
+                nebula_log("mod hidden carry: %s\n", pWhat);
+            }
+        };
+        pMario->mModHiddenCarry = nullptr;
+        pMario->hideModAttached(pFirst);
+        pMario->hideModAttached(pFirst);
+        expect(MR::isNoEntryDrawBuffer(pFirst), "the carried object is hidden");
+        pMario->hideModAttached(pSecond);
+        expect(!MR::isNoEntryDrawBuffer(pFirst), "the one that left his hand is shown again");
+        expect(MR::isNoEntryDrawBuffer(pSecond), "the one taken next is hidden");
+        pMario->hideModAttached(nullptr);
+        expect(!MR::isNoEntryDrawBuffer(pSecond), "an empty hand: the last one is shown");
+        pMario->hideModAttached(pFirst);
+        pMario->showModAttached();
+        expect(!MR::isNoEntryDrawBuffer(pFirst), "the body back: what he carries is shown");
+        expect(pMario->mModHiddenCarry == nullptr, "and nothing is left remembered");
+        pMario->mModHiddenCarry = pBefore;
+        if (firstHidden) {
+            MR::hideModel(pFirst);
+        }
+        if (secondHidden) {
+            MR::hideModel(pSecond);
+        }
+        nebula_log("mod hidden carry: %u checks failed\n", failed);
+        return failed;
+    }
+}  // namespace MR

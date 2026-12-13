@@ -71,16 +71,6 @@ fn fits(v: &Value, column: ColumnType) -> bool {
     }
 }
 
-/// `*` any run of characters, `?` one, as the applier's select does (it compares bytes; a selector is UTF-8).
-fn glob(pattern: &[u8], word: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => word.is_empty(),
-        Some((b'*', rest)) => (0..=word.len()).any(|skip| glob(rest, &word[skip..])),
-        Some((b'?', rest)) => !word.is_empty() && glob(rest, &word[1..]),
-        Some((c, rest)) => word.first() == Some(c) && glob(rest, &word[1..]),
-    }
-}
-
 pub(crate) fn check(ctx: &mut Ctx) {
     let names: Vec<String> = ctx
         .m
@@ -140,10 +130,14 @@ pub(crate) fn check(ctx: &mut Ctx) {
     }
     ctx.facts.touches.scenarios = own.iter().map(crate::ScenarioCell::kept).collect();
     // With the installed mods' that are on, lowest first: those below it, then this one, then those above it.
-    // `position` says how many are above. The cook's rule orders them.
+    // `position` says how many of all the installed are above; of those on, the ones among them (a mod off above it
+    // moves nothing, M-103). The cook's rule orders them.
     let mod_id = ctx.mod_id.clone().unwrap_or_default();
-    let installed: Vec<&crate::Installed> = ctx.input.installed.iter().filter(|m| m.on && m.id != mod_id).collect();
-    let position = ctx.input.position.unwrap_or(installed.len()).min(installed.len());
+    let all = ctx.input.installed;
+    let above = ctx.input.position.unwrap_or(all.len()).min(all.len());
+    let on = |m: &&crate::Installed| m.on && m.id != mod_id;
+    let installed: Vec<&crate::Installed> = all.iter().filter(on).collect();
+    let position = all[..above].iter().filter(on).count();
     let theirs = |m: &&crate::Installed| m.touches.scenarios.iter().filter_map(|c| crate::ScenarioCell::from_kept(c)).collect::<Vec<_>>();
     let mut lists: Vec<Vec<crate::ScenarioCell>> = installed[position..].iter().rev().map(theirs).collect();
     lists.push(own);
@@ -676,13 +670,18 @@ fn one(pc: &mut P, root: &Value, target: &str) {
             if tests.len() != m.members().len() {
                 continue; // L406 named it
             }
+            // A `glob` is the applier's one match (budget::glob, M-167): it compares bytes, a selector being UTF-8.
+            let over = std::cell::Cell::new(None);
             let hit = |row: &[String]| {
                 tests.iter().all(|(at, kind, value)| {
                     let cell = row.get(*at).map(String::as_str).unwrap_or("");
                     match kind.as_str() {
                         "equals" => cell == value || cell.parse::<f64>().ok().zip(value.parse::<f64>().ok()).is_some_and(|(a, b)| (a - b).abs() < 1e-4),
                         "prefix" => cell.starts_with(value.as_str()),
-                        _ => glob(value.as_bytes(), cell.as_bytes()),
+                        _ => crate::budget::glob(value.as_bytes(), cell.as_bytes()).unwrap_or_else(|o| {
+                            over.set(Some(o));
+                            false
+                        }),
                     }
                 })
             };
@@ -691,7 +690,13 @@ fn one(pc: &mut P, root: &Value, target: &str) {
                 .iter()
                 .map(|row| tb.columns.iter().map(|(name, _)| row.members().iter().find(|mm| same_column(name, &mm.key)).and_then(|mm| cell_text(&mm.value)).unwrap_or_default()).collect())
                 .collect();
-            if !game_rows.iter().chain(added_rows.iter()).any(|r| hit(r)) {
+            let found = game_rows.iter().chain(added_rows.iter()).any(|r| over.get().is_none() && hit(r));
+            if let Some(o) = over.get() {
+                // The match is refused, not run: the applier would meet the same at every start.
+                pc.at(808, m, &format!("/select/{i}/match"), vec![("what", p(o.resource.phrase())), ("max", t(o.limit.to_string()))]);
+                return;
+            }
+            if !found {
                 pc.at(407, m, &format!("/select/{i}/match"), vec![("target", t(target.to_string()))]);
             }
         }

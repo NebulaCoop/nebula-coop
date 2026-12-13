@@ -51,39 +51,10 @@ void PlayerInputReader::resetState() {
     mState.mIsPointerOn = false;
     mState.mPointerPos.set(0.0f, 0.0f);
     mState.mHorizon.set(1.0f, 0.0f);
-    mState.mDistance = 1.0f;
-    mState.mAccel.set(0.0f, 0.0f, 1.0f);
-    mState.mSubTilt.set(0.0f, 0.0f, 1.0f);
+    mState.mDistance = PlayerInputSample::cDefaultDistance;
+    mState.mLean.set(0.0f, 0.0f, 1.0f);
+    mState.mSubLean.set(0.0f, 0.0f, 1.0f);
     mState.mStick.set(0.0f, 0.0f);
-}
-
-// A connection or a move stick change, told to PlayerInput.
-void PlayerInputReader::updateConnection(s32 chan, const NebulaInputDevice& rDevice) {
-    const bool wasConnected = mDevice.connected != 0;
-    const bool hadSubPad = wasConnected && mDevice.nunchuk != 0;
-    mDevice = rDevice;
-
-    if (rDevice.connected == 0) {
-        if (wasConnected) {
-            PlayerInput::connectCallback(chan, INPUT_DISCONNECTED);
-        }
-
-        return;
-    }
-
-    const bool subPad = rDevice.nunchuk != 0;
-
-    if (!wasConnected) {
-        PlayerInput::connectCallback(chan, INPUT_CONNECTED);
-    } else if (subPad == hadSubPad) {
-        return;
-    }
-
-    if (subPad) {
-        PlayerInput::extensionCallback(chan, INPUT_HAND_UNKNOWN);
-    }
-
-    PlayerInput::extensionCallback(chan, subPad ? INPUT_HAND_SUB : INPUT_HAND_MAIN);
 }
 
 void PlayerInputReader::read(s32 chan) {
@@ -91,7 +62,8 @@ void PlayerInputReader::read(s32 chan) {
     NebulaInputDevice device = {};
     NebulaInputSample sample;
     const bool has = host->input_read(host->user, static_cast< u32 >(chan), &device, &sample) != 0;
-    updateConnection(chan, device);
+    // The device as it is now: PlayerInput reads its connection, move stick and battery from it (no callbacks).
+    mDevice = device;
     if (has) {
         mSpinPresses[0] += sample.spin_presses;
         mSpinPresses[1] += sample.sub_spin_presses;
@@ -120,15 +92,13 @@ void PlayerInputReader::read(s32 chan) {
     mState.mRelease = change & previous;
     mState.mHasMoveStick = subPad;
     mState.mStick.set(subPad ? sample.stick[0] : 0.0f, subPad ? sample.stick[1] : 0.0f);
-    mState.mAccel.set(sample.tilt[0], sample.tilt[1], sample.tilt[2]);
+    mState.mLean.set(sample.lean[0], sample.lean[1], sample.lean[2]);
     if (subPad) {
-        mState.mSubTilt.set(sample.sub_tilt[0], sample.sub_tilt[1], sample.sub_tilt[2]);
+        mState.mSubLean.set(sample.sub_lean[0], sample.sub_lean[1], sample.sub_lean[2]);
     }
     mState.mIsPointerOn = sample.pointer_on != 0;
     if (mState.mIsPointerOn) {
-        mState.mPointerPos.set(sample.pointer[0], sample.pointer[1]);
-        mState.mHorizon.set(sample.roll[0], sample.roll[1]);
-        mState.mDistance = sample.distance;
+        mState.takePointer(sample);
     }
 }
 

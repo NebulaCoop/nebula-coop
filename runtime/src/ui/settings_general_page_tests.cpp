@@ -28,8 +28,8 @@ public:
     galaxy::ui::GeneralPageState query(const galaxy::RuntimeSettings& settings) const override {
         galaxy::ui::GeneralPageState state;
         state.auto_icons = galaxy::ButtonIcons::Keyboard;
-        state.display_language = settings.language == galaxy::GameLanguage::Auto ? galaxy::GameLanguage::English : settings.language;
-        if (!empty_languages) state.languages = {galaxy::GameLanguage::English, galaxy::GameLanguage::French};
+        state.display_language = settings.language.empty() ? galaxy::GameLanguage("English") : settings.language;
+        if (!empty_languages) state.languages = {"English", "French", "Portuguese"};
         state.focus_loss_offered = focus_offered;
         state.discord_offered = discord_offered;
         state.saves_offered = saves;
@@ -72,12 +72,17 @@ int main() {
         row(rows, "TEXT SPEED").change(render, 1);
         check(runtime.text_speed == 2, "text speed action");
         row(rows, "LANGUAGE").change(render, 1);
-        check(runtime.language == galaxy::GameLanguage::French, "language advances among offered languages");
+        check(runtime.language == "French", "language advances among offered languages");
+        row(rows, "LANGUAGE").change(render, 1);
+        check(runtime.language == "Portuguese", "a language content adds is offered after the game's (P-234)");
+        check(galaxy::ui::game_language_name("Portuguese") == "PORTUGUESE" && galaxy::ui::game_language_name("German") == "DEUTSCH",
+              "an added language shows its name; the game's own their own names");
         row(rows, "LANGUAGE").change(render, -1);
-        check(runtime.language == galaxy::GameLanguage::Auto, "language restores saved auto");
+        row(rows, "LANGUAGE").change(render, -1);
+        check(runtime.language.empty(), "language restores saved auto");
         host.empty_languages = true;
         row(rows, "LANGUAGE").change(render, 1);
-        check(runtime.language == galaxy::GameLanguage::Auto, "empty language snapshot is ignored");
+        check(runtime.language.empty(), "empty language snapshot is ignored");
         row(rows, "DISCORD STATUS").change(render, 1);
         check(!runtime.discord_status, "status action");
         host.discord_offered = false;
@@ -96,6 +101,19 @@ int main() {
         row(rows, "ON LOSING FOCUS").change(render, -9);
         check(runtime.focus_loss == galaxy::FocusLoss::KeepRunning, "focus row ends at keep running");
         check(std::none_of(rows.begin(), rows.end(), [](const auto& r) { return r.label.find("MII") != std::string::npos; }), "no Mii rows");
+        check(row(rows, "SHOW FPS").value == "OFF", "the frame counter's row is off by default");
+        row(rows, "SHOW FPS").change(render, 1);
+        check(runtime.show_fps == galaxy::ShowFps::Rate, "SHOW FPS steps to FPS");
+        rows = galaxy::ui::general_page(runtime, runtime, host);
+        check(row(rows, "SHOW FPS").value == "FPS", "SHOW FPS shows FPS");
+        row(rows, "SHOW FPS").change(render, 1);
+        rows = galaxy::ui::general_page(runtime, runtime, host);
+        check(runtime.show_fps == galaxy::ShowFps::RateAndTime && row(rows, "SHOW FPS").value == "FPS + FRAME TIME",
+              "SHOW FPS steps to FPS + FRAME TIME");
+        row(rows, "SHOW FPS").change(render, 5);
+        check(runtime.show_fps == galaxy::ShowFps::RateAndTime, "SHOW FPS ends at FPS + FRAME TIME");
+        row(rows, "SHOW FPS").change(render, -9);
+        check(runtime.show_fps == galaxy::ShowFps::Off, "SHOW FPS ends at OFF");
         check(std::none_of(rows.begin(), rows.end(), [](const auto& r) { return r.label == "IMPORT SAVES"; }),
               "no SAVES rows without a save folder");
         host.saves = true;
@@ -125,6 +143,12 @@ int main() {
         host.step = galaxy::ui::SavesStep::Importing;
         rows = galaxy::ui::general_page(runtime, runtime, host);
         check(row(rows, "IMPORT SAVES").value == "IMPORTING" && row(rows, "IMPORT SAVES").buttons.empty(), "importing shows its state");
+        // P-082: the menu stays open while an import is written, and only then.
+        using galaxy::ui::SavesStep;
+        check(galaxy::ui::saves_step_holds_menu(SavesStep::Importing) && !galaxy::ui::saves_step_holds_menu(SavesStep::Idle) &&
+                  !galaxy::ui::saves_step_holds_menu(SavesStep::Choosing) && !galaxy::ui::saves_step_holds_menu(SavesStep::Reading) &&
+                  !galaxy::ui::saves_step_holds_menu(SavesStep::Confirm) && !galaxy::ui::saves_step_holds_menu(SavesStep::Exporting),
+              "only an import being written holds the menu open");
         host.step = galaxy::ui::SavesStep::Exporting;
         rows = galaxy::ui::general_page(runtime, runtime, host);
         check(row(rows, "EXPORT SAVES").value == "EXPORTING", "exporting shows its state");
@@ -135,6 +159,20 @@ int main() {
               "the game's read can be cancelled");
         row(rows, "IMPORT SAVES").press(render, 0);
         check(host.action == static_cast<int>(galaxy::ui::GeneralPageAction::CancelImport), "reading cancels");
+        // MODQA-068: an import that reads, asks or is written is a screen of its own: the SAVES heading and its rows,
+        // none of the page's others (no export, no folder to open, no Mii import).
+        for (const SavesStep step : {SavesStep::Reading, SavesStep::Confirm, SavesStep::Importing}) {
+            host.step = step;
+            rows = galaxy::ui::general_page(runtime, runtime, host);
+            const bool only_import = !rows.empty() && rows.front().heading && rows.front().label == "SAVES" &&
+                                     std::all_of(rows.begin() + 1, rows.end(), [](const auto& r) { return r.label == "IMPORT SAVES"; });
+            check(only_import, "an import that reads, asks or is written holds only its rows");
+        }
+        host.step = SavesStep::Idle;
+        rows = galaxy::ui::general_page(runtime, runtime, host);
+        check(std::any_of(rows.begin(), rows.end(), [](const auto& r) { return r.label == "EXPORT SAVES"; }) &&
+                  std::any_of(rows.begin(), rows.end(), [](const auto& r) { return r.label == "MIIS FOLDER"; }),
+              "the page's other rows are back once the import ends");
 
         // The first choice: its own number when free, else the first free file; a damaged file left out; none past
         // the free files.
@@ -186,6 +224,10 @@ int main() {
         host.current = {made(true, 1u), {}, damaged(), {}, {}, {}};
         host.targets = {1, 0, 0, 0, 0, 0};
         rows = galaxy::ui::general_page(runtime, runtime, host);
+        check(std::none_of(rows.begin(), rows.end(), [](const auto& r) {
+                  return r.label == "EXPORT SAVES" || r.label == "SAVES FOLDER" || r.label == "MIIS FOLDER" || r.label == "TEXT SPEED";
+              }),
+              "the per-file choice holds only its rows (MODQA-068)");
         check(row(rows, "IMPORTED FILE 1").value == "REPLACE FILE 1", "a file that is there is replaced");
         check(row(rows, "IMPORTED FILE 1").help == "MARIO, 42 STARS. IN FILE 1 NOW: LUIGI, 1 STAR", "the replaced file named");
         check(row(rows, "IMPORTED FILE 3").value == "DAMAGED" && !row(rows, "IMPORTED FILE 3").change, "a damaged file is left out");

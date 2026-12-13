@@ -16,17 +16,25 @@ u32 ConfigDataCreateChunk::getSignature() const {
     return 'CONF';
 }
 
-s32 ConfigDataCreateChunk::serialize(u8* pBuffer, u32 size) const {
-    SaveWriter stream(pBuffer, size);
-
-    // Saved as 0xFF when created.
-    u8 isCreated = mIsCreated ? 0xFF : 0;
-    stream.write(&isCreated, sizeof(isCreated));
-
-    return stream.getPosition();
+const char* ConfigDataCreateChunk::getRecordName() const {
+    return "created";
 }
 
-s32 ConfigDataCreateChunk::deserialize(const u8* pBuffer, u32 size) {
+// The record: one byte, 1 when the file is created.
+void ConfigDataCreateChunk::writeRecord(SaveWriter& rWriter) const {
+    rWriter.writeU8(mIsCreated ? 1 : 0);
+}
+
+ChunkRead ConfigDataCreateChunk::readRecord(SaveReader& rReader) {
+    const u8 isCreated = rReader.readU8();
+    if (isCreated > 1) {
+        return ChunkRead::Damaged;
+    }
+    mIsCreated = isCreated != 0;
+    return ChunkRead::Ok;
+}
+
+ChunkRead ConfigDataCreateChunk::deserialize(const u8* pBuffer, u32 size) {
     initializeData();
 
     SaveReader stream(pBuffer, size);
@@ -36,7 +44,7 @@ s32 ConfigDataCreateChunk::deserialize(const u8* pBuffer, u32 size) {
     stream.read(&isCreated, sizeof(mIsCreated));
     mIsCreated = isCreated != 0;
 
-    return 0;
+    return ChunkRead::Ok;
 }
 
 void ConfigDataCreateChunk::initializeData() {
@@ -101,7 +109,7 @@ void ConfigDataHolder::resetAllData() {
     mMisc->initializeData();
 }
 
-s32 ConfigDataHolder::makeFileBinary(u8* pBuffer, u32 size) {
+u32 ConfigDataHolder::makeFileBinary(u8* pBuffer, u32 size) {
     return mChunkHolder->makeFileBinary(pBuffer, size);
 }
 
@@ -122,4 +130,10 @@ bool ConfigDataHolder::loadFromFileBinary(SaveFileId file, const u8* pBuffer, u3
     mUser = file.mUser;
 
     return mChunkHolder->loadFromFileBinary(pBuffer, size);
+}
+
+bool ConfigDataHolder::loadFromChunkBinary(SaveFileId file, const u8* pBuffer, u32 size) {
+    mUser = file.mUser;
+
+    return mChunkHolder->loadFromChunkBinary(pBuffer, size);
 }

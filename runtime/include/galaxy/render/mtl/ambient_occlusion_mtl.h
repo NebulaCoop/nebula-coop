@@ -20,16 +20,21 @@ namespace galaxy::render::mtl {
 class AmbientOcclusion {
 public:
     enum class Stage { Distance, Occlusion, Denoise, Upsample };
-    using StageMarker = std::function<void(Stage)>;
+    // A timed frame's mark at each stage (the GPU pass times' AoDistance to AoUpsample): it gives the command buffer the
+    // stage records into (the renderer times each pass in a buffer of its own), and each stage takes an encoder of its
+    // own there.
+    using StageMarker = std::function<Object(Stage)>;
 
     AmbientOcclusion() = default;
     AmbientOcclusion(const AmbientOcclusion&) = delete;
     AmbientOcclusion& operator=(const AmbientOcclusion&) = delete;
     ~AmbientOcclusion() { shutdown(); }
 
-    // The compute pipelines; the multiply's are made per scene pass at first use. False leaves the pass off.
-    // `depth_format`: the scene pass's depth and stencil target.
+    // The compute pipelines; the multiply's are made per scene pass by prepare_pipelines at the renderer's start. False
+    // leaves the pass off. `depth_format`: the scene pass's depth and stencil target.
     bool initialize(Format depth_format);
+    // The multiply's pipelines (both forms) for each scene pass the renderer can open: its colour's format and its samples.
+    void prepare_pipelines(std::span<const ScenePassFormat> passes);
     void shutdown() noexcept;
     [[nodiscard]] bool ready() const noexcept { return ready_; }
     // With no encoder open on `commands` (an id<MTLCommandBuffer>), from the scene's single-sample depth: the colour
@@ -50,7 +55,7 @@ public:
 private:
     enum Pass : unsigned { kDistance, kOcclusion, kDenoise, kUpsample, kSsao, kPassCount };
     [[nodiscard]] Object function(unsigned index);  // id<MTLFunction>, by kShaders' order
-    [[nodiscard]] Object apply_pipeline(Format color_format, unsigned samples);
+    [[nodiscard]] Object apply_pipeline(Format color_format, unsigned samples, bool fused);
     [[nodiscard]] bool ensure(std::shared_ptr<Texture>& target, unsigned width, unsigned height, Format format, const char* name);
     void dispatch(Object compute_encoder, Pass pass, const Texture& depth, const Texture& sampled1, const Texture& sampled2,
                   const Texture& storage, unsigned width, unsigned height) const;
@@ -64,9 +69,12 @@ private:
         Format color = Format::None;
         unsigned samples = 0;
         bool fused = false;         // makes the multiplier from the denoised occlusion (AO_PASS_apply_ps)
-        Object pipeline = nullptr;  // id<MTLRenderPipelineState>
+        Object pipeline = nullptr;  // id<MTLRenderPipelineState>; null for a key that could not be made (not tried again)
+        bool failed = false;
     };
-    std::array<Apply, 16> apply_{};
+    // One entry per key asked for, never evicted: a few dozen keys at most, and a pipeline a frame in flight uses is
+    // never let go of.
+    std::vector<Apply> apply_;
     // This frame's occlusion is one pixel per scene target pixel: no multiplier image or pass; the multiply reads the
     // denoised occlusion.
     bool fused_ = false;

@@ -1,4 +1,6 @@
 #include "Game/System/LumaGuard.hpp"
+#include "Game/System/LumaGrowTable.hpp"
+#include "Game/System/LumaHook.hpp"
 
 #include "Game/System/LumaLoader.hpp"
 #include "Game/System/LumaModLog.hpp"
@@ -21,10 +23,14 @@ extern "C" {
 __attribute__((returns_twice)) int luma_guard_call(LumaGuardFrame* frame);
 void luma_guard_resume(LumaGuardFrame* frame);
 extern const char luma_guard_call_return[];
+// The probe's copy: n bytes from src to dst, a byte at a time, answering n. A leaf: it calls nothing and keeps nothing
+// on the stack, so a fault in it has only luma_guard_call's frame above it (guard::probe).
+uint64_t luma_guard_probe(void* dst, const void* src, uint64_t n);
 NEBULA_GAME_API int32_t luma_guard_cost(const char* mod, uint64_t* avg_ns, uint64_t* worst_ns);
 NEBULA_GAME_API int32_t luma_guard_blame(const LumaGuardThread* thread, const LumaGuardFrame* frame, char* mod, uint32_t mod_size,
                                          char* text, uint32_t text_size);
 NEBULA_GAME_API int32_t luma_guard_faults(const char* mod, uint32_t* count, char* callers, uint32_t callers_size);
+NEBULA_GAME_API int32_t luma_guard_caught(const char* mod, uint32_t* count);
 }
 
 static_assert(offsetof(LumaGuardFrame, fn) == 256 && offsetof(LumaGuardFrame, args) == 264 && offsetof(LumaGuardFrame, result) == 296,
@@ -108,7 +114,25 @@ __asm__(".text\n"
         "    fldcw 84(%rcx)\n"
         "    movq 64(%rcx), %rsp\n"
         "    movl $1, %eax\n"
-        "    jmpq *72(%rcx)\n");
+        "    jmpq *72(%rcx)\n"
+        ".globl luma_guard_probe\n"
+        ".def luma_guard_probe; .scl 2; .type 32; .endef\n"
+        ".p2align 4\n"
+        "luma_guard_probe:\n"
+        ".seh_proc luma_guard_probe\n"
+        ".seh_endprologue\n"
+        "    xorl %eax, %eax\n"
+        "    testq %r8, %r8\n"
+        "    je 2f\n"
+        "1:\n"
+        "    movb (%rdx,%rax), %r9b\n"
+        "    movb %r9b, (%rcx,%rax)\n"
+        "    incq %rax\n"
+        "    cmpq %r8, %rax\n"
+        "    jne 1b\n"
+        "2:\n"
+        "    ret\n"
+        ".seh_endproc\n");
 #elif defined(__x86_64__)
 // Each symbol is the module's own (not exported): Mach-O .private_extern, ELF .hidden.
 #if defined(__APPLE__)
@@ -172,7 +196,23 @@ __asm__(".text\n"
         "    fldcw 68(%rdi)\n"
         "    movq 48(%rdi), %rsp\n"
         "    movl $1, %eax\n"
-        "    jmpq *56(%rdi)\n");
+        "    jmpq *56(%rdi)\n"
+        ".globl " LUMA_GUARD_SYM(luma_guard_probe) "\n" LUMA_GUARD_TYPE(luma_guard_probe)
+        ".p2align 4\n"
+        LUMA_GUARD_SYM(luma_guard_probe) ":\n"
+        ".cfi_startproc\n"
+        "    xorl %eax, %eax\n"
+        "    testq %rdx, %rdx\n"
+        "    je 2f\n"
+        "1:\n"
+        "    movb (%rsi,%rax), %cl\n"
+        "    movb %cl, (%rdi,%rax)\n"
+        "    incq %rax\n"
+        "    cmpq %rdx, %rax\n"
+        "    jne 1b\n"
+        "2:\n"
+        "    ret\n"
+        ".cfi_endproc\n");
 #elif defined(__aarch64__) && !defined(_WIN32)
 // Each symbol is the module's own (not exported): Mach-O .private_extern, ELF .hidden.
 #if defined(__APPLE__)
@@ -250,7 +290,23 @@ __asm__(".text\n"
         "    ldr x16, [x0, #96]\n"
         "    mov sp, x16\n"
         "    mov w0, #1\n"
-        "    ret\n");
+        "    ret\n"
+        ".globl " LUMA_GUARD_SYM(luma_guard_probe) "\n" LUMA_GUARD_TYPE(luma_guard_probe)
+        ".p2align 4\n"
+        LUMA_GUARD_SYM(luma_guard_probe) ":\n"
+        ".cfi_startproc\n"
+        "    mov x3, #0\n"
+        "    cbz x2, 2f\n"
+        "1:\n"
+        "    ldrb w4, [x1, x3]\n"
+        "    strb w4, [x0, x3]\n"
+        "    add x3, x3, #1\n"
+        "    cmp x3, x2\n"
+        "    b.ne 1b\n"
+        "2:\n"
+        "    mov x0, x3\n"
+        "    ret\n"
+        ".cfi_endproc\n");
 #else
 #error "LumaCore's guard has no call for this processor or system (luma_guard.h; Windows on ARM64)"
 #endif
@@ -261,14 +317,43 @@ namespace luma {
             // The host's half; null until luma_guard_install (a host without it: frames are kept, nothing resumes).
             const LumaGuardHost* sHost = nullptr;
             bool sMeasured = false;  // measureForHarness ran (game thread)
+            // More than luma_guard_probe's code on every ABI (win-x64 31 bytes, sysv-x64 29, aarch64 36).
+            constexpr uintptr_t kProbeBytes = 64;
 
             // The empty function measureForHarness calls both ways.
             __attribute__((noinline)) u64 nothing(uintptr_t a0, uintptr_t a1) {
                 __asm__ volatile("" ::: "memory");
                 return a0 + a1;
             }
-            // This thread's stack of frames: constant-initialised, so no first-use code (no _Init_thread).
-            thread_local LumaGuardThread tThread = {nullptr, 0u, 0u};
+            // Each thread's record comes from a pool that is never freed (a thread that ends leaves its record unused), so the
+            // host's watchdog may read a record's `top` and `entries` from its own thread at any time (luma_guard.h). Past the
+            // pool a thread's record is its own and the watchdog does not watch it.
+            constexpr u32 cGuardThreads = 256;
+            LumaGuardThread sGuardThreads[cGuardThreads];
+            u32 sGuardThreadsUsed = 0;
+            // Both constant-initialised, so no first-use code (no _Init_thread, no TLS guard: the module links no runtime for it).
+            thread_local LumaGuardThread tOwnThread = {};
+            thread_local LumaGuardThread* tpThread = nullptr;
+
+            LumaGuardThread* guardThread() {
+                LumaGuardThread* pThread = tpThread;
+                if (pThread == nullptr) {
+                    const u32 at = __atomic_fetch_add(&sGuardThreadsUsed, 1u, __ATOMIC_RELAXED);
+                    pThread = at < cGuardThreads ? &sGuardThreads[at] : &tOwnThread;
+                    pThread->lasting = at < cGuardThreads ? 1u : 0u;
+                    tpThread = pThread;
+                }
+                return pThread;
+            }
+
+            // A boundary begins on the thread: its frame is complete before the host's handler, on this thread, or its
+            // watchdog, on another, can see it.
+            void enterFrame(LumaGuardThread* pThread, LumaGuardFrame* pFrame) {
+                pThread->entries = pThread->entries + 1u;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                __atomic_store_n(&pThread->top, pFrame, __ATOMIC_RELEASE);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            }
             // The ticks the boundaries nested in this thread's innermost one took (its own time is its total less them).
             thread_local u64 tNestedTicks = 0;
             // The mod whose code runs on this thread now (current()): the innermost run()'s.
@@ -308,7 +393,6 @@ namespace luma {
             }
 
             const u32 cCostFrames = 120;
-            const u32 cCostSlots = 256;  // mods loaded in a session (a reload of the same id reuses its slot)
             struct CostSlot {
                 u32 seq;           // even: steady; odd: being written (game thread only writes)
                 u32 live;          // rolled each frame (0 once its mod ended)
@@ -326,19 +410,22 @@ namespace luma {
                 // faulting thread, whichever it is; any thread reads. The count is atomic; a caller's id is written while
                 // `writing` is held and published by `callersSet` (release): a reader reads only the ids below it.
                 u32 faultsUnder;
+                u32 caught;        // every fault caught in this mod's code this session (luma_guard_caught; mods 1.2's stats)
                 u32 commonSaid;    // the "common place" notice was given (claimed by exchange)
                 u32 writing;
                 u32 callersSet;
                 char callers[2][72];
             };
-            // Zero, so no page of it is touched until a mod loads.
-            CostSlot sCostSlots[cCostSlots];
+            // One slot for each mod id loaded in a session (a reload of the same id reuses its slot), as many as memory
+            // holds (N-2033). Its entries never move, so a reader on any thread, a fault handler's too, reads a slot below
+            // sCostUsed without a lock; only the game thread reserves.
+            GrowTable<CostSlot> sCostSlots;
             u32 sCostUsed = 0;    // slots ever handed out (published with release; readers scan below it)
-            bool sCostFull = false;
+            bool sCostFull = false;  // a slot could not be made (no memory): said the first time
 
             CostSlot* costSlotOf(LumaMod* pMod) {
                 const u32 slot = *modCostSlot(pMod);
-                return slot != 0 ? &sCostSlots[slot - 1] : nullptr;
+                return slot != 0 ? &sCostSlots.at(slot - 1) : nullptr;
             }
 
             void charge(LumaMod* pMod, u64 ownTicks) {
@@ -358,6 +445,7 @@ namespace luma {
                 switch (fault) {
                 case LUMA_GUARD_ACCESS: return "R:Guard.Fault.Access";
                 case LUMA_GUARD_ILLEGAL: return "R:Guard.Fault.Illegal";
+                case LUMA_GUARD_STUCK: return "R:Guard.Fault.Stuck";
                 default: return "R:Guard.Fault.Divide";
                 }
             }
@@ -366,6 +454,7 @@ namespace luma {
                 switch (fault) {
                 case LUMA_GUARD_ACCESS: return "a memory access it may not make";
                 case LUMA_GUARD_ILLEGAL: return "an instruction the processor refuses";
+                case LUMA_GUARD_STUCK: return "code that ran 10 seconds without returning";
                 default: return "a division by zero";
                 }
             }
@@ -513,6 +602,10 @@ namespace luma {
             void caught(LumaMod* pBoundary, const LumaGuardFrame& rFrame, const Blame& rBlame) {
                 LumaMod* const pOff = rBlame.pOff;
                 __atomic_store_n(modFaulted(pOff), 1u, __ATOMIC_RELEASE);
+                // Counted to the mod whose code faulted (the turned-off one when the walk found no other).
+                if (CostSlot* const pCaughtIn = costSlotOf(rBlame.pFaulted != nullptr ? rBlame.pFaulted : pOff)) {
+                    __atomic_add_fetch(&pCaughtIn->caught, 1u, __ATOMIC_RELAXED);
+                }
                 const u32 kind = rFrame.boundary < LUMA_GUARD_BOUNDARY_COUNT ? rFrame.boundary : LUMA_GUARD_START;
                 const char* const pOffId = modId(pOff);
                 char place[160];
@@ -731,7 +824,7 @@ namespace luma {
             if (faulted(pMod)) {
                 return false;
             }
-            LumaGuardThread* const pThread = &tThread;
+            LumaGuardThread* const pThread = guardThread();
             if (pThread->entered == 0u) {
                 pThread->entered = 1u;
                 if (sHost != nullptr && sHost->thread_enter(pThread) != 0) {
@@ -762,10 +855,7 @@ namespace luma {
             frame.call_return = reinterpret_cast<uintptr_t>(luma_guard_call_return);
             LumaMod* const pOuterMod = tMod;
             tMod = pMod;
-            // The frame is complete before the host's handler, on this thread, can see it.
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            pThread->top = &frame;
-            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            enterFrame(pThread, &frame);
             const u64 start = ticks();
             const bool returned = luma_guard_call(&frame) == 0;
             const u64 total = ticks() - start;
@@ -789,6 +879,9 @@ namespace luma {
             if (pResult != nullptr) {
                 *pResult = 0;
             }
+            // Counted before the giver is looked up: a take-out on the game thread after this point waits for the
+            // call to leave before the giver's library closes.
+            const CodeHold hold;
             LumaMod* const pGiver = fn != nullptr ? modAt(reinterpret_cast<uintptr_t>(fn)) : nullptr;
             if (pCaller == nullptr || pGiver == nullptr) {
                 nebula_log("[mod %s] call_mod: %p is in no running mod's code; it was not called\n",
@@ -818,6 +911,53 @@ namespace luma {
 
         LumaMod* current() { return tMod; }
 
+        bool probe(void* pDest, const void* pSource, uintptr_t size) {
+            if (size == 0) {
+                return true;
+            }
+            LumaGuardThread* const pThread = guardThread();
+            if (pThread->entered == 0u) {
+                pThread->entered = 1u;
+                if (sHost != nullptr && sHost->thread_enter(pThread) != 0) {
+                    nebula_log("LumaCore: the guard is not on for a thread running mods' code; a fault there ends the game "
+                               "with its report\n");
+                }
+            }
+            if (sHost == nullptr) {
+                // No host half (a system with no guard): nothing could resume a fault, so the copy is plain.
+                luma_guard_probe(pDest, pSource, size);
+                return true;
+            }
+            LumaGuardFrame frame;
+            frame.fn = reinterpret_cast<void*>(luma_guard_probe);
+            frame.args[0] = reinterpret_cast<uintptr_t>(pDest);
+            frame.args[1] = reinterpret_cast<uintptr_t>(pSource);
+            frame.args[2] = size;
+            frame.args[3] = 0;
+            frame.result = 0;
+            frame.outer = pThread->top;
+            frame.mod = "LumaCore";
+            frame.where = "probe";
+            frame.boundary = LUMA_GUARD_EVENT;
+            frame.fault = LUMA_GUARD_NONE;
+            // The probe's code, and only it: no other code runs under this frame (the probe calls nothing), so a fault
+            // the host sees with this frame on top is the probe's. kProbeBytes is more than its code on every ABI.
+            frame.code_begin = reinterpret_cast<uintptr_t>(luma_guard_probe);
+            frame.code_end = frame.code_begin + kProbeBytes;
+            frame.pc = 0;
+            frame.address = 0;
+            frame.resume = luma_guard_resume;
+            frame.call_return = reinterpret_cast<uintptr_t>(luma_guard_call_return);
+            enterFrame(pThread, &frame);
+            const bool returned = luma_guard_call(&frame) == 0;
+            pThread->top = frame.outer;
+            if (!returned) {
+                // Resumed: no mod to blame and nothing to report; the caller answers as for a pointer it cannot use.
+                pThread->handling = 0u;
+            }
+            return returned;
+        }
+
         void measureForHarness() {
             // Once, in a harness run only (the facts writer is set): the boundary's cost against a plain call of the same
             // empty function, on this thread, through the same frame fill, push, luma_guard_call and pop as run().
@@ -836,7 +976,7 @@ namespace luma {
                 sink += plain(i, 0);
             }
             const u64 t1 = ticks();
-            LumaGuardThread* const pThread = &tThread;
+            LumaGuardThread* const pThread = guardThread();
             u64 measured = 0;  // stands for a mod's slot: the charge is an add to memory, as in run()
             for (u32 i = 0; i < cCount; i++) {
                 const u64 outerNested = tNestedTicks;
@@ -861,9 +1001,7 @@ namespace luma {
                 frame.call_return = reinterpret_cast<uintptr_t>(luma_guard_call_return);
                 LumaMod* const pOuterMod = tMod;  // as run() keeps it
                 tMod = nullptr;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                pThread->top = &frame;
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                enterFrame(pThread, &frame);
                 const u64 start = ticks();
                 if (luma_guard_call(&frame) == 0) {
                     sink += frame.result;
@@ -920,19 +1058,19 @@ namespace luma {
             const char* const pId = modId(pMod);
             u32 found = sCostUsed;
             for (u32 i = 0; i < sCostUsed; i++) {
-                if (same(sCostSlots[i].id, pId)) {
+                if (same(sCostSlots.at(i).id, pId)) {
                     found = i;
                     break;
                 }
             }
-            if (found == cCostSlots) {
+            if (found == sCostUsed && sCostSlots.reserve(found) == nullptr) {
                 if (!sCostFull) {
                     sCostFull = true;
-                    nebula_log("LumaCore: %u mods' code times are kept this session; later ones are not measured\n", cCostSlots);
+                    nebula_log("LumaCore: no memory to measure %s's code time\n", pId);
                 }
                 return;
             }
-            CostSlot& rSlot = sCostSlots[found];
+            CostSlot& rSlot = sCostSlots.at(found);
             __atomic_store_n(&rSlot.seq, rSlot.seq + 1u, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_RELEASE);
             u32 at = 0;
@@ -989,7 +1127,7 @@ namespace luma {
                 }
             }
             for (u32 s = 0; s < used; s++) {
-                CostSlot& rSlot = sCostSlots[s];
+                CostSlot& rSlot = sCostSlots.at(s);
                 if (rSlot.live == 0) {
                     continue;
                 }
@@ -1089,7 +1227,7 @@ NEBULA_GAME_API int32_t luma_guard_faults(const char* mod, uint32_t* count, char
     }
     const u32 used = __atomic_load_n(&sCostUsed, __ATOMIC_ACQUIRE);
     for (u32 s = 0; s < used; s++) {
-        const CostSlot& rSlot = sCostSlots[s];
+        const CostSlot& rSlot = sCostSlots.at(s);
         if (!same(rSlot.id, mod)) {
             continue;
         }
@@ -1112,6 +1250,29 @@ NEBULA_GAME_API int32_t luma_guard_faults(const char* mod, uint32_t* count, char
     return -1;
 }
 
+// Every fault the guard caught in a mod's code this session, its own calls' and other mods' alike: their count. 0:
+// found; -1: no such mod this session. Any thread.
+NEBULA_GAME_API int32_t luma_guard_caught(const char* mod, uint32_t* count) {
+    using namespace luma::guard;
+    if (count != nullptr) {
+        *count = 0;
+    }
+    if (mod == nullptr) {
+        return -1;
+    }
+    const u32 used = __atomic_load_n(&sCostUsed, __ATOMIC_ACQUIRE);
+    for (u32 s = 0; s < used; s++) {
+        const CostSlot& rSlot = sCostSlots.at(s);
+        if (same(rSlot.id, mod)) {
+            if (count != nullptr) {
+                *count = __atomic_load_n(&rSlot.caught, __ATOMIC_RELAXED);
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
 // Any thread: a seqlock read of the mod's slot (written on the game thread only).
 NEBULA_GAME_API int32_t luma_guard_cost(const char* mod, uint64_t* avg_ns, uint64_t* worst_ns) {
     using namespace luma::guard;
@@ -1127,7 +1288,7 @@ NEBULA_GAME_API int32_t luma_guard_cost(const char* mod, uint64_t* avg_ns, uint6
     }
     const u32 used = __atomic_load_n(&sCostUsed, __ATOMIC_ACQUIRE);
     for (u32 s = 0; s < used; s++) {
-        const CostSlot& rSlot = sCostSlots[s];
+        const CostSlot& rSlot = sCostSlots.at(s);
         for (;;) {
             const u32 before = __atomic_load_n(&rSlot.seq, __ATOMIC_ACQUIRE);
             if ((before & 1u) != 0) {

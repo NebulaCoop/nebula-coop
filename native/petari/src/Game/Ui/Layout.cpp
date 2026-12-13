@@ -1,6 +1,7 @@
 #include "Game/Ui/Animation.hpp"
 #include "Game/Ui/Bounding.hpp"
 #include "Game/Ui/UiCommon.hpp"
+#include "Game/Ui/UiDataCheck.hpp"
 #include "Game/Ui/DrawInfo.hpp"
 #include "Game/Ui/Group.hpp"
 #include "Game/Ui/Layout.hpp"
@@ -246,15 +247,13 @@ namespace Ui {
 
     // A cooked layout (UiData.hpp): panes in tree order, so each one's parent is built before it; groups name their
     // panes by index (the first of each name, as FindPaneByName from the root found them).
-    bool Layout::Build(const void* lytResBuf, ResourceAccessor* pResAcsr) {
-        const UiLayoutHeader* const pHead = static_cast< const UiLayoutHeader* >(lytResBuf);
-        if (pHead->mMagic != cUiLayoutMagic || pHead->mVersion != cUiDataVersion) {
-            if (pHead->mMagic == cUiLayoutMagic) {
-                nebula_log("UiData: a layout of version %u; this game reads version %u (the pak needs a new cook)\n",
-                        static_cast< unsigned >(pHead->mVersion), static_cast< unsigned >(cUiDataVersion));
-            }
+    bool Layout::Build(const void* lytResBuf, u32 bytes, ResourceAccessor* pResAcsr) {
+        UiProblem problem;
+        if (!uiCheckLayout(lytResBuf, bytes, problem)) {
+            nebula_log("UiData: a layout refused: %s\n", problem.mText);
             return false;
         }
+        const UiLayoutHeader* const pHead = static_cast< const UiLayoutHeader* >(lytResBuf);
 
         mOriginType = (pHead->mFlags & UiLayoutFlag_Centered) != 0 ? ORIGINTYPE_CENTER : ORIGINTYPE_TOPLEFT;
         mLayoutSize = Size(pHead->mWidth, pHead->mHeight);
@@ -272,7 +271,7 @@ namespace Ui {
             if (mpRootPane == nullptr) {
                 mpRootPane = pPane;
             }
-            if (pRes->mParent != cUiNone16 && ppPanes[pRes->mParent] != nullptr) {
+            if (pRes->mParent != cUiNone && ppPanes[pRes->mParent] != nullptr) {
                 ppPanes[pRes->mParent]->AppendChild(pPane);
             }
         }
@@ -298,8 +297,8 @@ namespace Ui {
         return pAnimTrans;
     }
 
-    AnimTransform* Layout::CreateAnimTransform(const void* animResBuf, ResourceAccessor* pResAcsr) {
-        return CreateAnimTransform(AnimResource(animResBuf), pResAcsr);
+    AnimTransform* Layout::CreateAnimTransform(const void* animResBuf, u32 bytes, ResourceAccessor* pResAcsr) {
+        return CreateAnimTransform(AnimResource(animResBuf, bytes), pResAcsr);
     }
 
     AnimTransform* Layout::CreateAnimTransform(const AnimResource& animRes, ResourceAccessor* pResAcsr) {
@@ -442,6 +441,8 @@ namespace Ui {
         const Canvas& rCanvas = mCanvas;
         Pane* const pPane = rAnchor.mpPane;
         Mtx34f& rScreen = pPane->mGlbMtx;
+        // The canvas's growth across in world units (square; the canvas counts it in authored units).
+        const f32 deltaX = rCanvas.mHorizontalDelta * cAuthoredToSquare;
         // A scale multiplies a row of the screen matrix: the pane scales about the canvas centre.
         if (rAnchor.mFit & AnchorCover) {
             const f32 k = rCanvas.mScaleX > rCanvas.mScaleY ? rCanvas.mScaleX : rCanvas.mScaleY;
@@ -489,15 +490,15 @@ namespace Ui {
             const f32 sx = __builtin_fabsf(rScreen.mMtx[0][0]);
             const f32 sy = __builtin_fabsf(rScreen.mMtx[1][1]);
             if (sx > 0.0f && sy > 0.0f) {
-                pPane->mDrawSize = Size(rAnchor.mWidth + 2.0f * rCanvas.mHorizontalDelta / sx,
+                pPane->mDrawSize = Size(rAnchor.mWidth + 2.0f * deltaX / sx,
                                         rAnchor.mHeight + 2.0f * rCanvas.mVerticalDelta / sy);
                 pPane->mHasDrawSize = true;
             }
         }
-        f32 x = (rAnchor.mFit & AnchorLeft) ? -rCanvas.mHorizontalDelta : (rAnchor.mFit & AnchorRight) ? rCanvas.mHorizontalDelta : 0.0f;
+        f32 x = (rAnchor.mFit & AnchorLeft) ? -deltaX : (rAnchor.mFit & AnchorRight) ? deltaX : 0.0f;
         // A pane the game slides off the 16:9 canvas (local x reaching mWidth) must leave the wider one too.
         if (rAnchor.mFit & AnchorSlide) {
-            x += pPane->mTranslate.x * rCanvas.mHorizontalDelta / rAnchor.mWidth;
+            x += pPane->mTranslate.x * deltaX / rAnchor.mWidth;
         }
         const f32 y = (rAnchor.mFit & AnchorTop) ? rCanvas.mVerticalDelta : (rAnchor.mFit & AnchorBottom) ? -rCanvas.mVerticalDelta : 0.0f;
         if (x != 0.0f || y != 0.0f) {
@@ -527,15 +528,31 @@ namespace Ui {
 
     void Layout::DrawRange(u32 first, u32 end, const DrawInfo& rInfo) {
         const Order order = mOrder;
+        // A pane that follows the pointer at the picture's moment (Pane::mpMove) moves its branch with it, to the branch's
+        // end; a branch inside a moved one moves with the outer one.
+        bool moving = false;
+        u32 moveEnd = 0;
         for (u32 i = first; i < end;) {
+            if (moving && i >= moveEnd) {
+                Frame::moveEnd();
+                moving = false;
+            }
             Pane* const pPane = order.mPanes[i];
             if (!pPane->IsVisible()) {
                 i = order.mEnd[i];
                 continue;
             }
+            if (!moving && pPane->mpMove != nullptr) {
+                Frame::moveBegin(*pPane->mpMove);
+                moving = true;
+                moveEnd = order.mEnd[i];
+            }
             MotionSignal::drawObject(pPane->mDrawSlot, mDrawGeneration);
             pPane->DrawSelf(rInfo);
             i++;
+        }
+        if (moving) {
+            Frame::moveEnd();
         }
     }
 

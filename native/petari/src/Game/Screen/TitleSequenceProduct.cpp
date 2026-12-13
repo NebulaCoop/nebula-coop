@@ -4,6 +4,8 @@
 #include "Game/Screen/NebulaPaneKit.hpp"
 #include "Game/Screen/NebulaUi.hpp"
 #include "Game/System/NebulaText.hpp"
+#include "Game/Util/MessageTag.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include "Game/Util/TextString.hpp"
 #include <Game/Ui/TextBox.hpp>
 #include "Game/LiveActor/Nerve.hpp"
@@ -18,6 +20,8 @@
 #include <Game/Ui/Layout.hpp>
 #include <cstring>
 #include <nebula_module.h>
+#include "Game/System/NebulaHost.hpp"
+#include "Game/System/LumaUi.hpp"
 
 namespace {
     const s32 sPressABAppearFrame = 25;
@@ -31,19 +35,46 @@ namespace {
     const u32 cVersionColor = 0xDCE6FFFFu;
     const f32 cVersionOpacity = 0.7f;
     const f32 cVersionFollow = 0.15f;
-    const u32 cVersionRoom = 24;  // units its text box holds
+    const u32 cVersionRoom = 96;  // units its text box holds: "v<version> " and a mod's badge (ui 1.4, 64 at most)
 
-    // A prompt box the layout lacks (a mod's layout, or one that is not a text box) takes no buffer.
-    void allocPromptBuffer(LayoutActor* pLayout, const char* pPaneName, u32 length) {
+    // A prompt box the layout lacks (a mod's layout, or one that is not a text box) takes no room.
+    // A touch screen on the device (any platform): the title starts on A or B, which a tap gives, and says so; without
+    // one, on any button but HOME.
+    bool hasTouchScreen() {
+        return NebulaHost::option(NEBULA_OPTION_TOUCH_POINTER) != 0;
+    }
+
+    void growPromptRoom(LayoutActor* pLayout, const char* pPaneName, u32 length) {
         Ui::TextBox* pTextBox = Ui::PaneCast< Ui::TextBox >(MR::getPane(pLayout, pPaneName));
 
         if (pTextBox != nullptr) {
-            pTextBox->AllocStringBuffer(length);
+            pTextBox->GrowTextRoom(length);
         }
     }
 };  // namespace
 
 namespace TitleSequenceProductSub {
+    void makeTapPrompt(TextRunBuffer* pPrompt, const TextRuns& rText) {
+        pPrompt->clear();
+        bool placed = false;
+        for (u32 r = 0; r < rText.mRunNum; r++) {
+            const MessageRun& rRun = rText.mRuns[r];
+            if (rRun.mKind != MessageRunKind_Text) {
+                pPrompt->addRecord(rText, rText.getTag(rRun));
+                continue;
+            }
+            for (u32 i = 0; i < rRun.mCount; i++) {
+                const char32_t code = rText.getText(rRun)[i];
+                if (!placed && code == U'■') {
+                    pPrompt->addTag(MessageTagGroup_Picture, 0, nullptr, 0);
+                    placed = true;
+                } else {
+                    pPrompt->addCode(code);
+                }
+            }
+        }
+    }
+
     LogoLayout::LogoLayout() : SimpleLayout("ロゴ", "TitleLogo", 2, -1) {
         initEffectKeeper(1, "TitleLogo", nullptr);
         kill();
@@ -63,47 +94,34 @@ namespace {
 TitleSequenceProduct::TitleSequenceProduct()
     : NerveExecutor(""), mLogoLayout(nullptr), mPressStartLayout(nullptr), mAButtonChecker(nullptr),
       mBButtonChecker(nullptr), mVersionLayout(nullptr), mVersionKit(nullptr), mVersionRoot(nullptr), mVersionText(nullptr),
-      mVersionAlpha(0.0f) {
+      mVersionAlpha(0.0f), mVersionBadge(0) {
     initNerve(GET_NERVE_ANON(TitleSequenceProductBgmPrepare));
 
     mLogoLayout = new TitleSequenceProductSub::LogoLayout();
     mPressStartLayout = new SimpleLayout("Press[A][B]", "PressStart", 1, -1);
     mPressStartLayout->initWithoutIter();
-#if defined(__ANDROID__)
-    // "Press A or tap the screen": one thumb starts the game. The game's own tag for A, whichever device shows it.
-    MR::Text16 prompt;
-    NebulaUi::getText(prompt, "PressATap");
-    s32 at = 0;
-    while (prompt.c_str()[at] != 0 && prompt.c_str()[at] != u'\u25A0') {
-        at++;
+    if (::hasTouchScreen()) {
+        // "Press A or tap the screen": one thumb starts the game. The game's own tag for A, whichever device shows it.
+        MR::Text16 promptText;
+        NebulaUi::getText(promptText, "PressATap");
+        TextRunBuffer source;
+        source.addUnits(promptText.c_str());
+        TextRunBuffer prompt;
+        TitleSequenceProductSub::makeTapPrompt(&prompt, source.view());
+        // The layout's boxes hold the prompt they ship with, or the room it needs.
+        MR::Text16 promptCharacters;
+        const u32 promptLength = MR::getPlainText(promptCharacters, prompt.view());
+        growPromptRoom(mPressStartLayout, "TxtStart", promptLength);
+        growPromptRoom(mPressStartLayout, "ShaStart", promptLength);
+        MR::setTextBoxMessageRecursive(mPressStartLayout, "PressAB", prompt.view());
+    } else {
+        MR::Text16 prompt;
+        NebulaUi::getText(prompt, "PressAnyStart");
+        const u32 promptLength = static_cast< u32 >(MR::textLength(prompt.c_str()));
+        growPromptRoom(mPressStartLayout, "TxtStart", promptLength);
+        growPromptRoom(mPressStartLayout, "ShaStart", promptLength);
+        MR::setTextBoxMessageRecursive(mPressStartLayout, "PressAB", prompt.c_str());
     }
-    if (prompt.c_str()[at] != 0) {
-        s32 end = at + 1;
-        while (prompt.c_str()[end] != 0) {
-            end++;
-        }
-        // The tag takes three units where the square was one.
-        char16_t* const pPrompt = prompt.grow(static_cast< u32 >(end) + 1, static_cast< u32 >(end) + 3);
-        for (s32 i = end; i > at; i--) {
-            pPrompt[i + 2] = pPrompt[i];
-        }
-        pPrompt[at] = 0x1A;
-        pPrompt[at + 1] = static_cast< char16_t >(6 | (3 << 8));
-        pPrompt[at + 2] = 0x0000;
-    }
-    // The layout's boxes hold the prompt they ship with, or the room it needs.
-    const u32 promptLength = static_cast< u32 >(MR::textLength(prompt.c_str()));
-    allocPromptBuffer(mPressStartLayout, "TxtStart", promptLength);
-    allocPromptBuffer(mPressStartLayout, "ShaStart", promptLength);
-    MR::setTextBoxMessageRecursive(mPressStartLayout, "PressAB", prompt.c_str());
-#else
-    MR::Text16 prompt;
-    NebulaUi::getText(prompt, "PressAnyStart");
-    const u32 promptLength = static_cast< u32 >(MR::textLength(prompt.c_str()));
-    allocPromptBuffer(mPressStartLayout, "TxtStart", promptLength);
-    allocPromptBuffer(mPressStartLayout, "ShaStart", promptLength);
-    MR::setTextBoxMessageRecursive(mPressStartLayout, "PressAB", prompt.c_str());
-#endif
     mAButtonChecker = new TriggerChecker();
     mBButtonChecker = new TriggerChecker();
     initVersion();
@@ -125,7 +143,7 @@ void TitleSequenceProduct::initVersion() {
         for (Ui::Pane* pChild : pRoot->GetChildList()) {
             pChild->SetVisible(false);
         }
-        mVersionRoot = NebulaUi::makeGroup(pRoot, "VerRoot");
+        mVersionRoot = NebulaUi::makeScreenRoot(pRoot, "VerRoot");
         mVersionText = mVersionRoot != nullptr ? NebulaUi::makeText(kits, mVersionRoot, "VerText", cVersionRoom) : nullptr;
     }
     if (mVersionText == nullptr) {
@@ -135,25 +153,43 @@ void TitleSequenceProduct::initVersion() {
         mVersionLayout = nullptr;
         return;
     }
+    setVersionText();
+    NebulaUi::setInfluencedAlphaRecursive(mVersionRoot, 0);
+    mVersionRoot->SetAlphaByte(0);
+    mVersionLayout->kill();
+}
+
+// "v<version>", and a mod's badge after it in its colour (ui 1.4 set_title_badge; the newest set shows).
+void TitleSequenceProduct::setVersionText() {
+    mVersionBadge = luma::ui::panels::badgeRevision();
     char16_t text[cVersionRoom];
     u32 length = 0;
     text[length++] = u'v';
     for (const char* p = NEBULA_VERSION; *p != 0 && length + 1 < cVersionRoom; p++) {
         text[length++] = static_cast< char16_t >(*p);
     }
+    char16_t badge[LUMA_UI_BADGE_MOST + 1];
+    u32 colour = 0;
+    if (luma::ui::panels::badge(badge, LUMA_UI_BADGE_MOST + 1, &colour) && length + 1 < cVersionRoom) {
+        text[length++] = u' ';
+        for (u32 i = 0; badge[i] != 0 && length + 1 < cVersionRoom; i++) {
+            text[length++] = badge[i];
+        }
+    }
     text[length] = 0;
+    const u32 shown = colour != 0u ? colour : cVersionColor;
     // Its right edge and the capitals' middle on its place (anchor 5: the middle of the right side).
-    NebulaUi::setTextStyle(mVersionText, cVersionSize, cVersionColor, cVersionColor, 5);
+    NebulaUi::setTextStyle(mVersionText, cVersionSize, shown, shown, 5);
     NebulaUi::setText(mVersionText, text);
-    NebulaUi::setInfluencedAlphaRecursive(mVersionRoot, 0);
-    mVersionRoot->mAlpha = 0;
-    mVersionLayout->kill();
 }
 
 // The label's place at the screen's bottom right (the screen's shape may change) and its opacity toward `target`.
 void TitleSequenceProduct::stepVersion(f32 target) {
     if (mVersionLayout == nullptr) {
         return;
+    }
+    if (mVersionBadge != luma::ui::panels::badgeRevision()) {
+        setVersionText();
     }
     mVersionAlpha += (target - mVersionAlpha) * cVersionFollow;
     if (mVersionAlpha < 0.004f) {
@@ -168,14 +204,12 @@ void TitleSequenceProduct::stepVersion(f32 target) {
     if (!shown) {
         return;
     }
-    f32 scaleX;
     f32 screenWidth;
     f32 screenHeight;
-    NebulaUi::readScreen(&scaleX, &screenWidth, &screenHeight);
-    mVersionRoot->mScale = Vec2f(scaleX, 1.0f);
+    NebulaUi::readScreen(&screenWidth, &screenHeight);
     const f32 capsMiddle = -screenHeight * 0.5f + cVersionBottom + cVersionSize * NebulaUi::cCapHeight * 0.5f;
     mVersionText->mTranslate = Vec3f(screenWidth * 0.5f - cVersionRight, NebulaUi::textCentre(capsMiddle, cVersionSize), 0.0f);
-    mVersionRoot->mAlpha = NebulaUi::toAlpha(mVersionAlpha * cVersionOpacity);
+    mVersionRoot->SetAlpha(mVersionAlpha * cVersionOpacity);
 }
 
 void TitleSequenceProduct::exeBgmPrepare() {
@@ -231,11 +265,8 @@ void TitleSequenceProduct::exeLogoDisplay() {
     mAButtonChecker->update(MR::isHeldJump(PLAYER_1));
     mBButtonChecker->update(MR::isHeldFire(PLAYER_1));
 
-#if defined(__ANDROID__)
-    if (mAButtonChecker->getLevel() || mBButtonChecker->getLevel()) {
-#else
-    if (MR::isHeldAnyWithoutHome(PLAYER_1)) {
-#endif
+    const bool isStart = ::hasTouchScreen() ? mAButtonChecker->getLevel() || mBButtonChecker->getLevel() : MR::isHeldAnyWithoutHome(PLAYER_1);
+    if (isStart) {
         // An update the start's check found (Check for updates at start): its notice first, once a session.
         if (NebulaLauncher::openNotice()) {
             setNerve(GET_NERVE_ANON(TitleSequenceProductUpdateNotice));

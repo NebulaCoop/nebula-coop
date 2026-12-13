@@ -3,9 +3,21 @@
 #include <nebula_clip.h>
 #include <cmath>
 #include "render/core/pipelines.h"
+#include "render/core/present_gate.h"
+#include "render/core/sampler_renewal.h"
+#include "galaxy/render/release_worker.h"
+#include "galaxy/render/idle_clock.h"
+#include "galaxy/windows_power.h"
+#include <atomic>
+#include <chrono>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace {
 bool expect(bool value, const char* reason) {
@@ -112,6 +124,116 @@ int main() {
     cache.reset();
     passed &= expect(cache.get_or_allocate(a).index == kSamplerReservedSlots, "reset reclaims slot space");
     {
+        // P-056, P-066, P-061: the samplers start again between frames beside the ones in flight, and nothing waits. A
+        // fake renderer records frame n in slot n % 2 and releases the slot first, as begin_frame does after its fence;
+        // its arrays and samplers are owners that count their destruction, and a GPU wait would count in `waits`.
+        struct Fake {
+            int waits = 0;
+            int arrays_made = 0;
+            int arrays_destroyed = 0;
+            int in_use = -1;
+            std::size_t samplers = 0u;
+            std::size_t samplers_destroyed = 0u;
+            [[nodiscard]] std::size_t samplers_made() const noexcept { return samplers; }
+            void make_samplers(core::RetireRing& ring, unsigned slot, std::uint32_t, bool all) {
+                if (in_use >= 0) {
+                    ring.retire(slot, [this] { ++arrays_destroyed; });
+                }
+                if (all) {
+                    ring.retire(slot, [this, n = samplers] { samplers_destroyed += n; });
+                    samplers = 0u;
+                }
+                in_use = arrays_made++;
+            }
+        } fake;
+        core::RetireRing ring(2u);
+        SamplerSlotCache slots;
+        std::uint32_t config = 0u;
+        bool ready = false;
+        std::uint32_t generation = 0u;
+        constexpr unsigned room = 512u;
+        constexpr std::size_t crowd = 64u;
+        unsigned frame = 0u;
+        bool restarted = false;
+        const auto next_frame = [&](std::uint32_t settings) {
+            const unsigned slot = frame++ % 2u;
+            ring.release(slot);
+            restarted = false;
+            return core::renew_samplers(fake, ring, slot, {&slots, config, ready, generation}, settings, kSamplerHeapSlots,
+                                        room, crowd, &restarted);
+        };
+        passed &= expect(next_frame(5u) && !restarted && fake.in_use == 0 && generation == 1u && config == 5u,
+                         "the first frame makes the first array");
+        passed &= expect(!next_frame(5u) && fake.arrays_made == 1, "the same settings with room keep the array");
+        auto filled = a;
+        for (unsigned i = 0; slots.used() + room <= kSamplerHeapSlots; ++i) {
+            filled.sampler.lod_bias = 1000.0f + static_cast<float>(i);
+            (void)slots.get_or_allocate(filled);
+        }
+        passed &= expect(next_frame(5u) && restarted && fake.in_use == 1 && slots.used() == kSamplerReservedSlots &&
+                             generation == 2u,
+                         "a nearly full array is replaced by a new one, and the slots start again");
+        passed &= expect(fake.arrays_destroyed == 0, "the old array lives on in the frame that replaced it");
+        passed &= expect(!next_frame(5u) && fake.arrays_destroyed == 0, "the other slot's release keeps it");
+        passed &= expect(!next_frame(5u) && fake.arrays_destroyed == 1, "its own slot's next release destroys it, once");
+        passed &= expect(next_frame(9u) && config == 9u && fake.in_use == 2 && fake.arrays_destroyed == 1,
+                         "new settings make a new array beside the old one");
+        fake.samplers = crowd;
+        passed &= expect(next_frame(9u) && fake.samplers == 0u && fake.samplers_destroyed == 0u && fake.arrays_made == 4,
+                         "as many samplers as the device should keep start again beside the old ones");
+        (void)next_frame(9u);
+        (void)next_frame(9u);
+        passed &= expect(fake.samplers_destroyed == crowd && fake.arrays_destroyed == 3 && ring.count() == 0u,
+                         "the samplers given up are destroyed after their slot's fence");
+        passed &= expect(fake.waits == 0, "nothing waits for the GPU");
+    }
+    {
+        // P-293: a frame that makes more new samplers than the array has left draws the rest with near ones and throws
+        // nothing; the made ones keep their slots, and the next frame starts the array again with the asked ones made.
+        constexpr unsigned limit = 64u;
+        SamplerSlotCache full;
+        auto made = a;
+        made.sampler.min_lod = 0.0f;
+        made.sampler.max_lod = 8.0f;
+        unsigned last_index = 0u;
+        for (unsigned i = 0; full.used() < limit; ++i) {
+            made.sampler.lod_bias = static_cast<float>(i);
+            const auto allocation = full.get_within(made, limit);
+            passed &= expect(allocation.created && !allocation.stand_in && allocation.index < limit, "a slot is made while there is room");
+            last_index = allocation.index;
+        }
+        auto asked = made;
+        asked.sampler.lod_bias = 2.25f;  // nearest the one made with a bias of 2
+        const auto nearest = full.get_within(asked, limit);
+        made.sampler.lod_bias = 2.0f;
+        const auto two = full.get_within(made, limit);
+        passed &= expect(nearest.stand_in && !nearest.created && nearest.index == two.index && full.used() == limit,
+                         "a full array gives the made sampler of the same filter with the nearest bias, and makes nothing");
+        asked.sampler.lod_bias = 1000.0f;
+        const auto far_bias = full.get_within(asked, limit);
+        passed &= expect(far_bias.stand_in && far_bias.index == last_index, "past the last bias made, the last one is nearest");
+        auto other_filter = asked;
+        other_filter.sampler.filter ^= 16u;
+        const auto fallback = full.get_within(other_filter, limit);
+        passed &= expect(fallback.stand_in && fallback.index == kSamplerReservedSlots - 1u,
+                         "no made sampler of the same filter: the default sampler's slot");
+        auto other_settings = made;
+        other_settings.config ^= 1u;
+        passed &= expect(full.get_within(other_settings, limit).index == kSamplerReservedSlots - 1u,
+                         "a made sampler of other settings is never given");
+        passed &= expect(!two.stand_in && !two.created, "a made sampler is found as before");
+        passed &= expect(full.nears() == 4u && full.get_within(asked, limit).stand_in, "a near key is not kept, so it is asked again");
+        unsigned within = 0u;
+        for (unsigned i = 0; i < 4u * kSamplerHeapSlots; ++i) {
+            asked.sampler.max_lod = static_cast<float>(i) * 0.5f;
+            within += full.get_within(asked, limit).index < limit ? 1u : 0u;
+        }
+        passed &= expect(within == 4u * kSamplerHeapSlots, "every slot given lies inside the array, however many are asked");
+        full.reset();
+        const auto renewed = full.get_within(asked, limit);
+        passed &= expect(renewed.created && !renewed.stand_in && full.nears() == 0u, "after the array starts again the asked one is made");
+    }
+    {
         // A bound table's key: its length and settings count.
         const SamplerKey two[2] = {key, biased_key};
         const auto table = make_sampler_table_key(two, 2u, cfg);
@@ -161,12 +283,111 @@ int main() {
         passed &= expect(!ring.resize_textures(24u), "a region that is not larger changes nothing");
     }
     {
-        core::Pipelines pipelines;
+        // A draw's pipeline that is not made is never built on the draw's thread (Pipelines::missing; an empty entry's build
+        // would be refused and counted in failures): null, counted once, and queued for the workers. No worker runs here.
+        // Before play (no picture with a scene) the draw waits for its worker instead, and is let go when the workers stop.
         const core::PipelineEntry missing{};
-        (void)pipelines.get(0xFFFF0000u, missing, 0, 0);
-        (void)pipelines.get((std::uint64_t{1} << 32u) | 0xFFFF0000u, missing, 0, 0);
-        passed &= expect(pipelines.failures() == 2, "pipeline IDs past 32 bits reach separate cache cells");
+        const std::uint64_t narrow = 0xFFFF0000u;
+        const std::uint64_t wide = (std::uint64_t{1} << 32u) | 0xFFFF0000u;
+        {
+            core::Pipelines starting;
+            std::atomic<bool> returned{false};
+            std::thread draw([&] {
+                (void)starting.get(narrow, missing, 0, 0);
+                returned.store(true);
+            });
+            for (int i = 0; i < 2000 && starting.misses() == 0u; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const bool waited = starting.misses() == 1u && starting.pending() == 1u && !returned.load();
+            starting.shutdown();
+            draw.join();
+            passed &= expect(waited && returned.load() && starting.failures() == 0u,
+                             "before play a draw waits for its missing pipeline's worker, and is let go when the workers stop");
+        }
+        core::Pipelines pipelines;
+        pipelines.scene_drawn();
+        pipelines.picture_shown();
+        const bool left_out = pipelines.get(narrow, missing, 0, 0) == nullptr && pipelines.get(wide, missing, 0, 0) == nullptr;
+        passed &= expect(left_out && pipelines.misses() == 2u && pipelines.pending() == 2u && pipelines.failures() == 0u,
+                         "a missing pipeline is left out, counted and queued, never built by the draw");
+        passed &= expect(pipelines.misses() == 2u, "pipeline IDs past 32 bits reach separate cache cells");
+        const bool missed_again = pipelines.get(narrow, missing, 0, 0) == nullptr && pipelines.get(narrow, missing, 8, 0) == nullptr;
+        passed &= expect(missed_again && pipelines.misses() == 3u && pipelines.pending() == 3u && pipelines.failures() == 0u,
+                         "a form missed again is neither counted nor queued again; another target kind of the id is its own form");
+        // With fixed steps a draw waits for its pipeline's worker; when the workers stop it is let go with none.
+        pipelines.set_wait_for_missing(true);
         pipelines.shutdown();
+        const bool stopped = pipelines.get(narrow, missing, 0, 0) == nullptr && pipelines.get(narrow, missing, 0, 0) == nullptr;
+        passed &= expect(stopped && pipelines.failures() == 0u, "a draw that waits for its pipeline is let go when the workers stop");
+        passed &= expect(pipelines.later() == 0u, "no form is left for a load where none was prepared");
+        pipelines.shutdown();
+    }
+    {
+        // The present gate (Direct3D 12): a Present waits for a creation in flight and runs alone; in play (no load waiting
+        // for its pipelines) each such wait is counted and logged, during a load it is not.
+        core::PresentGate gate;
+        const auto held_present = [&gate](bool in_play) {
+            gate.set_in_play(in_play);
+            gate.begin_creation();
+            std::atomic<bool> presented{false};
+            std::thread present([&] {
+                gate.begin_present();
+                presented.store(true);
+                gate.end_present();
+            });
+            bool held = false;
+            for (int i = 0; i < 2000 && !held; ++i) {
+                held = gate.present_held();
+                if (!held) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const bool waited = held && !presented.load();
+            gate.end_creation();
+            present.join();
+            return waited && presented.load();
+        };
+        passed &= expect(held_present(false) && gate.play_waits() == 0u, "a Present held during a load is not play's");
+        passed &= expect(held_present(true) && gate.play_waits() == 1u, "a Present held in play is counted");
+        gate.begin_present();
+        gate.end_present();
+        passed &= expect(gate.play_waits() == 1u, "a Present with no creation in flight does not wait");
+#if defined(_WIN32)
+        // P-333: a Present held by a creation on a lowered worker raises it to the normal priority for the wait, and the
+        // worker is told when its creation ends; a worker already at the normal priority is left as it is and not told.
+        const auto raised_by_present = [](bool lowered, int& during) {
+            core::PresentGate raising;
+            std::atomic<int> stage{0};
+            bool told = false;
+            std::thread creator([&] {
+                if (lowered) galaxy::host::lower_current_thread_priority();
+                raising.begin_creation();
+                stage.store(1);
+                while (stage.load() != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                during = GetThreadPriority(GetCurrentThread());
+                raising.end_creation();
+                told = core::take_present_raise() && !core::take_present_raise();
+            });
+            while (stage.load() != 1) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::thread present([&] {
+                raising.begin_present();
+                raising.end_present();
+            });
+            // Held means begin_present is in its wait: the raise came before it, under the gate's lock.
+            for (int i = 0; i < 2000 && !raising.present_held(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            stage.store(2);
+            creator.join();
+            present.join();
+            return told;
+        };
+        int during_lowered = THREAD_PRIORITY_ERROR_RETURN, during_normal = THREAD_PRIORITY_ERROR_RETURN;
+        const bool told_lowered = raised_by_present(true, during_lowered);
+        passed &= expect(told_lowered && during_lowered == THREAD_PRIORITY_NORMAL,
+                         "a Present waiting for a lowered worker's creation raises it to the normal priority and tells it");
+        const bool told_normal = raised_by_present(false, during_normal);
+        passed &= expect(!told_normal && during_normal == THREAD_PRIORITY_NORMAL,
+                         "a worker already at the normal priority is not told of a raise");
+#endif
     }
     {
         // texture_table: one id per list content, from the lookup or this thread's remembered answer alike.
@@ -250,6 +471,241 @@ int main() {
             passed &= expect(fits.cpu != nullptr && ring.cursor() == fits.offset + 256u, "try_allocate places what fits as allocate does");
         }
         ring.reset();
+        {
+            // R-009: a frame over half the budget that still fits grows the ring on a worker, the old buffer serving until
+            // the new one is taken at a boundary (made on the render thread it held a picture past its refresh); one that
+            // would fit neither its segment nor the spill grows it at once.
+            UploadRing room;
+            const std::size_t budget = UploadRing::budget(initial, 2u);
+            passed &= expect(room.initialize(device.Get(), "preflight-room", budget, 2u, initial), "upload ring setup for room");
+            const UploadRingSlot slots[] = {{&room, "preflight-room", 2u, true}};
+            std::vector<gpu::BufferRef> old;
+            bool failed = false;
+            room.require_frame_bytes(budget * 3u / 4u);
+            passed &= expect(room.wants_growth() && !room.must_grow_now(), "a frame over half the budget: growth, not at once");
+            passed &= expect(!remake_upload_rings(device.Get(), slots, false, failed, old) && room.making() &&
+                                 room.capacity() == initial && old.empty(),
+                             "a frame over half the budget: the new buffer is made on a worker, the old one serves");
+            bool taken = false;
+            for (int i = 0; i < 2000 && !taken; ++i) {
+                taken = remake_upload_rings(device.Get(), slots, false, failed, old);
+                if (!taken) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            passed &= expect(taken && !room.making() && room.capacity() > initial && old.size() == 1u && !failed,
+                             "the worker's buffer is taken at a later boundary, the old one retired");
+            const std::size_t grown_budget = room.bytes_per_frame();
+            room.require_frame_bytes(room.capacity() - grown_budget * 2u + grown_budget + 1u);
+            passed &= expect(room.must_grow_now() && remake_upload_rings(device.Get(), slots, false, failed, old) &&
+                                 !room.making() && old.size() == 2u,
+                             "a frame that would fit neither its segment nor the spill: the ring grows at once");
+            room.reset();
+        }
+        {
+            // A span limit (Vulkan's largest storage binding, which phones' GPUs hold to 128 MB): growth and the kept region
+            // together never pass it; a frame that still fits is served, and the ring asks for nothing it cannot have.
+            UploadRing capped;
+            constexpr std::size_t limit = 8u << 20u;
+            capped.set_span_limit(limit);
+            passed &= expect(capped.initialize(device.Get(), "preflight-span", UploadRing::budget(initial, 2u), 2u, initial),
+                             "upload ring setup under a span limit");
+            capped.require_frame_bytes(2u << 20u);  // unlimited, twice this budget would take a 16 MB ring
+            const std::size_t capped_grown = capped.grown_capacity(2u);
+            passed &= expect(capped_grown == limit && UploadRing::budget(capped_grown, 2u) >= (2u << 20u),
+                             "growth stops at the span limit, whose budget still holds the frame");
+            passed &= expect(capped.keep(1u << 20u, 16u).at.cpu == nullptr && capped.kept_short(),
+                             "a kept block asks for a region in what the limit leaves past the segments");
+            const std::size_t with_kept = capped.grown_capacity(2u);
+            passed &= expect(with_kept == limit,
+                             "a frame the room beside the kept region cannot hold takes the whole limit (the frame first)");
+            passed &= expect(capped.initialize(device.Get(), "preflight-span", UploadRing::budget(with_kept, 2u), 2u, with_kept) &&
+                                 capped.capacity() == limit && !capped.kept_short() &&
+                                 capped.keep(1u << 20u, 16u).at.cpu == nullptr && !capped.kept_short(),
+                             "the next buffer stays inside the limit, its kept region what is left, and asks for no more");
+            capped.require_frame_bytes(1u << 20u);
+            passed &= expect(UploadRing::budget(capped.capacity(), 2u) >= (2u << 20u), "the frame's budget holds what it asked");
+            UploadRing over;
+            over.set_span_limit(limit);
+            passed &= expect(!over.initialize(device.Get(), "preflight-span-over", UploadRing::budget(limit * 2u, 2u), 2u, limit * 2u),
+                             "a ring is never made past its span limit");
+            capped.reset();
+            passed &= expect(capped.span_limit() == limit, "reset keeps the span limit");
+        }
+        {
+            // The kept region (a frame list's compose inputs): none until a block asks for it, then made with the ring's
+            // next buffer; blocks given back first in, first out, each once the frames in flight that read it are done.
+            UploadRing kept;
+            passed &= expect(kept.initialize(device.Get(), "preflight-kept", UploadRing::budget(initial, 2u), 2u, initial),
+                             "upload ring setup for the kept region");
+            const UploadRingSlot slots[] = {{&kept, "preflight-kept", 2u, true}};
+            std::vector<gpu::BufferRef> old;
+            bool failed = false;
+            constexpr std::size_t block = 256u << 10u;
+            const std::uint64_t first_identity = kept.kept_identity();
+            passed &= expect(!kept.kept_fits(block / 8u, 16u), "kept_fits: no region holds no block");
+            passed &= expect(kept.keep(block / 8u, 16u).at.cpu == nullptr && kept.kept_short() && kept.wants_new_size(),
+                             "a ring with no kept region refuses a block and asks for one");
+            bool taken = false;
+            for (int i = 0; i < 2000 && !taken; ++i) {
+                taken = remake_upload_rings(device.Get(), slots, false, failed, old);
+                if (!taken) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+            passed &= expect(taken && !failed && !kept.kept_short() && kept.kept_identity() != first_identity,
+                             "the next buffer has the kept region, under a new identity");
+            unsigned frame_slot = 0u;
+            const auto next_frame = [&] {
+                frame_slot = (frame_slot + 1u) % 2u;
+                kept.begin_frame(frame_slot);
+            };
+            next_frame();
+            const UploadRing::Kept kept_a = kept.keep(block, 16u);
+            const UploadRing::Kept kept_b = kept.keep(block, 16u);
+            const UploadRing::Kept kept_c = kept.keep(block, 16u);
+            const UploadRing::Kept kept_d = kept.keep(block, 16u);
+            const bool placed = kept_a.at.cpu != nullptr && kept_b.at.cpu != nullptr && kept_c.at.cpu != nullptr &&
+                                kept_d.at.cpu != nullptr;
+            passed &= expect(placed && kept_a.at.offset >= kept.capacity() && kept_b.at.offset == kept_a.at.offset + block &&
+                                 kept_a.at.gpu == kept.gpu_base() + kept_a.at.offset && kept_a.at.resource == nullptr,
+                             "kept blocks lie past the segments and the spill, in the ring's own buffer");
+            if (placed) {
+                std::memset(kept_a.at.cpu, 0xA5, block);
+                std::memset(kept_d.at.cpu, 0x5A, block);
+                passed &= expect(static_cast<unsigned char>(kept_a.at.cpu[block - 1u]) == 0xA5u, "a kept block is writable whole");
+            }
+            kept.release_kept(kept_b.end);
+            next_frame();
+            next_frame();
+            next_frame();
+            passed &= expect(!kept.kept_fits(block, 16u), "kept_fits says what keep does: no room behind the oldest held");
+            passed &= expect(kept.keep(block, 16u).at.cpu == nullptr,
+                             "a block released before an older one still held is not placed over (first in, first out)");
+            kept.release_kept(kept_a.end);
+            next_frame();
+            passed &= expect(kept.keep(block, 16u).at.cpu == nullptr,
+                             "a released block stays until the frames in flight that read it are done");
+            next_frame();
+            passed &= expect(kept.kept_fits(block, 16u) && kept.kept_fits(block, 16u),
+                             "kept_fits says what keep does, and takes nothing: room once the oldest is done");
+            const UploadRing::Kept kept_e = kept.keep(block, 16u);
+            passed &= expect(kept_e.at.cpu != nullptr && kept_a.at.cpu != nullptr && kept_e.at.offset == kept_a.at.offset,
+                             "once they are done, the next block takes the oldest's place");
+            kept.reset();
+        }
+    }
+    {
+        // What a frame's fence has passed goes to the release worker (release_worker.h): released in the order handed
+        // over, off the render thread, the lists left empty, all of it done when release_wait returns.
+        struct Released {
+            std::vector<int>* order;
+            std::thread::id* where;
+            int id;
+            Released(std::vector<int>* o, std::thread::id* w, int i) : order(o), where(w), id(i) {}
+            Released(Released&& other) noexcept : order(std::exchange(other.order, nullptr)), where(other.where), id(other.id) {}
+            Released& operator=(Released&&) = delete;
+            ~Released() {
+                if (order != nullptr) {
+                    order->push_back(id);
+                    *where = std::this_thread::get_id();
+                }
+            }
+        };
+        std::vector<int> order;
+        std::thread::id where{};
+        std::vector<Released> older;
+        older.emplace_back(&order, &where, 1);
+        older.emplace_back(&order, &where, 2);
+        std::vector<Released> newer;
+        newer.emplace_back(&order, &where, 3);
+        release_all_later(older);
+        release_all_later(newer);
+        release_wait();
+        passed &= expect(older.empty() && newer.empty() && order == std::vector<int>{1, 2, 3} &&
+                             where != std::thread::id{} && where != std::this_thread::get_id(),
+                         "released on the worker, in order, all done at release_wait");
+    }
+    {
+        // A target slot goes only as a load's wipe covers the screen (TargetSweep, idle_clock.h), when no pass has used
+        // it for kIdleSteps nor since the wipe before; in play none goes, however long it sits. Not told: once a second.
+        std::uint64_t step = 1000u;
+        std::unordered_map<int, std::uint64_t> slots;  // key -> idle_clock() when its pass last ran
+        TargetSweep sweep;
+        unsigned sweeps = 0u;
+        const auto frames = [&](int covered, unsigned count, std::initializer_list<int> used) {
+            for (unsigned i = 0u; i < count; ++i) {
+                advance_idle_clock(++step);
+                for (const int key : used) {
+                    slots[key] = idle_clock();
+                }
+                if (sweep.due(covered)) {
+                    ++sweeps;
+                    for (auto it = slots.begin(); it != slots.end();) {
+                        it = sweep.goes(it->second) ? slots.erase(it) : std::next(it);
+                    }
+                }
+            }
+        };
+        frames(0, 700u, {1, 2});
+        frames(0, 1300u, {1});  // key 2 unused for 1300 steps of play
+        passed &= expect(sweeps == 0u && slots.size() == 2u, "no target slot goes in play");
+        frames(1, 100u, {});
+        passed &= expect(sweeps == 1u && slots.size() == 2u,
+                         "the first wipe sweeps once and keeps the slots its scene had (no wipe before it)");
+        frames(0, 10u, {1, 3});
+        frames(0, 990u, {1});  // key 3 used only at the scene's start, key 2 not at all
+        passed &= expect(sweeps == 1u && slots.size() == 3u, "still none in play");
+        frames(1, 50u, {});
+        passed &= expect(sweeps == 2u && slots.size() == 2u && slots.count(2) == 0u && slots.count(3) == 1u,
+                         "the next wipe frees the slot a whole scene went without, keeps the scene's own");
+        TargetSweep untold;
+        const bool swept_at_once = untold.due(-1);
+        const bool swept_twice = untold.due(-1);
+        for (unsigned i = 0u; i < TargetSweep::kUntoldSteps; ++i) {
+            advance_idle_clock(++step);
+        }
+        passed &= expect(swept_at_once && !swept_twice && untold.due(-1) && untold.goes(idle_clock() - kIdleSteps - 1u) &&
+                             !untold.goes(idle_clock() - 10u),
+                         "not told: a sweep a second of the game, any slot unused for kIdleSteps");
+    }
+    {
+        // A spare (kSpareTargetSlot: a slot whose texture the game freed at a scene's end) is kept for the scene after, whose
+        // passes take it at their hand-back, and goes once kIdleSteps game steps of play go by with no key taking it, in play
+        // too; a keyed slot still goes only at a wipe (TargetSweep::goes(key, used, swept), P-375).
+        std::uint64_t step = 50000u;
+        std::unordered_map<std::uint64_t, std::uint64_t> slots;  // key -> idle_clock() when its pass last ran (a spare: made)
+        TargetSweep sweep;
+        const auto frames = [&](int covered, unsigned count, std::initializer_list<std::uint64_t> used) {
+            for (unsigned i = 0u; i < count; ++i) {
+                advance_idle_clock(++step);
+                for (const std::uint64_t key : used) {
+                    slots[key] = idle_clock();
+                }
+                const bool swept = sweep.due(covered);
+                for (auto it = slots.begin(); it != slots.end();) {
+                    it = sweep.goes(it->first, it->second, swept) ? slots.erase(it) : std::next(it);
+                }
+            }
+        };
+        const auto spare = [&](std::uint64_t key, std::uint64_t serial) {  // free_target at the scene's end
+            slots.erase(key);
+            slots[kSpareTargetSlot | serial] = idle_clock();
+        };
+        frames(0, 700u, {1u, 2u, 3u});
+        frames(1, 20u, {});  // the load's wipe covers the screen; the scene ends under it
+        spare(1u, 1u);
+        spare(2u, 2u);
+        frames(0, 110u, {3u});  // the next scene's hand-back, about 1.8 s in: its pass of key 5 takes spare 1
+        const bool kept_for_the_hand_back = slots.count(kSpareTargetSlot | 1u) == 1u && slots.count(kSpareTargetSlot | 2u) == 1u;
+        slots.erase(kSpareTargetSlot | 1u);
+        slots[5u] = idle_clock();
+        frames(0, static_cast<unsigned>(kIdleSteps) - 120u, {3u});
+        passed &= expect(kept_for_the_hand_back && slots.count(kSpareTargetSlot | 2u) == 1u && slots.count(5u) == 1u,
+                         "spares wait for the next scene's hand-back and kIdleSteps of its play");
+        frames(0, 20u, {3u});  // kIdleSteps of play since spare 2 was made and no key took it; key 5 unused since its pass
+        passed &= expect(slots.count(kSpareTargetSlot | 2u) == 0u && slots.count(5u) == 1u && slots.count(3u) == 1u,
+                         "a spare no key took goes in play after kIdleSteps; keyed slots stay until a wipe");
     }
     if (passed) { std::cout << "Sampler tests passed\n"; }
     return passed ? 0 : 1;

@@ -104,20 +104,30 @@ fn replaced(path: &str) -> String {
     }
 }
 
-/// Ray tracing's tables a layer's `merge/` may hold (lowercase). This game has no ray tracing: the import checks each as
-/// before and writes it nowhere (nebula-import overlay.rs RAY_TABLES, the note Cook.RayData).
-pub const MERGE_TABLES: [&str; 5] =
+/// The shelved ray tracing's tables a layer's `merge/` may hold (lowercase), so that a .luma 1.0 file that carries one
+/// stays valid. The import reads none of them and writes them nowhere (nebula-import overlay.rs run_merges, the note
+/// Cook.RayData).
+pub const IGNORED_TABLES: [&str; 5] =
     ["nebuladata/rtstages.tsv", "nebuladata/rteffects.tsv", "nebuladata/rtmaterials.tsv", "nebuladata/rtglow.tsv", "nebuladata/rtwater.tsv"];
 
 /// A `merge/<game path>` the import's cook reads (nebula-import overlay.rs run_merges and write_overlay, which take
 /// this as their gate): a table or a message file in its JSON form (`.json`: `<Table>.bcsv.json`, `message.bmg.json`,
-/// `MessageData/messages.json`, a particle file's `.jpc.json`), a particle file (`.jpc`), or one of MERGE_TABLES.
+/// `MessageData/messages.json`, a particle file's `.jpc.json`), a particle file (`.jpc`), or one of IGNORED_TABLES.
 pub fn mergeable(path: &str) -> bool {
     let lower = path.trim_start_matches('/').to_ascii_lowercase();
-    lower.ends_with(".json") || lower.ends_with(".jpc") || MERGE_TABLES.contains(&lower.as_str())
+    lower.ends_with(".json") || lower.ends_with(".jpc") || IGNORED_TABLES.contains(&lower.as_str())
 }
 
 pub(crate) fn check(ctx: &mut Ctx) {
+    // Whether the mod says it was built for an earlier release than the game's (its `nebula` range starts below this
+    // release's major.minor): a pure asset pack's vanished paths are then Notes (CONTRACT-M1-M2 4).
+    let built_earlier = match (ctx.game(), ctx.manifest.as_ref().and_then(|r| r.get("nebula")).and_then(|v| v.as_str()).and_then(crate::semver::Range::parse)) {
+        (Some(game), Some(range)) => {
+            let base = crate::semver::Version { major: game.nebula.major, minor: game.nebula.minor, patch: 0, pre: Vec::new() };
+            range.floor().map_or(true, |floor| floor < base)
+        }
+        _ => false,
+    };
     let listed: Vec<(String, crate::json::Pos, String)> = ctx.facts.layers.clone();
     let mut folders: BTreeSet<String> = BTreeSet::new();
     for item in ctx.m.items.clone() {
@@ -251,7 +261,14 @@ pub(crate) fn check(ctx: &mut Ctx) {
                                 ctx.add(304, &item.name, None, None, vec![("kind", t(*ending)), ("found", t(path)), ("expected", p(expected))]);
                             }
                         } else if !store.may_be_new(&lower) {
-                            ctx.add(302, &item.name, None, None, vec![("found", t(path))]);
+                            // A pure asset pack built for an earlier release loses only this file (L310, a Note): the
+                            // game's later release no longer has it. Anything else, or a mod built for this release,
+                            // names a path the game never had: L302.
+                            if built_earlier && super::assets_only(ctx) {
+                                ctx.add(310, &item.name, None, None, vec![("found", t(path))]);
+                            } else {
+                                ctx.add(302, &item.name, None, None, vec![("found", t(path))]);
+                            }
                         }
                     }
                 }

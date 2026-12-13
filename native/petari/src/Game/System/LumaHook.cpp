@@ -10,6 +10,7 @@
 #include "Game/System/GameSystemSceneController.hpp"
 #include "Game/Util/SingletonHolder.hpp"
 
+#include <nebula_game_api.h>
 #include <nebula_module.h>
 #include <stdlib.h>
 
@@ -303,6 +304,40 @@ namespace luma {
             return false;
         }
 
+        // Whether one need (a NeedsRow id) is there; holder: sceneHolderThere(), asked once by the caller.
+        bool needThere(u32 id, bool holder) {
+            if (id == kNeedUserFile || id == kNeedCometScheduler) {
+                return systemThere(id);
+            }
+            if (id == kNeedMarioActor) {
+                return marioActorThere();
+            }
+            return holder && (id == kNeedScene || MR::isExistSceneObj(static_cast< int >(id)));
+        }
+
+        bool allThere(const unsigned char* pIds) {
+            const bool holder = sceneHolderThere();
+            for (u32 i = 0; pIds[i] != kNeedsEnd; i++) {
+                if (!needThere(pIds[i], holder)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Whether a game scene's making is finished and it is not being taken down (guarantees.json "made"): its
+        // controller is in its normal nerve, or in the nerve that starts the made scene (GameScene::start and its
+        // startStagePlayFirst run there, before startScene asks for the normal nerve: a handler after them sees the
+        // stage), the scene is a GameScene, and initAfterScenarioChosen finished (mSceneInitializeDone, set again to
+        // false when the next scene starts).
+        bool sceneMade() {
+            const GameSystem* const pSystem = SingletonHolder< GameSystem >::get();
+            const GameSystemSceneController* const pController = pSystem != nullptr ? pSystem->mSceneController : nullptr;
+            return pController != nullptr && pController->mScene != nullptr &&
+                   pController->mCurrSceneControlInfo.mScene == SceneKind_Game && pController->mSceneInitializeDone &&
+                   (pController->isNerveNormal() || pController->isReadyToStartScene());
+        }
+
         const char* nameAt(const char* pNames, u32 index) {
             for (; index > 0; index--) {
                 while (*pNames != 0) {
@@ -434,11 +469,7 @@ namespace luma {
         const NeedsSet& rSet = sNeedsSets[needs - 1];
         const bool holder = sceneHolderThere();  // every scene object is the holder's: none is there without it
         for (u32 i = 0; rSet.ids[i] != kNeedsEnd; i++) {
-            const u32 id = rSet.ids[i];
-            const bool there = id == kNeedUserFile || id == kNeedCometScheduler ? systemThere(id)
-                               : id == kNeedMarioActor                         ? marioActorThere()
-                                                                               : holder && (id == kNeedScene || MR::isExistSceneObj(static_cast<int>(id)));
-            if (!there) {
+            if (!needThere(rSet.ids[i], holder)) {
                 if (gNotNow != nullptr) {
                     gNotNow(pFunction, nameAt(rSet.names, i));
                 }
@@ -446,6 +477,46 @@ namespace luma {
             }
         }
         return true;
+    }
+
+#if defined(NEBULA_PLAIN_MODULE)
+    // The module without rows has no generated table (gen_types.py guarantee_rows): no set, no mod code to ask.
+    extern const GuaranteeSet kGuaranteeSets[] = {{nullptr, false, nullptr}};
+#endif
+
+    bool isRow(const Function* pFunction) {
+        // Compared as addresses only: nothing at pFunction is read before it is known to be a row (a linker's pad
+        // between rows is a whole row with a null name).
+        const uintptr_t at = reinterpret_cast< uintptr_t >(pFunction);
+        const uintptr_t begin = reinterpret_cast< uintptr_t >(rowsBegin());
+        const uintptr_t end = reinterpret_cast< uintptr_t >(rowsEnd());
+        return pFunction != nullptr && at >= begin && at < end && (at - begin) % sizeof(Function) == 0 && pFunction->name != nullptr;
+    }
+
+    bool canCall(const Function* pFunction) {
+        prepare();
+        // A mod gives the pointer: it is read only when it is one of the module's rows.
+        if (!isRow(pFunction) || pFunction->hooked == nullptr) {
+            return false;
+        }
+        // A row's `hooked` is its flag's first byte (luma_hook.h Flag).
+        const unsigned short needs = reinterpret_cast< const Flag* >(pFunction->hooked)->needs;
+        if (needs == 0 || needs > sNeedsSetCount) {
+            return true;
+        }
+        return allThere(sNeedsSets[needs - 1].ids);
+    }
+
+    int holds(const char* pName, bool look) {
+        if (pName == nullptr) {
+            return -1;
+        }
+        for (const GuaranteeSet* pSet = kGuaranteeSets; pSet->name != nullptr; pSet++) {
+            if (__builtin_strcmp(pSet->name, pName) == 0) {
+                return !look || ((!pSet->made || sceneMade()) && allThere(pSet->ids)) ? 1 : 0;
+            }
+        }
+        return -1;
     }
 
     void markGameThread() { tGameThread = true; }
@@ -529,14 +600,63 @@ namespace luma {
         return nullptr;
     }
 
+    namespace {
+        // Each owner's hooks now (luma_hook_count: a mod's figures, mods 1.2's stats), kept as hooks are added and
+        // removed; game thread only, as adding and removing are.
+        struct OwnerHooks {
+            const void* owner;
+            u32 count;
+        };
+        OwnerHooks* sOwnerHooks = nullptr;
+        u32 sOwnerHooksUsed = 0;
+        u32 sOwnerHooksRoom = 0;
+
+        void countHooks(const void* pOwner, s32 delta) {
+            for (u32 i = 0; i < sOwnerHooksUsed; i++) {
+                if (sOwnerHooks[i].owner != pOwner) {
+                    continue;
+                }
+                const s32 now = static_cast<s32>(sOwnerHooks[i].count) + delta;
+                if (now <= 0) {
+                    sOwnerHooks[i] = sOwnerHooks[--sOwnerHooksUsed];
+                } else {
+                    sOwnerHooks[i].count = static_cast<u32>(now);
+                }
+                return;
+            }
+            if (delta <= 0) {
+                return;
+            }
+            if (sOwnerHooksUsed == sOwnerHooksRoom) {
+                const u32 room = sOwnerHooksRoom == 0 ? 16u : sOwnerHooksRoom * 2u;
+                OwnerHooks* const pGrown = static_cast<OwnerHooks*>(::realloc(sOwnerHooks, room * sizeof(OwnerHooks)));
+                if (pGrown == nullptr) {
+                    return;  // a figure for people: with no memory the owner reads 0, and hooking goes on
+                }
+                sOwnerHooks = pGrown;
+                sOwnerHooksRoom = room;
+            }
+            sOwnerHooks[sOwnerHooksUsed++] = {pOwner, static_cast<u32>(delta)};
+        }
+    }  // namespace
+
+    u32 hookCount(const void* pOwner) {
+        for (u32 i = 0; i < sOwnerHooksUsed; i++) {
+            if (sOwnerHooks[i].owner == pOwner) {
+                return sOwnerHooks[i].count;
+            }
+        }
+        return 0;
+    }
+
     HookResult addHook(const Function* pFunction, HookKind kind, HookCallback pCallback, void* pUser, const void* pOwner, s32 order) {
         prepare();
         if (!tGameThread) {
             return HookResult_NotGameThread;
         }
         // A virtual call (objects 10: LumaCore.method, import kind 8) has no flag: it is not one function. Its rows'
-        // own functions are hooked instead.
-        if (pFunction == nullptr || pFunction->hooked == nullptr || pCallback == nullptr || kind >= Hook_KindCount ||
+        // own functions are hooked instead. A pointer that is no row (a mod's stale or wrong one) is refused unread.
+        if (!isRow(pFunction) || pFunction->hooked == nullptr || pCallback == nullptr || kind >= Hook_KindCount ||
             (wraps(kind) && (isTell(pFunction) || resultKind(pFunction) == kFixed)) ||
             (kind != Hook_Before && isVariadic(pFunction))) {
             return HookResult_Refused;
@@ -561,6 +681,7 @@ namespace luma {
             pNew->hooks[i + 1] = pOld->hooks[i];
         }
         publish(pFunction, pNew);
+        countHooks(pOwner, 1);
         return HookResult_Added;
     }
 
@@ -569,7 +690,7 @@ namespace luma {
         if (!tGameThread) {
             return HookResult_NotGameThread;
         }
-        const Chain* const pChain = pFunction != nullptr && pFunction->hooked != nullptr ? chainOf(pFunction) : nullptr;
+        const Chain* const pChain = isRow(pFunction) && pFunction->hooked != nullptr ? chainOf(pFunction) : nullptr;
         if (pChain == nullptr) {
             return -1;
         }
@@ -591,6 +712,7 @@ namespace luma {
             return -1;
         }
         publish(pFunction, pNew);
+        countHooks(pOwner, -1);
         return 0;
     }
 
@@ -608,6 +730,7 @@ namespace luma {
                 continue;
             }
             publish(sSorted[f], pNew);
+            countHooks(pOwner, -static_cast<s32>(removed));
         }
     }
 
@@ -641,6 +764,21 @@ namespace luma {
     u32 retiredCount() { return sRetiredCount; }
 
     u32 graceMark() { return __atomic_load_n(&sEpoch, __ATOMIC_RELAXED); }
+
+    CodeHold::CodeHold() {
+        if (tGameThread) {
+            mCounter = -1;
+            return;
+        }
+        mCounter = static_cast<s32>(__atomic_load_n(&sEpoch, __ATOMIC_SEQ_CST) & 1u);
+        __atomic_fetch_add(&sReaders[mCounter], 1u, __ATOMIC_SEQ_CST);
+    }
+
+    CodeHold::~CodeHold() {
+        if (mCounter >= 0) {
+            __atomic_fetch_sub(&sReaders[mCounter], 1u, __ATOMIC_RELEASE);
+        }
+    }
 
     bool graceOver(u32 mark) {
         if (__atomic_load_n(&sEpoch, __ATOMIC_RELAXED) - mark < 2u) {
@@ -768,4 +906,11 @@ namespace luma {
             callHook(pChain->hooks[i], &call, LUMA_GUARD_TELL, &answer);
         }
     }
+}
+
+extern "C" {
+// The hooks `owner` (a mod's LumaMod) has now: a figure of mods 1.2's stats, found by the host by name. Game thread.
+NEBULA_GAME_API uint32_t luma_hook_count(const void* pOwner) {
+    return luma::hookCount(pOwner);
+}
 }

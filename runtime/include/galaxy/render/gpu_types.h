@@ -189,8 +189,8 @@ namespace galaxy::render::gpu {
 // Direct3D 11 (feature level 11_0 and up): for the adapters Direct3D 12 passes over (renderer_d3d12.cpp
 // try_adapter: resource binding tier 1, no shader model 6, or no Direct3D 12 driver). The names the shared code reads
 // are those of the other back ends.
-using Device = ID3D11Device1;
-using DeviceRef = Microsoft::WRL::ComPtr<ID3D11Device1>;
+using Device = ID3D11Device;
+using DeviceRef = Microsoft::WRL::ComPtr<ID3D11Device>;
 using Pipeline = d3d11::Pipeline;
 using PipelineRef = Pipeline*;  // owned by core::Pipelines, deleted in its destroy_all
 using Resource = d3d11::Buffer;
@@ -306,21 +306,30 @@ namespace galaxy::render::gpu {
 // Where upload memory lies: Host (system memory the GPU reads across the bus; the CPU writes it write-combined) or GpuLocal
 // (video memory the CPU writes through a resizable BAR, for data the GPU reads every frame: the vertex and constant rings and the resident geometry pages),
 // on a device that maps its video memory for the CPU in bulk (Direct3D 12: the GPU upload heap; Vulkan: device-local
-// host-visible memory in a heap of its own larger than the 256 MB window); Host elsewhere.
-enum class UploadPlace : std::uint8_t { Host, GpuLocal };
+// host-visible memory in a heap of its own larger than the 256 MB window); Host elsewhere. GpuWritable: memory the GPU
+// also writes (the compose pass's rows, compose_rows.hlsl): on Direct3D 12 a buffer that takes unordered access, in video
+// memory the CPU maps where the adapter has it, else in write-combined system memory, created in the common state; Host
+// on the other APIs, whose upload memory a compute pass already writes.
+enum class UploadPlace : std::uint8_t { Host, GpuLocal, GpuWritable };
 
 // A persistently mapped buffer the CPU writes and the GPU reads: the upload rings and RenderCore's resident vertices.
 struct UploadMemory {
     BufferRef buffer;
     std::byte* cpu = nullptr;
     Address gpu = 0;
-    bool local = false;  // in video memory (UploadPlace::GpuLocal was given)
+    bool local = false;     // in video memory (UploadPlace::GpuLocal or GpuWritable was given)
+    bool writable = false;  // the GPU writes it too (UploadPlace::GpuWritable was given and the API made it so)
     explicit operator bool() const noexcept { return cpu != nullptr; }
 };
 
-// `bytes` of upload memory, mapped for its lifetime; empty when it cannot be created.
+// What the GPU reads upload memory as, where an API makes a buffer for each (Direct3D 11's video memory copies,
+// d3d11_context.h BufferUse): made with the memory, so its first draw makes none. Any: made at the first draw.
+enum class UploadUse : std::uint8_t { Any, Geometry, Constants, Rows };
+
+// `bytes` of upload memory, mapped for its lifetime; empty when it cannot be created. Any thread may call it (an upload
+// ring's new buffer is made on a worker, UploadRing::wants_new_size).
 [[nodiscard]] UploadMemory create_upload_memory(Device* device, std::size_t bytes, const char* name,
-                                                UploadPlace place = UploadPlace::Host);
+                                                UploadPlace place = UploadPlace::Host, UploadUse use = UploadUse::Any);
 // The device reports itself lost, where the API can say so without a failed call.
 [[nodiscard]] bool device_removed(Device* device) noexcept;
 

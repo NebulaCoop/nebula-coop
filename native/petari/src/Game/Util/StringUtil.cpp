@@ -3,7 +3,7 @@
 #include "Game/Screen/ReplaceTagProcessor.hpp"
 #include "Game/Util/EventUtil.hpp"
 #include "Game/Util/MessageUtil.hpp"
-#include "Game/Util/MessageTag.hpp"
+#include "Game/Util/TextRuns.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include <cctype>
 #include <cstddef>
@@ -50,20 +50,6 @@ namespace {
 }  // namespace
 
 namespace MR {
-    // A message tag laid over the UTF-16 text: the escape unit, the tag's size in bytes, its group, then its data.
-    struct Tag {
-        u16 mEscape;
-        u8 mDataSize;
-        u8 mGroup;
-        char16_t mBuffer[1];
-    };
-
-    struct TagHeader {
-        u8 mDataSize;
-        u8 mGroup;
-        u16 mTag;
-    };
-
     void addFilePrefix(FormattedName& rDst, const char* pChild, const char* pParent) {
         // A null name is the empty name.
         if (pChild == nullptr) {
@@ -81,28 +67,23 @@ namespace MR {
     }
 
     namespace {
-        // The message with its number tags replaced, whole: ReplaceArgs gives the whole length even when it cut the
-        // text, so a text past the room is made again in room for it.
+        // The message's first page with its number tags written as the numbers they name, added to pDst.
         template < class... Numbers >
-        const char16_t* replaceWhole(Text16& rDst, const char* pMessageId, Numbers... numbers) {
-            const char16_t* pMessage = MR::getGameMessageDirect(pMessageId);
-            const u32 units = ReplaceTagFunction::ReplaceArgs(rDst.data(), static_cast< s32 >(rDst.capacity()), pMessage, sizeof...(Numbers), numbers...);
-            if (units >= rDst.capacity()) {
-                ReplaceTagFunction::ReplaceArgs(rDst.room(units + 1), static_cast< s32 >(units + 1), pMessage, sizeof...(Numbers), numbers...);
-            }
-            return rDst.c_str();
+        void replaceNumbers(TextRunBuffer* pDst, const char* pMessageId, Numbers... numbers) {
+            const s32 values[] = {static_cast< s32 >(numbers)...};
+            ReplaceTagProcessor::ReplaceNumbers(pDst, MR::getGameMessageDirect(pMessageId), values, sizeof...(Numbers));
         }
     }  // namespace
 
-    const char16_t* makeDateString(Text16& rDst, s32 year, s32 month, s32 day) {
-        return replaceWhole(rDst, "System_Date000", year, month, day);
+    void makeDateString(TextRunBuffer* pDst, s32 year, s32 month, s32 day) {
+        replaceNumbers(pDst, "System_Date000", year, month, day);
     }
 
-    const char16_t* makeTimeString(Text16& rDst, s32 hour, s32 minute) {
-        return replaceWhole(rDst, "System_Time002", hour, minute);
+    void makeTimeString(TextRunBuffer* pDst, s32 hour, s32 minute) {
+        replaceNumbers(pDst, "System_Time002", hour, minute);
     }
 
-    const char16_t* makeClearTimeString(Text16& rDst, u32 frame) {
+    void makeClearTimeString(TextRunBuffer* pDst, u32 frame) {
         s32 minute;
         s32 second;
         s32 centisecond;
@@ -119,10 +100,10 @@ namespace MR {
             centisecond = ((signedFrame % ::cFramePerSec) * ::cCentisecPerSec) / ::cFramePerSec;
         }
 
-        return replaceWhole(rDst, "System_Time000", 0, minute, second, centisecond);
+        replaceNumbers(pDst, "System_Time000", 0, minute, second, centisecond);
     }
 
-    const char16_t* makeMinuteAndSecondString(Text16& rDst, u32 frame) {
+    void makeMinuteAndSecondString(TextRunBuffer* pDst, u32 frame) {
         s32 minute;
         s32 second;
 
@@ -134,11 +115,7 @@ namespace MR {
             second = (frame % static_cast< u32 >(::cFramePerMin)) / static_cast< u32 >(::cFramePerSec);
         }
 
-        return replaceWhole(rDst, "System_Time001", 0, minute, second);
-    }
-
-    char16_t* addNumberFontTag(char16_t* pDst, int tag) {
-        return MR::addNumberFontTag(pDst, u"%d", tag);
+        replaceNumbers(pDst, "System_Time001", 0, minute, second);
     }
 
     void removeExtensionString(FormattedName& rDst, const char* pPath) {
@@ -159,12 +136,12 @@ namespace MR {
         rDst.format("%.*s", static_cast< int >(pExtSeparator - pPath), pPath);
     }
 
-    const char16_t* makeRaceBestTimeString(Text16& rDst, int raceId) {
-        return MR::makeClearTimeString(rDst, getRaceBestTime(raceId));
+    void makeRaceBestTimeString(TextRunBuffer* pDst, int raceId) {
+        MR::makeClearTimeString(pDst, getRaceBestTime(raceId));
     }
 
-    const char16_t* makeRaceCurrentTimeString(Text16& rDst) {
-        return MR::makeClearTimeString(rDst, getRaceCurrentTime());
+    void makeRaceCurrentTimeString(TextRunBuffer* pDst) {
+        MR::makeClearTimeString(pDst, getRaceCurrentTime());
     }
 
     // num is the buffer size: the copy is cut to fit and always terminated.
@@ -194,44 +171,6 @@ namespace MR {
         return &pDst[1];
     }
 
-    char16_t* addPictureFontTag(char16_t* pDst, int tag) {
-        Tag* pTag = reinterpret_cast< Tag* >(pDst);
-
-        pTag->mEscape = cMessageTagEscape;
-        pTag->mDataSize = sizeof(Tag);
-        pTag->mGroup = MessageTagGroup_Picture;
-        pTag->mBuffer[0] = tag - '0';
-        pTag->mBuffer[1] = '\0';
-
-        return &pTag->mBuffer[1];
-    }
-
-    char16_t* addNewLine(char16_t* pDst) {
-        pDst[0] = '\n';
-        pDst[1] = '\0';
-
-        return &pDst[1];
-    }
-
-    char16_t* addNumberFontTag(char16_t* pDst, const char16_t* pFmt, ...) {
-        *pDst++ = cMessageTagEscape;
-        TagHeader* pTag = reinterpret_cast< TagHeader* >(pDst);
-        pDst += sizeof(TagHeader) / sizeof(char16_t);
-
-        va_list args;
-        va_start(args, pFmt);
-
-        int num = MR::formatTextV(pDst, 256, pFmt, args);
-        va_end(args);
-
-        pDst += num;
-        pTag->mGroup = MessageTagGroup_Font;
-        pTag->mTag = 0;
-        pTag->mDataSize = num * sizeof(char16_t) + sizeof(TagHeader) + sizeof(char16_t);
-        *pDst = '\0';
-
-        return pDst;
-    }
 
     const char* getBasename(const char* pPath) {
         // A null path has the empty name.
@@ -251,7 +190,12 @@ namespace MR {
     }
 
     int convertUTF16ToASCII(char* pDst, const char16_t* pSrc, s32 num) {
-        u32 i;
+        // No room: nothing is written, not even the terminator.
+        if (num <= 0) {
+            return 0;
+        }
+
+        s32 i;
 
         for (i = 0; i < num - 1; pDst++, pSrc++, i++) {
             if (*pSrc == 0 || *pSrc > 0xFF) {
@@ -359,44 +303,6 @@ namespace MR {
         return pStr == nullptr || MR::isEqualString(pStr, "");
     }
 
-    bool isMessageEditorNextTag(const char16_t* pStr) {
-        const Tag* pTag = reinterpret_cast< const Tag* >(pStr);
-
-        return pTag->mGroup == MessageTagGroup_Display && pTag->mBuffer[0] == cMessageTagNextPage;
-    }
-
-    int getStringLengthWithMessageTag(const char16_t* pMessage) {
-        int length = 0;
-
-        // No message (an id the text lacks) is empty.
-        if (pMessage == nullptr) {
-            return 0;
-        }
-
-        while (*pMessage != '\0') {
-            if (*pMessage == cMessageTagEscape) {
-                if (isMessageEditorNextTag(pMessage)) {
-                    break;
-                }
-
-                // A tag of size 0 or 1 unit still moves on one unit, so a bad message cannot loop forever.
-                u16 dataSize = reinterpret_cast< const Tag* >(pMessage)->mDataSize;
-                if (dataSize < sizeof(u16)) {
-                    dataSize = static_cast< u16 >(sizeof(u16));
-                }
-
-                pMessage += dataSize / sizeof(u16);
-                length += dataSize / sizeof(u16);
-                pMessage--;
-                length--;
-            }
-
-            pMessage++;
-            length++;
-        }
-
-        return length;
-    }
 
     void scan32(const char* pSrc, const char* pSubStr, s32* pDst) {
         if (strstr(pSrc, pSubStr) == nullptr) {

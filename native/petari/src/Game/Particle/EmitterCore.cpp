@@ -12,13 +12,19 @@ EmitterCallBack::~EmitterCallBack() {
 }
 
 EmitterCore::EmitterCore() : mpPrevEmtr(NULL), mpNextEmtr(NULL), mRndm(0), mpChunks(NULL), mpLastChunk(NULL) {
-    mDrawSlot = 0;
+    // Two slots: the emitter's particles and its children's (MotionSignal::drawEmitter).
+    mDrawSlot = Frame::newSlot();
+    mEffectName = 0;
+    Frame::newSlot();
     mMotionEpoch = 0;
+    mWorkerStamp = 0;
+    mpNextJob = NULL;
+    mWorkerDone = false;
 }
 
-// Out of free slots: one more chunk, its slots in order.
-static void addChunk(EmitterCore* pEmitter) {
-    ParticleChunk* pChunk = pEmitter->mpEmtrMgr->takeChunk();
+// Out of free slots: one more chunk, its slots in order (on a worker from its cache).
+static void addChunk(EmitterCore* pEmitter, EmitterWork* pWork) {
+    ParticleChunk* pChunk = pWork->mOnWorker ? pEmitter->mpEmtrMgr->takeChunkOnWorker(pWork) : pEmitter->mpEmtrMgr->takeChunk();
     if (pEmitter->mpChunks == NULL) {
         pEmitter->mpChunks = pChunk;
     } else {
@@ -38,26 +44,26 @@ void EmitterCore::releaseChunks() {
     mPtclPool = ParticleList();
 }
 
-ParticleCore* EmitterCore::createParticle() {
+ParticleCore* EmitterCore::createParticle(EmitterWork* pWork) {
     if (mPtclPool.getNum() == 0) {
-        addChunk(this);
+        addChunk(this, pWork);
     }
 
     ParticleSlot* node = mPtclPool.pop_front();
     mAlivePtclBase.push_front(node);
-    mpRes->getDyn()->calc(mpEmtrMgr->pWd);
-    node->mParticle.init_p(mpEmtrMgr->pWd);
+    mpRes->getDyn()->calc(pWork);
+    node->mParticle.init_p(pWork);
     return &node->mParticle;
 }
 
-ParticleCore* EmitterCore::createChild(ParticleCore* parent) {
+ParticleCore* EmitterCore::createChild(EmitterWork* pWork, ParticleCore* parent) {
     if (mPtclPool.getNum() == 0) {
-        addChunk(this);
+        addChunk(this, pWork);
     }
 
     ParticleSlot* node = mPtclPool.pop_front();
     mAlivePtclChld.push_front(node);
-    node->mParticle.init_c(mpEmtrMgr->pWd, parent);
+    node->mParticle.init_c(pWork, parent);
     return &node->mParticle;
 }
 
@@ -102,7 +108,9 @@ void EmitterCore::init(EmitterManager* pManager, ParticleResource* pResource, u3
         255;
     pResource->getBsp()->getPrmClr(&mPrmClr);
     pResource->getBsp()->getEnvClr(&mEnvClr);
-    mpUserWork = 0;
+    mpUserWork = nullptr;
+    mDrawWorkFrame = 0;
+    mDrawWorkMade = false;
     mScaleOut = 1.0f;
     mEmitCount = 0.0f;
     mStatus = 0x30;

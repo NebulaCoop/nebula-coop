@@ -18,10 +18,14 @@
 #include "Game/System/LumaDrawView.hpp"
 #include "Game/System/LumaPlayer.hpp"
 #include "Game/System/LumaUi.hpp"
+#include "Game/System/LumaWeak.hpp"
 
 #include "test_support.h"
 
+#include <algorithm>
+#include <chrono>
 #include <stdint.h>
+#include <vector>
 #include <stdio.h>
 #include <string.h>
 
@@ -62,9 +66,14 @@ namespace {
         }
     }
 
-    enum { cForget = 9, cUnload = 10 };
+    enum { cForget = 9, cUnload = 10, cWeak = 11 };
 
-    // How many of the nine tables, the textures and the files were told of the arena that started at `start`.
+    // The blocks NebulaArena::free told the weak references of, the last of them.
+    int sWeakFreed;
+    const void* sWeakFreedLast;
+
+    // How many of the nine tables, the textures, the files and the weak references were told of the arena that started
+    // at `start`.
     int toldOf(const void* start) {
         unsigned seen = 0;
         for (int i = 0; i < sReleasedCount; i++) {
@@ -188,6 +197,15 @@ namespace luma {
             note(8, pStart, pEnd);
         }
     }  // namespace player
+    namespace weak {
+        void released(const void* pStart, const void* pEnd) {
+            note(cWeak, pStart, pEnd);
+        }
+        void freed(const void* pData) {
+            sWeakFreed++;
+            sWeakFreedLast = pData;
+        }
+    }  // namespace weak
 }  // namespace luma
 namespace RenderTexture {
     void forget(uintptr_t start, uintptr_t end) {
@@ -249,7 +267,11 @@ int main() {
     {
         u8* const p = static_cast< u8* >(pScene->alloc(200, 16));
         memset(p, 0xAB, 200);
+        sWeakFreed = 0;
         pScene->free(p);
+        expect(sWeakFreed == 1 && sWeakFreedLast == p, "a freed block's weak references are told, with its address");
+        pScene->free(nullptr);
+        expect(sWeakFreed == 1, "a null free tells nothing");
         u8* const q = static_cast< u8* >(pScene->alloc(200, 16));
         expect(q == p, "a freed block is taken again for its size");
         bool zero = true;
@@ -260,6 +282,56 @@ int main() {
         // Freed through the static free, which finds the block's arena by its address.
         NebulaArena::free(q, nullptr);
         expect(pScene->alloc(200, 16) == q, "the static free finds the block's arena");
+    }
+
+    // What an arena reports of its use (getUses, P-343): a block in use counts its whole class (its 16-byte header and data,
+    // rounded up: 100 bytes are a 128-byte block, 5000 a 5120-byte one); a freed block leaves "in use" and stays handed out;
+    // a block taken again from a free list hands out nothing new; memory is whole steps.
+    {
+        NebulaArena* const pUse = NebulaArena::create(pRoot);
+        pUse->setName("use");
+        const auto useOf = [](const char* pName) {
+            static NebulaArena::Use sUses[64];
+            const s32 count = NebulaArena::getUses(sUses, 64);
+            for (s32 i = 0; i < count && i < 64; i++) {
+                if (sUses[i].mName != nullptr && strcmp(sUses[i].mName, pName) == 0) {
+                    return sUses[i];
+                }
+            }
+            return NebulaArena::Use{nullptr, ~0ull, ~0ull, ~0ull};
+        };
+        // The size classes of a 128-byte and a 5120-byte block.
+        s32 c128 = -1;
+        s32 c5120 = -1;
+        for (s32 c = 0; c < NebulaArena::cClasses; c++) {
+            c128 = NebulaArena::getClassSize(c) == 128 ? c : c128;
+            c5120 = NebulaArena::getClassSize(c) == 5120 ? c : c5120;
+        }
+        expect(c128 >= 0 && c5120 >= 0, "classes of 128 and 5120 bytes");
+        NebulaArena::Use use = useOf("use");
+        expect(use.mName != nullptr && use.mHanded == 0 && use.mInUse == 0 && use.mInMemory == 0, "a new arena has used nothing");
+        void* const pSmall = pUse->alloc(100, 16);
+        void* const pLarge = pUse->alloc(5000, 16);
+        use = useOf("use");
+        expect(use.mInUse == 128 + 5120 && use.mHanded == 128 + 5120, "blocks in use count their whole classes");
+        expect(use.mInMemory == (1u << 20), "a whole step in memory");
+        pUse->free(pSmall);
+        use = useOf("use");
+        expect(use.mInUse == 5120 && use.mHanded == 128 + 5120, "a freed block leaves in use and stays handed out");
+        expect(use.mLiveBlocks[c128] == 0 && use.mMadeBlocks[c128] == 1 && use.mLiveBlocks[c5120] == 1 && use.mMadeBlocks[c5120] == 1,
+               "a freed block leaves its class's blocks in use, not its made ones");
+        void* const pAgain = pUse->alloc(100, 16);
+        use = useOf("use");
+        expect(pAgain == pSmall && use.mInUse == 128 + 5120 && use.mHanded == 128 + 5120, "a block taken again hands out nothing new");
+        (void)pUse->alloc(100, 16);
+        use = useOf("use");
+        expect(use.mInUse == 2 * 128 + 5120 && use.mHanded == 2 * 128 + 5120, "a new block of a size with none free is handed out");
+        expect(use.mLiveBlocks[c128] == 2 && use.mMadeBlocks[c128] == 2, "a block taken again is not made again; a new one is");
+        NebulaArena::free(pLarge, nullptr);
+        use = useOf("use");
+        expect(use.mInUse == 2 * 128 && use.mLiveBlocks[c5120] == 0 && use.mMadeBlocks[c5120] == 1, "the static free counts too");
+        NebulaArena::destroy(pUse);
+        expect(useOf("use").mName == nullptr, "a destroyed arena is not reported");
     }
 
 #ifdef NEBULA_ASAN_HEAPS
@@ -350,8 +422,8 @@ int main() {
         expect(NebulaArena::findFromRoot(pBlock) == nullptr, "a child arena's block is in no arena");
         expect(NebulaArena::findFromRoot(const_cast< void* >(childStart)) == nullptr, "the arena is gone");
         expect(arena_test_reserved == reservedBefore - 2 * span, "both arenas' addresses go back to the host");
-        expect(toldOf(childStart) == 11, "every table, the textures and the files told of the child's range");
-        expect(toldOf(grandchildStart) == 11, "every table, the textures and the files told of the grandchild's range");
+        expect(toldOf(childStart) == 12, "every table, the textures, the files and the weak references told of the child's range");
+        expect(toldOf(grandchildStart) == 12, "every table, the textures, the files and the weak references told of the grandchild's range");
     }
 
     // Destroying the current arena makes the root's first child current, or the root.
@@ -364,6 +436,101 @@ int main() {
         NebulaArena::destroy(pScene);
         expect(NebulaArena::current() == pRoot, "the root is current when it has no child");
         expect(arena_test_reserved == rootReserved, "only the root's addresses are held");
+    }
+
+    // Many arenas made and destroyed in a mixed order: findFromRoot finds the arena that holds an address, its first and
+    // last byte included, and none past its end or for a destroyed one (P-013: a halving search over the arenas by
+    // address). Timed against a walk over every arena, as findFromRoot was before.
+    {
+        const int cMany = 300;
+        std::vector< NebulaArena* > live;
+        u64 random = 0x2545F4914F6CDD1Dull;
+        auto next = [&random]() {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            return random;
+        };
+        auto walk = [&live, pRoot](const void* pData) -> NebulaArena* {
+            if (pData >= pRoot->getStartAddr() && pData < pRoot->getEndAddr()) {
+                return pRoot;
+            }
+            for (NebulaArena* pArena : live) {
+                if (pData >= pArena->getStartAddr() && pData < pArena->getEndAddr()) {
+                    return pArena;
+                }
+            }
+            return nullptr;
+        };
+        std::vector< const void* > gone;
+        std::vector< NebulaArena* > parents;  // each live arena's parent
+        for (int i = 0; i < cMany; i++) {
+            NebulaArena* const pParent = live.empty() || next() % 2 == 0 ? pRoot : live[next() % live.size()];
+            live.push_back(NebulaArena::create(pParent));
+            parents.push_back(pParent);
+            if (next() % 3 == 0) {
+                // A childless one goes: its children would go with it.
+                const size_t index = next() % live.size();
+                NebulaArena* const pArena = live[index];
+                if (std::find(parents.begin(), parents.end(), pArena) == parents.end()) {
+                    gone.push_back(pArena->getStartAddr());
+                    live.erase(live.begin() + static_cast< long >(index));
+                    parents.erase(parents.begin() + static_cast< long >(index));
+                    NebulaArena::destroy(pArena);
+                }
+            }
+        }
+        bool found = true;
+        for (NebulaArena* pArena : live) {
+            const u8* const pStart = static_cast< const u8* >(pArena->getStartAddr());
+            const u8* const pEnd = static_cast< const u8* >(pArena->getEndAddr());
+            const void* const probes[] = {pStart, pStart + 1, pEnd - 1, pEnd, pStart - 1, pStart + (pEnd - pStart) / 2};
+            for (const void* pProbe : probes) {
+                found = found && NebulaArena::findFromRoot(const_cast< void* >(pProbe)) == walk(pProbe);
+            }
+            found = found && NebulaArena::findFromRoot(const_cast< u8* >(pStart)) == pArena &&
+                    NebulaArena::findFromRoot(const_cast< u8* >(pEnd - 1)) == pArena;
+        }
+        for (const void* pStart : gone) {
+            found = found && NebulaArena::findFromRoot(const_cast< void* >(pStart)) == walk(pStart);
+        }
+        found = found && NebulaArena::findFromRoot(nullptr) == nullptr &&
+                NebulaArena::findFromRoot(reinterpret_cast< void* >(~static_cast< uintptr_t >(0))) == nullptr;
+        expect(found, "findFromRoot finds each address's arena among many, made and destroyed in a mixed order");
+
+        // Each live arena's addresses, asked in a mixed order, as deletes ask.
+        std::vector< void* > asks;
+        for (int i = 0; i < 1 << 16; i++) {
+            NebulaArena* const pArena = live[next() % live.size()];
+            asks.push_back(static_cast< u8* >(const_cast< void* >(pArena->getStartAddr())) + next() % (1u << 30));
+        }
+        uintptr_t sum = 0;
+        double searchBest = 1e30;
+        double walkBest = 1e30;
+        for (int run = 0; run < 5; run++) {
+            const auto start = std::chrono::steady_clock::now();
+            for (void* pAsk : asks) {
+                sum += reinterpret_cast< uintptr_t >(NebulaArena::findFromRoot(pAsk));
+            }
+            const auto middle = std::chrono::steady_clock::now();
+            for (void* pAsk : asks) {
+                sum -= reinterpret_cast< uintptr_t >(walk(pAsk));
+            }
+            const auto end = std::chrono::steady_clock::now();
+            const double searchTime = std::chrono::duration< double, std::nano >(middle - start).count() / asks.size();
+            const double walkTime = std::chrono::duration< double, std::nano >(end - middle).count() / asks.size();
+            searchBest = searchTime < searchBest ? searchTime : searchBest;
+            walkBest = walkTime < walkBest ? walkTime : walkBest;
+        }
+        expect(sum == 0, "the search and the walk find the same arenas");
+        printf("findFromRoot over %zu arenas: walk %.1f ns, search %.1f ns a lookup\n", live.size() + 1, walkBest, searchBest);
+
+        // Last made first: each arena's children were made after it, so each goes childless.
+        while (!live.empty()) {
+            NebulaArena::destroy(live.back());
+            live.pop_back();
+        }
+        expect(arena_test_reserved == rootReserved, "every arena's addresses go back to the host");
     }
 
     // Two users of the game's memory at once (P-012): a new that starts while another is inside the arena (here from

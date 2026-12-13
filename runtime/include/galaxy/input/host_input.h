@@ -103,6 +103,9 @@ std::size_t connected_controllers(std::span<input::ControllerInfo> out) noexcept
 [[nodiscard]] input::ButtonIconStyle button_icons_auto_style() noexcept;
 // A person typed or clicked (overlay keys included).
 void note_keyboard_input() noexcept;
+// The key (virtual-key code) is one the keyboard's bindings give the game's HOME (its letter places read on the
+// keyboard in use): the HOME Menu closes with the key that opened it.
+[[nodiscard]] bool key_opens_home(std::uintptr_t virtual_key) noexcept;
 // The system lists a keyboard or a mouse.
 [[nodiscard]] bool keyboard_or_mouse_attached() noexcept;
 // The phone's on-screen controls: the editor where they are arranged (the settings menu shows its words and answers
@@ -148,6 +151,11 @@ struct MenuFinger {
     float vy = 0.0f;
 };
 [[nodiscard]] bool menu_finger(MenuFinger& out) noexcept;
+// For the pointer drawn at the picture's moment (G2.6): the window's cursor now as the pointer (-1..1 across the picture),
+// false when it is off the picture or the window; and the gyro turns the controllers have reported since the controls
+// last took them, in the pointer's units as they reach it (live_controls_engine.cpp adds them as it would).
+[[nodiscard]] bool present_cursor(float& x, float& y) noexcept;
+[[nodiscard]] bool present_gyro(float& x, float& y) noexcept;
 // NEBULA_CONTEXT_CORNER_BUTTONS: the game's own buttons in the screen's top corners reach `foot` (0..4095) down the
 // picture this frame. corner_buttons_foot: their lowest edge in window pixels, -1 while there are none.
 void note_corner_buttons(std::uint32_t foot) noexcept;

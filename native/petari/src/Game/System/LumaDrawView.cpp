@@ -1,4 +1,11 @@
 #include "Game/System/LumaDrawView.hpp"
+#include "Game/System/LumaModEnum.hpp"
+#include "Game/Player/Mario.hpp"
+#include "Game/Player/MarioAccess.hpp"
+#include "Game/Player/MarioActor.hpp"
+#include "Game/Util/SceneUtil.hpp"
+#include "Game/Scene/SceneObjHolder.hpp"
+#include <nebula_module.h>
 
 #include "Game/Camera/CameraContext.hpp"
 #include "Game/LiveActor/LiveActor.hpp"
@@ -9,17 +16,23 @@
 #include "Game/Scene/SceneFunction.hpp"
 #include "Game/System/LumaCore.hpp"
 #include "Game/System/LumaDraw.hpp"
+#include "Game/System/LumaMainCameraCuts.hpp"
 #include "Game/System/LumaModLog.hpp"
 #include "Game/Util/ActorMovementUtil.hpp"
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/Util/JointUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
+#include "Game/Util/MotionSignal.hpp"
+#include "Game/Util/MtxUtil.hpp"
 #include <luma_draw_view.h>
 #include <luma_modlog.h>
 #include <luma_services.h>
 #include <nebula_format.h>
 #include <nebula_math.h>
 #include <cstring>
+
+// The size luma_draw_view.h states for 1.3: a mod built against it passes this.
+static_assert(sizeof(LumaDrawViewStage) == 276, "LumaDrawViewStage 1.3 is 276 bytes");
 
 // The draw.view service (docs/modding/reference/services/draw.md). Game thread throughout: the calls, the provider, render
 // (GameScene::draw3D, before the scene) and released (NebulaArena::destroy).
@@ -61,6 +74,13 @@ namespace luma {
                     u32 drawn;           // frames drawn
                     bool black;          // its target has a picture: the first black one, or one drawn
                     u32 facts;
+                    // 1.3, stage: the one model it shows instead of the scene (staged), turned, zoomed, its fov and colour.
+                    bool staged;
+                    char model[LUMA_DRAW_VIEW_MODEL_NAME_MOST];
+                    f32 turn[3];
+                    f32 zoom;
+                    f32 stageFov;
+                    LumaColor colour;
                 };
 
                 const LumaServiceKernel* sKernel = nullptr;
@@ -75,6 +95,12 @@ namespace luma {
                 Pos3f sGameView;
                 f32 sGameFov = 45.0f;
                 const CameraContext* sGameContext = nullptr;
+                // The game's own camera under the mod's view, as MR::getCamZdir and MR::getCamPos read it: taken with
+                // sGameView, for the player's camera rules (gameCamera).
+                Vec3f sGameZdir;
+                Vec3f sGamePos;
+                // The main camera's cuts (M-068).
+                MainCuts sCuts;
                 // main_rig: the rig (its actor's pose read at each apply; a null actor: it left the game), the mod's look
                 // and up (none: the rig's), the eye moved `ahead` along the look, the main near plane (0: the game's).
                 // The point the held main camera looks at (main_eye's at, a rig's actor place or joint look) and whether
@@ -199,7 +225,14 @@ namespace luma {
                         if (!hasJoint(pActor, pJoint)) {
                             return false;
                         }
-                        const MtxPtr pJointMtx = MR::getJointMtx(pActor, pJoint);
+                        // Mario places his joints with his body's scale and his look offset (MarioActor::getRealMtx,
+                        // M-066): the eye where his head is drawn.
+                        Mtx realMtx;
+                        MtxPtr pJointMtx = MR::getJointMtx(pActor, pJoint);
+                        if (lumacore::isA(lumacore::classOf(pActor), lumacore::kClassId< MarioActor >)) {
+                            static_cast< const MarioActor* >(pActor)->getRealMtx(realMtx, pJoint);
+                            pJointMtx = realMtx;
+                        }
                         pEye->set(pJointMtx[0][3], pJointMtx[1][3], pJointMtx[2][3]);
                         pAt->set(pEye->x + front.x * 100.0f, pEye->y + front.y * 100.0f, pEye->z + front.z * 100.0f);
                         return true;
@@ -265,26 +298,21 @@ namespace luma {
 
                 // One view into its target: the scene's model lists under its camera, everything put back after.
                 void drawView(View& rView, GameTexture* pTarget) {
-                    f32 sx, sy, sw, sh;
-                    f32 viewport[6];
-                    f32 projection[7];
-                    Frame::getScissor(&sx, &sy, &sw, &sh);
-                    Frame::getViewportv(viewport);
-                    Frame::getProjectionv(projection);
+                    const u32 before = Frame::viewId();
                     Mtx sceneView;
                     NebulaMtxCopy(ModelSys::mViewMtx, sceneView);
                     const u32 sceneRole = ModelSys::mViewRole;
                     Pos3f contextView;
                     contextView.set(MR::getCameraViewMtx());
 
-                    Frame::setScissor(0.0f, 0.0f, 1.0f, 1.0f);
                     Frame::targetBeginPixels(pTarget->image(), rView.width, rView.height, rView.clear);
-                    Frame::setViewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
                     Mtx44 perspective;
+                    const f32 nearZ = rView.nearZ > 0.0f ? rView.nearZ : MR::getRenderNearZ();
                     NebulaMtxPerspective(perspective, rView.fovY,
-                                         static_cast< f32 >(rView.width) / static_cast< f32 >(rView.height),
-                                         rView.nearZ > 0.0f ? rView.nearZ : MR::getRenderNearZ(), MR::getFarZ());
-                    Frame::setPerspective(perspective);
+                                         static_cast< f32 >(rView.width) / static_cast< f32 >(rView.height), nearZ, MR::getFarZ());
+                    Frame::View view = Frame::View::whole();
+                    view.perspective(perspective, nearZ, MR::getFarZ(), rView.fovY);
+                    Frame::useView(view);
                     NebulaMtxCopy(rView.view, ModelSys::mViewMtx);
                     ModelSys::mViewRole = NEBULA_CAMERA_OTHER;
                     ModelSys::mViewOverride = rView.view;
@@ -309,9 +337,62 @@ namespace luma {
                     // The view's picture is opaque: the game writes its own destination alpha in these lists (setPassAlpha,
                     // the silhouettes' and the bloom's masks), which is no picture's coverage, so it is read as one.
                     Frame::targetEnd(pTarget->image(), NEBULA_TARGET_RGB);
-                    Frame::setProjectionv(projection);
-                    Frame::setViewport(viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5]);
-                    Frame::setScissor(sx, sy, sw, sh);
+                    Frame::useViewId(before);
+                }
+
+                // A staged view (1.3) into its target: the model alone at the middle, turned about its middle, the
+                // camera on +Z looking at it, fitted to its bound over the zoom; everything put back after.
+                void drawStaged(View& rView, GameTexture* pTarget) {
+                    Vec middle;
+                    f32 radius = 1.0f;
+                    if (!luma::draw::stageBound(rView.model, &middle, &radius)) {
+                        return;  // the scene lost it: the texture keeps its last picture
+                    }
+                    const u32 before = Frame::viewId();
+                    Mtx sceneView;
+                    NebulaMtxCopy(ModelSys::mViewMtx, sceneView);
+                    const u32 sceneRole = ModelSys::mViewRole;
+                    Pos3f contextView;
+                    contextView.set(MR::getCameraViewMtx());
+
+                    // The model: its middle to the origin, then turned (base = turn x translate(-middle)).
+                    Mtx base;
+                    MR::makeMtxRotate(base, rView.turn[0], rView.turn[1], rView.turn[2]);
+                    for (u32 r = 0; r < 3; r++) {
+                        base[r][3] = -(base[r][0] * middle.x + base[r][1] * middle.y + base[r][2] * middle.z);
+                    }
+                    // The camera: the bound's sphere fills the picture's height at zoom 1.
+                    const f32 fovY = rView.stageFov;
+                    const f32 half = 0.5f * fovY * (3.14159265f / 180.0f);
+                    const f32 distance = radius / sinf(half) / rView.zoom;
+                    const f32 nearZ = distance - radius > distance * 0.01f ? distance - radius : distance * 0.01f;
+                    const f32 farZ = distance + radius * 2.0f;
+                    Mtx view;
+                    (void)lookAt(view, Vec3f(0.0f, 0.0f, distance), Vec3f(0.0f, 0.0f, 0.0f), Vec3f(0.0f, 1.0f, 0.0f));
+
+                    Frame::targetBeginPixels(pTarget->image(), rView.width, rView.height, rView.clear);
+                    Mtx44 perspective;
+                    NebulaMtxPerspective(perspective, fovY, static_cast< f32 >(rView.width) / static_cast< f32 >(rView.height), nearZ,
+                                         farZ);
+                    Frame::View frameView = Frame::View::whole();
+                    frameView.perspective(perspective, nearZ, farZ, fovY);
+                    Frame::useView(frameView);
+                    NebulaMtxCopy(view, ModelSys::mViewMtx);
+                    ModelSys::mViewRole = NEBULA_CAMERA_OTHER;
+                    ModelSys::mViewOverride = view;
+                    Pos3f viewPos;
+                    viewPos.setInline(view);
+                    MR::setCameraViewMtx(viewPos);
+                    Frame::setPassAlpha(false);
+
+                    (void)luma::draw::stageDraw(rView.model, base, rView.colour);
+
+                    ModelSys::mViewOverride = nullptr;
+                    MR::setCameraViewMtx(contextView);
+                    NebulaMtxCopy(sceneView, ModelSys::mViewMtx);
+                    ModelSys::mViewRole = sceneRole;
+                    Frame::targetEnd(pTarget->image(), NEBULA_TARGET_RGB);
+                    Frame::useViewId(before);
                 }
 
                 // A view with no camera yet: its target cleared once to opaque black, the picture it shows until drawn.
@@ -334,7 +415,7 @@ namespace luma {
                     if (h == 0 || h > LUMA_DRAW_VIEW_SIDE_MOST) {
                         return badArgument(pMod, pWhere, "h");
                     }
-                    if (pOut == nullptr) {
+                    if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                         return badArgument(pMod, pWhere, "out");
                     }
                     u32 own = 0;
@@ -373,16 +454,32 @@ namespace luma {
                         sHigh = slot + 1;
                     }
                     sLive++;
-                    *pOut = rView.handle;
+                    (void)luma_value_out(sKernel, pMod, pOut, rView.handle);
                     return LUMA_OK;
                 }
 
-                int32_t svcCamera(const LumaMod* pMod, LumaDrawViewRegion view, const LumaDrawVec3* pEye, const LumaDrawVec3* pAt,
-                                  const LumaDrawVec3* pUp, float fovY) {
+                int32_t svcCamera(const LumaMod* pMod, LumaDrawViewRegion view, const LumaDrawVec3* pEyeGiven,
+                                  const LumaDrawVec3* pAtGiven, const LumaDrawVec3* pUpGiven, float fovY) {
                     const char* const pWhere = "draw.view.camera";
                     View* pView = nullptr;
                     if (const s32 status = enterView(pMod, pWhere, view, &pView); status != LUMA_OK) {
                         return status;
+                    }
+                    // The mod's points through the kernel (M-029).
+                    LumaDrawVec3 pEyeCopy;
+                    const LumaDrawVec3* const pEye = pEyeGiven != nullptr ? &pEyeCopy : nullptr;
+                    if (pEyeGiven != nullptr && sKernel->copy_in(pMod, &pEyeCopy, pEyeGiven, sizeof(pEyeCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "eye");
+                    }
+                    LumaDrawVec3 pAtCopy;
+                    const LumaDrawVec3* const pAt = pAtGiven != nullptr ? &pAtCopy : nullptr;
+                    if (pAtGiven != nullptr && sKernel->copy_in(pMod, &pAtCopy, pAtGiven, sizeof(pAtCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "at");
+                    }
+                    LumaDrawVec3 pUpCopy;
+                    const LumaDrawVec3* const pUp = pUpGiven != nullptr ? &pUpCopy : nullptr;
+                    if (pUpGiven != nullptr && sKernel->copy_in(pMod, &pUpCopy, pUpGiven, sizeof(pUpCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "up");
                     }
                     if (!finite3(pEye) || !finite3(pAt) || !finite3(pUp)) {
                         return badArgument(pMod, pWhere, !finite3(pEye) ? "eye" : !finite3(pAt) ? "at" : "up");
@@ -400,17 +497,85 @@ namespace luma {
                     pView->follow = nullptr;
                     pView->nearZ = 0.0f;
                     pView->hasCamera = true;
+                    pView->staged = false;
                     return LUMA_OK;
                 }
 
-                int32_t svcFollow(const LumaMod* pMod, LumaDrawViewRegion view, LumaActor actor, const LumaDrawVec3* pOffset,
+                // A fixed text field ended inside its room.
+                template < size_t N >
+                bool ended(const char (&rText)[N]) {
+                    for (size_t i = 0; i < N; i++) {
+                        if (rText[i] == 0) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
+                int32_t svcStage(const LumaMod* pMod, LumaDrawViewRegion view, const LumaDrawViewStage* pStageGiven) {
+                    const char* const pWhere = "draw.view.stage";
+                    View* pView = nullptr;
+                    if (const s32 status = enterView(pMod, pWhere, view, &pView); status != LUMA_OK) {
+                        return status;
+                    }
+                    if (pStageGiven == nullptr) {
+                        pView->staged = false;
+                        return LUMA_OK;
+                    }
+                    u32 size = 0;
+                    if (luma_struct_size(sKernel, pMod, pStageGiven, &size) != LUMA_OK || size < sizeof(LumaDrawViewStage)) {
+                        char foundText[16];
+                        char expectedText[16];
+                        nebula_snprintf(foundText, sizeof(foundText), "%u", size);
+                        nebula_snprintf(expectedText, sizeof(expectedText), "%u", static_cast< u32 >(sizeof(LumaDrawViewStage)));
+                        const char* args[3] = {"LumaDrawViewStage", foundText, expectedText};
+                        sKernel->report(pMod, pWhere, 103u, args, 3);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    LumaDrawViewStage stage;
+                    if (sKernel->copy_in(pMod, &stage, pStageGiven, sizeof(stage)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "stage");
+                    }
+                    if (!ended(stage.model) || stage.model[0] == 0) {
+                        return badArgument(pMod, pWhere, "model");
+                    }
+                    if (!finite(stage.turn[0]) || !finite(stage.turn[1]) || !finite(stage.turn[2])) {
+                        return badArgument(pMod, pWhere, "turn");
+                    }
+                    if (!finite(stage.zoom) || stage.zoom < LUMA_DRAW_VIEW_ZOOM_LEAST || stage.zoom > LUMA_DRAW_VIEW_ZOOM_MOST) {
+                        return badArgument(pMod, pWhere, "zoom");
+                    }
+                    if (stage.fov_y != 0.0f && !fovOk(stage.fov_y)) {
+                        return badArgument(pMod, pWhere, "fov_y");
+                    }
+                    if (const s32 status = luma::draw::stageModel(pMod, pWhere, stage.model); status != LUMA_OK) {
+                        return status;
+                    }
+                    memcpy(pView->model, stage.model, sizeof(pView->model));
+                    pView->turn[0] = stage.turn[0];
+                    pView->turn[1] = stage.turn[1];
+                    pView->turn[2] = stage.turn[2];
+                    pView->zoom = stage.zoom;
+                    pView->stageFov = stage.fov_y != 0.0f ? stage.fov_y : 30.0f;
+                    pView->colour = stage.colour;
+                    pView->staged = true;
+                    return LUMA_OK;
+                }
+
+                int32_t svcFollow(const LumaMod* pMod, LumaDrawViewRegion view, LumaActor actor, const LumaDrawVec3* pOffsetGiven,
                                   float fovY) {
                     const char* const pWhere = "draw.view.follow";
                     View* pView = nullptr;
                     if (const s32 status = enterView(pMod, pWhere, view, &pView); status != LUMA_OK) {
                         return status;
                     }
-                    LiveActor* const pActor = static_cast< LiveActor* >(actor);
+                    // The mod's actor and offset through the scene's actor list and the kernel (M-029).
+                    LumaDrawVec3 pOffsetCopy;
+                    const LumaDrawVec3* const pOffset = pOffsetGiven != nullptr ? &pOffsetCopy : nullptr;
+                    if (pOffsetGiven != nullptr && sKernel->copy_in(pMod, &pOffsetCopy, pOffsetGiven, sizeof(pOffsetCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "offset");
+                    }
+                    LiveActor* const pActor = lumacore::liveActorOf(actor);
                     if (pActor == nullptr || !lumacore::isA(lumacore::classOf(pActor), lumacore::kClassId< LiveActor >) ||
                         MR::isDead(pActor)) {
                         return badArgument(pMod, pWhere, "actor");
@@ -427,6 +592,7 @@ namespace luma {
                     pView->joint[0] = '\0';
                     pView->nearZ = 0.0f;
                     pView->fovY = fovY;
+                    pView->staged = false;
                     (void)followNow(*pView);  // the camera from now (an eye over its up: the next frame's)
                     return LUMA_OK;
                 }
@@ -442,7 +608,7 @@ namespace luma {
                     if (pCamera == nullptr) {
                         return "camera";
                     }
-                    if (static_cast< u32 >(pCamera->rig) > static_cast< u32 >(LUMA_DRAW_VIEW_RIG_WORLD)) {
+                    if (modEnum(pCamera->rig) > static_cast< u32 >(LUMA_DRAW_VIEW_RIG_WORLD)) {
                         return "rig";
                     }
                     if (!fovOk(pCamera->fov_y)) {
@@ -460,7 +626,8 @@ namespace luma {
                         }
                         return nullptr;
                     }
-                    LiveActor* const pActor = static_cast< LiveActor* >(pCamera->actor);
+                    // pCamera is the kernel's copy (M-029); its actor one of the scene's.
+                    LiveActor* const pActor = lumacore::liveActorOf(pCamera->actor);
                     if (pActor == nullptr || !lumacore::isA(lumacore::classOf(pActor), lumacore::kClassId< LiveActor >)) {
                         return "actor";
                     }
@@ -497,11 +664,16 @@ namespace luma {
                     return nullptr;
                 }
 
-                int32_t svcRig(const LumaMod* pMod, LumaDrawViewRegion view, const LumaDrawViewCamera* pCamera) {
+                int32_t svcRig(const LumaMod* pMod, LumaDrawViewRegion view, const LumaDrawViewCamera* pCameraGiven) {
                     const char* const pWhere = "draw.view.rig";
                     View* pView = nullptr;
                     if (const s32 status = enterView(pMod, pWhere, view, &pView); status != LUMA_OK) {
                         return status;
+                    }
+                    LumaDrawViewCamera pCameraCopy;
+                    const LumaDrawViewCamera* const pCamera = pCameraGiven != nullptr ? &pCameraCopy : nullptr;
+                    if (pCameraGiven != nullptr && sKernel->copy_in(pMod, &pCameraCopy, pCameraGiven, sizeof(pCameraCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "camera");
                     }
                     bool dead = false;
                     if (const char* const pFault = rigFault(pCamera, &dead); pFault != nullptr) {
@@ -511,6 +683,7 @@ namespace luma {
                         return badArgument(pMod, pWhere, "actor");  // as follow: a view never starts on a dead actor
                     }
                     pView->fovY = pCamera->fov_y;
+                    pView->staged = false;
                     if (pCamera->rig == LUMA_DRAW_VIEW_RIG_FIXED) {
                         (void)lookAt(pView->view, Vec3f(pCamera->eye[0], pCamera->eye[1], pCamera->eye[2]),
                                      Vec3f(pCamera->at[0], pCamera->at[1], pCamera->at[2]),
@@ -529,13 +702,18 @@ namespace luma {
                     return LUMA_OK;
                 }
 
-                int32_t svcEyeOf(const LumaMod* pMod, const LumaDrawViewCamera* pCamera, LumaDrawViewEye* pOut) {
+                int32_t svcEyeOf(const LumaMod* pMod, const LumaDrawViewCamera* pCameraGiven, LumaDrawViewEye* pOut) {
                     const char* const pWhere = "draw.view.eye_of";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
                     }
-                    if (pOut == nullptr) {
+                    if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                         return badArgument(pMod, pWhere, "out");
+                    }
+                    LumaDrawViewCamera pCameraCopy;
+                    const LumaDrawViewCamera* const pCamera = pCameraGiven != nullptr ? &pCameraCopy : nullptr;
+                    if (pCameraGiven != nullptr && sKernel->copy_in(pMod, &pCameraCopy, pCameraGiven, sizeof(pCameraCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "camera");
                     }
                     bool dead = false;
                     if (const char* const pFault = rigFault(pCamera, &dead); pFault != nullptr) {
@@ -554,16 +732,8 @@ namespace luma {
                                        Vec3f(pCamera->offset[0], pCamera->offset[1], pCamera->offset[2]), pCamera->joint, &eye,
                                        &at, &up);  // the joint checked in rigFault
                     }
-                    pOut->eye[0] = eye.x;
-                    pOut->eye[1] = eye.y;
-                    pOut->eye[2] = eye.z;
-                    pOut->at[0] = at.x;
-                    pOut->at[1] = at.y;
-                    pOut->at[2] = at.z;
-                    pOut->up[0] = up.x;
-                    pOut->up[1] = up.y;
-                    pOut->up[2] = up.z;
-                    pOut->fov_y = pCamera->fov_y;
+                    const LumaDrawViewEye answer = {{eye.x, eye.y, eye.z}, {at.x, at.y, at.z}, {up.x, up.y, up.z}, pCamera->fov_y};
+                    (void)luma_value_out(sKernel, pMod, pOut, answer);
                     return LUMA_OK;
                 }
 
@@ -573,10 +743,9 @@ namespace luma {
                     if (const s32 status = enterView(pMod, pWhere, view, &pView); status != LUMA_OK) {
                         return status;
                     }
-                    if (pOut == nullptr) {
+                    if (luma_value_out(sKernel, pMod, pOut, pView->texture) != LUMA_OK) {
                         return badArgument(pMod, pWhere, "out");
                     }
-                    *pOut = pView->texture;
                     return LUMA_OK;
                 }
 
@@ -607,6 +776,9 @@ namespace luma {
                 // The main camera given back: the game's last view, field of view and near plane, in the same scene's
                 // context.
                 void mainGiveBack() {
+                    if (sCuts.givenBack()) {
+                        MotionSignal::cameraCut();  // the game's own view again: nothing blends from the mod's
+                    }
                     CameraContext* const pContext = cameraContext();
                     if (pContext != nullptr && pContext == sGameContext) {
                         MR::setCameraViewMtx(sGameView);
@@ -680,6 +852,11 @@ namespace luma {
                     const Pos3f& rNow = MR::getCameraViewMtx();
                     if (fresh || memcmp(&rNow, &sApplied, sizeof(Pos3f)) != 0) {
                         sGameView.set(rNow);  // the game moved its camera since: that is its own now
+                        sGameZdir = MR::getCamZdir();
+                        sGamePos = MR::getCamPos();
+                    }
+                    if (fresh) {
+                        (void)sCuts.asked(sMainMod);  // a new scene's context: the held view there is a cut
                     }
                     if (fresh || pContext->mFovy != sAppliedFov) {
                         sGameFov = pContext->mFovy;
@@ -695,12 +872,20 @@ namespace luma {
                     sAppliedFov = pContext->mFovy;
                     sAppliedNear = pContext->mNearZ;
                     sMainApplied = true;
+                    if (sCuts.shownNow()) {
+                        MotionSignal::cameraCut();  // nothing blends into this view
+                    }
                 }
 
-                int32_t svcMainEye(const LumaMod* pMod, const LumaDrawViewEye* pEye) {
+                int32_t svcMainEye(const LumaMod* pMod, const LumaDrawViewEye* pEyeGiven) {
                     const char* const pWhere = "draw.view.main_eye";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
+                    }
+                    LumaDrawViewEye pEyeCopy;
+                    const LumaDrawViewEye* const pEye = pEyeGiven != nullptr ? &pEyeCopy : nullptr;
+                    if (pEyeGiven != nullptr && sKernel->copy_in(pMod, &pEyeCopy, pEyeGiven, sizeof(pEyeCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "eye");
                     }
                     if (pEye == nullptr) {
                         if (sMainMod == pMod) {
@@ -722,6 +907,7 @@ namespace luma {
                     sMainView.setInline(camera);
                     sMainAt.set(pEye->at[0], pEye->at[1], pEye->at[2]);
                     sMainFov = pEye->fov_y;
+                    sCuts.held(pMod);
                     sMainMod = pMod;
                     sMainOnRig = false;
                     sMainNear = 0.0f;
@@ -732,10 +918,20 @@ namespace luma {
                     return __builtin_sqrtf(pValues[0] * pValues[0] + pValues[1] * pValues[1] + pValues[2] * pValues[2]);
                 }
 
-                int32_t svcMainRig(const LumaMod* pMod, const LumaDrawViewCamera* pCamera, const LumaDrawViewLook* pLook) {
+                int32_t svcMainRig(const LumaMod* pMod, const LumaDrawViewCamera* pCameraGiven, const LumaDrawViewLook* pLookGiven) {
                     const char* const pWhere = "draw.view.main_rig";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
+                    }
+                    LumaDrawViewCamera pCameraCopy;
+                    const LumaDrawViewCamera* const pCamera = pCameraGiven != nullptr ? &pCameraCopy : nullptr;
+                    if (pCameraGiven != nullptr && sKernel->copy_in(pMod, &pCameraCopy, pCameraGiven, sizeof(pCameraCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "camera");
+                    }
+                    LumaDrawViewLook pLookCopy;
+                    const LumaDrawViewLook* const pLook = pLookGiven != nullptr ? &pLookCopy : nullptr;
+                    if (pLookGiven != nullptr && sKernel->copy_in(pMod, &pLookCopy, pLookGiven, sizeof(pLookCopy)) != LUMA_OK) {
+                        return badArgument(pMod, pWhere, "look");
                     }
                     if (pCamera == nullptr) {
                         if (sMainMod == pMod) {
@@ -776,9 +972,17 @@ namespace luma {
                     sMainFov = pCamera->fov_y;
                     sMainNear = pCamera->rig == LUMA_DRAW_VIEW_RIG_JOINT ? pCamera->near_z : 0.0f;
                     sMainOnRig = true;
+                    sCuts.held(pMod);
                     sMainMod = pMod;
                     (void)mainRigNow();  // the view from the poses now; worked out again at each apply
                     return LUMA_OK;
+                }
+
+                int32_t svcMainCut(const LumaMod* pMod) {
+                    if (const s32 status = enter(pMod, "draw.view.main_cut"); status != LUMA_OK) {
+                        return status;
+                    }
+                    return sCuts.asked(pMod) ? LUMA_OK : LUMA_E_STATE;
                 }
 
                 const LumaDrawViewService cTable = {
@@ -793,6 +997,8 @@ namespace luma {
                     svcEyeOf,
                     svcMainEye,
                     svcMainRig,
+                    svcMainCut,
+                    svcStage,
                 };
 
                 // ---- The provider ----
@@ -871,6 +1077,19 @@ namespace luma {
                 return sMainApplied && sMainMod != nullptr ? &sMainAt : nullptr;
             }
 
+            bool gameCamera(Vec3f* pZdir, Vec3f* pPos) {
+                if (sMainMod == nullptr || !sCuts.shown() || cameraContext() != sGameContext) {
+                    return false;
+                }
+                *pZdir = sGameZdir;
+                *pPos = sGamePos;
+                return true;
+            }
+
+            u32 mainCuts() {
+                return sCuts.count();
+            }
+
             void render() {
                 if (sLive == 0) {
                     return;
@@ -885,8 +1104,12 @@ namespace luma {
                         (void)followNow(rView);
                     }
                     GameTexture* const pTarget = luma::draw::targetOf(rView.mod, rView.texture);
-                    const bool drawn = rView.on && rView.hasCamera && pTarget != nullptr && sKernel->mod_live(rView.mod) != 0;
-                    if (drawn) {
+                    const bool drawn = rView.on && (rView.hasCamera || rView.staged) && pTarget != nullptr && sKernel->mod_live(rView.mod) != 0;
+                    if (drawn && rView.staged) {
+                        drawStaged(rView, pTarget);
+                        rView.drawn++;
+                        rView.black = true;
+                    } else if (drawn) {
                         drawView(rView, pTarget);
                         rView.drawn++;
                         rView.black = true;
@@ -921,3 +1144,30 @@ namespace luma {
         }  // namespace view
     }  // namespace draw
 }  // namespace luma
+
+namespace MR {
+    u32 checkRigJointEye() {
+        MarioActor* const pMario = MR::isExistSceneObj(SceneObj_MarioHolder) ? MarioAccess::getPlayerActor() : nullptr;
+        if (pMario == nullptr || !MR::isExistJoint(pMario, "Face0")) {
+            return 0xffffffffu;
+        }
+        const Mtx34f scaleBefore = pMario->mBaseScaleMtx;
+        const Vec3f lookBefore = pMario->mMario->mLookOfs;
+        // A squash and a look offset, as a crushing or a step down gives him.
+        pMario->mBaseScaleMtx.mMtx[0][0] *= 1.3f;
+        pMario->mBaseScaleMtx.mMtx[1][1] *= 0.6f;
+        pMario->mBaseScaleMtx.mMtx[2][2] *= 1.3f;
+        pMario->mMario->mLookOfs.set(0.0f, -25.0f, 10.0f);
+        Vec3f eye, at, up;
+        const Vec3f none(0.0f, 0.0f, 0.0f);
+        const bool found = luma::draw::view::actorEye(pMario, LUMA_DRAW_VIEW_RIG_JOINT, none, "Face0", &eye, &at, &up);
+        Vec3f drawn;
+        pMario->getRealPos("Face0", &drawn);
+        pMario->mBaseScaleMtx = scaleBefore;
+        pMario->mMario->mLookOfs = lookBefore;
+        const Vec3f apart(eye.x - drawn.x, eye.y - drawn.y, eye.z - drawn.z);
+        const f32 off = found ? apart.length() : 1.0e6f;
+        nebula_log("rig joint eye: %.3f from the drawn head\n", off);
+        return static_cast< u32 >(off * 1000.0f + 0.5f);
+    }
+}  // namespace MR

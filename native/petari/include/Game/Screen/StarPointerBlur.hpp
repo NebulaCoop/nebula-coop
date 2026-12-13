@@ -46,4 +46,6 @@ public:
     f32* mBlurTexCoords;
     s32 mNumHiddenPoints;
     f32 mPointsScreenWidth;  // MR::getScreenWidth when mBlurPoints were placed (0: not yet)
+    // The trail's runs (R4.6, kind 3): written whole at each draw, handed to the renderer when they changed.
+    mutable SiteStateMesh< VertexPT > mTrail;
 };

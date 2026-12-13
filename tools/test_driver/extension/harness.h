@@ -17,6 +17,8 @@ namespace harness {
 // when the plan cannot be read: the run then ends at once.
 bool start(const NebulaHostForExtension* host, const std::string& plan, void (*log)(const std::string&), void (*quit)());
 [[nodiscard]] bool on();
+// Waits for the threads harness 1.2 thread_start made (the process is ending).
+void join_threads();
 
 // Game thread, once a game frame, before its controls.
 void frame(std::uint64_t game_frames);
@@ -24,6 +26,9 @@ void frame(std::uint64_t game_frames);
 void controls(std::uint64_t game_frames, NebulaExtensionControls* out);
 // Render thread: the file for a picture the plan asks for at this present, or null.
 const char* picture_path(std::uint64_t game_frame, std::uint32_t kind);
+// Game thread, as the game writes game frame `game_frame`'s list: the plan's `paths` (NEBULA_EXT_PATHS_*, the groups
+// on the new path in `new_groups`), the same at every frame.
+std::uint32_t render_paths(std::uint64_t game_frame, std::uint32_t* new_groups);
 // Any thread: a line of the host's log ("<tag> <text>").
 void log_line(const char* tag, const char* text);
 // Game thread: the harness's service for mods, or null.

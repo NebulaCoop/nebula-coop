@@ -1,12 +1,16 @@
 # Rules for the agent of the native plan
 
-You do the native plan: 138 steps, one after another, alone, until every step is on main. Read this whole
-file before your first command, and again after every context compaction. Where this file and a step's card
+These are the rules of the native plan: 138 steps, one after another, until every step is on main. Read the
+sections your role's file names (section 15) before your first command, and again after every context compaction. Where this file and a step's card
 disagree about WHAT to build, the card wins. Where they disagree about HOW to work, this file wins.
 
-You work alone, with one exception: when a test tool is at fault you start ONE helper to mend it (section 9),
-wait for it, and write no step code meanwhile. Never a helper for a step's code, never two helpers at once,
-never another session. The owner is away and is not a programmer of this code: do not ask him anything and
+Since mend M-007 (the owner's order of 11-23, so that the weekly usage lasts) the work is done by four roles, each a
+fresh agent with a short file of its own beside this one: the coordinator (`COORDINATOR.md`, Sonnet), which starts the
+others one at a time; the writer (`WRITER.md`, Opus), which writes every step of one package before any lands; the
+lander (`LANDER.md`, Sonnet), which lands them in order and fixes only simple failures; the fixer (`FIXER.md`, Opus),
+one for each hard failure. Section 15 says what each does and reads. Where a section says "you", it means the role that
+does that part. A test tool at fault is mended by ONE helper (section 9), started by the coordinator. Never another
+agent, never two at once, never another session. The owner is away and is not a programmer of this code: do not ask him anything and
 never wait for him. Decide from the card, the design and the code (section 7), and write down what you decided
 and why with `PLAN decide`.
 
@@ -59,7 +63,7 @@ Take the time from `date "+%m-%d %H:%M"`, never from memory.
 
 ## 4. The loop
 
-    PLAN next -> PLAN start -> read, change, prove, audit, commit -> PLAN land (documents about 7 minutes, a game step about 20, PC and tablet)
+    PLAN next -> PLAN start -> read, change, prove, audit, commit -> PLAN land (documents about 7 minutes, a game step about 15, a section's full check about 30)
                                                                         |
                               while it plays: PLAN ahead, and write the next step on top of this one
                                                                         |
@@ -97,11 +101,21 @@ Every step is built on the one before it, and nothing reaches main that its land
 4. Make the change the card describes: all of it, and nothing the card does not ask for. Something else you
    notice that is wrong gets a ledger row (section 10), not a fix in this step.
 5. Prove it. Write the tests the card's "Proof" asks for, and run only the tests you wrote or changed, plus
-   the build. Do not run the full test set yourself: the landing runs exactly what is needed, once. `PLAN check`
+   the build. Do not run the full test set yourself: the landing runs exactly what is needed, once. Before a hand-in
+   you run the build, the step's own unit tests, the quick tour (12 stops) on each renderer your change touches (on all
+   three when it can move a picture) and `PLAN check` whole: no other stop set, renderer or disc unless the card's
+   proof names it (the owner's order of 11-23). `PLAN check`
    runs what `land` checks before it queues anything (the ledger, the file references, the replay rule, the
    console census and the other code checks, the strictness check, the rule on test tools and GitHub's jobs) on
-   the work folder as it stands, prints every thing that would refuse the step at once, and queues nothing:
-   run it while you write and again before you land.
+   the work folder as it stands, prints every thing that would refuse the step at once, and queues nothing.
+   Whole, it also builds the game (your build command) and runs every unit test that GitHub's Check runs and
+   that can run on this PC: the Windows unit tests, the game's own unit tests and the Rust tests. A unit test of
+   a part you did not touch can fail on your change (on 11-23 `galaxy_launch_args_tests` did, after a diagnostic
+   bit was left empty): that is why you need not guess which ones to run. What it cannot run it names, as `not
+   proven here` (GitHub's Linux, Mac and sanitizer jobs and the unit tests only they build): a name there is
+   not a pass. `PLAN check --no-units` is the quick form for while you write; run the whole one before you
+   land (as a background command with a time limit of 600000 ms, as the build is), and again after any change
+   that follows a failure of it.
 6. Audit it before the machine does. Read your whole change once, line by line (`git diff origin/main`), as a
    reviewer who did not write it: each of the four renderers has its part; nothing of the old path is left
    that the card removes; nothing is changed that the card does not name; every new text is in 14 languages;
@@ -111,11 +125,18 @@ Every step is built on the one before it, and nothing reaches main that its land
    text that names a test, a search or a measure; each row the card only advances gets a dated note. Commit
    (section 8). The work folder must hold no uncommitted change.
 8. `PLAN land <ID>`, as a background command with a time limit of 600000 ms. A landing takes what was measured on
-   11-22: a step of documents only, about 7 minutes; a game step, about 20 (its checks 12 to 16 minutes, the PC's
-   speed pair 6 to 8, longer when a figure needs more rounds). A step with an extra check (`PLAN next` lists them) is landed at the main level: every stop of
+   11-22 and 11-23: a step of documents only, about 7 minutes; a section's full check, about 30 (1651 seconds for a
+   landing that took every picture of the main level; the PC's speed pair 6 to 8 minutes of it, longer when a figure needs
+   more rounds). A game step that is not a section's check is a step's landing (mend M-006): the engine tests and the 12
+   quick stops on the three renderers and on the tablet, with pictures and replays, the Android build, no debug layers and
+   no speed measure; the tool estimates it at about 15 minutes until one is measured. The section's full check is the
+   landing of a package's last step, or of the fourth step landed since the last check: `PLAN land` gives it by itself
+   (`--section`) and says so; it plays every picture of the main level, the debug layers and both speed measures, whatever
+   the step's own files are. When it fails on something the 12 stops could not reach, the cause can be in any step landed
+   since the last check (`git log` names them): find it, and mend it on this step's branch. A step with an extra check (`PLAN next` lists them) is landed at the main level: every stop of
    the tour on every renderer and the other two discs, then each extra check one after another. `soak` adds 30
-   minutes, `soak/long` two hours, each other one some minutes; one landing with the single extra check
-   `speed/anchor` took 1345 seconds in all. A landing can also wait a few minutes for a piece of the long run.
+   minutes, `soak/long` two hours, each other one some minutes. The extra check `speed/anchor` is left out of every
+   landing (the long run plays it every night). A landing can also wait a few minutes for a piece of the long run.
    When the command is cut off before the landing has ended, or you no longer know whether a landing is running,
    run the same command again: it joins the landing that is running and never starts a second one.
 9. While it plays: section 4.2.
@@ -153,6 +174,9 @@ Do not wait for a landing with empty hands.
 6. If `<M>` is whole and committed and the landing still plays (a long extra check): read the card and the
    sources of the step that follows `<M>` in `docs/plan/native/steps.tsv` (`PLAN card <ID>`). Write nothing
    for it. One step ahead is the limit.
+7. The section's barrier: while the step being landed is its package's full check (`PLAN land` said `--section`), `PLAN
+   ahead` writes no step of the next package (`nothing can be prepared ahead: the landing of <N> is the full check of
+   package <package> ...`): join the landing and wait for it, as for any `nothing can be prepared ahead`.
 
 ### 4.3 When the landing has ended
 
@@ -162,7 +186,7 @@ Do not wait for a landing with empty hands.
 | --- | --- |
 | passed (code 0) | Log line, progress page. `PLAN next`. It gives `NEXT: <M>` with `PREPARED AHEAD`: `PLAN start <M>`. Your commits on `<M>` are taken up on top of main. (Uncommitted changes to tracked files stop `start`: it says to commit first, because main holds `<N>` under other commits and `<M>`'s have to be moved; commit as below and give the command again. Files git does not track stay as they are.) Go on where you were in 4.1. |
 | passed, and `PLAN next` gives a REPAIR first | Commit what you have of `<M>` (below). `PLAN start R-00N`, do the repair (section 6). `<M>`'s branch is kept and comes back with `PLAN next` after it. |
-| failed (code 1) | `<N>` comes first. Commit what you have of `<M>` (below). `git checkout native/<N>`. Find and fix the fault (section 5), commit, `PLAN land <N>` again. Then `PLAN ahead` again: it puts `<M>`'s commits on top of the mended `<N>`, and you go on with `<M>`. If your fix changed something `<M>` builds on, read `<M>`'s change again. |
+| failed (code 1) | `<N>` comes first. Commit what you have of `<M>` (below). `git checkout native/<N>`: the tool has taken its own commit `Plan: step <N> landed` off the branch (a failed landing leaves no commit that says `landed`), and `PLAN land <N>` makes it again. Find and fix the fault (section 5), commit, `PLAN land <N>` again. Then `PLAN ahead` again: it puts `<M>`'s commits on top of the mended `<N>`, and you go on with `<M>`. If your fix changed something `<M>` builds on, read `<M>`'s change again. |
 | the same failure three times (code 3) | Commit what you have of `<M>` (below). `PLAN blocked <N> "..."` (section 5). Then `PLAN next`. If it gives `<M>`: `PLAN start <M>` puts `<M>`'s commits on main without `<N>`'s; what you wrote may lean on `<N>`: read your whole change against main (`git diff origin/main`) and mend it before you go on. If it gives another step, `<M>`'s branch stays as it is for later. |
 | not judged (code 4) | Section 9, "When a tool fails". Landing `<N>` once more works from `<M>`'s branch as long as `<N>` needs no new commit; your work on `<M>` goes on meanwhile. Where `<N>` itself must change (its branch no longer applies to main): commit what you have of `<M>` (below), `git checkout native/<N>`, do it, `PLAN land <N>`, then `PLAN ahead` again. |
 
@@ -195,10 +219,12 @@ written: `PLAN blocked <ID> "<what is done, what is left, what stands in the way
 A kind you may see in the output:
 
 - `fail`: your change or the game is wrong.
-- `worse`: the speed check found a figure slower than the last judged build's, three rounds in a row. It is
-  treated like `fail`: find what your change costs and remove the cost. A step may not make the game slower.
+- `worse`: the speed check found a figure slower than the last judged build's. A time of a step or a picture
+  counts only past its band AND by more than 0.1 ms, by the median of the rounds (on the PC three, once one
+  figure is past its band; on the tablet the two measures); late pictures and memory count when past their band
+  in every round. It is treated like `fail`: find what your change costs and remove the cost. A step may not make the game slower.
   The line names the renderer and the figure: `cpu_game_ms` is the game thread's work for one step,
-  `cpu_render_ms` the render thread's, `cpu_work_ms` both together; `render_ms` and `gpu_ms` are the time to
+  `cpu_render_ms` the render thread's (on the tablet, once five trusted runs have it, `cpu_render_picture_ms` instead: the render thread's work for one picture, so that drawing more pictures a step is not judged as a dearer picture), `cpu_work_ms` both together; `render_ms` and `gpu_ms` are the time to
   draw a picture, on the processor and on the graphics card; `gap_p99_ms` and `late_per_min` say how evenly
   the pictures arrive; `memory_mb` is the memory in use. The check can be wrong: two builds of the same code
   have measured up to 5% apart in one round. So when you have read your change against the figure and the
@@ -240,7 +266,7 @@ the mend's commit (the page shows it so) and `PLAN next` goes on. A repair ends 
 open R-00N "<title>" --landed <commit>` (the mend was landed by hand) ends it too, and where a mend of the repair is recorded
 closed and the repair is still open, `PLAN repair end R-00N --mend M-00N` ends it. Never land an empty branch for it, never edit the
 list by hand. The mend's own landing runs the failed check as an extra check where the gate can add it (the
-sanitizer build and tour, stress, soak, replays/software, replays/rates, speed/anchor): that run is where you see the check pass
+sanitizer build and tour, stress, soak, replays/software, replays/rates): that run is where you see the check pass
 (the helper's report names its run folder). For a check the gate cannot add (coverage), the helper's self-test is
 the proof.
 
@@ -297,7 +323,10 @@ evidence is gone, a count is off for a reason the code shows) is replaced by an 
 dropped. A detail the card leaves open is chosen. Each of these is one line,
 `PLAN decide <ID> "<what>" --because "<why>" [--doc "<file, section>"]`, which writes
 `docs/plan/native/decisions.tsv` (commit it with the step), and the card's text is corrected in the same landing
-where it was wrong. The page lists the decisions.
+where it was wrong. The page lists the decisions. A decision that turns out wrong is corrected by a later one that
+names it: `PLAN decide <ID> "<what>" --because "<why>" --replaces <N>` (`PLAN decide <ID> --list` prints the numbers
+of the step's decisions). The file keeps both, the page and `--list` show the newest. Never edit `decisions.tsv`
+by hand.
 
 A choice between two designs that no player can notice is yours: choose by section 8 (the modern form, never
 slower, all four renderers) and record it with `PLAN decide`. Only what a player could see, hear or feel
@@ -314,14 +343,54 @@ session is an order; an answer to such a question is written in your log and the
   nothing on this PC will catch a mistake in it before the landing.
 - The game plays exactly as before unless the card says otherwise. The recorded replays (`tests/replays/`)
   prove it. Record a replay reference again only when the card says the replay changes, with the command
-  `PLAN start` prints, and say "replay reference" in the commit message. In every other step a replay that
+  `PLAN start` prints. A branch that changes a file under `tests/replays/` needs the words "replay reference"
+  in a commit message of the landing: `PLAN check` and `PLAN land` refuse it without them. A step that records
+  nothing needs no such words. In every other step a replay that
   differs means your change altered the game: find why. A recorded replay is a place that can make a check see
   less: the step adds one line for each changed file to `docs/plan/strictness-log.tsv` in the same landing (see
   section 9, the top).
-- When a step is meant to change a picture, declare it: a file `PICTURES-CHANGE.txt` at the root of the
-  branch, one line each, `<test path or pattern> <picture or *> <renderer or all> :: <reason>`. Look at each
-  changed picture yourself first (the run's sheet) and be able to say why it changed. The landing approves
-  declared and new pictures by itself. A picture that differs and is not declared fails.
+- A step that can move a picture (anything compiled into the game or read by it when it runs: `native/`, `runtime/`,
+  the shaders, the SDL host, the importer that cooks the game's data; the recordings; the tests and tools that play the
+  tours) is judged at its own landing on the engine tests and the 12 quick stops of the three renderers and the tablet,
+  and at its section's full check against every picture the main level compares: every stop of the tour on the three
+  renderers of the US disc, both other discs on Direct3D 12 (only for text, region or data code, or a declared picture change) and the tablet's stops (12 for Vulkan drawing or a declared change, else 4) (section 4.1 point 8). No picture
+  may differ from its approved one unless a line of `PICTURES-CHANGE.txt` declares it; a difference nobody declared
+  fails, whichever renderer, disc or place it is on. The landing plays that set and is its judge: you do not play all
+  of it before a hand-in. Before you hand in, play the quick tour (the `tour` command of `PLAN commands`). When your
+  step is meant to change a picture, play it also with `--renderer all`, and with `--stop "<Stage N>"` for each stop
+  you expect to change; keep each run well under ten minutes. `agent_tour.py` compares every picture it played and
+  prints `fail`, with the name of each picture that differs and is not declared and the line to write for it. Never
+  start `--set landing` or `--stops all`: such a run takes about half an hour, a background command is cut after ten
+  minutes, and a cut run leaves no verdict and can leave a `run.lock` that refuses the next start. The tablet's 12
+  stops are played only by the landing. When a landing fails on a picture nobody declared, each one has its own line
+  `KIND fail pictures/... <suite>/<stop>/<renderer>/<picture> :: N of M pixels`; the run's `verdict.json` holds every
+  one, the row in `result.txt` only the first eight. Look at each picture beside its approved one before you write
+  anything (the `review:` path at the end of the check's row in `result.txt` is a sheet with the approved picture, the
+  new one and the difference): a picture your step was not meant to change is a fault in your step, to be found and
+  fixed, never a line to write. For one that is meant to change, write its line from the KIND line: the check's name
+  gives the place and the disc (`pictures/tour/<renderer>` and `pictures/engine/<renderer>`: `pc`, `RMGE01`;
+  `pictures/tour-RMGP01/<renderer>` and `pictures/tour-RMGJ01/<renderer>`: `pc`, that disc, the stop written without
+  the disc's prefix, so `RMGJ01-010-CannonFleetGalaxy-1` is `tour/010-CannonFleetGalaxy-1`; `pictures/tablet`:
+  `tablet`, `RMGE01`), the path gives the stop, the renderer and the picture. A step that cannot move a picture
+  (documents, plan data, tools that are not part of the game) is compared against none.
+- Declare a picture that is meant to change in a file `PICTURES-CHANGE.txt` at the root of the branch, one line each,
+  `<suite>/<stop> <picture> <place> <renderer> <disc> :: <reason>`: the suite and stop as `agent_tour.py` prints them
+  (`tour/010-CannonFleetGalaxy-1`, `engine/boot`), the picture (`arrive`, `after`, the name an engine test gives its picture such as `title` in `engine/boot`, or `*`), the place (`pc` or `tablet`),
+  the renderer (`d3d12`, `vulkan`, `d3d11`) and the disc (`RMGE01` the US disc, `RMGP01`, `RMGJ01`); `*` stands for any
+  of them. Name every renderer, disc and place the picture changes on, for example `tour/010-CannonFleetGalaxy-1 * * * *
+  :: the sky is another blue`. Name the stops beyond the 12 quick ones too: a step's landing plays only those 12, and the
+  file stays on main until the section's full check, which plays the rest and removes it. So the file on main may hold
+  the lines of the steps landed since the last check: add yours below them, and never change or take out a line that is
+  there (a line a step's landing used ends with `[approved at a step's landing]`). The section's check plays each stop a
+  line names on the other discs' Direct3D 11 and Vulkan as well and refuses a difference there that no line names; it
+  refuses a line that no differing picture uses and that no step's landing marked (a step's landing refuses none: a line
+  its 12 stops did not use waits for the section's check). That refusal
+  has the kind `tool` (`KIND tool pictures/declared - :: N declared change(s) name no differing picture (stale):
+  PICTURES-CHANGE.txt line N: ...`), and so has a line the landing cannot read. Both are your own line, not a fault of
+  a tool: take the line out or correct it, then land again. Do not land the branch once more unchanged and open no
+  mend. When the tablet was away, the same line has the kind `env` and says the tablet's pictures were not taken: that
+  is the usual `env` case (section 9, "When a tool fails"). Look at each changed picture yourself first (the run's sheet) and be able to say why it changed. The landing approves declared and
+  new pictures by itself.
 - The old path goes in the step the card names for it. Leave no switch, no fallback and no dead copy behind
   unless the card names one.
 - New code has the form the card and the design give, never the console's form made to compile. "The console
@@ -377,6 +446,27 @@ lists every file and line the document names that does not exist. `PLAN land` ru
 `.md`, `.txt` and `.rst` file and on your commit messages before it hands the branch to the gate, so make it
 pass first.
 
+**Which suites a landing runs, and A/Bs (the owner's order of 11-29).** The tablet's pacing check runs only where the landing changes
+Android, render or pacing code, and a section's full check only where it changes render or game code; documents, tools and plan files
+get the repository checks and the tools' self-tests (`docs/plan/04-GATE-AND-MAIN.md` section 15). A check your card asks for that the
+gate left out this way is met by that line of the landing's output (say so with `PLAN decide`). An A/B is 3 alternated runs a side, and
+only in a step whose purpose is speed or pacing; no other step runs a tablet A/B. Where a card asks for 5 runs, 3 hold. The long run
+runs at night only (01:00 to 07:00); a red quarantined row never causes a second try.
+
+**A new row or check is quarantined.** A pacing row or a gate check that is new (its name is not in `tools/gate/quarantine-live.tsv`)
+shows `quarantined: report only (n of 5 passes on main)` and refuses nothing until it has passed on 5 landings that moved main; a
+line of that kind in a landing's output is no failure, and a failure it would have had is printed beside it. A step that adds a row or
+a check gives it a name of its own (a stricter version of a row is a new name beside the old one), and its plant run names it with
+`--live-row` (`docs/plan/04-GATE-AND-MAIN.md` section 18).
+
+**Programs you never run.** These start the game or hold the machine, outside your commands. The landing runs what it needs
+of them, and a card's proof that names one is met by the landing's check of the same name, or by the nearest form of
+your own commands (say which, with `PLAN decide`):
+
+- `tools/gate/gate.py`, `tools/gate/pace.py`, `tools/gate/soak.py`, `tools/gate/stress.py`, `tools/gate/sanitizer.py`
+- `tools/gate/replays_rates.py`, `tools/gate/replays_software.py`, `tools/measure/measure.py`, `tools/verify/size_probe.py`
+- `tools/lumacore/luma_test.py` and `tools/lumacore/luma_test_android.py` (command 3 runs the first for you), and everything in `tools/test_driver/`
+
 **The game data.** Commands 3 and 4 carry the game data they run on (`--pak`): the US disc's data for your
 folder's store version and importer, found by the tools. A step that changes the importer
 (`crates/nebula-import/`) or the store version (`runtime/include/galaxy/store_version.inc`) has no data yet.
@@ -397,19 +487,22 @@ work at the same time.
 | repository checks | no forbidden content, every script parses, the code rules, the settings table matches the code, no check was made to see less without its line in the strictness log (the file and line references of your documents and commit messages are read by `PLAN land` before the gate, not here) |
 | Windows build, unit tests, a start on each renderer | it builds and starts |
 | engine tests with their pictures (one renderer, or three) | each part of the engine draws and behaves as approved |
-| the tour: 12 stops of the game (every stop when the step has an extra check), pictures and replays | the game plays exactly as recorded, on each renderer |
-| the debug layers (renderer changes) | no misuse of the graphics API |
-| Android build; on the tablet a start, a speed measure, and for Vulkan and Android changes the 12 stops | it runs on a real device as it does on the PC |
-| the speed check on the PC | the game's and the renderer's work for one step is not slower than the last judged build's (both builds run side by side) |
-| extra checks, only where the card's proof needs them: under load (`stress`), the memory-fault build (`sanitizer/tour`), the endurance run (`soak`, `soak/long`), the software graphics device (`replays/software`), a time rate of 2 against a rate of 1 (`replays/rates`), the comparison with the build of the plan's start (`speed/anchor`) | listed by `PLAN next` when your step has one |
+| the tour: 12 stops of the game (on the three renderers and the tablet when the step can move a picture; every stop when the step has an extra check; at the section's full check every stop on every renderer, the other discs and the tablet's 12 stops), pictures and replays | the game plays exactly as recorded, on each renderer, and no picture differs that the step did not declare |
+| the debug layers (renderer changes; at the section's full check) | no misuse of the graphics API |
+| Android build; on the tablet a start and 4 of the stops, the 12 when Vulkan drawing changed or a picture change is declared (a change that can move a picture, Vulkan and Android changes), and at the section's full check the tablet's speed measure | it runs on a real device as it does on the PC |
+| the speed check on the PC (at the section's full check) | the game's and the renderer's work for one step is not slower than the last judged build's (both builds run side by side) |
+| extra checks, only where the card's proof needs them: under load (`stress`), the memory-fault build (`sanitizer/tour`), the endurance run (`soak`, `soak/long`), the software graphics device (`replays/software`), a time rate of 2 against a rate of 1 (`replays/rates`) | listed by `PLAN next` when your step has one |
 
 A failed test is run again alone, and on main's build, before the landing judges: that is where the kinds
 `flake` and `main` come from. You never need to run a test "once more to see".
 
 About once a day the long run plays what a landing does not: every stop of the game on the PC and on the
-tablet, the other discs, the memory-fault build, two hours of endurance. It plays in short pieces between
+tablet, the other discs, the memory-fault build, two hours of endurance; it also plays `speed/anchor`, main's
+build against the build of the plan's start, which no landing plays (a card that names it is proven by the long
+run): a drift there (a step's or picture's time more than 0.3 ms over, or any figure past its band) opens a
+REPAIR that `PLAN next` gives before every step; it blocks no landing. It plays in short pieces between
 landings. What it finds red comes to you as a REPAIR card that names the landing it was traced to, where
-it could be traced (section 6).
+it could be traced (section 6). It starts only after a landing that leaves the landing queue empty.
 
 The machine tests one thing at a time. When your landing or one of your commands says that a lock is held and
 that it waits, that is normal: your own landing or a piece of the long run has the machine. Wait. Never end a
@@ -418,9 +511,13 @@ process you did not start, never remove a lock, never stop a landing or the long
 ### What the tools cannot do (do not rely on it)
 
 - Metal is never run on this PC: only compiled and unit-tested by GitHub after the move.
-- A landing plays 12 of the game's 102 stops, on one disc (a landing with an extra check plays every stop on
-  every renderer and the other two discs on Direct3D 12). A fault in another stop is found by the long run,
-  up to a day later, and comes back as a repair.
+- A step's landing of a change that can move a picture plays the 12 quick stops on the three renderers and the tablet;
+  the section's full check plays every one of the game's 102 stops on the three renderers of the US disc, both other
+  discs on Direct3D 12 and the tablet's 12 stops, the debug layers and both speed measures; a step's landing of
+  documents, plan data or tools plays no picture. A fault only the full check can see lands with a step and is found up
+  to three landings later, at the section's check. What no landing plays: the other discs on Direct3D 11 and Vulkan, except the stops your
+  `PICTURES-CHANGE.txt` names, and the long run's other parts. A fault there is found by the long run, up to a day
+  later, and comes back as a repair.
 - The speed check does not see a cost smaller than its bands (the bands, and what was planted and refused,
   are in `D:/NebulaWork/plan/TESTING-DONE.md`). "Not slower" in a card still means not slower: do not add a
   cost because it is small.
@@ -434,9 +531,24 @@ process you did not start, never remove a lock, never stop a landing or the long
 
 ### When a tool fails: the mend
 
-While a mend is open you wait: `PLAN next`, `start`, `ahead` and `land` all answer `WAIT: mend M-00N is open`, you
-start no step, write nothing ahead and land nothing, and the step that met the fault is taken up again only when
-main holds the mend. Only `mend ...`, `status`, `page`, `note`, `alive` and `check` work meanwhile.
+While a mend is open the step that met the fault waits, and you hand nothing in that the mend touches. An open mend
+holds only the steps whose files it touches (the owner's order of 11-28): `PLAN next`, `start`, `stack`, `land` and
+`ahead` answer `WAIT: mend M-00N is open` for a step when a file named in its card's "Where", or one its commits change,
+is a file the mend touches (the sheet's list under "The files I believe are at fault" and, once the helper has committed,
+the files its branch `mend/M-00N` changes: the same file, a folder that holds it, its bare name, any file of the same
+`tools/<folder>/`, or the self-test of a tool file in a `tests` folder named after it). A step that touches none of them
+goes on as if no mend were open, and `next` says so in one line; its landing waits behind the mend's in the gate's line.
+A sheet that names no file, or is missing, holds every step, and so does a repair (its files are not known): write the
+sheet's list before the helper starts, and name a whole folder (`tools/gate/`) when every step of that area must wait
+(the pacing steps G10 for a mend in `tools/gate/`). `WAIT` names the file. A held step is taken up again only when main
+holds the mend. You do not sit idle meanwhile: `PLAN ahead` writes the step after the one in work, on top of its branch, exactly as in 4.2 (read,
+change, build, prove, audit, ledger, commit; no `start`, no `land`, no push). The exception is a step the mend
+touches: when the mend's sheet names a file that step's card names (its "Where"), or the helper's branch
+`mend/M-00N` changes one, `ahead` says so and refuses; then there is nothing to write, and you end the turn
+(section 13). `mend ...`, `status`, `page`, `note`, `alive`, `check`, `ahead` and `decide` work meanwhile; `next`
+prints the wait and what to do. When main holds the mend (section 9, "The mend, step by step", point 5), the step
+that met the fault goes on first: rebase it, `PLAN land` it, and `PLAN ahead` again moves what you wrote onto its
+new tip.
 
 **When a tool is at fault.** Only with evidence of one of these kinds:
 
@@ -448,7 +560,9 @@ main holds the mend. Only `mend ...`, `status`, `page`, `note`, `alive` and `che
   sheet).
 
 Never a tool fault, always the step's: a test you find too strict, a picture that differs, a slower measure (section
-11). A result of the kind `env` (the machine: the tablet away, GitHub unreachable, a full drive, a layer that is not
+11). Nor a line of `PICTURES-CHANGE.txt` that the landing refuses (a stale line, or one it cannot read): the kind says
+`tool`, the line is yours (section 8, the bullet that begins "Declare a picture"), and the row the step tool writes for
+it among the tool faults is about your line, not about a tool. A result of the kind `env` (the machine: the tablet away, GitHub unreachable, a full drive, a layer that is not
 installed) is not mended: record it with `PLAN toolfault --last --could-not "<what it stopped you from doing>"` after
 a landing, or `PLAN tool "<what you ran, what it printed, what you needed>"` outside one, and go on as far as you can.
 
@@ -463,7 +577,8 @@ a landing, or `PLAN tool "<what you ran, what it printed, what you needed>"` out
    hour would send you on to other steps out of order). Record it (`PLAN tool "..."`), write the next step ahead if
    it is not written (4.2), then end the turn with one line, `waiting: <the message's first line>`. At each
    wake-up give `PLAN land <ID>` once more, one try each; your log counts the tries. After six such tries
-   `PLAN blocked <ID> "env: <the message's first line>"` and go on. Of the kind `tool`: a mend. A message that names a rule of the repository (the console census, the cast check, the
+   `PLAN blocked <ID> "env: <the message's first line>"` and go on. Of the kind `tool`: a mend, except a refused line of `PICTURES-CHANGE.txt` (above, "Never a tool fault"):
+   that line is yours. A message that names a rule of the repository (the console census, the cast check, the
    byte-order check, the strictness check, the pre-push hook) is never this case: it is a refusal (code 1, section
    5), and landing it once more gives the same refusal. If a landing of yours ends so with code 4 all the same,
    that is a fault of the tool: a mend.
@@ -476,15 +591,18 @@ a landing, or `PLAN tool "<what you ran, what it printed, what you needed>"` out
    step at most two mends for the same check (`--check <name>`).
 2. Fill the sheet's five headings (what I ran; what the tool said, with the run folder or the command's output;
    what it should have said and which document and section says so; the files I believe are at fault; what must
-   stay refused after the mend). Quote the lines of the documents.
-3. Start ONE helper: the Agent tool, model `sonnet`, with these three lines: `Read <your work folder>/docs/plan/native/TOOL-MEND.md
-   whole.` / `Read the fault sheet at D:/NebulaWork/plan/native/mends/M-00N.md.` / `Your mend is M-00N.` (`mend open`
-   prints them filled in.) You write no step code and start nothing else while it works.
-4. When the Agent tool gives the helper's result at once, read it. When it runs the helper in the background, end
-   the turn with one line ("waiting for the helper of M-00N"): that is a reason to end a turn, with those of
-   section 13. Go on when the result arrives. At a wake-up while the helper still works (it started less than three
-   hours ago, or a landing of `mend/M-00N` waits or runs in the gate's line) there is nothing to do: end the turn again
-   with the same one line.
+   stay refused after the mend). Quote the lines of the documents. The files heading is what the tool reads to
+   decide which steps wait (above): paths and folders, one per mention, never empty.
+3. Start ONE helper: the Agent tool, model `sonnet`, in the background, with these four lines: `Read <your work folder>/docs/plan/native/TOOL-MEND.md
+   whole.` / `Read the fault sheet at D:/NebulaWork/plan/native/mends/M-00N.md.` / `Your mend is M-00N.` / `Report once, at your
+   end: MENDED M-00N <main's commit> or NOT MENDED M-00N. Send no progress note before it.` (`mend open` prints them filled
+   in.) The helper sends one message, at its end; nothing it does before wakes you. You start nothing else beside it.
+4. While the helper works, write the step after the one in work: `PLAN ahead` (above). A progress note that does reach you
+   (a helper that does not follow its fourth line) is no result: go on writing, and do not answer it. When there is nothing
+   to write (`ahead` says so, or says the mend touches that step's file), end the turn with one line ("waiting for the
+   helper of M-00N"): that is a reason to end a turn, with those of section 13. Go on when the result arrives. At a wake-up
+   while the helper still works (it started less than three hours ago, or a landing of `mend/M-00N` waits or runs in the
+   gate's line) go on writing, or end the turn again with the same one line.
 5. `MENDED M-00N <commit>`: read the commit against TOOL-MEND.md section 5 (`git show --stat <commit>`, the changed
    judging lines, the new self-test, the lines in `docs/plan/strictness-log.tsv`). A loosening that no document
    allows: open the next mend at once to take it back. Else `PLAN mend close M-00N <commit>` (the commit must be on
@@ -495,7 +613,7 @@ a landing, or `PLAN tool "<what you ran, what it printed, what you needed>"` out
 6. `NOT MENDED M-00N`, or no result three hours after the helper started (the wake-up finds this): look at the
    gate's line (`D:/NebulaWork/plan/landing-queue.tsv`) for a landing of `mend/M-00N`: while one waits or runs,
    never start a second writer. Then `PLAN mend failed M-00N "<why>"`. It counts the attempts on the sheet and says
-   what comes next: after the first, `SECOND HELPER` (one new Sonnet helper, the same three lines, the first one's
+   what comes next: after the first, `SECOND HELPER` (one new Sonnet helper, the same four lines, the first one's
    notes are on the sheet); after the second, `YOUR OWN ATTEMPT` (you mend it yourself, by TOOL-MEND.md to the
    letter: the same folder `Nebula-mend`, the same branch, the same sheet, the same three hours of your own work,
    the same proofs, the same landing `PLAN mend land M-00N`; read the file whole first, nothing in it is relaxed for
@@ -514,7 +632,7 @@ a landing, or `PLAN tool "<what you ran, what it printed, what you needed>"` out
   text into your log instead and go on.
 - `start`, `land`, `next`, `blocked`, `mend ...`: the mend is made by hand. List `D:/NebulaWork/plan/native/mends` and take
   the next free number; write the sheet there with your file-writing tool (the five headings, the line the tool
-  printed, the traceback), start the helper with the same three lines, and write a log line `mend M-00N by hand`.
+  printed, the traceback), start the helper with the same four lines, and write a log line `mend M-00N by hand`.
   The helper lands its fix as TOOL-MEND.md section 8 says for this case (`gate.py land` itself). When it reports
   `MENDED M-00N <commit>`: read the commit as in point 5, commit what you have, `git fetch origin`, `git rebase
   origin/main` on the step's branch (the mended `plan.py` comes with it), then record it: `PLAN mend open "<title>"
@@ -543,8 +661,8 @@ impossible to pass, that is a reason to block the step, with the row's id in the
 
 - A proof item asks for something to be shown. Show it with a test that the landing will run from now on,
   wherever that is possible, so it stays proven.
-- "Before and after: never slower": the landing's own speed check is this proof (on the PC the check
-  `measure/step/pc`, and the tablet's measure). Do not build a measurement of your own for it. The figures exist
+- "Before and after: never slower": the speed check of the section's full check that follows the step is this proof
+  (on the PC the check `measure/step/pc`, and the tablet's measure; a step's own landing takes no measure, mend M-006). Do not build a measurement of your own for it. The figures exist
   only after the landing: when it has passed, `PLAN land` prints the speed checks' lines and keeps them with the
   step in the landings list and on the page. The row's proof text names the landing's check
   (`measure/step/pc`, the run folder it prints); no figure is copied by hand.
@@ -588,7 +706,7 @@ landing that passed, after every `PLAN blocked`, and at least once every two hou
      has not read that artifact yet, do `action: "read"` with the address first, then publish.
    - If the file does not exist: publish without `url` and with `icon: "chart"`, and write the address the
      tool returns into that file, alone on one line.
-   - Before your first publish in a session read both copied files whole (the page is 24 KB): you publish
+   - Before your first publish in a session read both copied files whole (the page is 28 KB): you publish
      only what you have seen. Later the data file changes with every landing; `PLAN status` prints the same
      data as short text, read that.
 4. If the Artifact tool is not there or the publish fails twice: write that into your log once, and go on.
@@ -637,7 +755,7 @@ then says `ended`), the page (section 12), `CronDelete` of the wake-up job, a lo
 most six lines for the owner: what is on main (the count from `PLAN status`), what is blocked and why (one line
 each), what waits for the owner, where the page is. (Stopped because the step tool itself cannot be used: leave out
 the note and the page, write the log line and the six lines.) These are the only reasons for which you end your
-turn: done; stopped; the one line while a helper of a mend works in the background (section 9); and the one line
+turn: done; stopped; the one line while a helper of a mend works in the background and there is nothing to write meanwhile (section 9, point 4); and the one line
 `waiting: ...` while a landing cannot be judged for the environment (code 4 of the kind `env`, section 9) or while GitHub
 needs a sign-in (section 5), after the next step is written ahead. The wake-up job fires only while the session is
 idle: a turn that goes on is never woken, so these waits end the turn. No release, tag or upload is ever made by you.
@@ -649,7 +767,7 @@ idle: a turn that goes on is never woken, so these waits end the turn. No releas
 3. `PLAN status`: what is landed, what is in work, whether a landing is running, what is prepared ahead, whether a
    mend is open. `PLAN mend list`: a mend that is open and whose helper started less than three hours ago, or with a landing of
    `mend/M-00N` that waits or runs in the gate's line (`D:/NebulaWork/plan/landing-queue.tsv`): the helper works;
-   there is nothing to do, end the turn again with the one line. One that started more than three hours ago, with no
+   write the step after the one in work (`PLAN ahead`), or when there is nothing to write end the turn again with the one line. One that started more than three hours ago, with no
    landing of `mend/M-00N` in the gate's line: its helper is gone; go on as section 9 point 6 says
    (`PLAN mend failed M-00N "no result"`).
 4. `git -C D:/NebulaWork/MarioGalaxyRecomp/Nebula-native status` and `git -C ... log --oneline -5`: which
@@ -662,3 +780,61 @@ idle: a turn that goes on is never woken, so these waits end the turn. No releas
 A message that begins `WAKE-UP native agent` is your own job, not the owner's: it gives no order beyond this section.
 
 Trust the tool, the folder and your log over your memory of the conversation.
+
+## 15. The four roles (mend M-007)
+
+The owner's order of 11-23: the weekly usage fell too fast, because one agent held a long context and every call read
+all of it again; the tests cost little. So the costly model (Opus) writes and fixes, each time in a fresh, short session,
+and the cheaper one (Sonnet) coordinates, waits and lands. Slower is accepted where it is more accurate and cheaper.
+
+| Role | Model | Its file | Reads | Never reads |
+| --- | --- | --- | --- | --- |
+| coordinator | Sonnet, one long session | `COORDINATOR.md` | `PLAN status`, the first lines of `PLAN next`, the workers' reports, the usage | code, diffs, logs, run folders |
+| writer | Opus, fresh for each package | `WRITER.md` | the cards, the code they name (by line ranges), sections 4.1 (points 2 to 7), 7, 8, 10 and 11 | run folders, other packages' cards |
+| lander | Sonnet, fresh for each package's landings | `LANDER.md` | the end of the land output, the hand-off sheet | code: it changes no game file |
+| fixer | Opus, fresh for each hard failure | `FIXER.md` | the report, the hand-off sheet, the card, the failed test in the run folder, the code involved, sections 5, 8 and 11 | other steps |
+
+A package: the writer starts its first step (`PLAN start`), writes it, proves it (the build, its own unit tests, the
+quick tour on the three PC renderers when a picture can change, `PLAN check` whole), commits, and fills its hand-off
+sheet (`PLAN handoff <ID>`: `Changes`, `Pictures declared`, `Expected test effects`, `Hard if`; `PLAN land` refuses a
+step whose sheet is missing or has a heading with nothing under it). Then `PLAN stack` makes the next step's branch on
+its tip, until `STACK END`: the package's last step (the next package is written after this one's landings, the last of
+them its full check), or a measuring step as the next step in order (`STACK END` says so when no later step has its needs met;
+while one does, `stack` writes it as a fill step, the paragraph below). The lander gives `PLAN land <ID>` in the background and waits with `PLAN wait <ID>` (one line when
+the landing ends, one call per 9 minutes at most); after each landing `PLAN start <next>` moves the next stacked step's own
+commits onto main's tip. Section 4.2 (`ahead`) is not used by the roles.
+
+The fill rule (mend M-014, the owner's plan of 11-27, B1): a measuring step (its card says "This is a measuring step"; a helper
+measures it on the tablet once the step before it has landed) is not written by a writer. While it is the next step in plan order,
+`PLAN stack` writes instead the next step in plan order whose package needs are met (`FILL:` in its output), and again after each,
+up to 8 fill steps in one stack. The order inside a package is kept, a step whose need is not landed or not written is never
+offered, a blocked step still holds what needs it, and while the next step in order is a code step nothing is filled. Each fill
+step has its own branch on the last step written. The stack lands in the order written, with one rule: `PLAN start` of a fill step
+waits until the step it stands on has landed and while a stacked step of package G10 (a pacing step) has its needs landed, so the
+lander lands the G10 step first (`PLAN status` and `PLAN stack --list` list it first). A fill step lands when the gate is free.
+
+The batch (mend M-018): `PLAN batch <ID> <ID> ...` lands written steps with one run of the gate, each from its branch
+`native/<ID>`, without checking out or writing any work folder: up to 4 steps of either agent, the steps of package G10 in a batch
+of their own, up to 6. A step in it needs what a single landing needs (its own commits, a clean folder where its branch is checked
+out, the hand-off sheet, its needs landed or in the batch). A batch that fails is halved: what passes lands, the failed step is
+named, a step that needs it is held (`LANDER.md` section 1b; `docs/plan/04-GATE-AND-MAIN.md` section 15).
+
+The second PC (mend M-024, M-032): beside the main gate, the tip is proved on Icarus (the Windows build and unit tests,
+harness/self, the Linux build, unit tests and both sanitizer sets); main moves only when both passed. A `KIND fail icarus/<step>` line is a failure of the change's like
+any other: its logs are in the folder the line above it names, and the fix goes on the step's branch. A line `gate.py: Icarus: ...`
+saying nothing was proved needs nothing: the main gate runs every check itself, as always (`docs/plan/04-GATE-AND-MAIN.md` section 19).
+
+| Simple: the lander fixes it, at most 2 tries a step | Hard: `PLAN hard <ID> "<line>"`, a report of at most 30 lines, then the fixer |
+| --- | --- |
+| a missing line of the strictness log, a document or the ledger; a repository check's message on a document or a tool's text; a declared picture whose `PICTURES-CHANGE.txt` line is missing; a landing not judged (once more; again: the mend, section 9) | any game, engine, picture, step-hash, replay, speed, crash or lost-draw failure the sheet did not predict; a rule of the code; commits that do not apply on main; any fix under `runtime/`, `native/`, `platform/` or `crates/`, or of a test's expectation |
+
+The budget (`COORDINATOR.md` section 4): before each phase the coordinator reads the weekly usage. The line runs from
+74% at 2026-11-24 00:00 to 97% at the reset, 2026-11-27 20:00: allowed = 74 + 23 x hours / 92; after a reset, 97 x hours
+since it / 168. Over the line no Opus phase starts (the coordinator waits an hour at a time); at 97% everything waits
+for the reset.
+
+Sections 3, 4.2, 13 and 14 were the single agent's: the coordinator's file holds what of them still stands (the
+wake-up, keeping the PC awake, when nothing can start, the end). A test tool's fault is mended as section 9 says, with
+the coordinator in the agent's place: it opens the mend, fills the sheet from the lander's report and starts the one
+mender. The progress page fetches its data live (section 12 and `docs/plan/04-GATE-AND-MAIN.md` section 17): it needs no
+publishing after a landing.

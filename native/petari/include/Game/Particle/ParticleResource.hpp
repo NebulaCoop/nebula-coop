@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Game/Render/TypedDraw.hpp"
 
 class NebulaArena;
 struct EmitterWork;
@@ -107,7 +108,6 @@ public:
         bool mExTex;
         u8 mLoadTex;  // LoadTex
         u8 mTexCrd;   // TexCrd
-        bool mPosMtxCam;
         u8 mSize;          // Size (no Size_TexCrdAnim)
         u8 mEmitterColor;  // EmitterColor
         // Each particle's draw.
@@ -117,7 +117,6 @@ public:
         u8 mParticleColor;  // ParticleColor
         // The children's draw.
         u8 mChildStripe;  // Stripe
-        bool mChildPosMtxCam;
         bool mChildPrmEnv;
         u8 mChildShape;  // Shape
         u8 mChildSize;   // Size (no Size_TexCrdAnim)
@@ -137,4 +136,12 @@ public:
     u32 mUsrIdx;
     u32 mFieldBlockNum;
     u32 mKeyBlockNum;
+    // P-150: the particle material of the base shape's draws (0) and the children's (1), made once from the resource's
+    // fixed values (its stage modes, alpha test, indirect matrix and coordinate animation).
+    SiteMaterial mMaterials[2];
+    bool mMaterialMade[2];
+    // The workers' pass (G3.5): its emitters go to one bucket, calculated in list order on one thread, as their calcs
+    // share the resource's field and key blocks. The pass it was last bucketed in (the manager's count) and its bucket.
+    u32 mBucketStamp;
+    u32 mBucket;
 };

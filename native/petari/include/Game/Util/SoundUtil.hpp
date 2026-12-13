@@ -75,7 +75,7 @@ namespace MR {
     void startSystemME(const char*);
     s32 getMapSoundCodeFoot(const LiveActor*);
     void setMapSondCodeGravity(const LiveActor*, s32);
-    void startTalkSound(u8, const LiveActor*);
+    void startTalkSound(s32, const LiveActor*);
     void startRemixSound(s32 melodyNo, s32 noteNo, f32 beatLength);
     s32 getRemixMelodyNoteNum(s32);
     void limitedSound(const char*, s32 delay);
@@ -88,9 +88,12 @@ namespace MR {
     void moveVolumeStageBGMForNoteFairy(f32 volume, u32 fadeTime);
     SoundHandle* startLastStageBGM();
     bool isPlayingStageBgm();
-    bool isPlayingStageBgmID(u32);
+    // The stage music's own time played, in steps (its stream's place on the step clock, P-206); -1 when no stream
+    // plays it.
+    s32 getStageBgmPlayedSteps();
+    bool isPlayingStageBgmID(SoundID);
     bool isPlayingStageBgmName(const char*);
-    bool isStopOrFadeoutStageBgmID(u32);
+    bool isStopOrFadeoutStageBgmID(SoundID);
     bool isStopOrFadeoutBgmName(const char*);
     bool isPreparedStageBgm();
     void setStageBGMState(s32 state, u32 time);
@@ -98,7 +101,7 @@ namespace MR {
     SoundHandle* startSubBGM(const char*, bool lock);
     void stopSubBGM(u32 fadeTime);
     void moveVolumeSubBGM(f32 volume, u32 fadeTime);
-    bool isPlayingSubBgmID(u32);
+    bool isPlayingSubBgmID(SoundID);
     void playLevelMarioPinchBGM(bool secondPinch);
     void stopMarioPinchBGMSoon();
     void submitTrigSE();

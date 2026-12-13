@@ -27,11 +27,17 @@
 //    its place, times the override's colour. MaterialEntry::draw reads the copies when it draws.
 //  - Parts: MeshEntry::Flag_ModHidden on the meshes of a joint and its children (the draw passes them over); the
 //    override keeps which it hid, a bit a mesh, and clears those at its end.
-//  - Scale: the model's draw pose (Model::viewCalc's capture of its joints, which the draw, the shadows and the tracer
+//  - Scale: the model's draw pose (Model::viewCalc's capture of its joints, which the draw and the shadows
 //    read) scaled about the actor's base in the base's own axes; the joints themselves (the game's logic, its hit
 //    sensors) stay the game's. A frame's pose is captured again from the joints next frame, so nothing compounds.
 // The end (release, the mod's end, the actor's death) puts back what the game wrote where the copy still holds this
 // override's value, and shows its hidden meshes; at the scene's end nothing is touched (its memory is going).
+//
+// Overrides of one model, of one mod or several, act as one (M-070): the first of them in the table (the lead) keeps
+// the record of what the game wrote and writes, once a frame, the game's value (or the newest override's parameter)
+// times every override's colour; the pose is scaled once, by every override's scale. A mesh stays hidden while any
+// override hides it. An override's end leaves the others' values: the record goes to the next of the model, and the
+// game's values come back only when no override of the model colours it.
 //
 // No cost with no mod: frame() and released() are one load each while no override lives.
 
@@ -47,12 +53,17 @@ namespace luma {
                 const u32 cMissingCode = 101;   // Service.Argument names what is missing (no rows of its own)
                 const s32 kAllMaterials = -1;
 
+                // A register in 255ths, rounded to its step (each channel -1024 to 1023 for -4 to 4).
+                struct Steps {
+                    s16 r, g, b, a;
+                };
+
                 // What the game wrote last and what this wrote, a material.
                 struct MaterialState {
                     NebulaColor8 game8[kColours8];
                     NebulaColor8 wrote8[kColours8];
-                    NebulaColor16 game16[kColours16];
-                    NebulaColor16 wrote16[kColours16];
+                    Steps game16[kColours16];
+                    Steps wrote16[kColours16];
                     bool seen;
                 };
 
@@ -149,22 +160,38 @@ namespace luma {
 
                 // ---- Colours ----
 
-                NebulaColor8* colour8(Material* pMaterial, u32 which) {
+                // Colour `which` of a material (material 0 1, ambient 0 1, constant 0 to 3) in the console's bytes,
+                // and its setter, which marks the material when the value changes.
+                NebulaColor8 colour8(const Material* pMaterial, u32 which) {
+                    const MaterialSources& rSources = pMaterial->mSources;
+                    return colorBytes(which < 2 ? rSources.getMaterialColor(which)
+                                      : which < 4 ? rSources.getAmbientColor(which - 2)
+                                                  : rSources.getConstant(which - 4));
+                }
+
+                void setColour8(Material* pMaterial, u32 which, NebulaColor8 colour) {
+                    f32 value[4];
+                    colorFromBytes(colour, value);
                     if (which < 2) {
-                        return &pMaterial->mMaterialColor[which];
+                        pMaterial->mSources.setMaterialColor(which, value);
+                    } else if (which < 4) {
+                        pMaterial->mSources.setAmbientColor(which - 2, value);
+                    } else {
+                        pMaterial->mSources.setConstant(which - 4, value);
                     }
-                    if (which < 4) {
-                        return &pMaterial->mAmbientColor[which - 2];
-                    }
-                    return &pMaterial->mConstants[which - 4];
                 }
 
                 bool same8(const NebulaColor8& rA, const NebulaColor8& rB) {
                     return rA.r == rB.r && rA.g == rB.g && rA.b == rB.b && rA.a == rB.a;
                 }
 
-                bool same16(const NebulaColor16& rA, const NebulaColor16& rB) {
+                bool same16(const Steps& rA, const Steps& rB) {
                     return rA.r == rB.r && rA.g == rB.g && rA.b == rB.b && rA.a == rB.a;
+                }
+
+                Steps stepsOf(const f32* pColor) {
+                    return {static_cast< s16 >(colorStep(pColor[0], -32768, 32767)), static_cast< s16 >(colorStep(pColor[1], -32768, 32767)),
+                            static_cast< s16 >(colorStep(pColor[2], -32768, 32767)), static_cast< s16 >(colorStep(pColor[3], -32768, 32767))};
                 }
 
                 u8 byte(f32 value) {
@@ -177,17 +204,78 @@ namespace luma {
                     return static_cast< s16 >(clamped < 0.0f ? clamped - 0.5f : clamped + 0.5f);
                 }
 
-                // The parameter in the game's value's place for material `index`, colour `which`, or null.
-                const Param* paramFor(const Inst& rInst, u32 index, u32 which) {
+                // The parameter in the game's value's place for material `index`, colour `which`, or null: of the
+                // model's overrides from `lead` on, the newest override's (the highest handle), its latest set.
+                const Param* paramFor(u32 lead, u32 index, u32 which) {
                     const Param* pFound = nullptr;
-                    for (u32 i = 0; i < rInst.paramCount; i++) {
-                        const Param& rParam = rInst.params[i];
-                        if (rParam.which == which &&
-                            (rParam.material == kAllMaterials || rParam.material == static_cast< s32 >(index))) {
-                            pFound = &rParam;  // the latest set wins
+                    LumaHandle foundHandle = 0;
+                    const Model* const pModel = sInsts[lead].model;
+                    for (u32 n = lead; n < sHigh; n++) {
+                        const Inst& rInst = sInsts[n];
+                        if (rInst.handle == 0 || rInst.model != pModel || rInst.handle < foundHandle) {
+                            continue;
+                        }
+                        for (u32 i = 0; i < rInst.paramCount; i++) {
+                            const Param& rParam = rInst.params[i];
+                            if (rParam.which == which &&
+                                (rParam.material == kAllMaterials || rParam.material == static_cast< s32 >(index))) {
+                                pFound = &rParam;  // the latest set wins
+                                foundHandle = rInst.handle;
+                            }
                         }
                     }
                     return pFound;
+                }
+
+                // ---- One model's overrides together (M-070) ----
+
+                // The first live override of slot `index`'s model in the table: the one that writes for them all.
+                u32 leadOf(u32 index) {
+                    const Model* const pModel = sInsts[index].model;
+                    for (u32 n = 0; n < index; n++) {
+                        if (sInsts[n].handle != 0 && sInsts[n].model == pModel) {
+                            return n;
+                        }
+                    }
+                    return index;
+                }
+
+                // Another live override of the model, the first in the table, or null.
+                Inst* otherOf(const Inst& rInst) {
+                    for (u32 n = 0; n < sHigh; n++) {
+                        if (&sInsts[n] != &rInst && sInsts[n].handle != 0 && sInsts[n].model == rInst.model) {
+                            return &sInsts[n];
+                        }
+                    }
+                    return nullptr;
+                }
+
+                // The record of what the game wrote, and the pose's last scaled stamp, moved to `rTo` (an override's
+                // end, or a newer override taking a lower slot and so the lead).
+                void handOver(Inst& rFrom, Inst& rTo) {
+                    if (rTo.materials == nullptr && rFrom.materials != nullptr) {
+                        rTo.materials = rFrom.materials;
+                        rTo.materialCount = rFrom.materialCount;
+                        rTo.coloured = rFrom.coloured;
+                        rFrom.materials = nullptr;
+                        rFrom.materialCount = 0;
+                        rFrom.coloured = false;
+                    }
+                    if (rFrom.scaledStamp > rTo.scaledStamp) {
+                        rTo.scaledStamp = rFrom.scaledStamp;
+                    }
+                }
+
+                // A mesh of this override's model that another override of it hides.
+                bool hiddenByOther(const Inst& rInst, u32 mesh) {
+                    for (u32 n = 0; n < sHigh; n++) {
+                        const Inst& rOther = sInsts[n];
+                        if (&rOther != &rInst && rOther.handle != 0 && rOther.model == rInst.model && rOther.hidden != nullptr &&
+                            mesh < rOther.meshCount && (rOther.hidden[mesh / 32u] & (1u << (mesh % 32u))) != 0) {
+                            return true;
+                        }
+                    }
+                    return false;
                 }
 
                 // The materials as copies of the model's own, and their states (once).
@@ -213,63 +301,58 @@ namespace luma {
                     return true;
                 }
 
-                // This frame's colours: the game's value (or the parameter), times the colour; or, `restore`, the
-                // game's value back where this override's still stands.
-                void writeColours(Inst& rInst, bool restore) {
-                    const f32 m[4] = {static_cast< f32 >(rInst.colour >> 24) / 255.0f, static_cast< f32 >(rInst.colour >> 16 & 255u) / 255.0f,
-                                      static_cast< f32 >(rInst.colour >> 8 & 255u) / 255.0f, static_cast< f32 >(rInst.colour & 255u) / 255.0f};
+                // This frame's colours, by the lead (slot `lead`) for its model's overrides: the game's value (or the
+                // newest parameter) times m, every override's colour multiplied; or, `restore`, the game's value back
+                // where the overrides' value still stands.
+                void writeColours(u32 lead, const f32* m, bool restore) {
+                    Inst& rInst = sInsts[lead];
                     for (u32 i = 0; i < rInst.materialCount; i++) {
                         Material* const pMaterial = rInst.model->mMaterials[i];
                         MaterialState& rState = rInst.materials[i];
-                        bool changed = false;
                         for (u32 k = 0; k < kColours8; k++) {
-                            NebulaColor8* const pColour = colour8(pMaterial, k);
-                            if (!rState.seen || !same8(*pColour, rState.wrote8[k])) {
-                                rState.game8[k] = *pColour;  // the game wrote it (or it is the first look)
+                            const NebulaColor8 colour = colour8(pMaterial, k);
+                            if (!rState.seen || !same8(colour, rState.wrote8[k])) {
+                                rState.game8[k] = colour;  // the game wrote it (or it is the first look)
                             }
                             NebulaColor8 value = rState.game8[k];
                             if (!restore) {
                                 f32 c[4] = {static_cast< f32 >(value.r), static_cast< f32 >(value.g), static_cast< f32 >(value.b),
                                             static_cast< f32 >(value.a)};
-                                if (const Param* pParam = paramFor(rInst, i, k); pParam != nullptr) {
+                                if (const Param* pParam = paramFor(lead, i, k); pParam != nullptr) {
                                     for (u32 j = 0; j < 4; j++) {
                                         c[j] = pParam->value[j] * 255.0f;
                                     }
                                 }
                                 value = {byte(c[0] * m[0]), byte(c[1] * m[1]), byte(c[2] * m[2]), byte(c[3] * m[3])};
                             }
-                            if (!same8(*pColour, value)) {
-                                *pColour = value;
-                                changed = true;
+                            if (!same8(colour, value)) {
+                                setColour8(pMaterial, k, value);  // the renderer takes its rows again
                             }
                             rState.wrote8[k] = value;
                         }
                         for (u32 k = 0; k < kColours16; k++) {
-                            NebulaColor16* const pColour = &pMaterial->mRegisters[k];
-                            if (!rState.seen || !same16(*pColour, rState.wrote16[k])) {
-                                rState.game16[k] = *pColour;
+                            const Steps colour = stepsOf(pMaterial->mSources.getRegister(k));
+                            if (!rState.seen || !same16(colour, rState.wrote16[k])) {
+                                rState.game16[k] = colour;
                             }
-                            NebulaColor16 value = rState.game16[k];
+                            Steps value = rState.game16[k];
                             if (!restore) {
                                 f32 c[4] = {static_cast< f32 >(value.r), static_cast< f32 >(value.g), static_cast< f32 >(value.b),
                                             static_cast< f32 >(value.a)};
-                                if (const Param* pParam = paramFor(rInst, i, kColours8 + k); pParam != nullptr) {
+                                if (const Param* pParam = paramFor(lead, i, kColours8 + k); pParam != nullptr) {
                                     for (u32 j = 0; j < 4; j++) {
                                         c[j] = pParam->value[j] * 255.0f;
                                     }
                                 }
                                 value = {tenBits(c[0] * m[0]), tenBits(c[1] * m[1]), tenBits(c[2] * m[2]), tenBits(c[3] * m[3])};
                             }
-                            if (!same16(*pColour, value)) {
-                                *pColour = value;
-                                changed = true;
+                            if (!same16(colour, value)) {
+                                const f32 floats[4] = {value.r / 255.0f, value.g / 255.0f, value.b / 255.0f, value.a / 255.0f};
+                                pMaterial->mSources.setRegister(k, floats);
                             }
                             rState.wrote16[k] = value;
                         }
                         rState.seen = true;
-                        if (changed) {
-                            pMaterial->touch();  // the renderer takes its rows again
-                        }
                     }
                 }
 
@@ -285,8 +368,10 @@ namespace luma {
                         const u32 bit = 1u << (mesh % 32u);
                         if (show) {
                             if ((rInst.hidden[mesh / 32u] & bit) != 0) {
-                                pEntry->offFlag(MeshEntry::Flag_ModHidden);
                                 rInst.hidden[mesh / 32u] &= ~bit;
+                                if (!hiddenByOther(rInst, mesh)) {
+                                    pEntry->offFlag(MeshEntry::Flag_ModHidden);  // one flag a mesh: shown when none hides it
+                                }
                             }
                         } else {
                             pEntry->onFlag(MeshEntry::Flag_ModHidden);
@@ -303,7 +388,7 @@ namespace luma {
                         return;
                     }
                     for (u32 mesh = 0; mesh < rInst.meshCount; mesh++) {
-                        if ((rInst.hidden[mesh / 32u] & (1u << (mesh % 32u))) != 0) {
+                        if ((rInst.hidden[mesh / 32u] & (1u << (mesh % 32u))) != 0 && !hiddenByOther(rInst, mesh)) {
                             rInst.model->getMeshEntry(mesh)->offFlag(MeshEntry::Flag_ModHidden);
                         }
                     }
@@ -312,13 +397,14 @@ namespace luma {
 
                 // ---- Scale ----
 
-                bool scaled(const Inst& rInst) {
-                    return rInst.scale[0] != 1.0f || rInst.scale[1] != 1.0f || rInst.scale[2] != 1.0f;
+                bool scaled(const f32* pScale) {
+                    return pScale[0] != 1.0f || pScale[1] != 1.0f || pScale[2] != 1.0f;
                 }
 
-                // The draw pose about its base: each joint J' = A J with A = R S R^T (R the base's turn), its place
+                // The draw pose about its base, by the lead for its model's overrides (pScale every override's
+                // scale multiplied): each joint J' = A J with A = R S R^T (R the base's turn), its place
                 // t' = b + A (t - b). The pose's "no scale" bits cleared: its normals are worked out again.
-                void scalePose(Inst& rInst) {
+                void scalePose(Inst& rInst, const f32* pScale) {
                     ModelPose* const pPose = rInst.model->getDrawPose();
                     if (pPose != &rInst.model->mPose || pPose->mJointCount == 0 ||
                         (rInst.scaledStamp != 0 && pPose->mStamp == rInst.scaledStamp)) {
@@ -328,8 +414,8 @@ namespace luma {
                     f32 a[3][3];
                     for (u32 r = 0; r < 3; r++) {
                         for (u32 c = 0; c < 3; c++) {
-                            a[r][c] = b[r][0] * rInst.scale[0] * b[c][0] + b[r][1] * rInst.scale[1] * b[c][1] +
-                                      b[r][2] * rInst.scale[2] * b[c][2];
+                            a[r][c] = b[r][0] * pScale[0] * b[c][0] + b[r][1] * pScale[1] * b[c][1] +
+                                      b[r][2] * pScale[2] * b[c][2];
                         }
                     }
                     for (u32 j = 0; j < pPose->mJointCount; j++) {
@@ -360,13 +446,28 @@ namespace luma {
                     for (u32 mesh = 0; rInst.hidden != nullptr && mesh < rInst.meshCount; mesh++) {
                         hidden += (rInst.hidden[mesh / 32u] >> (mesh % 32u)) & 1u;
                     }
-                    char json[320];
+                    // The model as every override of it leaves it (M-070): its meshes a mod hides ("flagged"), and
+                    // material 0's first colour as the game wrote it ("g0") and as written ("w0"), r g b in one number.
+                    u32 flagged = 0;
+                    for (u32 mesh = 0; mesh < rInst.meshCount; mesh++) {
+                        flagged += rInst.model->getMeshEntry(mesh)->checkFlag(MeshEntry::Flag_ModHidden) ? 1u : 0u;
+                    }
+                    const Inst& rLead = sInsts[leadOf(static_cast< u32 >(&rInst - sInsts))];
+                    u32 game0 = 0;
+                    u32 wrote0 = 0;
+                    if (rLead.materials != nullptr && rLead.materialCount != 0 && rLead.materials[0].seen) {
+                        const NebulaColor8& rGame = rLead.materials[0].game8[0];
+                        const NebulaColor8& rWrote = rLead.materials[0].wrote8[0];
+                        game0 = static_cast< u32 >(rGame.r) << 16 | static_cast< u32 >(rGame.g) << 8 | rGame.b;
+                        wrote0 = static_cast< u32 >(rWrote.r) << 16 | static_cast< u32 >(rWrote.g) << 8 | rWrote.b;
+                    }
+                    char json[384];
                     nebula_snprintf(json, sizeof(json),
                                     "{\"mod\":%s,\"colour\":%u,\"params\":%u,\"materials\":%u,\"hidden\":%u,\"sx\":%.3f,"
-                                    "\"sy\":%.3f,\"sz\":%.3f}",
+                                    "\"sy\":%.3f,\"sz\":%.3f,\"flagged\":%u,\"g0\":%u,\"w0\":%u}",
                                     mod, static_cast< unsigned >(rInst.colour), rInst.paramCount, rInst.materialCount, hidden,
                                     static_cast< double >(rInst.scale[0]), static_cast< double >(rInst.scale[1]),
-                                    static_cast< double >(rInst.scale[2]));
+                                    static_cast< double >(rInst.scale[2]), flagged, game0, wrote0);
                     u32 hash = 2166136261u;
                     for (const char* p = json; *p != 0; p++) {
                         hash = (hash ^ static_cast< u8 >(*p)) * 16777619u;
@@ -383,9 +484,15 @@ namespace luma {
 
                 // The override's end: `touch` false at the scene's end (its memory is going: nothing is put back).
                 void end(Inst& rInst, const char* pWhy, bool touch) {
+                    if (Inst* const pOther = otherOf(rInst); pOther != nullptr) {
+                        // The model keeps overrides: they write without this one's colour and scale from the next
+                        // frame, from the record of the game's values this kept.
+                        handOver(rInst, *pOther);
+                    }
                     if (touch) {
                         if (rInst.coloured && rInst.materials != nullptr) {
-                            writeColours(rInst, true);
+                            const f32 none[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                            writeColours(static_cast< u32 >(&rInst - sInsts), none, true);
                         }
                         showAll(rInst);
                     }
@@ -409,8 +516,11 @@ namespace luma {
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
                     }
-                    LiveActor* const pActor = static_cast< LiveActor* >(actor);
-                    const char* pWrong = pActor == nullptr ? "actor" : pOut == nullptr ? "out" : nullptr;
+                    // The mod's actor and out through the scene's actor list and the kernel (M-029).
+                    LiveActor* const pActor = lumacore::liveActorOf(actor);
+                    const char* pWrong = pActor == nullptr                                 ? "actor"
+                                         : luma_out_ready(sKernel, pMod, pOut) != LUMA_OK ? "out"
+                                                                                          : nullptr;
                     if (pWrong == nullptr && (!lumacore::isA(lumacore::classOf(pActor), lumacore::kClassId< LiveActor >) ||
                                               MR::isDead(pActor) || pActor->mModelManager == nullptr ||
                                               MR::getModel(pActor) == nullptr)) {
@@ -432,7 +542,7 @@ namespace luma {
                             }
                         } else if (sInsts[i].mod == pMod) {
                             if (sInsts[i].actor == pActor) {
-                                *pOut = sInsts[i].handle;  // the one it has on this actor already
+                                (void)luma_value_out(sKernel, pMod, pOut, sInsts[i].handle);  // the one it has on this actor already
                                 return LUMA_OK;
                             }
                             own++;
@@ -466,7 +576,7 @@ namespace luma {
                         nebula_snprintf(json, sizeof(json), "{\"mod\":%s,\"meshes\":%u}", mod, rInst.meshCount);
                         luma::modlog::fact(key, json);
                     }
-                    *pOut = rInst.handle;
+                    (void)luma_value_out(sKernel, pMod, pOut, rInst.handle);
                     return LUMA_OK;
                 }
 
@@ -479,12 +589,31 @@ namespace luma {
                     return LUMA_OK;
                 }
 
-                int32_t svcSetMaterialParam(const LumaMod* pMod, LumaDrawInst inst, const char* pMaterial, const char* pName,
-                                            const float* pValue) {
+                int32_t svcSetMaterialParam(const LumaMod* pMod, LumaDrawInst inst, const char* pMaterialGiven,
+                                            const char* pNameGiven, const float* pValueGiven) {
                     const char* const pWhere = "draw.inst.set_material_param";
                     Inst* pInst = nullptr;
                     if (const s32 status = enterInst(pMod, pWhere, inst, &pInst); status != LUMA_OK) {
                         return status;
+                    }
+                    // The mod's texts and value through the kernel (M-029).
+                    char pMaterialText[1024];
+                    const char* const pMaterial = pMaterialGiven != nullptr ? pMaterialText : nullptr;
+                    if (pMaterialGiven != nullptr && luma_text_in(sKernel, pMod, pMaterialGiven, pMaterialText) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "material", nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    char pNameText[1024];
+                    const char* const pName = pNameGiven != nullptr ? pNameText : nullptr;
+                    if (pNameGiven != nullptr && luma_text_in(sKernel, pMod, pNameGiven, pNameText) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "name", nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    float pValueCopy[4];
+                    const float* const pValue = pValueGiven != nullptr ? pValueCopy : nullptr;
+                    if (pValueGiven != nullptr && sKernel->copy_in(pMod, pValueCopy, pValueGiven, sizeof(pValueCopy)) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "value", nullptr);
+                        return LUMA_E_ARGUMENT;
                     }
                     u32 which = kColours8 + kColours16;
                     for (u32 i = 0; pName != nullptr && i < kColours8 + kColours16; i++) {
@@ -556,11 +685,17 @@ namespace luma {
                     return LUMA_E_ABSENT;  // 1.0's contract call; a draw texture on a model's map is a later 1.x
                 }
 
-                int32_t svcSetVisible(const LumaMod* pMod, LumaDrawInst inst, const char* pPart, int32_t on) {
+                int32_t svcSetVisible(const LumaMod* pMod, LumaDrawInst inst, const char* pPartGiven, int32_t on) {
                     const char* const pWhere = "draw.inst.set_visible";
                     Inst* pInst = nullptr;
                     if (const s32 status = enterInst(pMod, pWhere, inst, &pInst); status != LUMA_OK) {
                         return status;
+                    }
+                    char pPartText[1024];
+                    const char* const pPart = pPartGiven != nullptr ? pPartText : nullptr;
+                    if (pPartGiven != nullptr && luma_text_in(sKernel, pMod, pPartGiven, pPartText) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "part", nullptr);
+                        return LUMA_E_ARGUMENT;
                     }
                     Joint* pJoint = nullptr;
                     if (pPart != nullptr) {
@@ -592,11 +727,17 @@ namespace luma {
                     return LUMA_OK;
                 }
 
-                int32_t svcSetScale(const LumaMod* pMod, LumaDrawInst inst, const float* pScale) {
+                int32_t svcSetScale(const LumaMod* pMod, LumaDrawInst inst, const float* pScaleGiven) {
                     const char* const pWhere = "draw.inst.set_scale";
                     Inst* pInst = nullptr;
                     if (const s32 status = enterInst(pMod, pWhere, inst, &pInst); status != LUMA_OK) {
                         return status;
+                    }
+                    float pScaleCopy[3];
+                    const float* const pScale = pScaleGiven != nullptr ? pScaleCopy : nullptr;
+                    if (pScaleGiven != nullptr && sKernel->copy_in(pMod, pScaleCopy, pScaleGiven, sizeof(pScaleCopy)) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "scale", nullptr);
+                        return LUMA_E_ARGUMENT;
                     }
                     for (u32 j = 0; j < 3; j++) {
                         if (pScale == nullptr || !(pScale[j] > 0.0f && pScale[j] <= LUMA_DRAW_INST_SCALE_MOST)) {
@@ -680,15 +821,37 @@ namespace luma {
                         end(rInst, "actor", true);
                         continue;
                     }
-                    const bool colours = rInst.colour != 0xFFFFFFFFu || rInst.paramCount != 0;
-                    if (colours || rInst.coloured) {
-                        if (ownMaterials(rInst)) {
-                            writeColours(rInst, !colours);
-                            rInst.coloured = colours;
+                    if (leadOf(i) == i) {
+                        // The model's overrides as one: their colours and scales multiplied, written once.
+                        f32 m[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                        f32 scale[3] = {1.0f, 1.0f, 1.0f};
+                        bool colours = false;
+                        for (u32 n = i; n < sHigh; n++) {
+                            Inst& rMember = sInsts[n];
+                            if (rMember.handle == 0 || rMember.model != rInst.model || MR::isDead(rMember.actor)) {
+                                continue;
+                            }
+                            if (n != i) {
+                                handOver(rMember, rInst);  // a record an earlier lead kept
+                            }
+                            m[0] *= static_cast< f32 >(rMember.colour >> 24) / 255.0f;
+                            m[1] *= static_cast< f32 >(rMember.colour >> 16 & 255u) / 255.0f;
+                            m[2] *= static_cast< f32 >(rMember.colour >> 8 & 255u) / 255.0f;
+                            m[3] *= static_cast< f32 >(rMember.colour & 255u) / 255.0f;
+                            for (u32 j = 0; j < 3; j++) {
+                                scale[j] *= rMember.scale[j];
+                            }
+                            colours = colours || rMember.colour != 0xFFFFFFFFu || rMember.paramCount != 0;
                         }
-                    }
-                    if (scaled(rInst)) {
-                        scalePose(rInst);
+                        if (colours || rInst.coloured) {
+                            if (ownMaterials(rInst)) {
+                                writeColours(i, m, !colours);
+                                rInst.coloured = colours;
+                            }
+                        }
+                        if (scaled(scale)) {
+                            scalePose(rInst, scale);
+                        }
                     }
                     if (facts) {
                         instFact(rInst);  // each frame to kFactFrames, then at each change (a scale set later: 2452)

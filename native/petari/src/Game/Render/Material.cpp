@@ -3,275 +3,282 @@
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/Model.hpp"
 #include "Game/Render/ModelData.hpp"
-#include "Game/Render/Transform.hpp"
 #include "Game/Render/GameTexture.hpp"
+#include "Game/System/NebulaArena.hpp"
 #include <nebula_format.h>
 #include <string.h>
 
 extern "C" const NebulaHostServices* nebula_host(void);
 
-CoordMatrix::CoordMatrix() {
-    memset(&mInfo, 0, sizeof(mInfo));
-    mInfo.mProjection = 1;
-    mInfo.mSRT.mScaleX = 1.0f;
-    mInfo.mSRT.mScaleY = 1.0f;
-    NebulaMtx44Identity(mInfo.mEffectMtx);
-    NebulaMtxIdentity(mMtx);
-}
-
-void CoordMatrix::setEffectMtx(const Mtx mtx) {
-    for (u32 r = 0; r < 3; r++) {
-        for (u32 c = 0; c < 4; c++) {
-            mInfo.mEffectMtx[r][c] = mtx[r][c];
-        }
-    }
-    mInfo.mEffectMtx[3][0] = 0.0f;
-    mInfo.mEffectMtx[3][1] = 0.0f;
-    mInfo.mEffectMtx[3][2] = 0.0f;
-    mInfo.mEffectMtx[3][3] = 1.0f;
-}
-
-// Maps of the world read the vertex stage's world rows: their own matrix starts from the world, not the eye.
-void CoordMatrix::calc() {
-    Mtx44 mtx1;
-    Mtx44 mtx2;
-
-    // [-1, 1] to texture space [0, 1], V flipped. The current forms carry the 0.5 offset through the third input
-    // (scaled by it), the old forms as a translation.
-    const Mtx cToUV = {
-        {0.5f, 0.0f, 0.5f, 0.0f}, {0.0f, -0.5f, 0.5f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f},
-    };
-    const Mtx cToUVOld = {
-        {0.5f, 0.0f, 0.0f, 0.5f}, {0.0f, -0.5f, 0.0f, 0.5f}, {0.0f, 0.0f, 1.0f, 0.0f},
-    };
-
-    // The animated SRT: Maya's order or the classic one about mCenter, in the current or the old form.
-    const auto makeSrt = [this](bool isOld, MtxPtr pDst) {
-        if (isOld) {
-            if (isMaya()) {
-                textureMtxMayaOld(mInfo.mSRT, pDst);
-            } else {
-                textureMtxOld(mInfo.mSRT, mInfo.mCenter, pDst);
-            }
-        } else if (isMaya()) {
-            textureMtxMaya(mInfo.mSRT, pDst);
-        } else {
-            textureMtx(mInfo.mSRT, mInfo.mCenter, pDst);
-        }
-    };
-
-    switch (getMode()) {
-    case CoordMatrixMode_Projmap:
-    case CoordMatrixMode_EnvmapEffectMtx:
-        makeSrt(false, mtx2);
-        NebulaMtxConcat(mtx2, cToUV, mtx2);
-        projConcat(mtx2, mInfo.mEffectMtx, mtx1);
-        NebulaMtxCopy(mtx1, mMtx);
-        break;
-    case CoordMatrixMode_ViewProjmap:
-        makeSrt(false, mtx2);
-        NebulaMtxConcat(mtx2, cToUV, mtx2);
-        projConcat(mtx2, mInfo.mEffectMtx, mMtx);
-        break;
-    case CoordMatrixMode_Envmap:
-        makeSrt(false, mtx1);
-        NebulaMtxConcat(mtx1, cToUV, mMtx);
-        break;
-    case CoordMatrixMode_EnvmapOldEffectMtx:
-        makeSrt(true, mtx2);
-        NebulaMtxConcat(mtx2, cToUVOld, mtx2);
-        projConcat(mtx2, mInfo.mEffectMtx, mtx1);
-        NebulaMtxCopy(mtx1, mMtx);
-        break;
-    case CoordMatrixMode_EnvmapOld:
-        makeSrt(true, mtx1);
-        NebulaMtxConcat(mtx1, cToUVOld, mMtx);
-        break;
-    case CoordMatrixMode_ProjmapBasic:
-    case CoordMatrixMode_ProjmapBasic2:
-        makeSrt(true, mtx2);
-        projConcat(mtx2, mInfo.mEffectMtx, mtx1);
-        NebulaMtxCopy(mtx1, mMtx);
-        break;
-    case CoordMatrixMode_ViewProjmapBasic:
-    case CoordMatrixMode_ViewProjmapBasic2:
-        makeSrt(true, mtx2);
-        projConcat(mtx2, mInfo.mEffectMtx, mMtx);
-        break;
-    default:
-        makeSrt(true, mMtx);
-        break;
-    }
-}
-
 namespace {
-    f32 sAmbient[2][4];
-    // Raised when an ambient colour takes another value: rows filled under one generation read the same colours.
-    u32 sAmbientGeneration = 1;
-
-    void setColor(f32* pOut, NebulaColor8 color) {
-        pOut[0] = color.r / 255.0f;
-        pOut[1] = color.g / 255.0f;
-        pOut[2] = color.b / 255.0f;
-        pOut[3] = color.a / 255.0f;
-    }
+    // The last material instance's id (FRAME-MODEL 2.11): ids are never given twice in a session. Given when a material is
+    // made (init, startCopy), in the order they are made, never in a draw.
+    u32 sLastInstance = 0;
 }  // namespace
-
-namespace MaterialAmbient {
-    void set(u32 channel, NebulaColor8 color) {
-        f32 value[4];
-        setColor(value, color);
-        f32* pAmbient = sAmbient[channel & 1];
-        if (memcmp(pAmbient, value, sizeof(value)) != 0) {
-            memcpy(pAmbient, value, sizeof(value));
-            sAmbientGeneration++;
-        }
-    }
-
-    const f32* get(u32 channel) {
-        return sAmbient[channel & 1];
-    }
-
-    u32 generation() {
-        return sAmbientGeneration;
-    }
-}  // namespace MaterialAmbient
-
-MaterialSlots::MaterialSlots(const MaterialSlots& rOther) : mSlots(nullptr), mCount(0) {
-    if (rOther.mCount != 0) {
-        mSlots = new MaterialSlot[rOther.mCount];
-        mCount = rOther.mCount;
-        for (u32 i = 0; i < mCount; i++) {
-            mSlots[i] = rOther.mSlots[i];
-            mSlots[i].mMatrix = rOther.mSlots[i].mMatrix != nullptr ? new CoordMatrix(*rOther.mSlots[i].mMatrix) : nullptr;
-        }
-    }
-}
-
-MaterialSlots::~MaterialSlots() {
-    for (u32 i = 0; i < mCount; i++) {
-        delete mSlots[i].mMatrix;
-    }
-    delete[] mSlots;
-}
-
-void MaterialSlots::grow(u32 count) {
-    if (count <= mCount) {
-        return;
-    }
-    MaterialSlot* pSlots = new MaterialSlot[count];
-    for (u32 i = 0; i < count; i++) {
-        if (i < mCount) {
-            pSlots[i] = mSlots[i];
-        } else {
-            pSlots[i].mTextureIndex = NEBULA_NONE32;
-            pSlots[i].mCoord.mType = 0;
-            pSlots[i].mCoord.mSource = 0;
-            pSlots[i].mCoord.mMatrix = NEBULA_COORD_IDENTITY;
-            pSlots[i].mMatrix = nullptr;
-        }
-    }
-    delete[] mSlots;
-    mSlots = pSlots;
-    mCount = count;
-}
 
 const NebulaModelSlot& Material::fileSlot(u32 slot) const {
     return mData->getSlot(mFile->first_slot + slot);
 }
 
-void Material::setCoordMatrix(u32 index, const CoordMatrix& rMatrix) {
-    MaterialSlot& rSlot = mSlots.at(index);
-    if (rSlot.mMatrix == nullptr) {
-        rSlot.mMatrix = new CoordMatrix(rMatrix);
-    } else {
-        *rSlot.mMatrix = rMatrix;
-    }
-    touch();
-}
-
 void Material::init(ModelData* pData, u32 index) {
     const NebulaModelMatl* pFile = pData->getMaterialFile(index);
-    const NebulaModelGx* pGx = pData->getGx(pFile->gx);
+    const NebulaModelSources* pStart = pData->getSources(pFile->sources);
     mFile = pFile;
-    mGx = pGx;
+    mFileSources = pStart;
     mData = pData;
     mNext = nullptr;
     mMesh = pFile->mesh != NEBULA_MODEL_NONE && pData->mMeshes != nullptr ? &pData->mMeshes[pFile->mesh] : nullptr;
     mJoint = pFile->joint != NEBULA_MODEL_NONE && pData->mJoints != nullptr ? &pData->mJoints[pFile->joint] : nullptr;
     mIndex = index;
-    mStamp = 0;
-    mTextureStamp = 0;
     mForms = nullptr;
     mSourceHash = pFile->name_hash;
     mFollowsView = false;
+    memset(&mInstance, 0, sizeof(mInstance));
+    mInstance.mId = ++sLastInstance;
 
-    mSlots.grow(pFile->slot_count);
+    mSources.growSlots(pFile->slot_count);
     for (u32 i = 0; i < pFile->slot_count; i++) {
-        mSlots.at(i).mTextureIndex = fileSlot(i).texture;
+        mSources.setTextureIndex(i, fileSlot(i).texture);
     }
     for (u32 i = 0; i < 2; i++) {
-        memcpy(&mMaterialColor[i], pGx->material_color[i], 4);
-        memcpy(&mAmbientColor[i], pGx->ambient_color[i], 4);
+        mSources.setMaterialColor(i, pStart->material_color[i]);
+        mSources.setAmbientColor(i, pStart->ambient_color[i]);
     }
     for (u32 i = 0; i < 4; i++) {
-        mRegisters[i].r = pGx->registers[i][0];
-        mRegisters[i].g = pGx->registers[i][1];
-        mRegisters[i].b = pGx->registers[i][2];
-        mRegisters[i].a = pGx->registers[i][3];
-        memcpy(&mConstants[i], pGx->constants[i], 4);
+        mSources.setRegister(i, pStart->registers[i]);
+        mSources.setConstant(i, pStart->constants[i]);
     }
-    mFog.mType = pGx->fog.type;
-    mFog.mStartZ = pGx->fog.start;
-    mFog.mEndZ = pGx->fog.end;
-    mFog.mNearZ = pGx->fog.near_z;
-    mFog.mFarZ = pGx->fog.far_z;
-    memcpy(&mFog.mColor, pGx->fog.color, 4);
+    FogInfo fog;
+    fog.mType = static_cast< u8 >(pStart->fog.curve | (pStart->fog.orthographic != 0 ? 8 : 0));
+    fog.mStartZ = pStart->fog.start;
+    fog.mEndZ = pStart->fog.end;
+    fog.mNearZ = pStart->fog.near_z;
+    fog.mFarZ = pStart->fog.far_z;
+    fog.mColor = colorBytes(pStart->fog.color);
+    mSources.setFog(fog);
 
-    for (u32 i = 0; i < pGx->coord_count; i++) {
-        const NebulaModelCoord& rFile = pData->getCoord(pGx->first_coord + i);
-        MaterialCoord& rCoord = mSlots.at(i).mCoord;
-        rCoord.mType = rFile.type;
-        rCoord.mSource = rFile.source;
-        rCoord.mMatrix = rFile.matrix;
+    for (u32 i = 0; i < pStart->coord_count; i++) {
+        const NebulaModelCoordinate& rFile = pData->getCoord(pStart->first_coord + i);
+        MaterialCoord coord;
+        coord.mInput = rFile.input;
+        coord.mRows = rFile.rows;
+        coord.mMatrix = rFile.matrix;
+        mSources.setCoord(i, coord);
     }
-    for (u32 i = 0; i < pGx->matrix_count; i++) {
-        const NebulaModelCoordMatrix& rFile = pData->getCoordMatrix(pGx->first_matrix + i);
-        MaterialSlot& rSlot = mSlots.at(rFile.slot);
-        if (rSlot.mMatrix == nullptr) {
-            rSlot.mMatrix = new CoordMatrix();
+    for (u32 i = 0; i < pStart->matrix_count; i++) {
+        const NebulaModelCoordMatrix& rFile = pData->getCoordMatrix(pStart->first_matrix + i);
+        if (mSources.getCoordMatrix(rFile.slot) == nullptr) {
+            mSources.setCoordMatrix(rFile.slot, CoordMatrix());
         }
-        CoordMatrix& rMatrix = *rSlot.mMatrix;
-        rMatrix.mInfo.mProjection = rFile.projection;
-        rMatrix.mInfo.mInfo = rFile.info;
-        rMatrix.mInfo.mCenter.x = rFile.center[0];
-        rMatrix.mInfo.mCenter.y = rFile.center[1];
-        rMatrix.mInfo.mCenter.z = rFile.center[2];
-        rMatrix.mInfo.mSRT.mScaleX = rFile.scale[0];
-        rMatrix.mInfo.mSRT.mScaleY = rFile.scale[1];
-        rMatrix.mInfo.mSRT.mRotation = rFile.rotation;
-        rMatrix.mInfo.mSRT.mTranslationX = rFile.translation[0];
-        rMatrix.mInfo.mSRT.mTranslationY = rFile.translation[1];
-        memcpy(rMatrix.mInfo.mEffectMtx, rFile.effect, sizeof(rFile.effect));
+        CoordMatrix& rMatrix = *mSources.getCoordMatrix(rFile.slot);
+        CoordMatrixInfo info = rMatrix.getInfo();
+        info.mProjection = rFile.projection;
+        info.mMode = rFile.mode;
+        info.mOrder = rFile.order;
+        info.mCenter.x = rFile.center[0];
+        info.mCenter.y = rFile.center[1];
+        info.mCenter.z = rFile.center[2];
+        info.mSRT.mScaleX = rFile.scale[0];
+        info.mSRT.mScaleY = rFile.scale[1];
+        info.mSRT.mRotation = rFile.rotation;
+        info.mSRT.mTranslationX = rFile.translation[0];
+        info.mSRT.mTranslationY = rFile.translation[1];
+        memcpy(info.mEffectMtx, rFile.effect, sizeof(rFile.effect));
+        rMatrix.setInfo(info);
         mFollowsView = mFollowsView || rMatrix.followsView() || ((pFile->flags & NEBULA_MATL_ON_BILLBOARD) != 0 && rMatrix.readsEye());
     }
     calc();
+    mLoadStamp = mSources.getStamp();
 }
 
-void Material::calc() {
-    bool changed = false;
-    for (u32 i = 0; i < mSlots.count(); i++) {
-        CoordMatrix* pMatrix = mSlots.find(i)->mMatrix;
+void Material::startCopy() {
+    mForms = nullptr;
+    memset(&mInstance, 0, sizeof(mInstance));
+    mInstance.mId = ++sLastInstance;
+}
+
+// The rows of the source CROW names, from this material's sources as they stand. A source the list or the cook gives
+// (the ambient pair, a warp matrix, the pass's values, none) has no rows here.
+void Material::fillSource(u32 source, u32 index, f32 (*pOut)[4], u32* pRows) const {
+    *pRows = 1;
+    switch (source) {
+    case NEBULA_SOURCE_REGISTER:
+        if (index < MaterialSources::cRegisters) {
+            memcpy(pOut[0], mSources.getRegister(index), sizeof(f32) * 4);
+            return;
+        }
+        break;
+    case NEBULA_SOURCE_CONSTANT:
+        if (index < MaterialSources::cConstants) {
+            memcpy(pOut[0], mSources.getConstant(index), sizeof(f32) * 4);
+            return;
+        }
+        break;
+    case NEBULA_SOURCE_MATERIAL_COLOR:
+        if (index < MaterialSources::cColors) {
+            memcpy(pOut[0], mSources.getMaterialColor(index), sizeof(f32) * 4);
+            return;
+        }
+        break;
+    case NEBULA_SOURCE_FOG:
+        memcpy(pOut[0], mSources.getFogRow(0), sizeof(f32) * 4);
+        return;
+    case NEBULA_SOURCE_FOG_COLOR:
+        memcpy(pOut[0], mSources.getFogRow(1), sizeof(f32) * 4);
+        return;
+    case NEBULA_SOURCE_MAP_SIZE: {
+        // xy the size of the map its scale comes from, zw the map's own; a map without a texture is 1 by 1.
+        const auto sizeOf = [this](u32 map, f32* pSize) {
+            const u32 number = getTextureIndex(map);
+            if (number == NEBULA_NONE32) {
+                pSize[0] = pSize[1] = 1.0f;
+            } else {
+                const ModelTexture* pTexture = mData->getTexture(number);
+                pSize[0] = pTexture->mWidth;
+                pSize[1] = pTexture->mHeight;
+            }
+        };
+        sizeOf(index, pOut[0] + 2);
+        const u32 map = index < mFile->slot_count ? fileSlot(index).scale_map : NEBULA_SLOT_NO_MAP;
+        if (map != NEBULA_SLOT_NO_MAP) {
+            sizeOf(map, pOut[0]);
+        } else {
+            pOut[0][0] = pOut[0][2];
+            pOut[0][1] = pOut[0][3];
+        }
+        return;
+    }
+    case NEBULA_SOURCE_COORD: {
+        // The coordinate's matrix as it stands (a billboard's eye rows unturned: the picture's view turns them, R3.7); the
+        // identity for a coordinate without one.
+        *pRows = 3;
+        for (u32 r = 0; r < 3; r++) {
+            pOut[r][0] = r == 0 ? 1.0f : 0.0f;
+            pOut[r][1] = r == 1 ? 1.0f : 0.0f;
+            pOut[r][2] = r == 2 ? 1.0f : 0.0f;
+            pOut[r][3] = 0.0f;
+        }
+        const MaterialCoord* pCoord = mSources.findCoord(index);
+        const u32 place = pCoord != nullptr ? pCoord->mMatrix : NEBULA_COORD_IDENTITY;
+        const CoordMatrix* pMatrix = place != NEBULA_COORD_IDENTITY ? getCoordMatrix(place) : nullptr;
         if (pMatrix != nullptr) {
-            Mtx before;
-            NebulaMtxCopy(pMatrix->getMtx(), before);
-            pMatrix->calc();
-            changed = changed || memcmp(before, pMatrix->getMtx(), sizeof(Mtx)) != 0;
+            for (u32 r = 0; r < 3; r++) {
+                memcpy(pOut[r], pMatrix->getMtx()[r], sizeof(f32) * 4);
+            }
+        }
+        return;
+    }
+    default:
+        break;
+    }
+    *pRows = 0;
+}
+
+namespace {
+    // A source a write can change: the ambient pair is the list's, a warp matrix and the alpha reference are the cook's,
+    // the replacing pass's values the draw's.
+    bool instanceSource(u32 source) {
+        return source == NEBULA_SOURCE_REGISTER || source == NEBULA_SOURCE_CONSTANT || source == NEBULA_SOURCE_MATERIAL_COLOR ||
+               source == NEBULA_SOURCE_FOG || source == NEBULA_SOURCE_FOG_COLOR || source == NEBULA_SOURCE_MAP_SIZE ||
+               source == NEBULA_SOURCE_COORD;
+    }
+}  // namespace
+
+u32 Material::instanceOf() {
+    if (!mInstance.mBuilt) {
+        if (mSources.getStamp() == mLoadStamp) {
+            return NEBULA_NONE32;
+        }
+        // Its first write: every source its forms name that a write can change, once each, in the order the forms name
+        // them.
+        const NebulaModelView& rView = mData->mView;
+        const auto sourceAt = [&](u32 form, u32 k) -> const NebulaModelRowSource& {
+            const NebulaModelFormEntry& rForm = mData->getForm(mFile->first_form + form);
+            const u32 at = k < rForm.vertex_row_count ? rForm.first_vertex_row + k : rForm.first_pixel_row + (k - rForm.vertex_row_count);
+            return mData->entry< NebulaModelRowSource >(rView.sources_at, rView.source_stride, at);
+        };
+        const auto rowsOf = [&](u32 form) {
+            const NebulaModelFormEntry& rForm = mData->getForm(mFile->first_form + form);
+            return rForm.vertex_row_count + rForm.pixel_row_count;
+        };
+        InstanceSource* pSources = nullptr;
+        u32 count = 0;
+        for (u32 pass = 0; pass < 2; pass++) {
+            count = 0;
+            for (u32 f = 0; f < mFile->form_count; f++) {
+                for (u32 k = 0; k < rowsOf(f); k++) {
+                    const NebulaModelRowSource& rSource = sourceAt(f, k);
+                    if (!instanceSource(rSource.source)) {
+                        continue;
+                    }
+                    // Named by an earlier row of any form: counted there.
+                    bool earlier = false;
+                    for (u32 g = 0; g <= f && !earlier; g++) {
+                        const u32 end = g < f ? rowsOf(g) : k;
+                        for (u32 j = 0; j < end && !earlier; j++) {
+                            const NebulaModelRowSource& rOther = sourceAt(g, j);
+                            earlier = rOther.source == rSource.source && rOther.index == rSource.index;
+                        }
+                    }
+                    if (earlier) {
+                        continue;
+                    }
+                    if (pSources != nullptr) {
+                        InstanceSource& rOut = pSources[count];
+                        memset(&rOut, 0, sizeof(rOut));
+                        rOut.mSource = rSource.source;
+                        rOut.mIndex = rSource.index;
+                    }
+                    count++;
+                }
+            }
+            if (pass == 0) {
+                if (count == 0) {
+                    break;
+                }
+                // In the material's arena, as the material: made at its first draw, while the arena that lasts
+                // the game is the current one (P-343).
+                pSources = new (NebulaArena::findFromRoot(this), 0) InstanceSource[count];
+            }
+        }
+        mInstance.mSources = pSources;
+        mInstance.mSourceCount = count;
+        mInstance.mBuilt = true;
+        mInstance.mFresh = true;
+    }
+    const u32 frame = Frame::number();
+    if (!mInstance.mFresh && mInstance.mFrame == frame) {
+        return mInstance.mId;
+    }
+    const bool whole = mInstance.mFresh || frame - mInstance.mFrame > NEBULA_INSTANCE_RESEND_LISTS;
+    mInstance.mFrame = frame;
+    if (!whole && mInstance.mSentStamp == mSources.getStamp()) {
+        return mInstance.mId;
+    }
+    u32 flags = whole ? static_cast< u32 >(NEBULA_FRAME_SOURCE_FIRST) : 0u;
+    for (u32 i = 0; i < mInstance.mSourceCount; i++) {
+        InstanceSource& rSource = mInstance.mSources[i];
+        f32 value[3][4];
+        u32 rows = 0;
+        fillSource(rSource.mSource, rSource.mIndex, value, &rows);
+        if (rows == 0) {
+            continue;
+        }
+        if (whole || rSource.mRows != rows || memcmp(rSource.mSent, value, rows * sizeof(value[0])) != 0) {
+            rSource.mRows = static_cast< u8 >(rows);
+            memcpy(rSource.mSent, value, rows * sizeof(value[0]));
+            Frame::addSource(mInstance.mId, rSource.mSource, rSource.mIndex, rows, flags, Frame::addSourceValues(value, rows));
+            flags = 0;
         }
     }
-    if (changed) {
-        touch();
-    }
+    mInstance.mSentStamp = mSources.getStamp();
+    mInstance.mFresh = false;
+    return mInstance.mId;
+}
+
+// Each matrix's calc says whether it was made again (CoordMatrix::calc); the sources mark the material then.
+void Material::calc() {
+    mSources.calcMatrices();
 }
 
 s32 Material::findForm(const FormKey& rKey) const {
@@ -291,156 +298,17 @@ const NebulaModelFormEntry* Material::getForm(s32 index) const {
     return &mData->getForm(mFile->first_form + static_cast< u32 >(index));
 }
 
-void Material::fillRow(u32 row, f32* pOut) const {
-    const bool stageColors = (mGx->flags & NEBULA_MATERIAL_HAS_STAGE_COLORS) != 0;
-    if (row >= NEBULA_ROW_COORD) {
-        const u32 at = row - NEBULA_ROW_COORD;
-        const u32 coord = at / 3;
-        const u32 r = at % 3;
-        pOut[0] = r == 0 ? 1.0f : 0.0f;
-        pOut[1] = r == 1 ? 1.0f : 0.0f;
-        pOut[2] = r == 2 ? 1.0f : 0.0f;
-        pOut[3] = 0.0f;
-        const MaterialSlot* pSlot = mSlots.find(coord);
-        const u32 place = pSlot != nullptr ? pSlot->mCoord.mMatrix : NEBULA_COORD_IDENTITY;
-        if (place != NEBULA_COORD_IDENTITY) {
-            const u32 number = place;
-            CoordMatrix* pMatrix = getCoordMatrix(number);
-            if (pMatrix != nullptr) {
-                memcpy(pOut, pMatrix->getMtx()[r], sizeof(f32) * 4);
-                if ((mFile->flags & NEBULA_MATL_ON_BILLBOARD) != 0 && pMatrix->readsEye()) {
-                    // A billboard's eye rows have turned to the eye; the coordinate reads the joint before that: world
-                    // input, under this view. A direction takes no translation of it.
-                    const f32 (*pView)[4] = ModelSys::mViewMtx;
-                    const f32 a0 = pOut[0], a1 = pOut[1], a2 = pOut[2];
-                    for (u32 c = 0; c < 3; c++) {
-                        pOut[c] = a0 * pView[0][c] + a1 * pView[1][c] + a2 * pView[2][c];
-                    }
-                    if (pSlot->mCoord.mSource == 0) {
-                        pOut[3] += a0 * pView[0][3] + a1 * pView[1][3] + a2 * pView[2][3];
-                    }
-                }
-            }
-        }
-        return;
-    }
-    if (row >= NEBULA_ROW_WARP) {
-        const u32 at = row - NEBULA_ROW_WARP;
-        const u32 warp = at / 2;
-        const u32 r = at % 2;
-        pOut[3] = 0.0f;
-        if ((mGx->flags & NEBULA_MATERIAL_HAS_INDIRECT) == 0) {
-            pOut[0] = r == 0 ? 1.0f : 0.0f;
-            pOut[1] = r == 1 ? 1.0f : 0.0f;
-            pOut[2] = 0.0f;
-            return;
-        }
-        if (warp >= mGx->warp_count) {
-            pOut[0] = pOut[1] = pOut[2] = 0.0f;
-            return;
-        }
-        const NebulaModelWarp& rWarp = mData->getWarp(mGx->first_warp + warp);
-        for (u32 c = 0; c < 3; c++) {
-            pOut[c] = rWarp.rows[r][c];
-        }
-        return;
-    }
-    if (row >= NEBULA_ROW_SCALE) {
-        const u32 coord = row - NEBULA_ROW_SCALE;
-        const auto sizeOf = [this](u32 map, f32* pSize) {
-            const u32 number = getTextureIndex(map);
-            if (number == NEBULA_NONE32) {
-                pSize[0] = pSize[1] = 1.0f;
-            } else {
-                const ModelTexture* pTexture = mData->getTexture(number);
-                pSize[0] = pTexture->mWidth;
-                pSize[1] = pTexture->mHeight;
-            }
-        };
-        sizeOf(coord, pOut + 2);
-        const u32 map = coord < mFile->slot_count ? fileSlot(coord).scale_map : NEBULA_SLOT_NO_MAP;
-        if (map != NEBULA_SLOT_NO_MAP) {
-            sizeOf(map, pOut);
-        } else {
-            pOut[0] = pOut[2];
-            pOut[1] = pOut[3];
-        }
-        return;
-    }
-    if (row == NEBULA_ROW_OVERRIDE) {
-        pOut[0] = pOut[1] = pOut[2] = pOut[3] = 0.0f;
-        return;
-    }
-    if (row == NEBULA_ROW_ALPHA_REF) {
-        pOut[0] = mGx->alpha_ref0 / 255.0f;
-        pOut[1] = mGx->alpha_ref1 / 255.0f;
-        pOut[2] = 0.0f;
-        pOut[3] = 0.0f;
-        return;
-    }
-    if (row == NEBULA_ROW_FOG_COLOR) {
-        const bool has = (mGx->flags & NEBULA_MATERIAL_HAS_FOG) != 0;
-        pOut[0] = has ? mFog.mColor.r / 255.0f : 0.0f;
-        pOut[1] = has ? mFog.mColor.g / 255.0f : 0.0f;
-        pOut[2] = has ? mFog.mColor.b / 255.0f : 0.0f;
-        pOut[3] = has ? static_cast< f32 >(mFog.mType) : 0.0f;
-        return;
-    }
-    if (row == NEBULA_ROW_FOG) {
-        const bool has = (mGx->flags & NEBULA_MATERIAL_HAS_FOG) != 0;
-        pOut[0] = has ? mFog.mStartZ : 0.0f;
-        pOut[1] = has ? mFog.mEndZ : 0.0f;
-        pOut[2] = has ? mFog.mNearZ : 0.0f;
-        pOut[3] = has ? mFog.mFarZ : 0.0f;
-        return;
-    }
-    if (row >= NEBULA_ROW_AMBIENT_COLOR) {
-        memcpy(pOut, MaterialAmbient::get(row - NEBULA_ROW_AMBIENT_COLOR), sizeof(f32) * 4);
-        return;
-    }
-    if (row >= NEBULA_ROW_MATERIAL_COLOR) {
-        setColor(pOut, mMaterialColor[row - NEBULA_ROW_MATERIAL_COLOR]);
-        return;
-    }
-    if (row >= NEBULA_ROW_CONSTANT) {
-        if (stageColors) {
-            setColor(pOut, mConstants[row - NEBULA_ROW_CONSTANT]);
-        } else {
-            pOut[0] = pOut[1] = pOut[2] = pOut[3] = 1.0f;
-        }
-        return;
-    }
-    if (stageColors) {
-        const NebulaColor16& rRegister = mRegisters[row - NEBULA_ROW_REGISTER];
-        pOut[0] = rRegister.r / 255.0f;
-        pOut[1] = rRegister.g / 255.0f;
-        pOut[2] = rRegister.b / 255.0f;
-        pOut[3] = rRegister.a / 255.0f;
-    } else {
-        pOut[0] = pOut[1] = pOut[2] = pOut[3] = 1.0f;
-    }
-}
-
-void Material::fillRows(const NebulaModelFormEntry& rForm, f32 (*pOut)[4]) const {
-    const u32* pVertex = mData->getFormRows(rForm.first_vertex_row);
-    for (u32 i = 0; i < rForm.vertex_row_count; i++) {
-        fillRow(pVertex[i], *pOut++);
-    }
-    const u32* pPixel = mData->getFormRows(rForm.first_pixel_row);
-    for (u32 i = 0; i < rForm.pixel_row_count; i++) {
-        fillRow(pPixel[i], *pOut++);
-    }
-}
-
 Material::FormState* Material::formState(s32 index) {
     if (mForms == nullptr) {
-        mForms = new FormState[mFile->form_count];
+        // In the material's arena: made at its first draw, while the arena that lasts the game is the current one, a
+        // scene's materials left theirs there scene after scene (P-343).
+        mForms = new (NebulaArena::findFromRoot(this), 0) FormState[mFile->form_count];
         memset(mForms, 0, sizeof(FormState) * mFile->form_count);
         for (u32 i = 0; i < mFile->form_count; i++) {
-            mForms[i].mSlot = NEBULA_NONE32;
             mForms[i].mTable = NEBULA_NONE32;
             mForms[i].mPipeline = NEBULA_NONE32;
-            mForms[i].mConstantsFrame = NEBULA_NONE32;
+            mForms[i].mFormSlot = NEBULA_NONE32;
+            mForms[i].mNewList = NEBULA_NONE32;
         }
     }
     return &mForms[index];
@@ -466,7 +334,6 @@ void MaterialDraw::clear() {
     mEdits = 0;
     mHasOverride = false;
     mHasState = false;
-    mZeroAlphaRef = false;
     mState = 0;
     mImageEdits = nullptr;
     mCoordEdits = nullptr;
@@ -480,8 +347,8 @@ void MaterialDraw::send(Material* pMaterial) {
     clear();
     mMaterial = pMaterial;
     if (pMaterial->hasAmbient()) {
-        MaterialAmbient::set(0, pMaterial->mAmbientColor[0]);
-        MaterialAmbient::set(1, pMaterial->mAmbientColor[1]);
+        Frame::useAmbient(0, pMaterial->mSources.getAmbientColor(0));
+        Frame::useAmbient(1, pMaterial->mSources.getAmbientColor(1));
     }
 }
 
@@ -546,9 +413,6 @@ void MaterialDraw::swapImage(u32 map, u32 texture) {
 
 void MaterialDraw::applyPass(u8 pass) {
     mKey.mPass |= pass;
-    if ((pass & NEBULA_FORM_PASS_PLAYER_OPACITY) != 0) {
-        mZeroAlphaRef = true;
-    }
     mForm = -1;
 }
 
@@ -566,26 +430,29 @@ void MaterialDraw::setCoordinate(u32 coord, const f32 (*pMtx)[4]) {
 
 void MaterialDraw::setRegister(MaterialRegister reg, NebulaColor8 color) {
     const u32 number = reg - MaterialRegister_0;
-    setColor(mRegisters[number], color);
+    colorFromBytes(color, mRegisters[number]);
     mEdits |= Edit_Register1 << number;
 }
 
 const f32* MaterialDraw::getRegister(MaterialRegister reg) {
     const u32 number = reg - MaterialRegister_0;
     if ((mEdits & (Edit_Register1 << number)) == 0) {
-        getMaterial()->fillRow(static_cast< u32 >(NEBULA_ROW_REGISTER + number), mRegisters[number]);
+        u32 rows = 0;
+        f32 value[3][4];
+        getMaterial()->fillSource(NEBULA_SOURCE_REGISTER, number, value, &rows);
+        memcpy(mRegisters[number], value[0], sizeof(mRegisters[number]));
         mEdits |= Edit_Register1 << number;
     }
     return mRegisters[number];
 }
 
 void MaterialDraw::setMaterialColor(u32 channel, NebulaColor8 color) {
-    setColor(mMaterialColors[channel & 1], color);
+    colorFromBytes(color, mMaterialColors[channel & 1]);
     mEdits |= Edit_MaterialColor0 << (channel & 1);
 }
 
 void MaterialDraw::setAmbient(u32 channel, NebulaColor8 color) {
-    setColor(mAmbient[channel & 1], color);
+    colorFromBytes(color, mAmbient[channel & 1]);
     mEdits |= Edit_Ambient0 << (channel & 1);
 }
 
@@ -599,8 +466,16 @@ void MaterialDraw::setFog(f32 start, f32 end, f32 nearZ, f32 farZ, NebulaColor8 
     mFogValues[1][2] = color.b / 255.0f;
     mFogValues[1][3] = 2.0f;
     mEdits |= Edit_Fog;
-    mKey.mFogLinear = (mMaterial->mGx->flags & NEBULA_MATERIAL_HAS_FOG) == 0;
+    mKey.mFogLinear = (mMaterial->mFileSources->flags & NEBULA_SOURCES_FOG) == 0;
     mForm = -1;
+}
+
+void MaterialDraw::setFogAnchor(f32 x, f32 y, f32 z, f32 strength) {
+    mFogAnchor[0] = x;
+    mFogAnchor[1] = y;
+    mFogAnchor[2] = z;
+    mFogAnchor[3] = strength;
+    mEdits |= Edit_FogAnchor;
 }
 
 void MaterialDraw::setState(u32 state) {
@@ -636,131 +511,169 @@ s32 MaterialDraw::resolveForm() {
     return form;
 }
 
-void MaterialDraw::applyEdits(const u32* pRows, u32 count, f32 (*pOut)[4]) const {
-    for (u32 i = 0; i < count; i++) {
-        const u32 row = pRows[i];
-        f32* pRow = pOut[i];
-        if (row >= NEBULA_ROW_COORD) {
-            const u32 at = row - NEBULA_ROW_COORD;
-            const CoordEdit* pEdit = findCoord(at / 3);
-            if (pEdit != nullptr) {
-                memcpy(pRow, pEdit->mRows[at % 3], sizeof(f32) * 4);
-            }
-        } else if (row == NEBULA_ROW_SCALE) {
-            if ((mEdits & Edit_Scale0) != 0) {
-                memcpy(pRow, mScale0, sizeof(mScale0));
-            }
-        } else if (row == NEBULA_ROW_OVERRIDE) {
-            memcpy(pRow, mOverride, sizeof(mOverride));
-        } else if (row == NEBULA_ROW_ALPHA_REF) {
-            if (mZeroAlphaRef) {
-                pRow[0] = pRow[1] = 0.0f;
-            }
-        } else if (row == NEBULA_ROW_FOG || row == NEBULA_ROW_FOG_COLOR) {
-            if ((mEdits & Edit_Fog) != 0) {
-                memcpy(pRow, mFogValues[row - NEBULA_ROW_FOG], sizeof(f32) * 4);
-            }
-        } else if (row >= NEBULA_ROW_AMBIENT_COLOR && row < NEBULA_ROW_AMBIENT_COLOR + 2) {
-            if ((mEdits & (Edit_Ambient0 << (row - NEBULA_ROW_AMBIENT_COLOR))) != 0) {
-                memcpy(pRow, mAmbient[row - NEBULA_ROW_AMBIENT_COLOR], sizeof(f32) * 4);
-            }
-        } else if (row >= NEBULA_ROW_MATERIAL_COLOR && row < NEBULA_ROW_MATERIAL_COLOR + 2) {
-            if ((mEdits & (Edit_MaterialColor0 << (row - NEBULA_ROW_MATERIAL_COLOR))) != 0) {
-                memcpy(pRow, mMaterialColors[row - NEBULA_ROW_MATERIAL_COLOR], sizeof(f32) * 4);
-            }
-        } else if (row >= NEBULA_ROW_REGISTER && row < NEBULA_ROW_REGISTER + 3) {
-            if ((mEdits & (Edit_Register1 << (row - NEBULA_ROW_REGISTER))) != 0) {
-                memcpy(pRow, mRegisters[row - NEBULA_ROW_REGISTER], sizeof(f32) * 4);
-            }
-        }
-    }
-}
-
 namespace {
-    // Which vertex rows begin a coordinate matrix: between two game frames these move as matrices, the rest mix.
-    u32* coordRowsOf(const u32* pRows, u32 count, u32* pCount) {
-        *pCount = 0;
-        for (u32 i = 0; i < count; ++i) {
-            if (pRows[i] >= NEBULA_ROW_COORD && (pRows[i] - NEBULA_ROW_COORD) % 3 == 0) { ++*pCount; }
-        }
-        u32* rows = *pCount != 0 ? new u32[*pCount] : nullptr;
-        u32 next = 0;
-        for (u32 i = 0; i < count; ++i) {
-            if (pRows[i] >= NEBULA_ROW_COORD && (pRows[i] - NEBULA_ROW_COORD) % 3 == 0) { rows[next++] = i; }
-        }
-        return rows;
-    }
-
-    bool readsAmbient(const NebulaModelFormEntry& rForm, const ModelData* pData) {
-        const u32* pPixel = pData->getFormRows(rForm.first_pixel_row);
-        for (u32 i = 0; i < rForm.pixel_row_count; i++) {
-            if (pPixel[i] == NEBULA_ROW_AMBIENT_COLOR || pPixel[i] == NEBULA_ROW_AMBIENT_COLOR + 1) {
-                return true;
+    // What a form's rows say of it, once (CROW): whether any row reads the ambient pair, and which vertex rows begin a
+    // coordinate matrix (between two game frames these move as matrices, the rest mix).
+    void analyseForm(Material::FormState* pState, const NebulaModelFormEntry& rForm, const ModelData* pData) {
+        const NebulaModelView& rView = pData->mView;
+        const u32 rowCount = rForm.vertex_row_count + rForm.pixel_row_count;
+        pState->mAnalysed = true;
+        pState->mReadsAmbient = false;
+        pState->mCoordRowCount = 0;
+        pState->mCoordRows = nullptr;
+        for (u32 pass = 0; pass < 2; pass++) {
+            u32 next = 0;
+            for (u32 k = 0; k < rowCount; k++) {
+                const u32 at = k < rForm.vertex_row_count ? rForm.first_vertex_row + k : rForm.first_pixel_row + (k - rForm.vertex_row_count);
+                const NebulaModelRowSource& rSource = pData->entry< NebulaModelRowSource >(rView.sources_at, rView.source_stride, at);
+                if (rSource.source == NEBULA_SOURCE_AMBIENT) {
+                    pState->mReadsAmbient = true;
+                }
+                if (k < rForm.vertex_row_count && rSource.source == NEBULA_SOURCE_COORD && rSource.part == 0) {
+                    if (pass == 1) {
+                        pState->mCoordRows[next] = k;
+                    }
+                    next++;
+                }
+            }
+            if (pass == 0) {
+                pState->mCoordRowCount = next;
+                if (next == 0) {
+                    break;
+                }
+                pState->mCoordRows = new (NebulaArena::findFromRoot(pState), 0) u32[next];  // the material's arena
             }
         }
-        const u32* pVertex = pData->getFormRows(rForm.first_vertex_row);
-        for (u32 i = 0; i < rForm.vertex_row_count; i++) {
-            if (pVertex[i] == NEBULA_ROW_AMBIENT_COLOR || pVertex[i] == NEBULA_ROW_AMBIENT_COLOR + 1) {
-                return true;
-            }
-        }
-        return false;
     }
 }  // namespace
 
+const NebulaFrameSource* MaterialDraw::ownSources(u32* pCount) const {
+    u32 count = 0;
+    for (const CoordEdit* pEdit = mCoordEdits; pEdit != nullptr; pEdit = pEdit->mNext) {
+        count++;
+    }
+    count += 3 + 2 + 2 + 2 + 1 + 1;
+    NebulaFrameSource* pOut = Frame::alloc< NebulaFrameSource >(count);
+    u32 n = 0;
+    const auto add = [&](u32 source, u32 index, u32 rows, const f32* pValue) {
+        NebulaFrameSource& rOut = pOut[n++];
+        rOut.instance = NEBULA_NONE32;
+        rOut.source = static_cast< u8 >(source);
+        rOut.rows = static_cast< u8 >(rows);
+        rOut.flags = 0;
+        rOut.reserved = 0;
+        rOut.index = index;
+        rOut.value = Frame::addSourceValues(reinterpret_cast< const f32 (*)[4] >(pValue), rows);
+    };
+    for (u32 r = 0; r < 3; r++) {
+        if ((mEdits & (Edit_Register1 << r)) != 0) {
+            add(NEBULA_SOURCE_REGISTER, r, 1, mRegisters[r]);
+        }
+    }
+    for (u32 c = 0; c < 2; c++) {
+        if ((mEdits & (Edit_MaterialColor0 << c)) != 0) {
+            add(NEBULA_SOURCE_MATERIAL_COLOR, c, 1, mMaterialColors[c]);
+        }
+        if ((mEdits & (Edit_Ambient0 << c)) != 0) {
+            add(NEBULA_SOURCE_AMBIENT, c, 1, mAmbient[c]);
+        }
+    }
+    if ((mEdits & Edit_Fog) != 0) {
+        add(NEBULA_SOURCE_FOG, 0, 1, mFogValues[0]);
+        add(NEBULA_SOURCE_FOG_COLOR, 0, 1, mFogValues[1]);
+    }
+    if ((mEdits & Edit_FogAnchor) != 0) {
+        add(NEBULA_SOURCE_FOG_ANCHOR, 0, 1, mFogAnchor);
+    }
+    if ((mEdits & Edit_Scale0) != 0) {
+        add(NEBULA_SOURCE_MAP_SIZE, 0, 1, mScale0);
+    }
+    if (mHasOverride) {
+        add(NEBULA_SOURCE_PASS, 0, 1, mOverride);
+    }
+    for (const CoordEdit* pEdit = mCoordEdits; pEdit != nullptr; pEdit = pEdit->mNext) {
+        // The first edit of a coordinate is the one that counts (findCoord): later ones in the chain are older.
+        bool shadowed = false;
+        for (const CoordEdit* pOther = mCoordEdits; pOther != pEdit && !shadowed; pOther = pOther->mNext) {
+            shadowed = pOther->mCoord == pEdit->mCoord;
+        }
+        if (!shadowed) {
+            add(NEBULA_SOURCE_COORD, pEdit->mCoord, 3, pEdit->mRows[0]);
+        }
+    }
+    *pCount = n;
+    return n != 0 ? pOut : nullptr;
+}
+
+// A form's constants (FRAME-MODEL 2.11): its block registered once from CBLK and CROW; the material's instance, the ambient
+// pair in effect and the draw's own values ride on the record.
 u32 MaterialDraw::constantsOf(s32 formIndex, const NebulaModelFormEntry& rForm) {
     Material* pMaterial = getMaterial();
     Material::FormState* pState = pMaterial->formState(formIndex);
-    const u32 rowCount = rForm.vertex_row_count + rForm.pixel_row_count;
-    const bool plain = mEdits == 0 && !mHasOverride && !mZeroAlphaRef;
-
+    ModelData* pData = pMaterial->mData;
     if (!pState->mAnalysed) {
-        pState->mAnalysed = true;
-        pState->mReadsAmbient = readsAmbient(rForm, pMaterial->mData);
-        pState->mCoordRows = coordRowsOf(pMaterial->mData->getFormRows(rForm.first_vertex_row), rForm.vertex_row_count, &pState->mCoordRowCount);
+        analyseForm(pState, rForm, pData);
     }
-
     if (pMaterial->mFollowsView) {
         // The effect matrices these maps hold are the game's to change at any time.
         pMaterial->calc();
     }
-
-    // A material nothing moves is one registered slot, for as long as it stays as it was registered.
-    if (plain && mOwn == nullptr && !pState->mReadsAmbient && !pMaterial->mFollowsView &&
-        (pState->mSlot == NEBULA_NONE32 || pState->mSlotStamp == pMaterial->mStamp)) {
-        if (pState->mSlot == NEBULA_NONE32) {
-            f32 (*pRows)[4] = static_cast< f32 (*)[4] >(Frame::arena(rowCount * 16, 16));
-            pMaterial->fillRows(rForm, pRows);
-            const NebulaHostServices* pHost = nebula_host();
-            pState->mSlot = pHost->material_register(pHost->user, pRows, rForm.vertex_row_count, rForm.pixel_row_count);
-            pState->mSlotStamp = pMaterial->mStamp;
+    const u32 rowCount = rForm.vertex_row_count + rForm.pixel_row_count;
+    if (pState->mFormSlot == NEBULA_NONE32) {
+        // CBLK's rows; a row the cook only names takes the material's value as it stands (an instance's values go over
+        // it), the ambient pair's rows stay zero (the list's pair goes over them).
+        f32 (*pRows)[4] = static_cast< f32 (*)[4] >(Frame::arena(rowCount * 16 + 16, 16));
+        NebulaModelRowSource* pSources = Frame::alloc< NebulaModelRowSource >(rowCount + 1);
+        const NebulaModelView& rView = pData->mView;
+        const f32 (*pBlocks)[4] = reinterpret_cast< const f32 (*)[4] >(pData->at(rView.blocks_at));
+        for (u32 k = 0; k < rowCount; k++) {
+            const u32 at = k < rForm.vertex_row_count ? rForm.first_vertex_row + k : rForm.first_pixel_row + (k - rForm.vertex_row_count);
+            pSources[k] = pData->entry< NebulaModelRowSource >(rView.sources_at, rView.source_stride, at);
+            if ((pSources[k].flags & NEBULA_SOURCE_AT_LOAD) != 0) {
+                memcpy(pRows[k], pBlocks[at], sizeof(pRows[k]));
+            } else {
+                // The material's sources as they stand; the ambient pair has none, a billboard's coordinate that reads the
+                // eye is its matrix as it is (the picture's view turns it, R3.7).
+                f32 value[3][4];
+                u32 rows = 0;
+                pMaterial->fillSource(pSources[k].source, pSources[k].index, value, &rows);
+                if (pSources[k].part < rows) {
+                    memcpy(pRows[k], value[pSources[k].part], sizeof(pRows[k]));
+                } else {
+                    pRows[k][0] = pRows[k][1] = pRows[k][2] = pRows[k][3] = 0.0f;
+                }
+            }
+            if ((pSources[k].flags & NEBULA_SOURCE_EYE_ON_BILLBOARD) != 0) {
+                pState->mEyeRows = true;
+                const MaterialCoord* pCoord = pMaterial->mSources.findCoord(pSources[k].index);
+                if (pCoord != nullptr && pCoord->readsPosition()) {
+                    pSources[k].flags |= NEBULA_SOURCE_EYE_POSITION;
+                }
+            }
         }
-        return Frame::addConstants(pState->mSlot, rForm.vertex_row_count, rForm.pixel_row_count, nullptr, pState->mCoordRows, pState->mCoordRowCount);
+        const NebulaHostServices* pHost = nebula_host();
+        pState->mFormSlot = pHost->material_form_register(pHost->user, pRows, pSources, rForm.vertex_row_count, rForm.pixel_row_count);
     }
-
-    // Moved, edited or lit by the ambient colours: rows in the frame, once a frame while they stay the same (for a form
-    // that reads the ambient colours, while those are the ones its rows were filled with; in the plain module only: a
-    // module with hook points fills such a form's rows at every draw).
-#if defined(NEBULA_PLAIN_MODULE)
-    const bool ambientKept = !pState->mReadsAmbient || pState->mConstantsAmbient == MaterialAmbient::generation();
-#else
-    const bool ambientKept = !pState->mReadsAmbient;
-#endif
-    if (plain && pState->mConstantsFrame == Frame::number() && pState->mConstantsStamp == pMaterial->mStamp && ambientKept) {
-        return pState->mConstantsIndex;
+    const u32 instance = pMaterial->instanceOf();
+    const u32 ambient = pState->mReadsAmbient ? Frame::currentAmbient() : NEBULA_NONE32;
+    // The camera whose view each picture takes for the record: a billboard's eye rows, an anchored fog's range.
+    const u32 camera = pState->mEyeRows || (mEdits & Edit_FogAnchor) != 0 ? ModelSys::currentCamera() : NEBULA_NONE32;
+    const bool own = mEdits != 0 || mHasOverride;
+    // Draws of one form in a frame with nothing of their own share one record.
+    if (!own && pState->mNewList == Frame::listId() && pState->mNewInstance == instance && pState->mNewAmbient == ambient &&
+        pState->mNewCamera == camera) {
+        return pState->mNewIndex;
     }
-    f32 (*pRows)[4] = static_cast< f32 (*)[4] >(Frame::arena(rowCount * 16, 16));
-    pMaterial->fillRows(rForm, pRows);
-    if (!plain) {
-        applyEdits(pMaterial->mData->getFormRows(rForm.first_vertex_row), rForm.vertex_row_count, pRows);
-        applyEdits(pMaterial->mData->getFormRows(rForm.first_pixel_row), rForm.pixel_row_count, pRows + rForm.vertex_row_count);
-    }
-    const u32 index = Frame::addConstants(NEBULA_NONE32, rForm.vertex_row_count, rForm.pixel_row_count, pRows, pState->mCoordRows, pState->mCoordRowCount);
-    if (plain) {
-        pState->mConstantsFrame = Frame::number();
-        pState->mConstantsStamp = pMaterial->mStamp;
-        pState->mConstantsIndex = index;
-        pState->mConstantsAmbient = MaterialAmbient::generation();
+    u32 sourceCount = 0;
+    const NebulaFrameSource* pSources = own ? ownSources(&sourceCount) : nullptr;
+    const u32 index = Frame::addMaterialConstants(pState->mFormSlot, rForm.vertex_row_count, rForm.pixel_row_count, pState->mCoordRows,
+                                                  pState->mCoordRowCount, instance, ambient, pSources, sourceCount, camera);
+    if (!own) {
+        pState->mNewList = Frame::listId();
+        pState->mNewIndex = index;
+        pState->mNewInstance = instance;
+        pState->mNewAmbient = ambient;
+        pState->mNewCamera = camera;
     }
     return index;
 }
@@ -769,9 +682,19 @@ u32 MaterialDraw::tableOf(s32 formIndex, const NebulaModelFormEntry& rForm) {
     Material* pMaterial = getMaterial();
     Material::FormState* pState = pMaterial->formState(formIndex);
     ModelData* pData = pMaterial->mData;
-    if (mImageEdits == nullptr && pState->mTable != NEBULA_NONE32 && pState->mTableStamp == pMaterial->mTextureStamp &&
+    if (mImageEdits == nullptr && pState->mTable != NEBULA_NONE32 && pState->mTableStamp == pMaterial->mSources.getTextureStamp() &&
         pState->mTableDataStamp == pData->getTextureStamp()) {
         return pState->mTable;
+    }
+    // A draw that swaps one map's image (PlayerModel, overrideCoordinate): the form keeps that swap's table, its list
+    // built and registered once.
+    const ImageEdit* pSwap = mImageEdits != nullptr && mImageEdits->mNext == nullptr ? mImageEdits : nullptr;
+    if (pSwap != nullptr) {
+        const u32 kept = pState->mSwaps.find(pSwap->mMap, pSwap->mTexture, mCoordinateTexture, pMaterial->mSources.getTextureStamp(),
+                                             pData->getTextureStamp());
+        if (kept != SwapTables::cNone) {
+            return kept;
+        }
     }
 
     NebulaFrameTexture* list = rForm.texture_count != 0 ? Frame::alloc< NebulaFrameTexture >(rForm.texture_count) : nullptr;
@@ -798,12 +721,14 @@ u32 MaterialDraw::tableOf(s32 formIndex, const NebulaModelFormEntry& rForm) {
             }
         }
     }
-    const NebulaHostServices* pHost = nebula_host();
-    const u32 table = pHost->texture_table(pHost->user, list, rForm.texture_count);
+    const u32 table = Frame::textureTable(list, rForm.texture_count);
     if (mImageEdits == nullptr) {
         pState->mTable = table;
-        pState->mTableStamp = pMaterial->mTextureStamp;
+        pState->mTableStamp = pMaterial->mSources.getTextureStamp();
         pState->mTableDataStamp = pData->getTextureStamp();
+    } else if (pSwap != nullptr) {
+        pState->mSwaps.keep(pSwap->mMap, pSwap->mTexture, mCoordinateTexture, pMaterial->mSources.getTextureStamp(),
+                            pData->getTextureStamp(), table);
     }
     return table;
 }
@@ -925,8 +850,7 @@ u32 MaterialDraw::pipelineOf(s32 formIndex, const NebulaModelFormEntry& rForm, c
             pRoom[desc.input_count - 1].semantic = static_cast< u16 >(NEBULA_INPUT_COORD0 + programCoord++);
         }
     }
-    const NebulaHostServices* pHost = nebula_host();
-    pState->mPipeline = pHost->pipeline_register(pHost->user, &desc, pRoom);
+    pState->mPipeline = Frame::registerPipeline(desc, pRoom);
     pState->mPipelineState = state;
     pState->mPipelineLayout = layout;
     return pState->mPipeline;
@@ -946,6 +870,14 @@ void MaterialDraw::bind(TypedDraw& rDraw) {
     rDraw.setForm(rForm.vertex, rForm.pixel, pMaterial->mData->getFormInputs(rForm.first_input), rForm.input_count,
                   constantsOf(mForm, rForm), tableOf(mForm, rForm), getState());
     rDraw.setSource(pMaterial->mSourceHash);
+}
+
+// G10.15: a far model's item flags, its near share with them (NEBULA_ITEM_FAR_NEAR_SHIFT).
+static u32 farFlags(const Model* pModel) {
+    if (!pModel->checkFlag(ModelFlag_Far)) {
+        return 0u;
+    }
+    return static_cast< u32 >(NEBULA_ITEM_FAR) | static_cast< u32 >(pModel->mFarNear) << NEBULA_ITEM_FAR_NEAR_SHIFT;
 }
 
 void MaterialDraw::draw(Model* pModel, Mesh* pMesh) {
@@ -975,9 +907,9 @@ void MaterialDraw::draw(Model* pModel, Mesh* pMesh) {
     rItem.part = pMesh->mIndex;
     rItem.source_hash = pMaterial->mSourceHash;
     rItem.matrix = pMesh->mFile->single_matrix != NEBULA_MODEL_NONE ? pMesh->mFile->single_matrix : 0;
-    rItem.view = Frame::currentView();
+    rItem.view = Frame::viewId();
     rItem.light_set = Frame::currentLightSet(rItem.block);
-    rItem.flags = static_cast< u32 >(mKey.mReplace != 0 || mKey.mPass != 0 ? NEBULA_ITEM_PLAIN_MESH : 0);
+    rItem.flags = static_cast< u32 >(mKey.mReplace != 0 || mKey.mPass != 0 ? NEBULA_ITEM_PLAIN_MESH : 0) | farFlags(pModel);
     rItem.line_width = 0.0f;
     rItem.point_size = 0.0f;
 }
@@ -1005,7 +937,7 @@ void MaterialDraw::drawUnder(TypedDraw& rDraw, Mesh* pMesh) {
     rItem.part = Frame::nextPart();
     rItem.source_hash = pMaterial->mSourceHash;
     rItem.matrix = 0;
-    rItem.view = Frame::currentView();
+    rItem.view = Frame::viewId();
     rItem.light_set = Frame::currentLightSet(rItem.block);
     rItem.flags = NEBULA_ITEM_PLAIN_MESH | NEBULA_ITEM_ONE_MATRIX;
     rItem.line_width = 0.0f;
@@ -1026,9 +958,9 @@ void MaterialDraw::drawFlat(Model* pModel, Mesh* pMesh) {
     rItem.part = pMesh->mIndex;
     rItem.source_hash = getMaterial()->mSourceHash;
     rItem.matrix = pMesh->mFile->single_matrix != NEBULA_MODEL_NONE ? pMesh->mFile->single_matrix : 0;
-    rItem.view = Frame::currentView();
+    rItem.view = Frame::viewId();
     rItem.light_set = Frame::currentLightSet(rItem.block);
-    rItem.flags = NEBULA_ITEM_PLAIN_MESH;
+    rItem.flags = NEBULA_ITEM_PLAIN_MESH | farFlags(pModel);
     rItem.line_width = 0.0f;
     rItem.point_size = 0.0f;
 }
