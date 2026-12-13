@@ -256,8 +256,8 @@ void NebulaSelectPlayers::showAtWorld(s32 spot, const char* pStage, s32 scenario
     if (__builtin_fabsf(screen.x) > 1.0f || __builtin_fabsf(screen.y) > 1.0f) {
         return;
     }
-    f32 scaleX, width, height;
-    readScreen(&scaleX, &width, &height);
+    f32 width, height;
+    readScreen(&width, &height);
     request(spot, pStage, scenario, screen.x * width * 0.5f, -screen.y * height * 0.5f);
 }
 
@@ -266,9 +266,9 @@ void NebulaSelectPlayers::showAtPane(s32 spot, const char* pStage, s32 scenario,
         return;
     }
     // The pane's place on the layout's canvas, from its middle (up), into screen units.
-    f32 scaleX, width, height;
-    readScreen(&scaleX, &width, &height);
-    request(spot, pStage, scenario, pPane->mGlbMtx.mMtx[0][3] / scaleX, pPane->mGlbMtx.mMtx[1][3] - drop);
+    f32 width, height;
+    readScreen(&width, &height);
+    request(spot, pStage, scenario, pPane->mGlbMtx.mMtx[0][3], pPane->mGlbMtx.mMtx[1][3] - drop);
 }
 
 void NebulaSelectPlayers::control() {
@@ -289,10 +289,9 @@ void NebulaSelectPlayers::control() {
     const u32 count = NebulaHost::coopList(p->mPlayers, cPlayersMax, &roomSize);
     p->mCount = static_cast< s32 >(count > static_cast< u32 >(cPlayersMax) ? cPlayersMax : count);
 
-    f32 scaleX, width, height;
-    readScreen(&scaleX, &width, &height);
+    f32 width, height;
+    readScreen(&width, &height);
     p->mRoot->SetVisible(true);
-    p->mRoot->mScale = Vec2f(scaleX, 1.0f);
     for (s32 i = 0; i < cSpotsMax; i++) {
         Tag& rTag = p->mTags[i];
         if (rTag.mRoot == nullptr) {
@@ -309,6 +308,6 @@ void NebulaSelectPlayers::control() {
         }
         rTag.mRoot->SetVisible(true);
         rTag.mRoot->mTranslate = Vec3f(rTag.mX, rTag.mY - cHeight * 0.5f, 0.0f);
-        rTag.mRoot->mAlpha = toAlpha(easeOut(static_cast< f32 >(rTag.mFade) / cFadeFrames));
+        rTag.mRoot->SetAlpha(easeOut(static_cast< f32 >(rTag.mFade) / cFadeFrames));
     }
 }

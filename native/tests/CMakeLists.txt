@@ -93,7 +93,8 @@ native_test(native_material_sources_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/mat
 # The plain module's sensor pairs: the sweep keeps every pair and its order (P-039), and is timed against the walk.
 native_test(native_sensor_hit_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/sensor_hit_tests.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/arena_test_host.c" "${CMAKE_CURRENT_LIST_DIR}/arena_test_tables.cpp"
-    "${game_src}/LiveActor/SensorHitChecker.cpp" "${game_src}/LiveActor/HitSensor.cpp" "${game_src}/System/NebulaArena.cpp")
+    "${game_src}/LiveActor/SensorHitChecker.cpp" "${game_src}/LiveActor/HitSensor.cpp" "${game_src}/System/NebulaArena.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/coop_world_stubs.cpp")
 target_compile_definitions(native_sensor_hit_tests PRIVATE NEBULA_PLAIN_MODULE=1)
 # The binder keeps every plane a bind meets (P-166), on the game's arenas.
 native_test(native_binder_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/binder_tests.cpp" "${CMAKE_CURRENT_LIST_DIR}/arena_test_host.c"
@@ -226,7 +227,7 @@ native_test(native_save_records_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/save_re
     "${game_src}/System/BinaryDataChunkHolder.cpp" "${game_src}/System/BinaryDataContentAccessor.cpp"
     "${game_src}/System/SaveDataFileAccessor.cpp" "${game_src}/Util/BitArray.cpp" "${game_src}/Util/HashUtil.cpp"
     "${game_src}/Util/MemoryUtil.cpp" "${game_src}/Util/StringUtil.cpp" "${game_src}/Util/TextString.cpp"
-    "${game_src}/Util/TextRunBuffer.cpp" "${game_src}/System/NebulaFormat.c")
+    "${game_src}/Util/TextRunBuffer.cpp" "${game_src}/System/NebulaFormat.c" "${CMAKE_CURRENT_LIST_DIR}/coop_world_stubs.cpp")
 target_compile_definitions(native_save_records_tests PRIVATE
     NEBULA_SAVE_V4_FIXTURE="${CMAKE_CURRENT_LIST_DIR}/data/save-v4/Nebula.sav"
     NEBULA_CONSOLE_WII_FIXTURE="${CMAKE_CURRENT_LIST_DIR}/data/console-saves/Wii.GameData.sav"

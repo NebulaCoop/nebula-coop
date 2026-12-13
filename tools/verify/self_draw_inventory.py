@@ -34,7 +34,7 @@ CLASSES = [
     ("model", "a model drawn through the material path, no console shape of its own (one shape per point instanced by the "
               "walk, FRAME-MODEL 1.7 item 7)", [], [
         "Enemy/KirairaChain", "MapObj/FlexibleSphere", "MapObj/NormalMapBase", "NPC/MiiFacePartsHolder",
-        "Player/GhostPlayer", "Player/MarioActorDraw", "Ride/Plant", "System/DrawBuffer",
+        "Player/GhostPlayer", "Player/MarioActorDraw", "Player/NebulaRemotePlayer", "Ride/Plant", "System/DrawBuffer",
     ]),
     ("screen pass", "work on the whole frame: the frame's copies (a target pass, P-155), the depth of field and the "
                     "fall-out field (P-198), the bloom (P-185, P-213), the blurs (P-213), fills, fades, the movie",

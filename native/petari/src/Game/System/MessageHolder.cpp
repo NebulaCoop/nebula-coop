@@ -73,7 +73,7 @@ bool MessageData::getMessage(TalkMessageInfo* pMessageInfo, u32 index) const {
     pMessageInfo->mAreaId = rRecord.mAreaId;
     pMessageInfo->mAlreadyReadId = rRecord.mAlreadyReadId;
     pMessageInfo->mBalloonType = rRecord.mBalloonType;
-    pMessageInfo->mMessage = NebulaLuigiText::fit(*this, index, pMessageInfo->mMessage);
+    pMessageInfo->mText = NebulaLuigiText::fit(*this, index, pMessageInfo->mText);
 
     return true;
 }

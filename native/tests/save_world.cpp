@@ -270,12 +270,19 @@ namespace {
     uint64_t clockNs(void*) {
         return static_cast< uint64_t >(sClockNs);
     }
+
+    // NebulaCoop's main menu rules: none set, so the save keeps the game's own rules (the lives a save holds are a
+    // supply, as the game has them; NEBULA_COOP_MENU_SAVE_LIVES is off).
+    int32_t coopMenu(void*, uint32_t) {
+        return 0;
+    }
 }  // namespace
 
-// The host's services the save code asks: the steady clock.
+// The host's services the save code asks: the steady clock, and NebulaCoop's menu rules.
 extern "C" const NebulaHostServices* nebula_host(void) {
     static NebulaHostServices sHost;
     sHost.clock_ns = clockNs;
+    sHost.coop_menu = coopMenu;
     return &sHost;
 }
 

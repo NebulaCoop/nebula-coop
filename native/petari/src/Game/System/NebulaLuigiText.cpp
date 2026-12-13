@@ -3,7 +3,7 @@
 #include "Game/Util/EventUtil.hpp"
 
 namespace {
-    // The lines, each with room for its copy (the US lines are under 400 units; one that does not fit stays whole).
+    // The lines, each with room for its runs (the US lines are far under it; one that does not fit stays whole).
     const char* const cLines[] = {
         // Captain Toad when you find him in the Honeyhive Galaxy: its second page, "But then we thought Bowser would get
         // us, and then we got lost with Luigi...". The Toad Brigade's lines about the lost Luigi elsewhere belong to his
@@ -14,29 +14,23 @@ namespace {
         "ForestHomeZone_Kinopio010",
     };
     const s32 cLineCount = sizeof(cLines) / sizeof(cLines[0]);
-    const s32 cLineRoom = 512;
-    char16_t sCopies[cLineCount][cLineRoom];
+    const u32 cLineRoom = 128;
+    MessageRun sCopies[cLineCount][cLineRoom];
 
     // The lines' numbers in the message data last asked about (the game's or the system's, read when it changes).
-    const MessageFileHeader* sIndexedFile = nullptr;
+    const MessageData* sIndexedData = nullptr;
+    u32 sIndexedNum = 0;
     s32 sIndices[cLineCount];
-
-    const char16_t* findText(const MessageData& rData, const char* pMessageId) {
-        const s32 index = rData.findMessageIndex(pMessageId);
-        if (index < 0 || static_cast< u32 >(index) >= rData.getMessageNum()) {
-            return nullptr;
-        }
-        return rData.mText + rData.mMessages[index].mText;
-    }
 }  // namespace
 
 namespace NebulaLuigiText {
-    const char16_t* fit(const MessageData& rData, u32 index, const char16_t* pText) {
-        if (pText == nullptr) {
-            return pText;
+    TextRuns fit(const MessageData& rData, u32 index, const TextRuns& rText) {
+        if (rText.isNone()) {
+            return rText;
         }
-        if (sIndexedFile != rData.mFile) {
-            sIndexedFile = rData.mFile;
+        if (sIndexedData != &rData || sIndexedNum != rData.getMessageNum()) {
+            sIndexedData = &rData;
+            sIndexedNum = rData.getMessageNum();
             for (s32 i = 0; i < cLineCount; i++) {
                 sIndices[i] = rData.findMessageIndex(cLines[i]);
             }
@@ -46,14 +40,22 @@ namespace NebulaLuigiText {
                 continue;
             }
             if (!MR::isPlayerLuigi()) {
-                return pText;
+                return rText;
             }
-            const char16_t* pLuigi = findText(rData, "System_PlayerName100");
-            if (pLuigi == nullptr || dropPagesNaming(sCopies[i], cLineRoom, pText, pLuigi) < 0) {
-                return pText;
+            const s32 luigi = rData.findMessageIndex("System_PlayerName100");
+            if (luigi < 0 || static_cast< u32 >(luigi) >= rData.getMessageNum()) {
+                return rText;
             }
-            return sCopies[i];
+            const MessageFile& rFile = rData.getFile();
+            const s32 num = dropPagesNaming(sCopies[i], cLineRoom, rText, rFile.getPlainText(rFile.getRecord(static_cast< u32 >(luigi))));
+            if (num < 0) {
+                return rText;
+            }
+            TextRuns copy = rText;
+            copy.mRuns = sCopies[i];
+            copy.mRunNum = static_cast< u32 >(num);
+            return copy;
         }
-        return pText;
+        return rText;
     }
 };  // namespace NebulaLuigiText
