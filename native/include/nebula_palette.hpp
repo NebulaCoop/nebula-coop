@@ -10,6 +10,7 @@
 #pragma once
 
 #include <nebula_cooked_texture.h>
+#include <galaxy/render/texture_blocks.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -315,41 +316,28 @@ inline bool decodeFirstLevel(const NebulaTexture& record, std::uint8_t* rgba) {
             rgba[i * 4 + 3] = in[i * 2 + 1];
         }
         return true;
-    case NEBULA_TEXTURE_BLOCK4: {
-        const auto widen = [](std::uint16_t v, std::uint8_t* out) {
-            const std::uint32_t r = (v >> 11) & 31u, g = (v >> 5) & 63u, b = v & 31u;
-            out[0] = static_cast<std::uint8_t>(r << 3 | r >> 2);
-            out[1] = static_cast<std::uint8_t>(g << 2 | g >> 4);
-            out[2] = static_cast<std::uint8_t>(b << 3 | b >> 2);
-            out[3] = 255;
-        };
+    case NEBULA_TEXTURE_BC1:
+    case NEBULA_TEXTURE_ASTC4: {
+        // The disc's CMPR textures, cooked as the device samples them: decoded as the upload decodes them for a GPU
+        // that samples neither (galaxy/render/texture_blocks.h).
+        namespace blocks = galaxy::render::texture_blocks;
+        const bool bc1 = record.layout == NEBULA_TEXTURE_BC1;
+        const std::uint32_t bytes = bc1 ? blocks::kBc1Bytes : blocks::kAstcBytes;
         const std::uint32_t across = (width + 3) / 4, down = (height + 3) / 4;
+        blocks::Texel texels[16];
         for (std::uint32_t by = 0; by < down; ++by) {
             for (std::uint32_t bx = 0; bx < across; ++bx) {
-                const std::uint8_t* block = in + (static_cast<std::size_t>(by) * across + bx) * 8;
-                const std::uint16_t c0 = static_cast<std::uint16_t>(block[0] | block[1] << 8);
-                const std::uint16_t c1 = static_cast<std::uint16_t>(block[2] | block[3] << 8);
-                const std::uint32_t indices = static_cast<std::uint32_t>(block[4]) | static_cast<std::uint32_t>(block[5]) << 8 |
-                                              static_cast<std::uint32_t>(block[6]) << 16 | static_cast<std::uint32_t>(block[7]) << 24;
-                std::uint8_t colors[4][4];
-                widen(c0, colors[0]);
-                widen(c1, colors[1]);
-                for (int k = 0; k < 3; ++k) {
-                    if (c0 > c1) {
-                        colors[2][k] = static_cast<std::uint8_t>((5 * colors[0][k] + 3 * colors[1][k]) / 8);
-                        colors[3][k] = static_cast<std::uint8_t>((3 * colors[0][k] + 5 * colors[1][k]) / 8);
-                    } else {
-                        colors[2][k] = static_cast<std::uint8_t>((colors[0][k] + colors[1][k]) / 2);
-                        colors[3][k] = colors[2][k];
-                    }
+                const std::uint8_t* block = in + (static_cast<std::size_t>(by) * across + bx) * bytes;
+                if (bc1) {
+                    blocks::bc1_texels(block, texels);
+                } else {
+                    (void)blocks::astc_texels(block, texels);
                 }
-                colors[2][3] = 255;
-                colors[3][3] = c0 > c1 ? 255 : 0;
                 for (std::uint32_t y = 0; y < 4; ++y) {
                     for (std::uint32_t x = 0; x < 4; ++x) {
                         const std::uint32_t px = bx * 4 + x, py = by * 4 + y;
                         if (px >= width || py >= height) continue;
-                        std::memcpy(rgba + (static_cast<std::size_t>(py) * width + px) * 4, colors[(indices >> (2 * (4 * y + x))) & 3u], 4);
+                        std::memcpy(rgba + (static_cast<std::size_t>(py) * width + px) * 4, texels[4 * y + x].data(), 4);
                     }
                 }
             }

@@ -171,7 +171,7 @@ int main() {
         host.step = SavesStep::Idle;
         rows = galaxy::ui::general_page(runtime, runtime, host);
         check(std::any_of(rows.begin(), rows.end(), [](const auto& r) { return r.label == "EXPORT SAVES"; }) &&
-                  std::any_of(rows.begin(), rows.end(), [](const auto& r) { return r.label == "MIIS FOLDER"; }),
+                  std::any_of(rows.begin(), rows.end(), [](const auto& r) { return r.label == "SHOW FPS"; }),  // no Mii rows in co-op
               "the page's other rows are back once the import ends");
 
         // The first choice: its own number when free, else the first free file; a damaged file left out; none past

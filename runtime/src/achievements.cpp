@@ -351,13 +351,13 @@ bool unlock_key(std::string_view id, std::int64_t when) {
         const std::lock_guard<std::mutex> lock(s.mutex);
         load_locked(s);
         if (s.unlocked.count(std::string(id)) != 0u) return false;
-        s.unlocked[std::string(id)] = format_utc(static_cast<std::time_t>(when));
+        stamp = format_utc(static_cast<std::time_t>(when));
+        s.unlocked[std::string(id)] = stamp;
         s.dirty = true;
         if (!s.writer) {
             s.writer = true;
             std::thread(writer_main).detach();
         }
-        stamp = when;
     }
     s.wake.notify_all();
     if (const UnlockListener listener = g_listener.load(std::memory_order_acquire)) {
