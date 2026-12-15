@@ -34,14 +34,27 @@ namespace Ui {
             mImage = pImage;
         }
 
+        // The layout's name for its texture file, as its texture list gives it (null for a picture set in code): a
+        // swap finds its maps by it (LayoutManager::replaceIndDummyTexture, NebulaIcons).
+        const char* GetName() const {
+            return mName;
+        }
+        void SetName(const char* pName) {
+            mName = pName;
+        }
+
         void SetAnisotropy(u8 aniso) {
             mBits.anisotropy = aniso;
         }
 
         void Get(SiteTexture*) const;
         void Set(const SiteTexture&);
-        // Image `id` of a cooked TPL file (its image a texture record).
-        void ReplaceImage(const void* pTplFile, u32 id = 0);
+        // The layout texture file pFile of `bytes` bytes (UiData.hpp UiTextureFileHeader) when uiCheckTextureFile passes it,
+        // else null, the problem logged with pName.
+        static const void* CheckFile(const void* pFile, u32 bytes, const char* pName);
+        // Image `id` of a layout texture file CheckFile passed: its texture record and size. An id past its images changes
+        // nothing.
+        void ReplaceImage(const void* pCheckedFile, u32 id = 0);
 
         inline u8 GetTexelFormat() const {
             return u8(mBits.textureFormat);
@@ -72,7 +85,7 @@ namespace Ui {
         }
 
         inline f32 GetLODBias() const {
-            return mLODBias / 256.0f;
+            return mLODBias;
         }
 
         inline f32 GetMinLOD() const {
@@ -88,7 +101,7 @@ namespace Ui {
         }
 
         void SetLODBias(f32 bias) {
-            mLODBias = u16((s32)(bias * 256));
+            mLODBias = bias;
         }
 
         void SetWrapMode(u8 wrapS, u8 wrapT) {
@@ -132,11 +145,12 @@ namespace Ui {
         }
 
         void* mImage;
+        const char* mName = nullptr;
         u16 mWidth;
         u16 mHeight;
         f32 mMinLOD;
         f32 mMaxLOD;
-        u16 mLODBias;
+        f32 mLODBias;
 
         struct {
             u32 textureFormat : 4;

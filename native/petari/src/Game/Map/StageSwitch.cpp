@@ -13,7 +13,7 @@ bool ZoneSwitch::get(int index) const {
     return word < mWords && (mFlags[word] & (1u << (index % 32))) != 0;
 }
 
-void ZoneSwitch::set(int index, bool isOn) {
+void ZoneSwitch::reserve(int index) {
     // A switch number past a million bits (a placement with a wild number) is not stored.
     if (index < 0 || index >= (1 << 20)) {
         return;
@@ -21,10 +21,6 @@ void ZoneSwitch::set(int index, bool isOn) {
 
     const u32 word = static_cast< u32 >(index) / 32;
     if (word >= mWords) {
-        if (!isOn) {
-            return;
-        }
-
         // In this switch's own arena: whichever is current now may go first.
         const u32 words = word + 4;
         u32* const pFlags = new (NebulaArena::findFromRoot(this), 0) u32[words];
@@ -35,6 +31,20 @@ void ZoneSwitch::set(int index, bool isOn) {
         mFlags = pFlags;
         mWords = words;
     }
+}
+
+void ZoneSwitch::set(int index, bool isOn) {
+    if (index < 0 || index >= (1 << 20)) {
+        return;
+    }
+
+    const u32 word = static_cast< u32 >(index) / 32;
+    if (word >= mWords) {
+        if (!isOn) {
+            return;
+        }
+        reserve(index);
+    }
 
     if (isOn) {
         mFlags[word] |= 1u << (index % 32);
@@ -43,7 +53,7 @@ void ZoneSwitch::set(int index, bool isOn) {
     }
 }
 
-SwitchIdInfo::SwitchIdInfo(s32 switchID, const TableIter& rIter) : mIDInfo(), mIsGlobal(switchID >= 1000) {
+SwitchIdInfo::SwitchIdInfo(s32 switchID, const TableIter& rIter) : mIDInfo(), mIsGlobal(switchID >= 1000), mZoneSwitch(nullptr) {
     mIDInfo = new PlacementId(switchID, rIter);
 }
 
@@ -55,9 +65,9 @@ s32 SwitchIdInfo::getSwitchNo() const {
     return mIDInfo->mId;
 }
 
-void StageSwitchContainer::createAndAddZone(const SwitchIdInfo& rInfo) {
-    if (findZoneSwitchFromTable(rInfo) != nullptr) {
-        return;
+ZoneSwitch* StageSwitchContainer::createAndAddZone(const SwitchIdInfo& rInfo) {
+    if (ZoneSwitch* const pFound = findZoneSwitchFromTable(rInfo); pFound != nullptr) {
+        return pFound;
     }
 
     ZoneSwitch* pZoneSwitch = new ZoneSwitch();
@@ -65,9 +75,14 @@ void StageSwitchContainer::createAndAddZone(const SwitchIdInfo& rInfo) {
     sw.mZoneId = rInfo.mIDInfo->mZoneID;
     sw.mSwitch = pZoneSwitch;
     mSwitches.push_back(sw);
+    return pZoneSwitch;
 }
 
 ZoneSwitch* StageSwitchContainer::getZoneSwitch(const SwitchIdInfo& rInfo) {
+    if (rInfo.mZoneSwitch != nullptr) {
+        return rInfo.mZoneSwitch;
+    }
+
     if (rInfo.mIsGlobal) {
         return mGlobalSwitches;
     }
@@ -146,14 +161,11 @@ bool StageSwitchCtrl::isValidSwitchDead() const {
 }
 
 bool StageSwitchCtrl::isOnAllSwitchAfterB(int index) const {
-    SwitchIdInfo* pSwitch;
-    s32 switchNo;
+    const ZoneSwitch* const pZone = ::getStageSwitchContainer()->getZoneSwitch(*mSwitchB);
+    const s32 first = mSwitchB->getSwitchNo();
 
     for (s32 i = 0; i < index; i++) {
-        switchNo = i + mSwitchB->getSwitchNo();
-        pSwitch = mSwitchB;
-
-        if (!::getStageSwitchContainer()->getZoneSwitch(*pSwitch)->get(switchNo)) {
+        if (!pZone->get(first + i)) {
             return false;
         }
     }
@@ -162,14 +174,11 @@ bool StageSwitchCtrl::isOnAllSwitchAfterB(int index) const {
 }
 
 bool StageSwitchCtrl::isOnAnyOneSwitchAfterB(int index) const {
-    SwitchIdInfo* pSwitch;
-    s32 switchNo;
+    const ZoneSwitch* const pZone = ::getStageSwitchContainer()->getZoneSwitch(*mSwitchB);
+    const s32 first = mSwitchB->getSwitchNo();
 
     for (s32 i = 0; i < index; i++) {
-        switchNo = i + mSwitchB->getSwitchNo();
-        pSwitch = mSwitchB;
-
-        if (::getStageSwitchContainer()->getZoneSwitch(*pSwitch)->get(switchNo)) {
+        if (pZone->get(first + i)) {
             return true;
         }
     }
@@ -191,9 +200,10 @@ SwitchIdInfo* StageSwitchFunction::createSwitchIdInfo(const char* pSwitchName, c
 
     SwitchIdInfo* idInfo = new SwitchIdInfo(switchNo, rIter);
 
-    if (switchNo < 1000) {
-        ::getStageSwitchContainer()->createAndAddZone(*idInfo);
-    }
+    StageSwitchContainer* const pContainer = ::getStageSwitchContainer();
+    ZoneSwitch* const pZone = switchNo < 1000 ? pContainer->createAndAddZone(*idInfo) : pContainer->getGlobalSwitches();
+    pZone->reserve(idInfo->getSwitchNo());
+    idInfo->mZoneSwitch = pZone;
 
     return idInfo;
 }

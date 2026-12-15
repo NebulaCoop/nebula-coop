@@ -1,4 +1,5 @@
 #include "Game/Sound/SoundArchive.hpp"
+#include "Game/Sound/SoundDataCheck.hpp"
 #include "Game/Sound/SoundEngine.hpp"
 #include "Game/Sound/SoundTable.hpp"
 #include "Game/Sound/StdSoundInfo.hpp"
@@ -11,16 +12,11 @@ namespace {
         return reinterpret_cast< const u8* >(pFile) + offset;
     }
 
-    // A program as this version cooks it, whole within its bytes.
+    // A program as this version cooks it, whole within its bytes (SoundDataCheck::program).
     const SeqFile* checkedProgram(const void* pData, u32 bytes) {
         const SeqFile* pFile = static_cast< const SeqFile* >(pData);
-        if (bytes < sizeof(SeqFile) || pFile->mMagic != SeqFile::cMagic || pFile->mVersion != SeqFile::cVersion) {
-            NEBULA_PANIC("a sequence not cooked by this version of the importer");
-        }
-        const u64 need = sizeof(SeqFile) + (u64(pFile->mGroupCount) + 1 + pFile->mEntryCount + pFile->mOpCount) * sizeof(u32) +
-                         u64(pFile->mOpCount) * sizeof(SeqOp) + pFile->mDataBytes;
-        if (need > bytes) {
-            NEBULA_PANIC("a sequence of %u bytes that needs %u", bytes, static_cast< u32 >(need));
+        if (const char* pWhy = SoundDataCheck::program(pFile, bytes)) {
+            NEBULA_PANIC("%s (%u bytes)", pWhy, bytes);
         }
         return pFile;
     }
@@ -35,16 +31,11 @@ void SoundArchive::load(const char* pPath) {
         return;
     }
     const SoundArchiveFile* pFile = static_cast< const SoundArchiveFile* >(GameAssets::map(file.mEntry));
-    if (pFile == nullptr || file.mLength < sizeof(SoundArchiveFile) || pFile->mMagic != SoundArchiveFile::cMagic ||
-        pFile->mVersion != SoundArchiveFile::cVersion) {
-        NEBULA_PANIC("a sound archive not cooked by this version of the importer");
+    if (pFile == nullptr) {
+        NEBULA_PANIC("a sound archive of %u bytes cannot be mapped", file.mLength);
     }
-    const u64 tables = sizeof(SoundArchiveFile) + u64(pFile->mSectionCount) * sizeof(SoundSection) +
-                       u64(pFile->mGroupCount) * sizeof(SoundGroup) + u64(pFile->mItemCount) * sizeof(SoundItem) +
-                       u64(pFile->mStaticCount) * sizeof(SoundStatic) + (u64(pFile->mBankCount) + pFile->mWaveBankCount) * sizeof(SoundPart) +
-                       pFile->mNameBytes;
-    if (tables > file.mLength) {
-        NEBULA_PANIC("a sound archive of %u bytes whose tables need %u", file.mLength, static_cast< u32 >(tables));
+    if (const char* pWhy = SoundDataCheck::archive(pFile, file.mLength)) {
+        NEBULA_PANIC("%s (%u bytes)", pWhy, file.mLength);
     }
     mFile = pFile;
 
@@ -65,6 +56,7 @@ void SoundArchive::load(const char* pPath) {
     for (u32 i = 0; i < pFile->mStaticCount; i++) {
         checkedProgram(part(pFile, mStatics[i].mFile), mStatics[i].mBytes);
     }
+    mStaticMap.build(mStatics, pFile->mStaticCount, new (mArena, 0) u32[SoundStaticMap::slotCount(pFile->mStaticCount)]);
     if (pFile->mEffects != 0) {
         mEffects.mFile = checkedProgram(part(pFile, pFile->mEffects), pFile->mEffectBytes);
     }
@@ -120,20 +112,10 @@ void SoundArchive::setAllWaves(u32 exceptWaveBank) {
     }
 }
 
-void SoundArchive::setWaveGroups(u32 waveBank, u32 groups, bool live) {
-    for (u32 group = 0; group < 32; group++) {
-        if ((groups & (1u << group)) != 0) {
-            setWaveGroup(waveBank, group, live);
-        }
-    }
-}
-
 bool SoundArchive::getSeqData(SoundID id, SeqData* pOut) {
-    for (u32 i = 0; mFile != nullptr && i < mFile->mStaticCount; i++) {
-        if (mStatics[i].mSoundId == static_cast< u32 >(id)) {
-            pOut->set(reinterpret_cast< const SeqFile* >(part(mFile, mStatics[i].mFile)), 0);
-            return true;
-        }
+    if (const SoundStatic* pStatic = mStaticMap.find(id.disc())) {
+        pOut->set(reinterpret_cast< const SeqFile* >(part(mFile, pStatic->mFile)), 0);
+        return true;
     }
     AssetFolder::Item item;
     if (mSeqArchive != nullptr && mSeqArchive->getItem(mSeqArchive->getEntry(), StdSoundInfo::getInstance()->getBgmSeqResourceID(id), &item)) {

@@ -20,6 +20,11 @@
 
 namespace galaxy::render {
 
+// A view's channel form, as program.hlsli's NEBULA_VIEW_FORMS reads it: the NebulaTargetChannels (0 rgba, 1 aaaa,
+// 2 rrrr, 3 rgb with alpha one), and two channels as luminance and alpha (rrrg).
+inline constexpr std::uint8_t kViewFormRed = 2u;
+inline constexpr std::uint8_t kViewFormRedGreen = 4u;
+
 class TextureBackend {
 public:
     // One block of a frame's staging arena: plain system memory.
@@ -44,14 +49,19 @@ public:
     void shutdown();
     [[nodiscard]] bool ready() const noexcept { return null_texture_ != nullptr; }
 
-    // Slot `index` takes `texture`'s view of `levels` mips.
-    void write_view(std::uint32_t index, d3d11::Texture* texture, unsigned levels);
+    // Slot `index` takes `texture`'s view of `levels` mips, read in channel form `form` (kViewForm*; 0: the texture's own,
+    // which is rrrr for one channel and rrrg for two, as the other renderers' views read them).
+    void write_view(std::uint32_t index, d3d11::Texture* texture, unsigned levels, std::uint8_t form = 0u);
     void ensure_view(std::uint32_t index);
     // The slot holds the null texture again.
     void release_view(std::uint32_t index);
     // What slot `index` samples (never null: the null texture's view where the slot has none), for a draw's table.
     [[nodiscard]] ID3D11ShaderResourceView* view_at(std::uint32_t index) const noexcept {
         return index < views_.size() && views_[index] != nullptr ? views_[index] : null_view();
+    }
+    // The channels slot `index` is read with (0 for the null texture).
+    [[nodiscard]] std::uint8_t form_at(std::uint32_t index) const noexcept {
+        return index < forms_.size() && views_[index] != nullptr ? forms_[index] : 0u;
     }
     [[nodiscard]] ID3D11ShaderResourceView* null_view() const noexcept {
         return null_texture_ != nullptr ? null_texture_->view.Get() : nullptr;
@@ -79,7 +89,8 @@ public:
     struct MadeTexture {
         gpu::TextureRef texture;
         std::uint64_t allocation_bytes = 0u;
-        bool filled = false;  // its levels are written
+        bool filled = false;     // its levels are written
+        bool no_memory = false;  // none made: the device refused it for want of memory
     };
     static constexpr bool kMakesAnywhere = true;
     [[nodiscard]] MadeTexture make_texture(std::uint32_t width, std::uint32_t height, unsigned levels,
@@ -87,7 +98,7 @@ public:
                                            const Levels* fill = nullptr) const;
     void adopt_texture(const MadeTexture& made) noexcept;
     [[nodiscard]] static bool direct_written(const d3d11::Texture*) noexcept { return false; }
-    // Feature level 11_0 samples BC1 always, so the store's other BLOCK4 forms are never taken here.
+    // Feature level 11_0 samples BC1 always and ASTC never: a store of ASTC blocks (a phone's) has its texels widened.
     [[nodiscard]] static bool supports_bc1() noexcept { return true; }
     [[nodiscard]] static bool supports_astc4x4() noexcept { return false; }
     [[nodiscard]] static bool supports_rgb565() noexcept { return false; }
@@ -98,7 +109,7 @@ public:
                        std::uint32_t width, std::uint32_t height, unsigned levels, const std::uint64_t* offsets,
                        const std::uint32_t* pitches);
     // The immediate context while a frame is being recorded (the render thread's); null between frames.
-    void set_upload_list(ID3D11DeviceContext1* context) noexcept { upload_list_ = context; }
+    void set_upload_list(ID3D11DeviceContext* context) noexcept { upload_list_ = context; }
     [[nodiscard]] bool has_upload_list() const noexcept { return upload_list_ != nullptr; }
 
     // One context: nothing is uploaded beside the frame.
@@ -111,10 +122,11 @@ public:
     [[nodiscard]] HeapStats heap_stats() const noexcept { return stats_; }
 
 private:
-    ID3D11Device1* device_ = nullptr;
+    ID3D11Device* device_ = nullptr;
     std::vector<ID3D11ShaderResourceView*> views_;  // by slot (not owned: the texture keeps its view), or null
+    std::vector<std::uint8_t> forms_;               // by slot: its channel form
     std::shared_ptr<d3d11::Texture> null_texture_;
-    ID3D11DeviceContext1* upload_list_ = nullptr;
+    ID3D11DeviceContext* upload_list_ = nullptr;
     HeapStats stats_{};
 };
 

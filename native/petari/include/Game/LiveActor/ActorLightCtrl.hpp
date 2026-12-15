@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Game/AreaObj/AreaObj.hpp"
 #include "Game/Map/LightDataHolder.hpp"
 #include "Game/Map/LightZoneDataHolder.hpp"
 
@@ -20,6 +21,7 @@ public:
     void initActorLightInfo();
     void tryFindNewAreaLight(bool);
     void updateLightBlend();
+    void recordBlend() const;
     void resetCurrentLightInfo();
     const ActorLightInfo* getTargetActorLight(const AreaLightInfo*) const;
 
@@ -34,4 +36,5 @@ public:
     ActorLightInfo mLightInfo;
     s32 mInterpolate;
     s32 mBlendStep;
+    AreaFindMemo mAreaFind;  // the step's find of its light area, kept while the actor and the areas hold still (P-152)
 };

@@ -255,6 +255,16 @@ impl TableIr {
         let text_at = le32(bytes, 16)? as usize;
         let text_size = le32(bytes, 20)? as usize;
         let text = bytes.get(text_at..text_at + text_size).context("a table's text past its end")?;
+        // The header's counts are the file's word (M-169): its columns and every row's cells lie in it, and the rows
+        // are charged, before any is kept.
+        if count > bytes.len().saturating_sub(HEADER) / COLUMN {
+            bail!("{count} columns past the table's end");
+        }
+        if rows.checked_mul(count).and_then(|n| n.checked_mul(4)).and_then(|n| n.checked_add(rows_at)).map_or(true, |end| end > bytes.len()) {
+            bail!("{rows} rows past the table's end");
+        }
+        super::budget::items(rows as u64)?;
+        super::budget::bytes((rows * (std::mem::size_of::<Vec<Cell>>() + count * std::mem::size_of::<Cell>())) as u64)?;
         let mut columns = Vec::with_capacity(count);
         for c in 0..count {
             let at = HEADER + COLUMN * c;
@@ -339,8 +349,31 @@ impl TableIr {
         Ok(match column.kind {
             Kind::Text => Cell::Text(word_bytes(value).ok_or_else(|| refuse("Cook.Cell.Text", &name()))?),
             Kind::Float => Cell::Bits((value.as_f64().ok_or_else(|| refuse("Cook.Cell.Number", &name()))? as f32).to_bits()),
-            Kind::Int | Kind::Field => Cell::Bits(value.as_i64().ok_or_else(|| refuse("Cook.Cell.Whole", &name()))? as u32 & column.mask),
+            Kind::Int | Kind::Field => {
+                let whole = value.as_i64().ok_or_else(|| refuse("Cook.Cell.Whole", &name()))?;
+                let (min, max) = Self::whole_range(column);
+                // P-192: a value past the column's width was masked to it in silence.
+                if whole < min || whole > max {
+                    return Err(refuse(
+                        "Cook.Cell.Range",
+                        &[("name", key.to_string()), ("value", whole.to_string()), ("min", min.to_string()), ("max", max.to_string())],
+                    ));
+                }
+                Cell::Bits(whole as u32 & column.mask)
+            }
         })
+    }
+
+    /// The whole numbers a cell of `column` holds: a whole-number column read signed or not at its width, a bit field
+    /// from 0 to its mask (or -1, all its bits).
+    fn whole_range(column: &Column) -> (i64, i64) {
+        match column.kind {
+            Kind::Int => {
+                let width = u32::from(column.width.clamp(8, 32));
+                (-(1i64 << (width - 1)), (1i64 << width) - 1)
+            }
+            _ => (-1, i64::from(column.mask)),
+        }
     }
 
     pub(crate) fn cell_is(column: &Column, cell: &Cell, wanted: &Value) -> bool {
@@ -486,10 +519,14 @@ impl TableIr {
     }
 }
 
-/// A table file cooked: Some(NTBL) for a disc table, None for a file that is not one or is cooked already.
+/// A table file cooked: Some(NTBL) for a disc table, None for a file that is not one or is cooked already (a mod's,
+/// taken only when it reads whole and writes back to the same bytes, M-168).
 /// `listed`: the name says it is a table, so one that does not read as one stops the cook.
 pub fn cook(bytes: &[u8], listed: bool) -> Result<Option<Vec<u8>>> {
     if bytes.starts_with(MAGIC) {
+        if TableIr::from_ntbl(bytes)?.to_ntbl() != bytes {
+            bail!("a cooked table of another layout");
+        }
         return Ok(None);
     }
     match TableIr::from_bcsv(bytes)? {
@@ -726,7 +763,11 @@ mod tests {
     fn a_mod_adds_and_changes_rows() {
         let cooked = cook(&bcsv(), true).unwrap().unwrap();
         let text = br#"{ "remove": [ { "name": "Kuribo" } ], "change": [ { "where": { "packed": 52 }, "set": { "scale": 3.0 } } ] }"#;
-        let rows = vec![serde_json::json!({ "id": 9, "packed": 0x1FF, "name": "Teresa", "missing": 1 })];
+        // P-192: a value past the column's mask was cut to it in silence; it is refused, naming the column.
+        let wide = vec![serde_json::json!({ "id": 9, "packed": 0x1FF, "name": "Teresa" })];
+        let refused = merge(&cooked, text, &wide).unwrap_err().to_string();
+        assert!(refused.contains("\"packed\"") && refused.contains("511"), "{refused}");
+        let rows = vec![serde_json::json!({ "id": 9, "packed": 0xFF, "name": "Teresa", "missing": 1 })];
         let (merged, unmatched) = merge(&cooked, text, &rows).unwrap();
         assert!(unmatched.is_empty());
         let merged = TableIr::from_ntbl(&merged).unwrap();

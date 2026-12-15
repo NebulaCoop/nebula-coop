@@ -2,7 +2,9 @@
 #include "galaxy/render/frame_schedule.h"
 
 #include "galaxy/game_step.h"
+#include "galaxy/render/present_clock.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/step_lock.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +22,164 @@ std::int64_t vblanks_per_slot(double refresh, double rate) {
     return slot;
 }
 
+namespace {
+
+// The first tick of a clock (`origin`, every `period`) at or after `moment`.
+std::int64_t first_tick_from(std::int64_t origin, std::int64_t period, std::int64_t moment) {
+    const std::int64_t from = moment - origin;
+    const std::int64_t ticks = from >= 0 ? (from + period - 1) / period : -(-from / period);
+    return origin + ticks * period;
+}
+
+}  // namespace
+
+std::int64_t slots_per_step(double rate) {
+    if (!std::isfinite(rate)) {
+        return 0;
+    }
+    const std::int64_t slots = std::llround(rate / kGameStepRate);
+    if (slots < 1) {
+        return 0;
+    }
+    const double whole = static_cast<double>(slots) * kGameStepRate;
+    return std::abs(rate - whole) * static_cast<double>(kStepLockNear) <= whole ? slots : 0;
+}
+
+std::int64_t DisplayModel::first_after(std::int64_t moment) const noexcept {
+    const std::int64_t from = moment - refresh_;
+    const std::int64_t whole = from >= 0 ? from / period_ : -((-from + period_ - 1) / period_);
+    return refresh_ + (whole + 1) * period_;
+}
+
+void DisplayModel::presented(std::uint64_t id, std::int64_t slot, std::int64_t ready, std::int64_t call,
+                             bool asked) noexcept {
+    if (id <= last_id_) {
+        reset();  // a new swap chain counts its presents from the start
+    }
+    last_id_ = id;
+    presents_[next_] = {id, slot, ready, call, 0, asked && slot != 0};
+    next_ = (next_ + 1u) % presents_.size();
+}
+
+void DisplayModel::displayed(std::uint64_t id, std::int64_t shown, std::int64_t period) noexcept {
+    if (period <= 0 || id <= last_displayed_) {
+        return;  // no present shown since the last report
+    }
+    if (period_ != 0 && period != period_) {
+        held_ = -1;  // another display mode: learnt again
+        window_held_ = -1;
+    }
+    last_displayed_ = id;
+    refresh_ = shown;
+    period_ = period;
+    Present* present = nullptr;
+    const Present* before = nullptr;
+    for (Present& p : presents_) {
+        if (p.id == id) {
+            present = &p;
+        } else if (p.id + 1u == id) {
+            before = &p;
+        }
+    }
+    if (present == nullptr) {
+        return;
+    }
+    present->shown = shown;
+    // The refreshes it was held past the first after its call: the compositor's, and a GPU late for that refresh. The
+    // least over a window is the display's own. A present that asked for a refresh later than the model's for its call
+    // and was shown at it was held by its own time: it tells no more than that it was in time. A present made while
+    // the one before it still waited for a refresh it could have reached itself (a flip queue's order, not unknown) was
+    // held by that one as much as by the display: it tells only that the display holds it no longer, so it counts
+    // where it says less than the model knows (a queue kept full by the presents themselves would otherwise read as
+    // the display's own hold, and a lead built on it keeps the queue full).
+    const std::int64_t after = shown - present->call;
+    const std::int64_t held = after <= 0 ? 0 : (after + period - 1) / period - 1;
+    const bool queued = before == nullptr || before->shown == 0 ||
+                        before->shown >= first_after(present->call) - period / 2;
+    const bool late = present->slot != 0 && shown > present->slot + period / 2;
+    const bool own = (!present->asked || late ||
+                      present->slot <= first_after(present->call) + std::max<std::int64_t>(held_, 0) * period) &&
+                     (!queued || late || held_ < 0 || held < held_);
+    // A present held more than kStallHeld refreshes was held by a stall (its GPU work late behind a load, the system), not
+    // by the display: no compositor holds a picture that long. R-009: at the boot's load every present Vulkan reported
+    // for a second was shown 15 refreshes after its call; that second's least became the display's hold and the lead
+    // went to 15 and 16 refreshes. Like the depth's own windows (PresentDepth::observe), a stall says nothing of the pace.
+    if (own && held <= kStallHeld) {
+        window_held_ = window_held_ < 0 ? held : std::min(window_held_, held);
+        if (held_ < 0 || window_start_ == 0) {
+            held_ = held;
+            window_start_ = shown;
+        }
+    }
+    if (held_ >= 0 && frequency_ > 0 && shown - window_start_ >= frequency_) {
+        if (window_held_ >= 0) {
+            held_ = window_held_;
+        }
+        window_held_ = -1;
+        window_start_ = shown;
+    }
+    if (present->slot == 0 || held_ < 0) {
+        return;
+    }
+    shown_.slot = present->slot;
+    shown_.earliest = first_after(present->ready) + held_ * period;
+    shown_.shown = shown;
+    // A present reaches the refresh `held` after the first after it: the last that reaches the slot is made before the
+    // refresh `held` before it.
+    shown_.margin = present->slot - held_ * period - present->ready;
+    shown_.period = period;
+    fresh_ = true;
+}
+
+bool DisplayModel::display_time(std::int64_t present, std::int64_t& shown) const noexcept {
+    shown = 0;
+    if (held_ < 0 || period_ <= 0 || (frequency_ > 0 && present - refresh_ > frequency_)) {
+        return false;
+    }
+    shown = first_after(present) + held_ * period_;
+    return true;
+}
+
+bool DisplayModel::queue_time(std::int64_t present, std::int64_t& shown) const noexcept {
+    if (!display_time(present, shown)) {
+        return false;
+    }
+    // A present made now is shown a refresh after the newest before it at the soonest. The newest is shown at the first
+    // refresh after its call and the display's hold, or a refresh after the one before it, whichever is later: the
+    // queue's order, from the newest present the display reported shown (a picture late for its refresh delays every
+    // present queued behind it, which the frame latency object lets go a refresh before the one ahead is shown).
+    const std::uint64_t from = std::max(last_displayed_, last_id_ > presents_.size() ? last_id_ - presents_.size() + 1u
+                                                                                     : std::uint64_t{1});
+    std::int64_t due = 0;
+    for (std::uint64_t id = from; id != 0u && id <= last_id_; ++id) {
+        const Present* queued = nullptr;
+        for (const Present& p : presents_) {
+            if (p.id == id) queued = &p;
+        }
+        if (queued == nullptr) {
+            due = 0;
+        } else if (queued->shown != 0) {
+            due = queued->shown;
+        } else {
+            const std::int64_t own = first_after(queued->call) + held_ * period_;
+            due = due == 0 ? own : std::max(own, due + period_);
+        }
+    }
+    if (due != 0) {
+        shown = std::max(shown, due + period_);
+    }
+    return true;
+}
+
+bool DisplayModel::take_shown(ShownPicture& picture) noexcept {
+    if (!fresh_) {
+        return false;
+    }
+    picture = shown_;
+    fresh_ = false;
+    return true;
+}
+
 FrameSchedule::FrameSchedule(ScheduleDisplay& display, std::int64_t frequency) noexcept
     : display_(display), frequency_(frequency), gpu_cap_(kUnboundedGeneratedFrames), cadence_cap_(kUnboundedGeneratedFrames) {}
 
@@ -31,86 +191,48 @@ void FrameSchedule::configure(unsigned generated, std::int64_t now) {
     restart_governors(now);
     if (generated == 0u) {
         // No slot clock left (RenderCore's overlay presents keep the game's own rate).
-        slot_period_ = 0;
+        set_slot_period(0);
         unbounded_ = false;
     }
 }
 
-void FrameSchedule::start(std::int64_t now, std::int64_t asked, std::int64_t step, std::uint64_t waited_total,
-                          bool stopping) {
+void FrameSchedule::set_slot_period(std::int64_t period) noexcept {
+    slot_period_ = period;
+    g_slot_period_qpc.store(period, std::memory_order_relaxed);
+}
+
+void FrameSchedule::start(std::int64_t now, std::int64_t arrived, std::int64_t step, bool stopping) {
     const std::int64_t frequency = frequency_;
-    const ScheduleSettings settings = display_.settings();
-    double rate = std::max(kGameStepRate + 1.0, settings.present_rate);
-    // Pictures shown whole from a refresh on (VSync, or a swap chain that cannot tear) with the display's vblanks timed:
-    // every slot is a vblank (every n-th for a rate below the refresh, kept above 60), so each picture's moment is the
-    // one its vblank shows. A slot clock of its own would beat against the refreshes there: two pictures in one refresh
-    // (one never seen) and a refresh shown twice, over and over. The game's 60 Hz is not locked to the display, so
-    // content time follows the slots (no lead). An unlimited rate with VSync off keeps no slots.
-    std::int64_t vblank = 0;
-    std::int64_t vblank_period = 0;
-    const bool on_vblanks = (settings.vsync || std::isfinite(rate)) && display_.vblank_grid(vblank, vblank_period);
-    std::int64_t slot_vblanks = 1;
-    const auto fit_rate_to_vblanks = [&] {
-        const double refresh = static_cast<double>(frequency) / static_cast<double>(vblank_period);
-        slot_vblanks = vblanks_per_slot(refresh, rate);
-        rate = refresh / static_cast<double>(slot_vblanks);
-    };
-    if (on_vblanks) {
-        fit_rate_to_vblanks();
-    }
-    ++serial_;
-    ++counts_.started;
-    // The frame's arrival: when the game asked for its present (the arrival clock below says why).
-    const std::int64_t seen = asked != 0 && asked <= now ? asked : now;
-    note_cadence(seen, waited_total);
-    sequence_.active = true;
-    sequence_.generated = gpu_governor(rate, stopping, now);
-    if (on_vblanks) {
-        fit_rate_to_vblanks();  // a rate the governors lowered
-    }
-    sequence_.next = 0u;
-    // Present slots run on one clock at the present rate. A slot shows the game at t = (slot - arrival) * 60 + lead
-    // between the previous frame (0) and this one (1); the first slot with t >= 1 presents this frame itself. Integer
-    // multiples of 60 lock the clock to each arrival with lead 60 / rate: k generated frames at i / (k + 1), then the
-    // frame, on time. Other rates keep a free-running clock with lead 0: content time is then linear in present time
-    // (the next arrival ends the sequence at t -> 1), where a lead would show the frame up to one slot early and step
-    // the content unevenly around it. A clock left behind by a pause restarts.
-    // An unlimited rate (render_config.h kUnlimitedFrameRate) has no slot clock: each picture is drawn as soon as the
-    // one before is and shows the moment it is drawn for (next).
-    unbounded_ = !on_vblanks && !std::isfinite(rate);
-    slot_period_ = on_vblanks ? slot_vblanks * vblank_period
-        : unbounded_          ? 0
-                              : std::max<std::int64_t>(1, static_cast<std::int64_t>(static_cast<double>(frequency) / rate));
-    const bool locked = !on_vblanks && !unbounded_ &&
-                        std::abs(rate / kGameStepRate - std::round(rate / kGameStepRate)) < 0.02;
-    // The arrival clock: a frame arrives when the game asks for its present (stamped on the game's thread as it queues
-    // it), never when the render thread takes it: a take waits for the picture in progress, and at Unlimited for the
-    // sequence before to reach t = 1, so take times would only ever look late and the smoothed period would climb to
-    // its clamp, the takes then holding the game back. Arrivals are the game's frame cadence, smoothed: the prediction
-    // one or more frame periods on, pulled 1/8 toward the measured arrival, with the period tracking the game's rate. A
-    // miss by a third of a period or more (pause, hitch) restarts it at the measured time.
+    // The list's arrival: when the game handed it over (stamped on the game's thread as it queues it), never when the
+    // render thread takes it: a take waits for the picture in progress, and at Unlimited for the sequence before to
+    // reach t = 1, so take times would only ever look late.
+    const std::int64_t seen = arrived != 0 && arrived <= now ? arrived : now;
+    // The reference. With no step moment, the arrival clock: the game's frame cadence, smoothed: the prediction one or
+    // more frame periods on, pulled 1/8 toward the measured arrival, with the period tracking the game's rate (the
+    // smoothed period would otherwise climb to its clamp and the takes hold the game back). A miss by a third of a
+    // period or more (pause, hitch) restarts it at the measured time.
     if (frame_period_ == 0) {
         frame_period_ = frequency / kGameStepsPerSecond;
     }
     std::int64_t arrival = seen;
     const std::int64_t moment = step;
-    sequence_.step_qpc = moment > 0 && moment <= seen ? moment : 0;
+    const std::int64_t step_qpc = moment > 0 && moment <= seen ? moment : 0;
     if (moment > 0 && moment <= seen && seen - moment < frame_period_) {
         // A step clock's moment: the frame's own time, exact. Its pictures are shown a delay after it, the same for
         // every frame, so the content's time runs on the wall clock's (t linear in the present's moment across frames,
-        // as the steps are). The delay covers the frames' usual lateness to the render thread (the game's update and
+        // as the steps are). The delay covers the lists' usual lateness to the render thread (the game's update and
         // the list's making after the moment): the lateness's 97th percentile, tracked by a streaming estimate (up 0.97
-        // of 0.1 ms after a later frame, down 0.03 of it after an earlier one), with a 0.2 ms guard. It moves by at most
-        // 2 % of a period a frame up and 1 % down, so the content's speed changes by that and no more. A rarer late
-        // frame holds its sequence at t = 1 until it comes and then shows its own moment: the content keeps to the wall
-        // clock across it, as a display holds a late frame and goes on, and adds no lasting delay.
+        // of 0.1 ms after a later list, down 0.03 of it after an earlier one), with a 0.2 ms guard, at most one step
+        // (where the next step's present request started a sequence before I-004). It moves by at most 2 % of a period a
+        // frame up and 1 % down, so the content's speed changes by that and no more. A rarer late list replaces the
+        // sequence before at its first slot and shows its own moment: the content keeps to the wall clock across it,
+        // as a display holds a late frame and goes on, and adds no lasting delay.
         const std::int64_t late = seen - moment;
         const std::int64_t period = frequency / kGameStepsPerSecond;
         const std::int64_t quantile_step = frequency / 10000;
         late_quantile_ = std::clamp<std::int64_t>(
-            late_quantile_ + (late > late_quantile_ ? quantile_step * 97 / 100 : -(quantile_step * 3 / 100)), 0,
-            period / 2);
-        const std::int64_t wanted = std::min(late_quantile_ + frequency / 5000, period / 2);
+            late_quantile_ + (late > late_quantile_ ? quantile_step * 97 / 100 : -(quantile_step * 3 / 100)), 0, period);
+        const std::int64_t wanted = std::min(late_quantile_ + frequency / 5000, period);
         if (delay_qpc_ < wanted) {
             delay_qpc_ = std::min(wanted, delay_qpc_ + period / 50);
         } else if (delay_qpc_ > wanted) {
@@ -131,24 +253,296 @@ void FrameSchedule::start(std::int64_t now, std::int64_t asked, std::int64_t ste
         }
     }
     arrival_ = arrival;
-    sequence_.frame_qpc = arrival;
-    sequence_.lead = locked ? kGameStepRate / rate : 0.0;
+    // With a display model the slots are the refreshes the pictures show at, a display lead after they start: the
+    // reference holds that lead, so a sequence's first picture starts after its list came. It moves toward the lead by
+    // the delay's bounds (2 % of a step a frame up, 1 % down), at once where none was held.
+    {
+        const std::int64_t period = frequency / kGameStepsPerSecond;
+        if (display_delay_qpc_ == 0 || display_lead_ == 0) {
+            display_delay_qpc_ = display_lead_;
+        } else if (display_delay_qpc_ < display_lead_) {
+            display_delay_qpc_ = std::min(display_lead_, display_delay_qpc_ + period / 50);
+        } else {
+            display_delay_qpc_ = std::max(display_lead_, display_delay_qpc_ - period / 100);
+        }
+        // Never more than a quarter step above the lead: a reference further past the slots than the next list's arrival
+        // waits (next: t at or below 0) until that list replaces it, unseen, and so every list after it, no picture shown
+        // while the game goes on (G10.5m item 3, suspected from the code for the 16 s freezes under gpu-ramp, where the
+        // lead fell while the delay came down 1 % a frame; the [schedule] line shows the reference against the slot).
+        display_delay_qpc_ = std::min(display_delay_qpc_, display_lead_ + period / 4);
+    }
+    waiting_ = ScheduleSequence{};
+    waiting_.active = true;
+    waiting_.frame_qpc = arrival + display_delay_qpc_;
+    waiting_.step_qpc = step_qpc;
+    // A reference locked to the vblanks keeps its place on the steps' cadence, the same vblanks after its step as the
+    // one before, while its arrival stays within a quarter of a millisecond (an eighth of a vblank at most) of the
+    // vblank before it or after the one after: the delay's own small moves never flip it a refresh (each flip shows a
+    // picture twice or skips one, and moves every picture's moment against its step's). Set a quarter of a vblank
+    // before it, so the slot clock's vblanks and the begin's take it whatever their rounding.
+    if (locked_period_ > 0 && locked_step_ != 0 && step_qpc > locked_step_ &&
+        step_qpc - locked_step_ <= 4 * frequency / kGameStepsPerSecond) {
+        const std::int64_t vblanks = (step_qpc - locked_step_ + locked_period_ / 2) / locked_period_;
+        const std::int64_t kept = locked_reference_ + vblanks * locked_period_;
+        const std::int64_t give = std::min(frequency / 4000, locked_period_ / 8);
+        const std::int64_t from = kept - waiting_.frame_qpc;
+        if (from >= -give && from < locked_period_ + give) {
+            waiting_.frame_qpc = kept - locked_period_ / 4;
+        }
+    }
+    waiting_.stopping = stopping;
+    // Nothing plays: the sequence begins at once (a slot at or before its reference waits, next). Else the playing one
+    // shows the slots before the reference at their own t.
+    if (!sequence_.active) {
+        begin_waiting(now);
+    }
+}
+
+void FrameSchedule::begin_waiting(std::int64_t now) {
+    if (!waiting_.active) {
+        return;
+    }
+    const std::int64_t frequency = frequency_;
+    const ScheduleSettings settings = display_.settings();
+    // A display whose refreshes follow the presents: the slot clock is the pacer's own, at the player's limit when that
+    // is at or under the display's cap, else at the cap; its vblanks are never the clock.
+    double cap = 0.0;
+    const bool variable = display_.variable_refresh(cap);
+    double rate = std::max(kGameStepRate + 1.0,
+                           variable && cap > 1.0 ? std::min(settings.present_rate, cap) : settings.present_rate);
+    // Pictures shown whole from a refresh on (VSync, or a swap chain that cannot tear) with the display's vblanks timed:
+    // every slot is a vblank (every n-th for a rate below the refresh, kept above 60), so each picture's moment is the
+    // one its vblank shows. A slot clock of its own would beat against the refreshes there: two pictures in one refresh
+    // (one never seen) and a refresh shown twice, over and over. An unlimited rate with VSync off keeps no slots.
+    std::int64_t vblank = 0;
+    std::int64_t vblank_period = 0;
+    const bool on_vblanks =
+        !variable && (settings.vsync || std::isfinite(rate)) && display_.vblank_grid(vblank, vblank_period);
+    std::int64_t slot_vblanks = 1;
+    const auto fit_rate_to_vblanks = [&] {
+        const double refresh = static_cast<double>(frequency) / static_cast<double>(vblank_period);
+        slot_vblanks = vblanks_per_slot(refresh, rate);
+        rate = refresh / static_cast<double>(slot_vblanks);
+    };
+    if (on_vblanks) {
+        fit_rate_to_vblanks();
+    }
+    // The display model's lead, on the vblanks only (a clock of the pacer's own has no refresh to ask for).
+    // Another refresh period is a mode change: its late pictures do not deepen the lead (PresentDepth::quiet).
+    if (on_vblanks && lead_period_ != 0 && std::llabs(vblank_period - lead_period_) > lead_period_ / 50) {
+        display_depth_.quiet(to_ns(now));
+    }
+    lead_period_ = on_vblanks ? vblank_period : lead_period_;
+    observe_shown();
+    const bool lead_was = display_lead_ != 0;
+    const std::int64_t lead_before = display_lead_;
+    display_lead_ = on_vblanks ? display_lead_for(now, vblank_period) : 0;
+    if (lead_was && display_lead_ != 0 && vblank_period > 0) {
+        // Each change moves every picture's moment by whole refreshes: told, so a run shows where they fell, and whether
+        // the screen was covered (a closed wipe or a scene loading: covered=1) or in play (covered=0, brief AD: only a step
+        // up to stop repeated misses).
+        const long long before = std::llround(static_cast<double>(lead_before) / static_cast<double>(vblank_period));
+        const long long after = std::llround(static_cast<double>(display_lead_) / static_cast<double>(vblank_period));
+        if (before != after) {
+            std::cerr << "[display-lead] " << before << "->" << after << " refreshes at qpc " << now
+                      << " covered=" << (lead_covered() != 0 ? 1 : 0) << '\n';
+        }
+    }
+    display_queue_ = display_lead_ != 0 ? display_.present_queue() : 0u;
+    display_refresh_ = display_queue_ != 0u ? vblank_period : 0;
+    ++serial_;
+    ++counts_.started;
+    sequence_ = std::exchange(waiting_, ScheduleSequence{});
+    const std::int64_t arrival = sequence_.frame_qpc;
+    old_path_ = display_.old_governors();
+    sequence_.generated = old_path_ ? gpu_governor(rate, sequence_.stopping, now) : arbiter(rate, sequence_.stopping, now);
+    if (on_vblanks) {
+        fit_rate_to_vblanks();  // a rate the governors lowered
+    }
+    // Dynamic resolution's budget is the slot in use, at the arbiter's pressure (I-010: one budget for k and the
+    // resolution), at every rate; the old path leaves it to the present rate's.
+    display_.set_resolution_budget(!old_path_ && std::isfinite(rate) && rate > 0.0
+                                       ? 1000.0 / rate * arbiter_.pressure
+                                       : 0.0);
+    sequence_.next = 0u;
+    // Present slots run on one clock at the present rate. A slot shows the game at t = (slot - reference) * 60 + lead
+    // between the previous frame (0) and this one (1); the first slot with t >= 1 presents this frame itself. A slot
+    // clock of k times 60 whose ticks the step's start keeps to locks to each reference with lead 1/k: k - 1 generated
+    // pictures at i / k, then the frame itself on a slot, so no walk of it is thrown away (I-002). That clock is the
+    // display's vblanks, all of them or every n-th, when the step is locked to them (galaxy/step_lock.h, exact with
+    // in-between pictures on: the host's frame phase and display clocks start each step on the display's cadence), the
+    // reference then moved to the first slot at or after it (the nearest one can lie before the list came, where the
+    // delay is over half a vblank: at 480 Hz); or the pacer's own clock (a swap chain that tears, a variable
+    // refresh), the step on the host's clock at exactly 60 and the slots spaced from the reference itself. Other rates
+    // keep lead 0 and a free-running clock (on vblanks, the vblanks): content time is then linear in present time (the
+    // next reference ends the sequence at t -> 1), where a lead would show the frame up to one slot early and step the
+    // content unevenly around it. A clock left behind by a pause restarts.
+    // An unlimited rate (render_config.h kUnlimitedFrameRate) has no slot clock: each picture is drawn as soon as the
+    // one before is and shows the moment it is drawn for (next).
+    unbounded_ = !on_vblanks && !std::isfinite(rate);
+    set_slot_period(on_vblanks ? slot_vblanks * vblank_period
+                    : unbounded_ ? 0
+                                 : std::max<std::int64_t>(1, static_cast<std::int64_t>(static_cast<double>(frequency) / rate)));
+    // A lead needs pictures between the frames: none at 60 (every picture a real one) or with none generated.
+    const std::int64_t slots = unbounded_ || sequence_.generated == 0u ? 0 : slots_per_step(rate);
+    const bool locked_to_vblanks =
+        on_vblanks && slots != 0 &&
+        step_lock_refreshes(kGameStepNs,
+                            std::llround(static_cast<double>(vblank_period) * 1e9 / static_cast<double>(frequency)),
+                            true, false) == slots * slot_vblanks;  // on vblanks: the display is not taken as variable
+    const bool locked = locked_to_vblanks || (!on_vblanks && slots != 0);
+    sequence_.lead = locked ? 1.0 / static_cast<double>(slots) : 0.0;
     if (on_vblanks) {
         // The next slot moves to the vblank nearest where it was due, so the clock follows the display without adding
-        // or dropping a slot; a clock not running starts at the vblank nearest now.
-        const std::int64_t due = slot_due_ != 0 && std::llabs(slot_due_ - now) <= slot_period_ ? slot_due_ : now;
+        // or dropping a slot; a clock not running starts at the vblank nearest a display lead from now.
+        const std::int64_t due =
+            slot_due_ != 0 && std::llabs(slot_due_ - display_lead_ - now) <= slot_period_ ? slot_due_ : now + display_lead_;
         slot_due_ = vblank + std::llround(static_cast<double>(due - vblank) / static_cast<double>(vblank_period)) *
                                  vblank_period;
+        // A locked reference moves to the first vblank at or after it, and where a slot is several vblanks (120 pictures
+        // a second on a 240 Hz display: every second one, the step four) the slot clock moves to the reference's
+        // vblanks: one picture shows a refresh longer. A step can move by a refresh against the slots' vblanks (the game's
+        // clock kept on a display a little off 240 Hz, a stall such as a scene load): its reference keeps its place
+        // against the step, and every picture its moment (R-009: a reference held to the slots' vblanks moved every
+        // picture by a refresh at each such step).
+        if (locked_to_vblanks) {
+            sequence_.frame_qpc = first_tick_from(vblank, vblank_period, arrival);
+            const std::int64_t refreshes =
+                std::llround(static_cast<double>(sequence_.frame_qpc - slot_due_) / static_cast<double>(vblank_period));
+            slot_due_ += (refreshes % slot_vblanks + slot_vblanks) % slot_vblanks * vblank_period;
+        }
+    }
+    // The locked reference the next sequence keeps its place by (start), counted in vblanks.
+    const bool keeps = locked_to_vblanks && sequence_.step_qpc != 0;
+    locked_reference_ = keeps ? sequence_.frame_qpc : 0;
+    locked_step_ = keeps ? sequence_.step_qpc : 0;
+    locked_period_ = keeps ? vblank_period : 0;
+    if (on_vblanks) {
+        // The slot clock is set above, with the reference.
     } else if (unbounded_) {
         slot_due_ = now;
-    } else if (locked || slot_due_ == 0 || now - slot_due_ > slot_period_ || slot_due_ - now > slot_period_) {
-        // Locked rates start the slots at the (smoothed) arrival.
-        slot_due_ = locked && arrival <= now + slot_period_ ? arrival : now;
+    } else if (!locked) {
+        if (slot_due_ == 0 || now - slot_due_ > slot_period_ || slot_due_ - now > slot_period_) {
+            slot_due_ = now;
+        }
+    } else {
+        // Locked rates put the slots on the reference's clock: from the reference, or the first of its slots from now
+        // when it is further ahead, never at or before the slot last shown while the clock runs.
+        std::int64_t due =
+            arrival > now + slot_period_ ? arrival - (arrival - now) / slot_period_ * slot_period_ : arrival;
+        if (slot_due_ != 0 && std::llabs(slot_due_ - now) <= slot_period_ && due <= slot_due_ - slot_period_) {
+            due += ((slot_due_ - slot_period_ - due) / slot_period_ + 1) * slot_period_;
+        }
+        slot_due_ = due;
     }
-    // With no generated pictures there is no interval to interpolate. A smoothed arrival slightly in the future must
-    // not hold the only picture back while a busy queue replaces it with another sequence.
+    // With no generated pictures there is no interval to interpolate. A reference slightly in the future must not hold
+    // the only picture back while a busy queue replaces it with another sequence.
+    // On a display whose refresh is n times the step's 60 (n of 2 or more) such a sequence takes the first refresh at or
+    // after now and the lead on the frames' own clock, every n-th refresh from the frame before: the frames keep one
+    // refresh of n when the cadence guard or the arbiter leaves no picture between (P-316), where a slot pulled to now,
+    // or one already past, is shown at the next refresh of any phase (the slot clock runs at 61 and above, every
+    // refresh). A clock that stopped (a list later than two frames) starts again at the first refresh from the list.
     if (sequence_.generated == 0u) {
-        slot_due_ = std::min(slot_due_, now);
+        const std::int64_t from = now + display_lead_;
+        const std::int64_t per_step =
+            on_vblanks ? slots_per_step(static_cast<double>(frequency) / static_cast<double>(vblank_period)) : 0;
+        if (per_step >= 2) {
+            const std::int64_t frame_period = per_step * vblank_period;
+            slot_due_ = frames_anchor_ != 0 && std::llabs(frames_anchor_ - from) <= 2 * frame_period
+                            ? first_tick_from(frames_anchor_, frame_period, from)
+                            : first_tick_from(vblank, vblank_period, from);
+            frames_anchor_ = slot_due_;
+        } else {
+            // On vblanks the refresh at or after it: a slot off the vblanks is shown at the next, its own a refresh late.
+            slot_due_ = std::min(slot_due_, on_vblanks ? first_tick_from(vblank, vblank_period, from) : from);
+        }
+    }
+    // The pictures drawn before the lead came in were not drawn for their refreshes: the lead's rule leaves them out.
+    if (display_lead_ != 0 && !lead_was) {
+        display_from_ = slot_due_;
+    }
+}
+
+std::int64_t FrameSchedule::to_ns(std::int64_t ticks) const noexcept {
+    return ticks / frequency_ * 1'000'000'000 + ticks % frequency_ * 1'000'000'000 / frequency_;
+}
+
+std::int64_t FrameSchedule::display_lead_for(std::int64_t now, std::int64_t vblank_period) {
+    std::int64_t shown = 0;
+    if (vblank_period <= 0 || !display_.display_time(now, shown) || shown <= now) {
+        return 0;
+    }
+    // At the least the time from a present made now to the refresh that shows it, in whole refreshes (the display's own
+    // hold, learnt from presents the queue did not hold: DisplayModel::displayed); above it what the pictures needed from
+    // their start (present_slots.h PresentDepth); four game steps at most. Where a swap chain's
+    // queue paces the presents, the least at first: a picture started then and presented as soon as it is ready reaches
+    // its refresh with the queue empty before it, and each refresh above it adds to every picture's delay. At most the
+    // queue's depth above the least: a picture started earlier would find the queue full, its render thread blocked past
+    // the next picture's start. Elsewhere a refresh above the least at first (the picture's own work, with no queue to
+    // pace it). Each step of the lead moves every picture's moment by a refresh, so it steps only where the pictures'
+    // needs ask (R-009: a step up every few seconds was the refresh period read a tick shorter, PresentDepth::depth). The
+    // queue's lead above the least is the pictures' own; the least is the display's hold, followed down as well as up
+    // (a compositor that holds pictures a refresh more for a while, as around a scene load, leaves no lead above it).
+    const std::int64_t unit = to_ns(vblank_period);
+    const std::int64_t least = to_ns(shown - now);
+    const auto queue = static_cast<std::int64_t>(display_.present_queue());
+    // The lead stays still in play (brief AD): it moves to what the pictures' needs ask for only while a wipe covers the
+    // screen or a scene loads (the boot's title to galaxy load among them, which no wipe covers), or where the game does
+    // not tell (lead_covered); in play one step up to stop repeated misses, one reported event (PresentDepth). A least that
+    // fell in play is held, with the lead above it, until the screen is next covered. R-009: a step up at the boot's loads
+    // held the lead a refresh up for 100 s of play (match delay 19.0 -> 23.2 ms), then it came down in play; the boot's
+    // load is a load since G10.5.
+    // The least, too, moves only then: in play it is held where it was, up as well as down, and where it may move it rises
+    // a refresh a second at most. R-009: at the boot's load (in play by the game's signal then) one second of Vulkan's
+    // present reports, every one held by the load's stall, read as a display holding pictures 15 refreshes; the least took
+    // the lead to 15 and 16 refreshes at once and the hold kept it there 25 s, to the first wipe (67 ms of delay, and the
+    // schedule's in-between pictures stopped with it). On every renderer the lead is never above the queue's depth and two
+    // refreshes (brief AD); with no queue (presents that ask their refresh, Android's compositor holding up to 2) the
+    // display's most hold stands for it.
+    const bool may_move = lead_covered() != 0;
+    const std::int64_t top = (queue != 0 ? queue : DisplayModel::kStallHeld) + 2;
+    std::int64_t least_units = std::min((least + unit - 1) / unit, top);
+    if (display_least_units_ != 0) {
+        if (!may_move) {
+            least_units = display_least_units_;
+        } else if (least_units > display_least_units_) {
+            const bool due = now - display_least_rose_ >= frequency_;
+            least_units = display_least_units_ + (due ? 1 : 0);
+            display_least_rose_ = due ? now : display_least_rose_;
+        } else if (queue != 0 && least_units < display_least_units_) {
+            display_depth_.lower((display_least_units_ - least_units) * unit);
+        }
+    }
+    display_least_units_ = least_units;
+    const std::int64_t least_ns = least_units * unit;
+    const std::int64_t most = std::min(queue != 0 ? least_ns + queue * unit : 4 * kGameStepNs, top * unit);
+    const std::int64_t depth = display_depth_.depth(queue != 0 ? least_ns : least_ns + unit, least_ns, most, unit);
+    return std::min((depth + unit / 2) / unit, top) * vblank_period;
+}
+
+void FrameSchedule::observe_shown() {
+    // The depth moves only while the screen is covered or a scene loads (or where the game does not tell), to what the
+    // pictures' needs ask for; a load's windows are kept as a load's (display_lead_for). A refresh-rate change or a stage
+    // load leaves the late pictures of the next 2 s out.
+    const int covered = lead_covered();
+    display_depth_.allow(covered != 0, covered == 1);
+    display_depth_.gpu(static_cast<std::int64_t>(display_.generated_gpu_ms() * 1e6));
+    const std::int64_t quiet = g_pacing_quiet_qpc.load(std::memory_order_relaxed);
+    if (quiet != quiet_seen_) {
+        quiet_seen_ = quiet;
+        display_depth_.quiet(to_ns(quiet));
+    }
+    ShownPicture picture;
+    if (display_.last_shown(picture) && display_lead_ != 0 && picture.period > 0 && picture.slot >= display_from_) {
+        // The lead it was drawn with less its margin (ready that long before the last present that still reaches its
+        // slot): the lead it needed from its start, the display's hold included, whatever lead it had.
+        std::int64_t lead = display_lead_;
+        for (const DrawnLead& drawn : drawn_leads_) {
+            if (drawn.slot == picture.slot) lead = drawn.lead;
+        }
+        const std::int64_t period = to_ns(picture.period);
+        display_depth_.observe(to_ns(picture.slot), to_ns(picture.earliest), to_ns(picture.shown),
+                               to_ns(lead - picture.margin), period, period / 2);
     }
 }
 
@@ -211,6 +605,220 @@ unsigned FrameSchedule::gpu_governor(double& rate, bool stopping, std::int64_t n
     return generated;
 }
 
+// The arbiter (FRAME-MODEL 2.16 target 5; I-010, P-315, P-318, P-019). One owner of k and of dynamic resolution's
+// budget, against one budget: the slot in use. The display's rate is filled first (k up to what it takes), and
+// resolution has the rest of the slot (begin_waiting gives dynamic resolution the slot times the pressure). Over
+// budget, resolution falls first: k falls only when the generated pictures' GPU time, scaled to the resolution floor,
+// does not fit the step, two windows in a row and never on a time read within the settle after a change (whose own
+// load moved the clock: P-315), and then to the most that fit at the floor. k comes back by trial, kept when its window
+// keeps its slots and its own GPU reading fits. Pictures late or the
+// render thread's time a picture over the slot (P-318), and a device near its heat limit (P-019), lower the pressure:
+// they act by resolution, never by k. G10.6 adds two inputs that act before a miss, by resolution too: pictures whose
+// ready times use more than three quarters of their room (kTightPictures), and a heat forecast ten seconds on that
+// rises from the light threshold (kWarmFrom); --diagnostics arbiter-late keeps the arbiter to lates and 0.9 alone.
+// Late windows with the resolution at its floor for ten seconds are the missed target the settings say
+// (target_missed), with its cause in the trace; nothing switches by itself, no rate is voted. Judged every half second.
+unsigned FrameSchedule::arbiter(double& rate, bool stopping, std::int64_t now) {
+    const unsigned configured = stopping ? 0u : frames_;
+    const unsigned display_most = configured != 0u ? arbiter_most(configured) : 0u;
+    const unsigned most = std::min(display_most, cadence_cap_);
+    // Judged at every rate: with no in-between pictures (k of 0, the rate of 60 and under) the pressure, dynamic
+    // resolution's budget and the game mode's ceiling still answer (G10.5m), only k has nothing to move.
+    if (!display_.benchmark() && now - arbiter_.window >= frequency_ / 2) {
+        judge_window(most, now);
+    }
+    if (configured == 0u) {
+        return 0u;
+    }
+    // A benchmark shows as many generated pictures as the GPU makes (render_config.h apply_benchmark_presenting).
+    const unsigned generated = display_.benchmark() ? most : std::min(most, arbiter_.cap);
+    if (generated >= configured) {
+        return configured;
+    }
+    // Under variable refresh at the cap the display's own bound limits k, not the rate: the slots stay at the cap (the
+    // pacer's clock, G2.2 and G2.3), the display's rate filled.
+    if (generated == display_most) {
+        return generated;
+    }
+    ++counts_.gpu_capped;
+    rate = kGameStepRate * static_cast<double>(generated + 1u);
+    return generated;
+}
+
+unsigned FrameSchedule::arbiter_most(unsigned configured) const {
+    double cap = 0.0;
+    if (display_.variable_refresh(cap) && cap > 1.0) {
+        // At least one under a cap between 60 and 120, whose pictures between the frames are one or none a step.
+        const double fits = std::floor(cap / kGameStepRate + 1e-3) - 1.0;
+        return std::min(configured, fits < 1.0 ? 1u : static_cast<unsigned>(fits));
+    }
+    return configured;
+}
+
+void FrameSchedule::judge_window(unsigned most, std::int64_t now) {
+    Arbiter& a = arbiter_;
+    const std::int64_t frequency = frequency_;
+    const bool trace = display_.tracing();
+    const double late_share =
+        a.slots + a.late != 0u ? static_cast<double>(a.late) / static_cast<double>(a.slots + a.late) : 0.0;
+    const double slot_ms = static_cast<double>(slot_period_ > 0 ? slot_period_ : frequency / kGameStepsPerSecond) *
+                           1000.0 / static_cast<double>(frequency);
+    const double wall_ms =
+        a.drawn != 0u ? static_cast<double>(a.spent) * 1000.0 / static_cast<double>(frequency) / static_cast<double>(a.drawn)
+                      : 0.0;
+    const bool late = late_share > kLateShare || wall_ms > slot_ms;
+    const bool calm = late_share <= kCalmShare && wall_ms < 0.8 * slot_ms;
+    // G10.6's inputs before a miss (off with --diagnostics arbiter-late, the fall-back): the ready times against their
+    // room, the render thread's against the slot and, where a depth holds the pictures, the depth's own figure.
+    const bool early_inputs = !display_.late_arbiter();
+    const double drawn_tight = a.drawn != 0u ? static_cast<double>(a.tight) / static_cast<double>(a.drawn) : 0.0;
+    double depth_tight = 0.0;
+    if (!display_.ready_tight(depth_tight)) {
+        depth_tight = display_lead_ != 0 ? display_depth_.ready_tight() : 0.0;
+    }
+    const double tight_share = std::max(drawn_tight, depth_tight);
+    const bool tight = early_inputs && tight_share > kTightPictures;
+    a.window = now;
+    a.slots = a.late = a.drawn = a.spent = a.tight = 0u;
+    // The arbiter's own limit (above `most` it limits nothing: the cadence guard's or the display's is lower).
+    const unsigned running = std::min(a.cap, most);
+    unsigned sixteenths = 16u;
+    unsigned floor = 16u;
+    const bool scaled = display_.resolution(sixteenths, floor);
+    const double headroom = display_.thermal_headroom();
+    // The heat ten seconds on: rising from the light threshold (or kWarmFrom where the device names none) acts before 0.9.
+    const double ahead = early_inputs ? display_.thermal_ahead() : 0.0;
+    const double light = display_.thermal_light() > 0.0 ? display_.thermal_light() : kWarmFrom;
+    const bool warming = ahead > 0.0 && headroom >= light && ahead >= headroom + kWarmingRise;
+    const auto say = [&](const char* what) {
+        if (trace) {
+            std::cerr << "[arbiter] " << what << " k=" << a.cap << " pressure=" << a.pressure << " late=" << late_share
+                      << " wall-ms=" << wall_ms << " slot-ms=" << slot_ms << " tight=" << tight_share
+                      << " sixteenths=" << sixteenths << '/' << floor << " headroom=" << headroom << " ahead=" << ahead
+                      << '\n';
+        }
+    };
+    // The game mode's ceiling (G10.9), given at each change and logged whether traced or not: a player's mode change.
+    const int mode = display_.game_mode();
+    const unsigned ceiling = resolution_ceiling(mode, display_.battery_ignored());
+    if (ceiling != ceiling_) {
+        ceiling_ = ceiling;
+        display_.set_resolution_ceiling(ceiling);
+        std::cerr << "[arbiter] game mode " << mode << ": the resolution's ceiling " << ceiling << "/16\n";
+    }
+    // The generated pictures' GPU time scaled to the resolution floor, against the step (resolution first: k answers
+    // only for what the floor cannot take). With the temporal upscaler on generated pictures the frame at t = 1 is one
+    // too.
+    const double gpu_ms = display_.generated_gpu_ms();
+    const double shrink = scaled && sixteenths > 0u
+                              ? static_cast<double>(floor) * static_cast<double>(floor) /
+                                    (static_cast<double>(sixteenths) * static_cast<double>(sixteenths))
+                              : 1.0;
+    const double at_floor = gpu_ms * std::min(shrink, 1.0);
+    const double extra = display_.temporal_upscaling() ? 2.0 : 1.0;
+    const auto fits = [&](unsigned k) {
+        return !(gpu_ms > 0.0) || (static_cast<double>(k) + extra) * at_floor <= 0.9 * 1000.0 / kGameStepRate;
+    };
+    // A trial of a higher k ends: kept when its window kept its slots and its GPU time, read under the load it made,
+    // fits; else undone and the next try twice as far off.
+    if (a.trial_until != 0 && now >= a.trial_until) {
+        if ((late || !fits(running)) && a.trial_from != kUnboundedGeneratedFrames) {
+            a.cap = a.trial_from;
+            a.backoff_s = std::min<std::int64_t>(a.backoff_s * 2, 64);
+            a.settle_until = now + 2 * frequency;
+            say("trial undone");
+        } else {
+            a.backoff_s = std::max<std::int64_t>(a.backoff_s / 2, 2);
+            say("trial kept");
+        }
+        a.trial_until = 0;
+        a.trial_from = kUnboundedGeneratedFrames;
+        a.next_try = now + a.backoff_s * frequency;
+        return;
+    }
+    // Resolution first: k falls only where the GPU time at the floor does not fit the step.
+    if (now >= a.settle_until && gpu_ms > 0.0 && running > 0u && a.trial_until == 0) {
+        if (!fits(running)) {
+            if (++a.over >= 2u) {
+                // The most that fit at the floor (running may be unbounded: an unlimited rate).
+                const double room = std::floor(0.9 * 1000.0 / kGameStepRate / at_floor + 1e-9) - extra;
+                const unsigned k = room < 1.0 ? 0u : static_cast<unsigned>(std::min(room, static_cast<double>(running)));
+                if (k == 0u && display_.temporal_upscaling()) {
+                    display_.suspend_temporal_upscaling(gpu_ms);
+                }
+                a.cap = k;
+                a.over = 0u;
+                a.settle_until = now + 2 * frequency;
+                a.next_try = now + a.backoff_s * frequency;
+                say("k falls");
+                return;
+            }
+        } else {
+            a.over = 0u;
+        }
+    }
+    // The display's rate filled first: a higher k tried, judged by its slots, not by a GPU time its own lower load left.
+    if (a.cap < most && a.trial_until == 0 && now >= a.next_try && now >= a.settle_until && !late) {
+        a.trial_from = a.cap;
+        a.cap = std::min(most, step_up(a.cap));
+        a.trial_until = now + 2 * frequency;
+        a.settle_until = now + frequency;
+        say("trial");
+        return;
+    }
+    // The pressure: late pictures, a render thread over the slot or a device near its heat limit lower the resolution's
+    // share of the slot; a calm, cool window lets a lower one be tried higher, with back-off.
+    const bool hot = headroom >= 0.9;
+    if (late || hot || tight || warming) {
+        if (a.pressure_trial) {
+            a.pressure_backoff_s = std::min<std::int64_t>(a.pressure_backoff_s * 2, 64);
+            a.pressure_trial = false;
+        }
+        const double before = a.pressure;
+        a.pressure = std::max(kLeastPressure, a.pressure * (late ? 0.85 : 0.9));
+        a.pressure_try = now + a.pressure_backoff_s * frequency;
+        const Acted input = late ? Acted::Late : hot ? Acted::Hot : tight ? Acted::Tight : Acted::Warming;
+        if (a.pressure != before) {
+            if (a.first == Acted::None) a.first = input;
+            say(input == Acted::Late    ? "late: resolution falls"
+                : input == Acted::Hot   ? "hot: resolution falls"
+                : input == Acted::Tight ? "ready times near the slot: resolution falls"
+                                        : "warming (the forecast): resolution falls");
+        }
+    } else if (calm && headroom < 0.75 && (!early_inputs || tight_share <= kTightPictures / 2.0)) {
+        if (a.pressure_trial) {
+            a.pressure_backoff_s = std::max<std::int64_t>(a.pressure_backoff_s / 2, 2);
+            a.pressure_trial = false;
+        }
+        if (a.pressure < 1.0 && now >= a.pressure_try) {
+            a.pressure = std::min(1.0, a.pressure * 1.1);
+            a.pressure_trial = true;
+            a.pressure_try = now + a.pressure_backoff_s * frequency;
+            say("calm: resolution tried higher");
+        }
+    }
+    // The missed target: late windows with the resolution at its floor (or none to lower) for ten seconds; it clears
+    // after ten seconds of windows that are not late.
+    const bool floor_reached = !scaled || sixteenths <= floor;
+    if (late && floor_reached) {
+        a.kept_since = 0;
+        if (a.missed_since == 0) a.missed_since = now;
+        if (!a.missed && now - a.missed_since >= 10 * frequency) {
+            a.missed = true;
+            say("target missed");
+        }
+    } else {
+        a.missed_since = 0;
+        if (!late) {
+            if (a.kept_since == 0) a.kept_since = now;
+            if (a.missed && now - a.kept_since >= 10 * frequency) {
+                a.missed = false;
+                say("target held");
+            }
+        }
+    }
+}
+
 // Generated frames must never cost the game its own frames. Each game frame shown is timed against the frame period: an
 // interval above 1.5 periods missed VIs. A miss is the generated frames' when the interval would not have missed without
 // their render-thread time: the game waited on the render thread, and would have waited that much less (at most what
@@ -222,6 +830,12 @@ unsigned FrameSchedule::gpu_governor(double& rate, bool stopping, std::int64_t n
 // miss of the generated frames'. Tries and probes follow a clean interval that doubles after each failed one (2 s to
 // 64 s: a scene's first frames back the render thread up for a second or two) and halves after a try that held.
 void FrameSchedule::restart_governors(std::int64_t now) {
+    arbiter_ = Arbiter{};
+    arbiter_.window = now;
+    arbiter_.settle_until = now + frequency_;  // one second of generated-picture times left out
+    if (frames_ == 0u) {
+        display_.set_resolution_budget(0.0);
+    }
     gpu_cap_ = kUnboundedGeneratedFrames;
     gpu_cap_serial_ = serial_;
     gpu_checked_ = serial_;
@@ -435,39 +1049,112 @@ bool FrameSchedule::supersede() noexcept {
 
 void FrameSchedule::forget() noexcept {
     sequence_ = {};
+    waiting_ = {};
     shown_list_ = nullptr;
+    locked_reference_ = locked_step_ = locked_period_ = 0;
+}
+
+double FrameSchedule::t_at(std::int64_t slot, std::int64_t reference, double lead) const noexcept {
+    return static_cast<double>(slot - reference) * kGameStepRate / static_cast<double>(frequency_) + lead;
 }
 
 double FrameSchedule::slot_t() const noexcept {
-    return static_cast<double>(slot_due_ - sequence_.frame_qpc) * kGameStepRate / static_cast<double>(frequency_) +
-           sequence_.lead;
+    return t_at(slot_due_, sequence_.frame_qpc, sequence_.lead);
 }
 
 SchedulePicture FrameSchedule::next(std::int64_t now, bool flush) {
     SchedulePicture picture;
+    observe_shown();
     // Slots run on the clock with VSync too: a present that waits for the display would hold back the frame chunks
-    // behind it.
-    if (!sequence_.active || (!flush && now < slot_due_)) {
+    // behind it. A slot's picture starts the display lead before it.
+    if (!busy() || (!flush && now < slot_due())) {
         return picture;
+    }
+    // A swap chain's queue paces the presents (no time is asked) and nothing holds a picture once it is presented: it is
+    // shown at the refresh after the one the picture before it is due at, or at the first a present made now reaches,
+    // whichever is later (queue_time), and is drawn for that refresh. Before the slot (the lead above what the queue
+    // holds: no picture before it waiting) the start waits until a present reaches the slot, on the render thread's own
+    // wait for its start (slot_due), so the picture is never shown early. After it (a stall, a late picture) the slot
+    // clock moves to that refresh.
+    std::int64_t reach = 0;
+    const bool queued = !flush && display_queue_ != 0u && !unbounded_ && display_.queue_time(now, reach);
+    if (queued) {
+        // In whole refreshes, the nearest: the model's refreshes and the slot clock's vblanks are the same display's.
+        const std::int64_t offset = reach - slot_due_ + display_refresh_ / 2;
+        const std::int64_t later = (offset >= 0 ? offset : offset - display_refresh_ + 1) / display_refresh_;
+        if (later < 0) {
+            start_slot_ = slot_due_;
+            start_from_ = now - later * display_refresh_;
+            return picture;
+        }
+        if (later > 0) {
+            slot_due_ += later * display_refresh_;
+            const std::int64_t missed = (later * display_refresh_ + slot_period_ - 1) / slot_period_;
+            counts_.late_slots += static_cast<std::uint64_t>(missed);
+            arbiter_.late += static_cast<std::uint64_t>(missed);
+        }
     }
     // With no slot clock (an unlimited rate) the picture shows the moment it is drawn for.
     const std::int64_t slot = unbounded_ ? now : slot_due_;
-    // A free-running slot due just before the arrival shows t = 0.
-    const double t = std::max(0.0, static_cast<double>(slot - sequence_.frame_qpc) * kGameStepRate /
-                                           static_cast<double>(frequency_) + sequence_.lead);
+    if (waiting_.active) {
+        // The waiting sequence begins at the first slot past its reference, or at once when nothing plays; until then
+        // the playing sequence shows the slots at its own t (N-1084). Its t is read with the playing one's lead, which
+        // it takes as it begins unless the rate changed. A slot where it is at 0 shows the playing one's frame. On a
+        // locked clock (a lead) its first slot is the first at or after its reference (begin_waiting), so the slot
+        // before, where the playing one shows its own frame, never begins it.
+        std::int64_t reference = waiting_.frame_qpc;
+        if (sequence_.lead > 0.0 && slot_period_ > 0) {
+            reference = first_tick_from(slot, slot_period_, reference);
+        }
+        // A playing sequence with no generated pictures shows nothing before its frame: replaced at its slot it is never
+        // seen. Its frame shows first, and the waiting one begins at the next slot. Replaced, a slot clock on the frames'
+        // own anchor (begin_waiting) whose ticks fall after the next list's reference replaced every sequence unseen
+        // while the game went on (G10.5m: 2.5 s with no picture at 120 Hz, the cadence guard at no in-between pictures,
+        // 150 of 155 sequences superseded; the [schedule] line showed t 1.16 to 1.21 of a sequence never shown).
+        const bool frame_unseen = sequence_.active && sequence_.generated == 0u;
+        if (flush || !sequence_.active || (!frame_unseen && t_at(slot, reference, sequence_.lead) > 1e-3)) {
+            picture.kind = SchedulePicture::Kind::Begin;
+            picture.slot = slot;
+            picture.flush = flush;
+            return picture;
+        }
+    }
+    const double t = t_at(slot, sequence_.frame_qpc, sequence_.lead);
+    if (!flush && t <= 0.0 && sequence_.generated != 0u) {
+        // A slot at or before the reference with no sequence before it to show: it waits, the display showing the
+        // picture before (t = 0 is that picture again). The slot clock moves to the first slot past the reference.
+        const std::int64_t zero =
+            sequence_.frame_qpc -
+            static_cast<std::int64_t>(std::llround(sequence_.lead * static_cast<double>(frequency_) / kGameStepRate));
+        if (unbounded_) {
+            slot_due_ = zero + 1;
+            ++counts_.waited_slots;
+        } else {
+            const std::int64_t waited = std::max<std::int64_t>(1, (zero - slot) / slot_period_ + 1);
+            slot_due_ = slot + waited * slot_period_;
+            counts_.waited_slots += static_cast<std::uint64_t>(waited);
+        }
+        return picture;
+    }
     if (!flush && unbounded_) {
         slot_due_ = now;
+        ++arbiter_.slots;
     } else if (!flush) {
         slot_due_ = slot + slot_period_;
-        // A stall skips the slots it missed instead of bunching them.
-        if (now >= slot_due_) {
-            const std::int64_t missed = (now - slot_due_) / slot_period_ + 1;
+        ++arbiter_.slots;
+        // A stall skips the slots it missed instead of bunching them (with a display model: whose start it missed; where
+        // a queue paces the presents, those a present made then can no longer reach, above).
+        if (!queued && now >= slot_due()) {
+            const std::int64_t missed = (now - slot_due()) / slot_period_ + 1;
             counts_.late_slots += static_cast<std::uint64_t>(missed);
+            arbiter_.late += static_cast<std::uint64_t>(missed);
             slot_due_ += missed * slot_period_;
         }
     }
     picture.slot = slot;
-    picture.t = t;
+    drawn_leads_[drawn_next_] = {slot, display_lead_};
+    drawn_next_ = (drawn_next_ + 1u) % drawn_leads_.size();
+    picture.t = std::max(0.0, t);  // 0 or below only for a frame shown at once (flush, no generated pictures)
     picture.flush = flush;
     // Generated pictures until t reaches 1 (the frame itself) or the next game frame replaces the sequence: no count
     // bounds them.
@@ -482,13 +1169,41 @@ SchedulePicture FrameSchedule::next(std::int64_t now, bool flush) {
 
 void FrameSchedule::generated_drawn(std::uint64_t spent, bool presented) noexcept {
     generated_spent_ += spent;
+    arbiter_.spent += spent;
+    ++arbiter_.drawn;
+    const std::int64_t slot = slot_period_ > 0 ? slot_period_ : frequency_ / kGameStepsPerSecond;
+    if (static_cast<double>(spent) > PresentDepth::kTightShare * static_cast<double>(slot)) {
+        ++arbiter_.tight;
+    }
     if (presented) {
         ++presented_total_;
     }
     ++sequence_.next;
 }
 
-// Only within a sequence: the next sequence starts its slots at the vblank nearest its frame (start).
+void FrameSchedule::frame_alone(std::int64_t now, std::uint64_t spent, double rate) {
+    Arbiter& a = arbiter_;
+    ++a.slots;
+    a.spent += spent;
+    ++a.drawn;
+    const std::int64_t period = frequency_ / kGameStepsPerSecond;
+    if (static_cast<double>(spent) > PresentDepth::kTightShare * static_cast<double>(period)) {
+        ++a.tight;
+    }
+    unsigned late = 0u;
+    if (display_.late_presents(late)) {
+        a.late += late;
+    }
+    old_path_ = display_.old_governors();
+    if (old_path_) {
+        return;
+    }
+    double asked = rate;
+    (void)arbiter(asked, false, now);
+    display_.set_resolution_budget(std::isfinite(rate) && rate > 0.0 ? 1000.0 / rate * a.pressure : 0.0);
+}
+
+// Only within a sequence: the next sequence starts its slots at the vblank nearest its frame (begin_waiting).
 void FrameSchedule::skip_slot() noexcept {
     if (slot_period_ > 0) {
         slot_due_ += slot_period_;

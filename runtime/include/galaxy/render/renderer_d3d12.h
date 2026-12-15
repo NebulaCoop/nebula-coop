@@ -22,6 +22,8 @@
 #include <wrl/client.h>
 
 #include "galaxy/render/temporal_hold.h"
+#include "galaxy/render/game_bloom_shape.h"
+#include "galaxy/render/scene_camera_shape.h"
 #include "galaxy/render/fsr_frame_generation.h"
 #include "galaxy/render/utility_shaders.h"
 #include "galaxy/render/frame_pass.h"
@@ -32,6 +34,7 @@
 #include "galaxy/render/dxgi_memory.h"
 #include "galaxy/render/os_hdr.h"
 #include "galaxy/render/ambient_occlusion.h"
+#include "galaxy/render/compose_rows_d3d12.h"
 #include "galaxy/render/scene_camera.h"
 #include "galaxy/render/game_bloom.h"
 #include "galaxy/render/scene_view.h"
@@ -42,7 +45,9 @@
 #include "galaxy/render/renderer_common.h"
 #include "render/core/gpu_encoder.h"
 #include "render/core/draw_record.h"
+#include "render/core/retire_ring.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/frame_schedule.h"
 #include "galaxy/render/present_slots.h"
 #include "galaxy/render/window_owner.h"
 #include "galaxy/render_api.h"
@@ -169,18 +174,13 @@ public:
     };
     // Reserves `count` consecutive slots; the caller writes views at `cpu` (write_view).
     Table allocate(unsigned count);
-    // Writes a view of `resource` (nullptr: a null view) at `at`, a slot of a table of this ring (allocate). A view is
-    // made once, into a CPU-only cache, and copied from there after: the same resource and description again cost a
-    // descriptor copy, not a view creation. The cache holds a reference to each resource it has a view of, so no new
-    // resource takes that address while the view is kept; begin_frame drops the views no frame wrote in the last
-    // frames_in_flight + 1 frames. A UAV has no counter resource.
+    // Writes a view of `resource` (nullptr: a null view) at `at`, a slot of a table of this ring (allocate), made there.
+    // No view is kept between frames: a cache of made views copied from a CPU-only heap (85eeb6d67) measured no faster
+    // than making each in place (P-026, 12-05). A UAV has no counter resource.
     void write_view(D3D12_CPU_DESCRIPTOR_HANDLE at, ID3D12Resource* resource,
                     const D3D12_SHADER_RESOURCE_VIEW_DESC& desc);
     void write_view(D3D12_CPU_DESCRIPTOR_HANDLE at, ID3D12Resource* resource,
                     const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc);
-    // Views made since initialize (the cache's misses) and views kept now: tests and diagnostics.
-    [[nodiscard]] std::uint64_t views_made() const noexcept { return views_made_; }
-    [[nodiscard]] std::size_t views_kept() const noexcept { return views_.size(); }
     // Copies this frame's tables from the shadow heap into the heap (before the frame's command list is submitted).
     void flush();
 
@@ -246,34 +246,6 @@ private:
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu_at(unsigned index) const noexcept;  // a ring index, past the textures
     void fill_null(unsigned index, unsigned count);
     void copy_in(unsigned index, unsigned count);  // shadow -> heap, both by ring index
-    // The view cache (write_view). A key is the resource, the kind of view and the description's fields that its dimension
-    // reads, each at a fixed place in bytes that are otherwise zero (a description's padding never reaches the key).
-    struct ViewKey {
-        ID3D12Resource* resource = nullptr;
-        std::uint32_t kind = 0u;  // 0 SRV, 1 UAV
-        std::array<unsigned char, 48> desc{};
-        bool operator==(const ViewKey& other) const noexcept {
-            return resource == other.resource && kind == other.kind && desc == other.desc;
-        }
-    };
-    struct ViewKeyHash {
-        std::size_t operator()(const ViewKey& key) const noexcept;
-    };
-    struct KeptView {
-        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-        unsigned slot = 0u;
-        std::uint64_t written_frame = 0u;
-    };
-    // The cache's slot for `key` (`made`: it was missing, and the caller makes the view there); a null handle when the
-    // cache cannot grow (the caller makes the view in place).
-    D3D12_CPU_DESCRIPTOR_HANDLE view_slot(const ViewKey& key, ID3D12Resource* resource, bool& made);
-    std::unordered_map<ViewKey, KeptView, ViewKeyHash> views_;
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> view_heap_;  // CPU only
-    std::vector<unsigned> free_view_slots_;
-    unsigned view_capacity_ = 0u;
-    unsigned view_next_ = 0u;
-    std::uint64_t view_frame_ = 0u;
-    std::uint64_t views_made_ = 0u;
     ID3D12Device* device_ = nullptr;
     D3D12_DESCRIPTOR_HEAP_TYPE type_{};
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
@@ -441,7 +413,7 @@ public:
     void record_scene_ao();
     // The game's bloom (game_bloom.h): `kind` a NEBULA_PASS_BLOOM_*, `a` and `b` its values.
     [[nodiscard]] bool game_bloom_ready() const noexcept { return game_bloom_.ready(); }
-    void game_bloom(std::uint32_t kind, std::uint32_t a, std::uint32_t b);
+    void game_bloom(std::uint32_t kind, const bloom::Values& v);
     // draw.post (mod_post.h, mod_post_d3d12.cpp): `program` full screen over `picture` (the frame so far, from
     // take_frame_picture) into the scene target; `depth_known` the walker could give the depth terms.
     void record_mod_post(const ModPostProgram& program, ModPostConstants constants, const gpu::TextureRef& picture,
@@ -465,12 +437,6 @@ public:
     // perspective projections).
     [[nodiscard]] bool scene_temporal_begin(float& jitter_x, float& jitter_y);
     [[nodiscard]] unsigned temporal_output_width() const noexcept { return temporal_output_w_; }
-    // Milliseconds a GPU timestamp tick of the frame's queue (0: none).
-    [[nodiscard]] double gpu_ms_per_tick() const noexcept {
-        return timestamp_frequency_ != 0u ? 1000.0 / static_cast<double>(timestamp_frequency_) : 0.0;
-    }
-    // Smoothed GPU time of a frame that drew the scene (0 until measured).
-    [[nodiscard]] double scene_gpu_ema_ms() const noexcept { return frame_gpu_.scene_ema_ms(); }
     // After scene_temporal_begin, in a temporal scene: clears the motion target for the scene. False
     // otherwise or when it could not be created (no motion writers).
     [[nodiscard]] bool begin_motion_scene();
@@ -479,10 +445,12 @@ public:
         (void)clear_rgba;
         return false;
     }
-    [[nodiscard]] bool defer_scene_depth_clear(std::uint32_t clear_rgba) noexcept {
-        (void)clear_rgba;
-        return false;
-    }
+    // The depth needs (frame_plan.h plan_depth_needs): an immediate-mode GPU writes no tile out as a pass ends, so
+    // nothing is dropped here.
+    void set_scene_depth_needed(bool, bool) noexcept {}
+    // A recorded pass's command lists continue the bound targets (parallel_record_end): nothing is held for them.
+    void set_scene_records_parallel(bool) noexcept {}
+    void set_scene_color_fresh(bool) noexcept {}  // no pass end to leave the multisampled colour unstored at
     // The game's effects begin (the scene's ShadowSurface draw type, after its translucent lists) in a scene whose
     // blended draws write the reactive mask: the effects layer opens (cleared: nothing added, everything let through)
     // and its draws record what they blend over the scene target until the water's composite (kRenderStateLayerTarget).
@@ -541,27 +509,20 @@ public:
             scene_view_ = *view;
         }
     }
-    // Colour from the caller, depth to far, within the rect in target pixels (w == 0: the whole target).
-    void clear_scene(
-        std::uint32_t clear_rgba,
-        bool color_enable,
-        bool alpha_enable,
-        bool depth_enable,
-        unsigned rect_x = 0,
-        unsigned rect_y = 0,
-        unsigned rect_w = 0,
-        unsigned rect_h = 0,
-        std::uint8_t pixel_format = 0);
+    // The open set's colour (every channel, the rgba as given) and/or its depth to far with the stencil to 0.
+    void clear_scene(std::uint32_t clear_rgba, bool color, bool depth);
+    // The scene's stencil alone to 0 (NEBULA_CLEAR_STENCIL).
+    void clear_scene_stencil();
 
 // What the walker draws through. Aux targets beside the scene target: 0 none, 1 motion, 2 reactive, 3 reactive and layer.
     [[nodiscard]] gpu::Encoder& encoder() noexcept { return encoder_; }
     void set_draw_aux(unsigned aux);
     void note_scene_draw(std::uint32_t state) noexcept {
         scene_drawn_ = true;
-        if (scene_msaa_.samples > 1u) {
+        if (live_->msaa.samples > 1u) {
             constexpr std::uint32_t depth_write = (1u << 10u) | (1u << 14u);
-            scene_msaa_.depth_dirty |= (state & depth_write) == depth_write;
-            scene_msaa_.color_dirty |= (state & ((1u << 17u) | (1u << 18u) | (1u << 19u))) != 0u;
+            live_->msaa.depth_dirty |= (state & depth_write) == depth_write;
+            live_->msaa.color_dirty |= (state & ((1u << 17u) | (1u << 18u) | (1u << 19u))) != 0u;
         }
     }
     // A buffer of `bytes` zeros, for streams a mesh lacks.
@@ -586,13 +547,21 @@ public:
     // them back, or close_frame_for_pass when the pass could not begin.
     void open_frame_for_pass(std::uint64_t color_key, std::uint8_t channels, std::uint64_t depth_key, TextureStore& textures);
     void close_frame_for_pass(TextureStore& textures);
+    // `source`: a picture of the bound target's size and format read in its place (draw_shown_frame_pass).
+    // The frame's depth so far as `key`'s picture at the extent's size, full precision in the host's encoding
+    // (NEBULA_PASS_COPY_DEPTH).
+    [[nodiscard]] bool draw_depth_pass(std::uint64_t key, TextureStore& textures) {
+        return publish_scene_depth_copy(key, textures);
+    }
     [[nodiscard]] bool draw_frame_pass(
         const FramePassRequest& params,
-        TextureStore& textures);
+        TextureStore& textures,
+        ID3D12Resource* source = nullptr);
     // A frame copy made before the list writes the frame: the frame is still the picture shown last (`shown`), as a
-    // console's frame buffer still holds it, never what the display copy left in the frame's target. Copied into the
-    // frame's target, or the output scene target's when it is the picture's size, for this copy; a picture that fits
-    // neither (a size or format changed since it was shown) leaves the frame as it is (draw_frame_pass).
+    // console's frame buffer still holds it, never what the display copy left in the frame's target. The copy is drawn
+    // from the picture itself in the place of the frame's target (or the output scene target's when that is the
+    // picture's size): one draw. A picture that fits neither (a size or format changed since it was shown) leaves the
+    // frame as it is (draw_frame_pass).
     [[nodiscard]] bool draw_shown_frame_pass(const FramePassRequest& params, const DisplayTexture& shown, TextureStore& textures);
 
     // Stretch-blit `source` to the backbuffer. A null/invalid source is a
@@ -614,10 +583,10 @@ public:
     void set_debug_capture_paths(std::string backbuffer_ppm_path);
 
     [[nodiscard]] ID3D12Device* device() const { return device_.Get(); }
-    [[nodiscard]] const FrameMap& frame_map() const noexcept { return frame_; }
+    [[nodiscard]] const FrameMap& frame_map() const noexcept { return live_->map; }
     // The bound scene target's allocated size: the render size while dynamic resolution draws the scene in a part of it
     // (frame_map, the step's rectangle), else frame_map itself. Pictures for the game and target passes take this size.
-    [[nodiscard]] const FrameMap& frame_extent() const noexcept { return frame_extent_; }
+    [[nodiscard]] const FrameMap& frame_extent() const noexcept { return live_->extent; }
     // The 3D scene's pass opens (its clear, or walk_scene_begin): dynamic resolution decides this picture's rectangle
     // (once a frame) and the main scene target is drawn in it from here to the end of the frame.
     void begin_scene_rectangle();
@@ -625,12 +594,12 @@ public:
     [[nodiscard]] const FrameMap& scene_rectangle() const noexcept { return scene_rectangle_; }
     // The scene target's samples per pixel as a power of two (MSAA; 0 for one sample).
     [[nodiscard]] std::uint8_t scene_samples_log2() const noexcept {
-        return static_cast<std::uint8_t>(std::countr_zero(scene_msaa_.samples));
+        return static_cast<std::uint8_t>(std::countr_zero(live_->msaa.samples));
     }
     // The live scene target's variant, which its draws' pipelines share (render_state_key.h RenderStateKey::samples_log2): its
     // samples, and kSceneVariantHdr while the HDR scene scene target stands in.
     [[nodiscard]] std::uint8_t scene_variant() const noexcept {
-        return static_cast<std::uint8_t>(scene_samples_log2() | (scene_hdr_ ? kSceneVariantHdr : 0u) |
+        return static_cast<std::uint8_t>(scene_samples_log2() | (live_->hdr ? kSceneVariantHdr : 0u) |
                                          (target_pass_active_ ? kSceneVariantTarget : 0u));
     }
     [[nodiscard]] ID3D12RootSignature* pipeline_root() const { return root_signature_.Get(); }
@@ -645,14 +614,40 @@ public:
     [[nodiscard]] SwapQueue swap_queue() const noexcept {
         return get_render_config().vsync_interval != 0u ? SwapQueue::EveryPicture : SwapQueue::Tearing;
     }
-    // The moment the next present shows (RenderCore's interpolation slots): this API has no presentation times, so
-    // the presents pace themselves (PresentPacer, the swap chain's vblanks).
-    void set_present_moment(std::int64_t) noexcept {}
+    // The refresh the next present is drawn for (RenderCore's interpolation slot); 0 when it has none. This API asks no
+    // time: the display model (display_time) tells when a present shows, and the frame latency object holds a present
+    // that is early until the one before it is shown.
+    void set_present_moment(std::int64_t qpc) noexcept { present_moment_ = qpc; }
+    // The display holds the next picture with a moment to the time its present asks: never here (no time is asked), so
+    // RenderCore's wait to the slot ends on it precisely (precise_wait.h until).
+    [[nodiscard]] bool present_held_to_moment() const noexcept { return false; }
     [[nodiscard]] bool take_present_skip() noexcept { return false; }
+    // The display model (frame_schedule.h DisplayModel), fed by every present's frame statistics (dxgi_pacing.h).
+    [[nodiscard]] bool display_time(std::int64_t present, std::int64_t& shown) const noexcept {
+        return display_model_.display_time(present, shown);
+    }
+    [[nodiscard]] bool take_shown(ShownPicture& picture) noexcept { return display_model_.take_shown(picture); }
+    // No presents that ask their time: the frame schedule reads its own ready-time figure (G10.6).
+    [[nodiscard]] bool ready_tight(double& share) const noexcept {
+        share = 0.0;
+        return false;
+    }
+    [[nodiscard]] bool take_late_presents(unsigned& late) noexcept {
+        late = 0u;
+        return false;
+    }
+    // The presents ask no time: the frame latency object's queue paces them (frame_schedule.h present_queue).
+    [[nodiscard]] unsigned present_queue() const noexcept;
+    [[nodiscard]] bool queue_time(std::int64_t present, std::int64_t& shown) const noexcept {
+        return display_model_.queue_time(present, shown);
+    }
     [[nodiscard]] UploadRing& vertex_ring() { return vertex_ring_; }
     [[nodiscard]] UploadRing& index_ring() { return index_ring_; }
     [[nodiscard]] UploadRing& constant_ring() { return constant_ring_; }
     [[nodiscard]] UploadRing& matrix_ring() { return matrix_ring_; }
+    // The compose pass (compose_rows.hlsl) can write the matrix ring's rows, and its dispatch into this walk's rows.
+    [[nodiscard]] bool compose_ready() const noexcept { return compose_.ready() && matrix_ring_.writable(); }
+    void compose_rows(const compose::Constants& constants);
     [[nodiscard]] unsigned frame_slot() const { return frame_slot_; }
     // The draw heaps, every texture and sampler, and the texture lists in `lists`.
     void bind_draw_textures(gpu::Address lists);
@@ -676,7 +671,7 @@ private:
     // one refresh.
     [[nodiscard]] UINT present_sync_interval(unsigned configured, float max_fps);
     // The display's rate for pacing; `read_mode`: the mode's rate read again (the display changed).
-    void refresh_display_rate(bool read_mode);
+    void refresh_display_rate(bool read_mode, bool ask);
     void wait_for_gpu();            // shutdown, resize and finish_pictures only
     // Applies a pending window resize (the extent mailbox in renderer_d3d12.cpp).
     // Called only from begin_frame(), between command-list recordings.
@@ -708,13 +703,20 @@ private:
     [[nodiscard]] bool record_temporal_upscale(const FrameMap& output);
     [[nodiscard]] bool ensure_output_scene(const FrameMap& map);
     void swap_scene_sets();
-    void swap_target_set();
+    // The open pass's attachments: the slot's set, or the scene's again.
+    struct TargetSlot;
+    void name_target_attachments(TargetSlot& slot);
+    void name_scene_attachments();
     // Live internal-resolution change, applied between frames by begin_frame
     // when the frame's size differs from the live targets.
     void apply_window_size();
     // Creates, replaces or releases the temporal upscaler for the live render
     // and output scales, from begin_frame before its command list records.
     void prepare_temporal_upscaler();
+    // A creation still running (temporal_pending_) is handed to the release worker to finish and be dropped.
+    void drop_pending_upscaler();
+    // The upscaler replaced (temporal_kind_ its kind): to the retire ring with the frame slot last recorded.
+    void retire_upscaler();
     // The INTERNAL RESOLUTION row's scale, taken by apply_window_size: the
     // temporal upscaler's output (its quality mode renders below it).
     FrameMap upscale_output_{};
@@ -738,17 +740,16 @@ private:
         std::uint64_t free_from = 0u;
     };
     std::vector<ConvSceneTable> conv_scene_tables_;
-    // The live set's entry (each set keeps its own: swap_scene_with and the other set swaps trade it); an entry a set
-    // holds is never free.
-    std::size_t conv_scene_table_ = ~std::size_t{0};
     void release_conv_table(std::size_t& entry);
     // Presents so far.
     std::uint64_t presented_frames_ = 0;
     bool create_root_signature();
     bool create_sampler_heap();
     void reset_sampler_frame(); // only after this slot's fence completes
+    // A new sampler heap beside the one frames in flight read; the old one goes to the retire ring at `slot`.
+    void replace_sampler_heap(core::RetireRing& ring, unsigned slot, const RenderConfig& cfg);
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> make_sampler_heap(const RenderConfig& cfg);
     bool create_conversion_pipeline();  // the capture pipelines
-    bool create_clear_pipeline();
     // Every variant of the renderer's own passes' pipelines the device can draw (the clear's per scene variant, the 2D
     // layer's per sample count, the depth resolve and copy) while the renderer starts (P-052): a frame never makes one.
     void prepare_utility_pipelines();
@@ -773,7 +774,8 @@ private:
         float src_x,
         float src_y,
         float step_x,
-        float step_y);
+        float step_y,
+        ID3D12Resource* source = nullptr);  // read in the scene target's place (one sample, readable by pixel shaders)
     [[nodiscard]] D3D12_CPU_DESCRIPTOR_HANDLE allocate_conversion_rtv(
         ID3D12Resource* resource);
 
@@ -793,6 +795,9 @@ private:
     // The swap chain's frame latency waitable object (create_swap_chain): a present waits on it, bounded, so a frame is queued
     // when the display can take it. Owned (closed with the chain); null where the chain has none.
     HANDLE latency_wait_ = nullptr;
+    // The refresh the next present is drawn for (set_present_moment), and the display model its statistics feed.
+    std::int64_t present_moment_ = 0;
+    DisplayModel display_model_{galaxy::qpc_frequency()};
     unsigned latency_timeouts_ = 0u;
     void release_latency_wait() noexcept;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
@@ -807,6 +812,11 @@ private:
     bool fg_hudless_ready_ = false;
     unsigned fsr_rect_[4]{};
     [[nodiscard]] bool fsr_generation_wanted() const;
+    // FSR 3's frame generation context for this frame's sizes, made at the frame's start while no list records (P-050).
+    void prepare_frame_generation();
+    // The sizes (render, display) a context was last refused for: not tried again until they change or the swap chain is
+    // made again.
+    unsigned fsr_generation_refused_[4]{};
     bool create_swap_chain(bool fsr);
     void recreate_swap_chain(bool fsr);
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list_;
@@ -831,14 +841,6 @@ private:
     std::array<std::uint64_t, kFramesInFlight> fence_values_{};
     HANDLE fence_event_ = nullptr;
     // The display the window and swap chain were last brought to.
-    struct AppliedDisplay {
-        bool valid = false;
-        unsigned mode = 0;
-        std::array<char, 64> monitor{};
-        unsigned window_width = 0;
-        unsigned window_height = 0;
-    };
-    AppliedDisplay applied_display_{};
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> timestamp_query_heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> timestamp_readback_;
     std::array<bool, kFramesInFlight> timestamp_pending_{};
@@ -881,14 +883,10 @@ private:
 
 
     // scene target.
-    Microsoft::WRL::ComPtr<ID3D12Resource> scene_color_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> scene_depth_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtv_heap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsv_heap_;
-    FrameMap frame_{};  // the bound scene target's map (E-08)
-    FrameMap frame_extent_{};  // the bound scene target's allocated size (frame_extent)
     FrameMap scene_extent_{};  // the size the main scene targets are made at (the render size)
-    // Dynamic resolution (dynamic_resolution.h): updated at begin_frame; its rectangle is the main scene's frame_ from
+    // Dynamic resolution (dynamic_resolution.h): updated at begin_frame; its rectangle is the main scene's live_->map from
     // begin_scene_rectangle to the frame's end.
     DynamicResolution dynamic_resolution_;
     FrameMap scene_rectangle_{};
@@ -901,8 +899,6 @@ private:
     // resampled), for a frame pass over the frame: colour (as draw_frame_pass) and depth (point sampled).
     bool publish_scene_depth_copy(std::uint64_t key, TextureStore& textures);
     Microsoft::WRL::ComPtr<ID3D12PipelineState> depth_copy_pso_;
-    D3D12_CPU_DESCRIPTOR_HANDLE scene_rtv_{};
-    D3D12_CPU_DESCRIPTOR_HANDLE scene_dsv_{};
     // The inactive scene target target set (the output-resolution one between frames).
     // MSAA: an scene target's draws and clears go to these multisampled targets (the set's rtv and dsv name them); its color
     // and depth, which copies read, are their resolves (resolve_scene).
@@ -920,10 +916,7 @@ private:
     bool create_scene_msaa(SceneMsaa& msaa, ID3D12Resource* color, ID3D12Resource* depth, unsigned samples,
                          D3D12_CPU_DESCRIPTOR_HANDLE& rtv, D3D12_CPU_DESCRIPTOR_HANDLE& dsv);
     void write_msaa_depth_view(SceneMsaa& msaa);
-    [[nodiscard]] ID3D12PipelineState* clear_pipeline(bool color) { return clear_pipeline(color, scene_variant()); }
     // The clear's pipeline for a scene variant (scene_variant()'s bits).
-    [[nodiscard]] ID3D12PipelineState* clear_pipeline(bool color, std::uint8_t variant);
-    SceneMsaa scene_msaa_;
     mutable unsigned msaa_max_samples_ = 0u;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> depth_resolve_pso_;
     struct SceneTargetSet {
@@ -942,11 +935,20 @@ private:
         std::size_t conv_ring = ~std::size_t{0};  // the conv_scene_tables_ entry its views are in after a swap_scene_color
     };
     SceneTargetSet alt_scene_;
-    // A target made again at another size while frames are in flight (P-028): its resources wait in
-    // retired_targets_[frame_slot_] and its persistent views in retired_persistent_ until the frames that could still
+    // The scene's own set: its targets, map and allocated size, views and conversion entry (conv_scene_tables_; an entry
+    // a set holds is never free).
+    SceneTargetSet scene_set_;
+    // The set the open pass draws into: the scene's, or a target pass's slot's (begin_target_pass). A pass names its
+    // attachments: no set trades places with another for it. The output, wide and 2-D layer sets trade with the
+    // scene's whole (swap_scene_with).
+    SceneTargetSet* live_ = &scene_set_;
+    // A target made again at another size while frames are in flight (P-028): its resources wait in retire_ring_ with
+    // the frame slot being recorded and its persistent views in retired_persistent_ until the frames that could still
     // read them are done, in place of a GPU drain. The open command list may name them too: they outlive it.
     // `own_depth_view`: the set's multisampled depth view is its own (a wide set shares the scene's).
     void retire_scene_set(SceneTargetSet& set, bool own_depth_view);
+    // Kept with the frame slot being recorded and released on the worker once the slot's fence passes (none: nothing).
+    void retire_resource(Microsoft::WRL::ComPtr<ID3D12Resource> resource);
     void retire_persistent(std::optional<DescriptorRing::Persistent>& table, unsigned count);
     // `count` persistent descriptors: a retired table no frame can read any more, else new ones.
     [[nodiscard]] DescriptorRing::Persistent fresh_persistent(unsigned count);
@@ -957,7 +959,7 @@ private:
     };
     std::vector<RetiredPersistent> retired_persistent_;
     // The open target pass's set (begin_target_pass) while the scene target holds it, and each key's set between passes
-    // ( its colour shared with its picture), dropped after kIdleSteps game steps (idle_clock.h) unused. A picture is sampled
+    // ( its colour shared with its picture), dropped at a load once unused (TargetSweep, idle_clock.h). A picture is sampled
     // through its own view slot (TextureStore::allocate_view) reading the pass's channels.
     struct TargetSlot {
         SceneTargetSet set;
@@ -982,15 +984,13 @@ private:
                          std::uint8_t channels, TextureStore& textures);
     bool publish_frame_pass(const FramePassRequest& params, gpu::TextureRef texture, TextureStore& textures);
     std::unordered_map<std::uint64_t, TargetSlot> target_slots_;
-    static constexpr std::uint64_t kTargetSweepSteps = 60u;  // begin_frame's sweep: once a second of the game
-    std::uint64_t target_swept_step_ = 0u;                    // idle_clock() at the last sweep
+    TargetSweep target_sweep_;  // begin_frame's sweep: keyed slots at a load's wipe, spares after kIdleSteps (idle_clock.h)
+    std::uint64_t spare_target_serial_ = 0u;  // spare slots' keys (kSpareTargetSlot, idle_clock.h)
     // A slot's targets go to the open frame's retired list (the frames in flight may still draw into or read them).
     void retire_target_slot(TargetSlot& slot);
-    // Slots no pass has used for kIdleSteps game steps give their targets back; also from begin_frame, so that a scene without
-    // target passes does not keep the last scene's.
-    void sweep_target_slots();
+    // From begin_frame, once a frame: the slots target_sweep_ lets go give their targets back (`swept`: its due() said so).
+    void sweep_target_slots(bool swept);
     std::uint64_t target_key_ = 0;
-    SceneTargetSet target_scene_;
     bool target_pass_active_ = false;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> alt_scene_rtv_heap_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> alt_scene_dsv_heap_;
@@ -1080,11 +1080,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D12RootSignature> layer2d_merge_root_;
     std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 4> layer2d_start_pipelines_;  // by log2 samples
     std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 4> layer2d_merge_pipelines_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> layer2d_start_pair_;  // without MSAA: the layer and its start, one draw
     bool layer2d_live_ = false;
     bool layer2d_failed_ = false;  // a pipeline could not be made: the 2D layer is drawn in the float scene
     std::uint64_t layer2d_used_step_ = 0u;  // idle_clock() when a frame last drew a 2D layer
-    // The live scene target's colour is kSceneHdrColorFormat (the wide set, or the float scene).
-    bool scene_hdr_ = false;
     // The wide set is the live scene target (begin_wide_scene to end_wide_scene), swapped with the set that held it.
     bool wide_live_ = false;
     // HDR output: the scene target, the output scene and the frame shown are kSceneHdrColorFormat, and the post chain's
@@ -1101,13 +1100,17 @@ private:
     // The 2D layer's pipelines: its start from the float scene (`merge` false, the 10-bit format) and its pixels back into
     // the float scene (`merge`), at a sample count; null when one cannot be made.
     ID3D12PipelineState* layer_pipeline(bool merge, unsigned samples);
-    // A fullscreen draw of `pipeline` into `rtv` (`width` x `height`) reading descriptor table `table`.
-    void record_layer_draw(ID3D12PipelineState* pipeline, ID3D12RootSignature* root, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
-                           unsigned width, unsigned height, D3D12_GPU_DESCRIPTOR_HANDLE table, bool constants);
+    // The start without MSAA: the layer and its kept start written by one draw (layer_start_shader_source).
+    ID3D12PipelineState* layer_start_pair_pipeline();
+    // A fullscreen draw of `pipeline` into `rtvs` (`count` targets, `width` x `height`) reading descriptor table `table`.
+    void record_layer_draw(ID3D12PipelineState* pipeline, ID3D12RootSignature* root, const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs,
+                           unsigned count, unsigned width, unsigned height, D3D12_GPU_DESCRIPTOR_HANDLE table,
+                           bool constants);
     void record_hdr_begin();
     void record_hdr_end();
     SceneCamera camera_pass_;
-    std::chrono::steady_clock::time_point camera_metered_{};
+    ComposeRowsD3D12 compose_;
+    camera::MeterClock camera_clock_;
     // persistent_views: the conversion-source views live in the descriptor
     // ring's persistent prefix (else the caller writes them per use).
     // unordered_access: the colour target takes compute writes (the temporal
@@ -1188,20 +1191,19 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> sampler_heap_;
     std::uint32_t sampler_config_ = ~0u;
     std::uint32_t sampler_generation_ = 1u;
+    bool sampler_ready_ = false;
     SamplerSlotCache sampler_slots_;
+    // What frames in flight may still read when it is given up, per frame slot (core::RetireRing; its first user is the
+    // sampler heap a full or a changed one leaves behind).
+    core::RetireRing retire_ring_{kFramesInFlight};
     // The texture region is the first part of srv_ring_'s heap: a view's slot is its TextureStore index and the last slot
     // (null_texture_slot_) holds the null view (an empty map). When the region grows (install_texture_heap,
     // grow_texture_heap) the ring builds a larger heap; the replaced heap is kept until the GPU is past the frames that
-    // recorded commands with it.
+    // recorded commands with it (retire_ring_).
     std::uint32_t null_texture_slot_ = 0u;
-    struct RetiredHeap {
-        Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-        std::uint64_t fence = 0u;
-    };
-    std::vector<RetiredHeap> retired_heaps_;
     void install_texture_heap(TextureStore& cache, std::uint32_t slots);
     [[nodiscard]] DescriptorRing::Persistent allocate_persistent_descriptors(unsigned count);
-    void fill_sampler_heap(const RenderConfig& cfg);
+    void fill_sampler_heap(ID3D12DescriptorHeap* heap, const RenderConfig& cfg);
     void grow_texture_heap(std::uint32_t index);
     // The descriptor ring grew a frame's segment into a new heap: the texture views go into it again.
     void texture_heap_replaced();
@@ -1267,9 +1269,12 @@ private:
     // telemetry window, how many refreshes each displayed frame stayed on
     // screen (DXGI frame statistics; index 4 counts 4 or more).
     double display_refresh_hz_ = 0.0;
-    // The display varies its refresh with the presents (next_variable_refresh): display_refresh_hz_ is then the cap that keeps
-    // it in its range (variable_refresh_cap), the sync interval is the configured one, and presents are spaced at the cap.
+    // The display varies its refresh with the presents (refresh_answer_, proved from the presents' frame statistics):
+    // display_refresh_hz_ is then the cap that keeps it in its range, the sync interval is the configured one, and presents
+    // are held at the cap. refresh_probe_hz_: the presents' proof holds them at this rate now (0: none).
     bool variable_refresh_ = false;
+    RefreshAnswer refresh_answer_;
+    double refresh_probe_hz_ = 0.0;
     galaxy::ClockInterval display_refresh_{500, true};  // refresh_display_rate twice a second on the clock
     double display_mode_hz_ = 0.0;             // the mode's rate, read when the display changes
     // The output's colour space and luminances as last read (read_display_output; read_output_hdr), and whether it has been read.
@@ -1291,6 +1296,14 @@ private:
     void reconcile_hdr_output();
     void publish_display_hdr();
     bool set_swap_chain_hdr(bool hdr, const PostOutput& levels);
+    // 10-bit SDR (RenderConfig::ten_bit_output): the swap chain R10G10B10A2 in the sRGB colour space while ten_bit_active_,
+    // the last write rounding to 1023 levels; followed by reconcile_hdr_output after HDR's switch. ten_bit_failed_: the
+    // swap chain refused it, not tried again until the setting changes.
+    bool ten_bit_active_ = false;
+    bool ten_bit_failed_ = false;
+    bool set_swap_chain_ten_bit(bool ten_bit);
+    // The swap chain's buffers in `format` at their size, the render target views made again (the GPU waited for first).
+    bool resize_swap_chain_format(DXGI_FORMAT format, const DXGI_SWAP_CHAIN_DESC1& current, const char* what);
     void apply_hdr_metadata(const PostOutput& levels);
     // The SDR picture of the frame for a capture while the swap chain is HDR: the post chain's last write again, into an
     // R8G8B8A8 target of the swap chain's size (kept). Null when the target cannot be made.
@@ -1319,10 +1332,6 @@ private:
     // Payload bytes are copied pixels, not a device allocation-size estimate.
     std::uint64_t frame_pass_requests_ = 0;
     std::uint64_t frame_passes_drawn_ = 0;
-    using RetiredResourceList =
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>;
-    std::array<RetiredResourceList, kFramesInFlight>
-        retired_targets_;
     // Interpolation: copy textures retired during a game-frame ring segment.
 
     // Conversion blit pipeline (its root signature is a module static beside the
@@ -1338,15 +1347,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> conv_rtv_heap_;
     D3D12_CPU_DESCRIPTOR_HANDLE conv_scratch_rtv_{};
     detail::ConversionRtvSlot conv_scratch_rtv_slot_;
-    std::optional<DescriptorRing::Persistent> conv_scene_source_table_;
-    std::uint32_t conv_scene_color_index_ = DescriptorRing::kNoPersistent;
-    std::uint32_t conv_scene_depth_index_ = DescriptorRing::kNoPersistent;
-    // The masked scene target clears (color / alpha only): shaders and pipelines, made at first use.
-    UtilityShaderBytes clear_vs_;
-    UtilityShaderBytes clear_ps_;
-    // Per scene target variant (scene_variant: samples, then HDR).
-    std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, kSceneVariantCount> clear_rgb_pipelines_;
-    std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, kSceneVariantCount> clear_alpha_pipelines_;
 
     static const std::uint8_t* pin_readback_mapping(ID3D12Resource* readback);
 

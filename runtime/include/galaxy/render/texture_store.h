@@ -13,6 +13,8 @@
 #include "galaxy/render/texture_pack.h"
 #include "galaxy/render/texture_sampler.h"
 
+#include <nebula_frame_list.h>
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -49,9 +51,13 @@ void expand_record_level(std::uint8_t layout, const std::uint8_t* texels, std::u
 // kAuthoredLevelsChange 255ths from every such copy's marks the record: Beach Bowl's sea bed (its far levels the water's
 // blue) measures 105, a fade into the distance its alpha's change. Of the game's 197 textures with levels, 72 are
 // marked; copies made in linear light or premultiplied (smoke, cloud maps) no longer read as drawn by hand.
+// The cook makes the same judgement once (cook/texture.rs authored_levels, NEBULA_TEXTURE_AUTHORED_LEVELS); the store
+// runs this one only for a record the game made (NEBULA_TEXTURE_MADE), once when it is registered or its bytes change.
 inline constexpr double kAuthoredLevelsChange = 8.0;
 [[nodiscard]] bool authored_levels(std::uint8_t layout, const std::uint8_t* texels, std::uint32_t width,
                                    std::uint32_t height, std::uint32_t levels);
+// How many times authored_levels has run in this process (texture_pack_tests: a restage runs it no more).
+[[nodiscard]] std::uint64_t authored_judgements() noexcept;
 }  // namespace detail
 
 // What a draw needs to bind one texture map.
@@ -74,9 +80,13 @@ struct TextureHandle {
 class TextureStore {
 public:
     static constexpr std::uint32_t kTargetBit = 0x80000000u;
+    static_assert(kTargetBit == NEBULA_TEXTURE_TARGET, "a target's id as the game reads it (nebula_frame_list.h)");
     [[nodiscard]] static constexpr bool is_target(std::uint32_t id) noexcept { return (id & kTargetBit) != 0u; }
 
     struct Ops;
+    // The operations change an image some draw may show (an update, a built-in painting, one made again smaller or whole):
+    // a list drawn with them is no repeat of the one before (render_core.cpp list_still_run). Null: none.
+    [[nodiscard]] static bool updates_images(const Ops* ops) noexcept;
 
     bool initialize(gpu::Device* device, DeviceGate& gate);
     void shutdown();
@@ -88,8 +98,13 @@ public:
     void update_image(std::uint32_t id, const void* bytes, std::uint32_t size);
     void free_image(std::uint32_t id);
     [[nodiscard]] std::uint32_t new_target();
-    // `record`, the game's larger painting of texture `id`, shown unless a pack names it; null: that one goes.
+    // `record`, the game's larger painting of texture `id` (an RGBA8 record), shown unless a pack names it; null: that one
+    // goes. Staged before this returns, no copy kept: a device restart drops every painting and counts in
+    // built_ins_lost, and the game hands them again. A record of another kind is ignored.
     void set_built_in(std::uint32_t id, const void* record);
+    [[nodiscard]] std::uint32_t built_ins_lost() const noexcept {
+        return built_ins_lost_.load(std::memory_order_acquire);
+    }
     // What was queued since the last call: the render thread applies it when the list after it first walks.
     [[nodiscard]] std::shared_ptr<Ops> take_ops();
 
@@ -119,6 +134,8 @@ public:
     void enforce_budget(std::uint64_t usage, std::uint64_t budget);
     static constexpr std::uint64_t kReduceBytesPerBatch = 64ull << 20u;
     static constexpr std::uint64_t kRestoreBytesPerFrame = 32ull << 20u;
+    // Frames after the device refuses a texture for want of video memory with no texture made whole again (10 s at 60).
+    static constexpr std::uint64_t kRefusedHoldFrames = 600u;
     static constexpr std::uint64_t kReduceBatchFrames = 12u;
     struct BudgetStats {
         std::uint32_t resident = 0, reduced = 0;  // ids with a texture, ids whose top levels are left out now
@@ -130,8 +147,17 @@ public:
     [[nodiscard]] static std::uint64_t staging_bytes() noexcept;
 
     // A view slot for a picture the renderer owns; retire_view returns both after the frame's fence.
-    [[nodiscard]] std::uint32_t allocate_view() { return allocate_srv_index(); }
-    void retire_view(std::uint32_t index, gpu::TextureRef picture) { retire(std::move(picture), index); }
+    [[nodiscard]] std::uint32_t allocate_view() {
+        ++views_changed_;
+        return allocate_srv_index();
+    }
+    void retire_view(std::uint32_t index, gpu::TextureRef picture) {
+        ++views_changed_;
+        retire(std::move(picture), index);
+    }
+    // Counts the renderer's own views made and given up: a target's picture moved to another view, came or went
+    // (core::TargetSlots are written again after one).
+    [[nodiscard]] std::uint64_t views_changed() const noexcept { return views_changed_; }
 
     [[nodiscard]] const TextureBackend& backend() const noexcept { return backend_; }
     [[nodiscard]] TextureBackend& backend() noexcept { return backend_; }
@@ -151,6 +177,7 @@ public:
     // While a scene waits for them behind its loading screen: more of each frame goes to their uploads.
     void set_replacements_hurried(bool hurried) noexcept { replacements_hurried_.store(hurried, std::memory_order_relaxed); }
     [[nodiscard]] TexturePacks::Stats texture_pack_stats() const noexcept { return packs_.stats(); }
+    [[nodiscard]] std::uint64_t texture_pack_live_reload() const noexcept { return packs_.live_reload(); }
 
     // The movie: `frame`'s planes as textures NEBULA_TEXTURE_MOVIE_Y, _U and _V until the next call; null: none.
     void set_movie_override(const MovieFrameMark& mark, const MovieFrame* frame);
@@ -158,6 +185,8 @@ public:
 
 private:
     using ChunkRef = std::shared_ptr<TextureBackend::UploadChunk>;
+    // A stage whose levels the load workers write (stage's `defer`; texture_store.cpp).
+    struct Pending;
     struct Staged {
         ChunkRef chunk;
         std::uint64_t offset = 0u;
@@ -167,6 +196,8 @@ private:
         std::uint8_t layout = 0u;
         std::array<std::uint64_t, NEBULA_TEXTURE_MAX_LEVELS> offsets{};
         std::array<std::uint32_t, NEBULA_TEXTURE_MAX_LEVELS> pitches{};
+        // Its levels still to write: finish() before anything reads the chunk (apply_ops), null once written in stage.
+        std::shared_ptr<Pending> pending;
     };
     // A texture's name in the game (its record's name_hash; texture packs and dumps go by it) and source format. Images
     // the game makes (render targets, generated art) have none.
@@ -182,7 +213,7 @@ private:
         Staged staged;
         PackName name;
         bool generated = false;
-        bool authored = false;  // detail::authored_levels
+        bool authored = false;  // the record's levels drawn by hand: its cook's bit, or detail::authored_levels
         // `trimmed`: a record's first level alone, its generated levels left out (a draw reads the first level only).
         // `full_levels`: the levels the image has.
         bool trimmed = false;
@@ -232,15 +263,26 @@ private:
         std::uint32_t size = 0u;
         std::uint32_t width = 0u, height = 0u;
         std::uint8_t format = 0u;
+        bool authored = false;  // decided when it was registered or its bytes changed (Op::authored)
     };
 
+    // `defer`: levels that are converted for the GPU (block images it has not the form of) are written by the load
+    // workers and the stage returns at once (G3.7, N-1083); the texels must stay as they are until the stage is finished.
     [[nodiscard]] Staged stage(const std::uint8_t* texels, std::uint32_t width, std::uint32_t height,
-                               std::uint32_t levels, std::uint8_t layout);
+                               std::uint32_t levels, std::uint8_t layout, bool defer = false);
+    // The staged levels written from `texels` (stage's work, on the caller or a load worker).
+    static void write_levels(const Staged& staged, const std::uint8_t* texels);
+    // A deferred stage written: by the caller when no load worker has started it, else waited for. Any thread.
+    static void finish(const Staged& staged);
+    // Image `id`'s deferred stage finished and forgotten, before its bytes may change or go (update_image, free_image).
+    void finish_pending(std::uint32_t id);
     [[nodiscard]] ChunkRef allocate_staging(std::uint64_t bytes, std::uint64_t& offset);
     // `drop` leaves that many top levels out of a record (false when it has no more levels than that, or is a single image).
+    // `registered`: the image's source as registered, whose answer on levels drawn by hand stands (a restage judges nothing).
     bool stage_image(Op& op, const void* bytes, std::uint32_t size, std::uint32_t width, std::uint32_t height,
-                     std::uint8_t format, std::uint32_t drop = 0u);
-    void queue_built_in(std::uint32_t id, const void* record);
+                     std::uint8_t format, std::uint32_t drop = 0u, const Source* registered = nullptr, bool defer = false);
+    // A BuiltIn op for `id` staged from `record` (checked, the store's copy); null: its painting goes.
+    void queue_built_in(std::uint32_t id, const NebulaTexture* record);
     void create_entry(Op& op);
     // `once`: the texture's levels are written once (a new id), so it may be a direct-write texture; an id that is updated
     // keeps a texture the GPU copies into.
@@ -265,7 +307,10 @@ private:
     std::uint32_t next_image_ = 1u, next_target_ = 1u;
     std::unordered_map<std::uint32_t, LinearImage> linear_images_;
     std::unordered_map<std::uint32_t, Source> sources_;
-    std::unordered_map<std::uint32_t, const void*> built_ins_;
+    // register_image's stages that the load workers write, by id, until applied, freed or updated.
+    std::unordered_map<std::uint32_t, std::shared_ptr<Pending>> pending_;
+    std::unordered_set<std::uint32_t> built_ins_;  // the ids shown with a painting (set_built_in)
+    std::atomic<std::uint32_t> built_ins_lost_{0u};  // the device restarts that dropped any
     std::vector<ResizeRequest> resize_requests_;  // the budget's: staged by the next take_ops
     DeviceGate* gate_ = nullptr;
     ChunkRef arena_chunk_;
@@ -278,6 +323,7 @@ private:
     // Render thread. Ids are never used again, so a table naming a freed image reads nothing, not another image.
     std::vector<std::unique_ptr<Entry>> entries_;
     std::uint64_t revision_ = 1u;
+    std::uint64_t views_changed_ = 0u;
     // Budget: frames begun, bytes of replaced textures still held by frames in flight, the bytes a walk may still ask to have
     // back this frame, the frame the next batch of reductions may start, and the counts since the start. (Render thread.)
     std::uint64_t frame_ = 0u;
@@ -285,8 +331,17 @@ private:
     std::uint64_t restore_room_ = 0u;
     std::uint64_t restore_demand_ = 0u;  // bytes walks wanted whole this frame with no room: the next enforce_budget makes room
     std::uint64_t reduce_after_frame_ = 0u;
+    // Out of video memory (make_own made a texture smaller than asked): nothing is made whole again before this frame, and
+    // the next enforce_budget reduces what nothing names. The refusals since the start.
+    std::uint64_t refused_until_frame_ = 0u;
+    bool refused_ = false;
+    std::uint64_t refusals_ = 0u;
     std::uint64_t reductions_ = 0u, freed_bytes_total_ = 0u, restores_ = 0u;
+    // The images drawn blank that never came, each reported once. An image freed (free_entry) is marked in freed_images_
+    // instead, one bit an id: drawn after, it is blank and has lost nothing. Ids are never given again, so a set of the
+    // freed ones grew by a node with every image the game let go of (P-343: 2,700 a soak lap).
     std::unordered_set<std::uint32_t> blank_images_;
+    std::vector<std::uint64_t> freed_images_;
     // The frees the list walking now came with.
     std::vector<std::uint32_t> held_frees_;
     std::vector<std::vector<Retired>> retired_;
@@ -325,11 +380,21 @@ private:
     std::array<std::uint32_t, 3> movie_ids_{};
     std::array<TextureHandle, 3> movie_handles_{};
     std::vector<std::vector<std::shared_ptr<TextureBackend::UploadChunk>>> movie_staging_;
+    // The movie's planes before its first picture: the quad is drawn from the frame the movie opens, the decoder's first
+    // picture comes a frame or more later. Black (Y 0, U and V 128: the movie's conversion gives 0, 0, 0), made once;
+    // without them the planes sampled 0, which that conversion draws dark green.
+    std::array<MoviePlane, 3> movie_black_{};
+    ChunkRef movie_black_staging_;
+    [[nodiscard]] TextureHandle movie_black(unsigned plane);
 
     TextureBackend backend_;
     static constexpr std::uint32_t kViewPageSize = 65536u;
     std::uint32_t next_srv_index_ = 0u;
     std::vector<std::uint32_t> free_srv_indices_;
 };
+
+// The calling thread's time so far turning block images (BC1, ASTC 4x4) on the CPU into a format the GPU samples, where
+// it has not theirs; counted only under --diagnostics scene-loads (the game API's load_cost, G10.13).
+[[nodiscard]] std::uint64_t texture_convert_ns() noexcept;
 
 }  // namespace galaxy::render

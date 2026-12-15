@@ -4,11 +4,16 @@
 #include "galaxy/pacing.h"
 #include "galaxy/pacing_recorder.h"
 #include "galaxy/platform_time.h"
+#include "galaxy/render/list_still.h"
+#include "galaxy/render/pace_fault.h"
+#include "galaxy/render/present_clock.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -28,8 +33,8 @@ bool expect(bool ok, const char* what) {
 bool close_to(double a, double b, double within) { return std::abs(a - b) <= within; }
 
 // n steps at 60 a second; one real picture per step, shown `latency` refreshes after its step began; picture `late`
-// (when not negative) one refresh later than that.
-galaxy::pacing::Window sixty(int n, int latency, int late) {
+// (when not negative) one refresh later than that; picture `lost` (when not negative) with no report (displayed 0).
+galaxy::pacing::Window sixty(int n, int latency, int late, int lost = -1) {
     galaxy::pacing::Window w;
     for (int i = 0; i < n; ++i) {
         const double step = 1'000'000.0 + i * kStep;
@@ -38,11 +43,206 @@ galaxy::pacing::Window sixty(int n, int latency, int late) {
         p.step_qpc = at(step);
         p.content_qpc = at(step);
         p.asked_qpc = at(step + latency * kStep);
-        p.displayed_qpc = at(step + (latency + (i == late ? 1 : 0)) * kStep);
+        p.displayed_qpc = i == lost ? 0 : at(step + (latency + (i == late ? 1 : 0)) * kStep);
         p.render_ns = 2'000'000;
         w.add_picture(p);
     }
     return w;
+}
+
+// Ten pictures at 60 Hz, one a step; those from `late` on shown a refresh later than asked (one missed refresh, before
+// picture `late`). Each takes its still run from `runs` (pacing.h Picture::still_run).
+galaxy::pacing::Summary held(const std::vector<std::uint64_t>& runs, int late, bool called_early = false) {
+    galaxy::pacing::Window w;
+    for (int i = 0; i < static_cast<int>(runs.size()); ++i) {
+        galaxy::pacing::Picture p;
+        p.content_qpc = at(i * kStep);
+        p.asked_qpc = at(1'000'000.0 + i * kStep);
+        p.displayed_qpc = at(1'000'000.0 + (i + (i >= late ? 1 : 0)) * kStep);
+        p.called_qpc = called_early ? p.asked_qpc - 2 * kRefresh60 : p.asked_qpc + 2 * kRefresh60;
+        p.still_run = runs[static_cast<std::size_t>(i)];
+        w.add_picture(p);
+    }
+    return w.summarize(kRefresh60, kHz);
+}
+
+// A list as a load draws it: one pass of one item, a block with one joint, rows of constants and one ring vertex. A copy
+// of it at other addresses draws the same.
+struct List {
+    NebulaFramePass pass{};
+    NebulaFrameItem item{};
+    float joints[3][4]{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    std::uint32_t scale_flags = ~0u;
+    NebulaFrameBlock block{};
+    float rows[2][4]{{1, 1, 1, 1}, {0, 0, 0, 1}};
+    std::uint32_t coord_rows = 0u;
+    NebulaFrameConstants constants{};
+    float ring[4]{10, 20, 0, 1};  // a moving overlay's corner: the scenario select, the pointer, a loading mark
+    NebulaCall call{};
+    NebulaFrameList list{};
+    List() {
+        pass.kind = NEBULA_PASS_DRAW;
+        pass.item_count = 1;
+        item.count = 1;
+        block.joint_count = 1;
+        constants.slot = NEBULA_NONE32;
+        constants.vertex_rows = 1;
+        constants.pixel_rows = 1;
+        constants.coord_row_count = 1;
+    }
+    const NebulaFrameList* built() {
+        block.joints = joints;
+        block.scale_flags = &scale_flags;
+        constants.rows = rows;
+        constants.coord_rows = &coord_rows;
+        list.passes = &pass;
+        list.pass_count = 1;
+        list.items = &item;
+        list.item_count = 1;
+        list.blocks = &block;
+        list.block_count = 1;
+        list.constants = &constants;
+        list.constants_count = 1;
+        list.ring_vertices = ring;
+        list.ring_vertex_bytes = sizeof(ring);
+        return &list;
+    }
+};
+
+bool still_cases() {
+    bool ok = true;
+    // The count: a miss between two pictures of one still run is counted apart; anything else stays a player's miss.
+    {
+        const galaxy::pacing::Summary s = held({7, 7, 7, 7, 7, 7, 7, 7, 7, 7}, 5);
+        ok &= expect(s.missed_refreshes == 1 && s.missed_still == 1 && s.missed_system == 0, "a miss on a still picture");
+        ok &= expect(held({0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 5).missed_still == 0, "a moving miss is not still");
+        ok &= expect(held({7, 7, 7, 7, 7, 0, 0, 0, 0, 0}, 5).missed_still == 0, "the late picture moving: a player's miss");
+        ok &= expect(held({0, 0, 0, 0, 0, 7, 7, 7, 7, 7}, 5).missed_still == 0, "the held picture moving: a player's miss");
+        ok &= expect(held({7, 7, 7, 7, 7, 8, 8, 8, 8, 8}, 5).missed_still == 0, "two runs: the picture changed");
+        const galaxy::pacing::Summary system = held({7, 7, 7, 7, 7, 7, 7, 7, 7, 7}, 5, true);
+        ok &= expect(system.missed_system == 1 && system.missed_still == 0, "the system's miss stays the system's");
+        // A picture between the two with no display report (it may have been on the screen) breaks the run.
+        galaxy::pacing::Window w;
+        for (int i = 0; i < 3; ++i) {
+            galaxy::pacing::Picture p;
+            p.asked_qpc = at(1'000'000.0 + i * kStep);
+            p.displayed_qpc = i == 0 ? p.asked_qpc : i == 1 ? 0 : at(1'000'000.0 + 4 * kStep);
+            p.still_run = i == 1 ? 0u : 7u;
+            w.add_picture(p);
+        }
+        const galaxy::pacing::Summary s2 = w.summarize(kRefresh60, kHz);
+        ok &= expect(s2.missed_refreshes == 2 && s2.missed_still == 0, "a moving picture between the two: a player's miss");
+    }
+    // The lists: the same draws while covered are one run; any change of what is drawn is a moving picture.
+    {
+        galaxy::render::ListStill still;
+        List a, b, c;
+        ok &= expect(still.arrive(a.built(), true, false) == 0u, "the first covered list: moving");
+        const std::uint64_t run = still.arrive(b.built(), true, false);
+        ok &= expect(run != 0u, "the same draws at other addresses: still");
+        c.list.game_frame = 99;
+        ok &= expect(still.arrive(c.built(), true, false) == run, "again: the same run (the host's frame number aside)");
+        ok &= expect(still.arrive(a.built(), false, false) == 0u, "in play: never still");
+        ok &= expect(still.arrive(a.built(), true, false) == 0u, "the first covered list after play: moving");
+        const std::uint64_t next = still.arrive(a.built(), true, false);
+        ok &= expect(next != 0u && next != run, "a new run after play");
+        ok &= expect(still.arrive(a.built(), true, true) == 0u, "an image written again: moving");
+        ok &= expect(still.arrive(nullptr, true, false) == 0u, "no list: moving");
+    }
+    // Each thing a moving overlay changes, behind the same pointers.
+    const auto moves = [&ok](void (*change)(List&), const char* what) {
+        galaxy::render::ListStill still;
+        List a;
+        (void)still.arrive(a.built(), true, false);
+        const bool was = still.arrive(a.built(), true, false) != 0u;
+        change(a);
+        ok &= expect(was && still.arrive(a.built(), true, false) == 0u, what);
+    };
+    moves([](List& l) { l.ring[0] += 1.0f; }, "a ring vertex moved (an overlay over a black load)");
+    moves([](List& l) { l.joints[0][3] += 1.0f; }, "a joint moved behind the same pointer");
+    moves([](List& l) { l.scale_flags = 0u; }, "a scale flag changed");
+    moves([](List& l) { l.rows[1][3] = 0.5f; }, "a material's row changed (a fade, a blink)");
+    moves([](List& l) { l.coord_rows = 1u; }, "a coordinate row changed");
+    moves([](List& l) { l.item.textures = 3u; }, "an item changed");
+    moves([](List& l) { l.pass.clear_rgba = 0xFFFFFFFFu; }, "a pass changed");
+    moves([](List& l) { l.list.flags = NEBULA_FRAME_HAS_SCENE; }, "the list's flags changed");
+    moves([](List& l) { l.list.native_calls = &l.call; l.list.native_call_count = 1; }, "a native call draws by itself");
+    {
+        galaxy::render::ListStill still;
+        List a;
+        a.pass.kind = NEBULA_PASS_POST;
+        (void)still.arrive(a.built(), true, false);
+        ok &= expect(still.arrive(a.built(), true, false) == 0u, "a post program draws by itself: never still");
+    }
+    // The recorder: the line carries missed_still; a picture not told its run is moving.
+    for (const bool told : {true, false}) {
+        static std::vector<std::string> lines;
+        lines.clear();
+        galaxy::pacing::reset_for_test([](const std::string& text) { lines.push_back(text); });
+        const std::int64_t f = galaxy::qpc_frequency();
+        // A picture's call is stamped by the real clock as it is presented, so its shown time must lie in the past for the
+        // call to come after its refresh was due (the game's miss), and above 0: a negative shown time is a picture that
+        // never reached the display. A fresh WSL machine's clock starts at 0 (Icarus: 10 s when the tests began), so only
+        // the two seconds around the late picture are drawn, shown 5 to 3 s ago; the steps run on from now.
+        while (galaxy::qpc_now() < 6 * f) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const std::int64_t now = galaxy::qpc_now();
+        const auto moment = [&](int i) { return now + static_cast<std::int64_t>(std::llround(i * static_cast<double>(f) / 60.0)); };
+        const auto shown = [&](int i) { return now - 3 * f + static_cast<std::int64_t>(std::llround((i - 360) * static_cast<double>(f) / 60.0)); };
+        for (int i = 0; i <= 601; ++i) {
+            galaxy::pacing::step(moment(i));
+            if (i < 240 || i > 360) continue;
+            // Picture 300 on, shown a refresh later than asked; its call after its refresh was due (the game's miss).
+            galaxy::pacing::describe(moment(i + 1000), moment(i), moment(i), false);
+            if (told) galaxy::pacing::shows_still_run(5);
+            galaxy::pacing::presented(static_cast<std::uint64_t>(i + 1));
+            galaxy::pacing::displayed(static_cast<std::uint64_t>(i + 1), shown(i + (i >= 300 ? 1 : 0)), f / 60);
+        }
+        const std::string l = lines.empty() ? std::string{} : lines.front();
+        const auto value = [&l](const char* key) {
+            const std::string k = std::string(" ") + key + "=";
+            const std::size_t found = l.find(k);
+            return found == std::string::npos ? -1.0 : std::strtod(l.c_str() + found + k.size(), nullptr);
+        };
+        ok &= expect(value("missed") == 1.0 && value("missed_system") == 0.0 && value("missed_still") == (told ? 1.0 : 0.0),
+                     told ? "the line: the miss on a still picture" : "the line: no run told, a player's miss");
+        galaxy::pacing::reset_for_test(nullptr);
+    }
+    // No moment reported (Vulkan under X11): the window's refresh_ms is the display's stated period, no picture is
+    // judged (displayed=0, on_time=0); a reported period still wins over the stated one.
+    for (const bool reports : {false, true}) {
+        static std::vector<std::string> lines;
+        lines.clear();
+        galaxy::pacing::reset_for_test([](const std::string& text) { lines.push_back(text); });
+        const std::int64_t f = galaxy::qpc_frequency();
+        const std::int64_t now = galaxy::qpc_now();
+        const auto moment = [&](int i) { return now + static_cast<std::int64_t>(std::llround(i * static_cast<double>(f) / 60.0)); };
+        for (int i = 0; i <= 601; ++i) {
+            galaxy::pacing::step(moment(i));
+            if (i > 590) continue;
+            galaxy::pacing::describe(moment(i + 1), moment(i), moment(i), false);
+            galaxy::pacing::presented(reports ? static_cast<std::uint64_t>(i + 1) : 0u);
+            galaxy::pacing::stated_period(reports ? 0 : f / 240);
+            if (reports) galaxy::pacing::displayed(static_cast<std::uint64_t>(i + 1), moment(i + 1), f / 60);
+        }
+        const std::string l = lines.empty() ? std::string{} : lines.front();
+        const auto value = [&l](const char* key) {
+            const std::string k = std::string(" ") + key + "=";
+            const std::size_t found = l.find(k);
+            return found == std::string::npos ? -1.0 : std::strtod(l.c_str() + found + k.size(), nullptr);
+        };
+        if (reports) {
+            ok &= expect(std::abs(value("refresh_ms") - 16.667) < 0.01, "a reported period is the line's");
+        } else {
+            const bool stated = std::abs(value("refresh_ms") - 4.167) < 0.01 && value("displayed") == 0.0 &&
+                                value("on_time") == 0.0 && value("pictures") > 500.0;
+            ok &= expect(stated, "no moment reported: the display's stated period, nothing judged");
+            if (!stated) std::fprintf(stderr, "%s\n", l.c_str());
+        }
+        galaxy::pacing::reset_for_test(nullptr);
+    }
+    return ok;
 }
 
 }  // namespace
@@ -134,6 +334,94 @@ int main() {
         w.add_picture(p);
         const galaxy::pacing::Summary s = w.summarize(kRefresh60, kHz);
         ok &= expect(s.pictures == 11 && s.displayed == 10 && s.doubled_pictures == 1, "never shown: doubled");
+    }
+
+    // A picture whose report never came (Android's loader lost its record, G10.5m) is unreported: not displayed, not doubled,
+    // and the next shown picture is judged against the last shown one by the refreshes asked: no miss, no jump.
+    {
+        const galaxy::pacing::Summary even = sixty(601, 2, -1).summarize(kRefresh60, kHz);
+        const galaxy::pacing::Summary s = sixty(601, 2, -1, 300).summarize(kRefresh60, kHz);  // the 300th's report lost
+        ok &= expect(s.pictures == even.pictures && s.displayed + 1 == even.displayed && s.unreported == 1 &&
+                         s.doubled_pictures == 0 && s.missed_refreshes == 0 && s.jumps == 0 && even.unreported == 0,
+                     "a lost report: unreported, no miss, no jump, no doubled picture");
+    }
+
+    // Jumps (brief AD bar 2): the picture a refresh late changes (display - content) by a refresh, and the one after it
+    // changes it back: two jumps of 16.7 ms. Even pictures: none.
+    {
+        const galaxy::pacing::Summary even = sixty(601, 2, -1).summarize(kRefresh60, kHz);
+        ok &= expect(even.jumps == 0 && even.jump_max_us < 1.0, "even pictures: no jump");
+        const galaxy::pacing::Summary s = sixty(601, 2, 300).summarize(kRefresh60, kHz);
+        ok &= expect(s.jumps == 2 && close_to(s.jump_max_us, 1e6 / 60, 1.0), "a late picture: two jumps of a refresh");
+        ok &= expect(s.missed_system == 0, "a call time not known: the miss is the game's");
+    }
+    // A change of 0.9 ms is no jump; one of 1.1 ms is.
+    {
+        for (const int off : {9'000, 11'000}) {  // 0.9 and 1.1 ms at 10 MHz
+            galaxy::pacing::Window w = sixty(100, 2, -1);
+            galaxy::pacing::Picture p;
+            p.content_qpc = at(1'000'000.0 + 100 * kStep) - off;
+            p.asked_qpc = at(1'000'000.0 + 102 * kStep);
+            p.displayed_qpc = p.asked_qpc;
+            w.add_picture(p);
+            const galaxy::pacing::Summary s = w.summarize(kRefresh60, kHz);
+            ok &= expect(s.jumps == (off > 10'000 ? 1u : 0u) && close_to(s.jump_max_us, off / 10.0, 0.5),
+                         off > 10'000 ? "a change of 1.1 ms: one jump" : "a change of 0.9 ms: no jump");
+        }
+    }
+    // A seam (a closed wipe, a new swap chain, another refresh period): its change is no jump.
+    {
+        galaxy::pacing::Window w;
+        for (int i = 0; i < 20; ++i) {
+            galaxy::pacing::Picture p;
+            p.content_qpc = at(i * kStep) - (i >= 10 ? 50'000 : 0);  // 5 ms more from picture 10 on
+            p.asked_qpc = at(i * kStep + 2 * kStep);
+            p.displayed_qpc = p.asked_qpc;
+            p.seam = i == 10;
+            w.add_picture(p);
+        }
+        const galaxy::pacing::Summary s = w.summarize(kRefresh60, kHz);
+        ok &= expect(s.jumps == 0 && s.jump_max_us < 1.0, "a change at a seam: no jump");
+    }
+    // The next window's first picture is compared with the window before's last shown one (Window::next); clear() forgets it.
+    {
+        for (const bool forget : {false, true}) {
+            galaxy::pacing::Window w = sixty(10, 2, -1);
+            (void)w.summarize(kRefresh60, kHz);
+            if (forget) {
+                w.clear();
+            } else {
+                w.next();
+            }
+            galaxy::pacing::Picture p;
+            p.content_qpc = at(1'000'000.0 + 10 * kStep) - 30'000;  // 3 ms behind
+            p.asked_qpc = at(1'000'000.0 + 12 * kStep);
+            p.displayed_qpc = p.asked_qpc;
+            w.add_picture(p);
+            const galaxy::pacing::Summary s = w.summarize(kRefresh60, kHz);
+            ok &= expect(s.jumps == (forget ? 0u : 1u), forget ? "clear(): nothing before to compare" : "a jump across two windows");
+        }
+    }
+    // A missed refresh whose present call came half a refresh or more before the refresh it was due at is the system's; a
+    // call later than that is the game's.
+    {
+        for (const double early : {1.0, 0.25}) {  // refreshes before it was due
+            galaxy::pacing::Window called;
+            for (int i = 0; i < 601; ++i) {
+                const double step = 1'000'000.0 + i * kStep;
+                called.add_step(at(step));
+                galaxy::pacing::Picture p;
+                p.step_qpc = at(step);
+                p.content_qpc = at(step);
+                p.asked_qpc = at(step + 2 * kStep);
+                p.displayed_qpc = at(step + (2 + (i == 300 ? 1 : 0)) * kStep);
+                p.called_qpc = at(step + (2 - early) * kStep);
+                called.add_picture(p);
+            }
+            const galaxy::pacing::Summary s = called.summarize(kRefresh60, kHz);
+            ok &= expect(s.missed_refreshes == 1 && s.missed_system == (early >= 0.5 ? 1u : 0u),
+                         early >= 0.5 ? "called a refresh early and missed: the system's" : "called a quarter refresh early: the game's");
+        }
     }
 
     // Ticks as nanoseconds past the 9.2 seconds where ticks times 10^9 leaves 64 bits (the recorder's step and walk
@@ -369,6 +657,7 @@ int main() {
             ok &= expect(pictures >= 595 && pictures == displayed, "every settled picture displayed");
             ok &= expect(missed == 0 && on_time + 1 == displayed, "every one a refresh after the one before");
             ok &= expect(within == 1.0, "no animation error");
+            ok &= expect(value("jumps") == 0 && value("missed_system") == 0, "no jump, no miss of the system's, in the line");
             ok &= expect(close_to(delay, 2e6 / 60, 2.0), "delay: two steps");
             ok &= expect(!std::isnan(value("step_work_max_us")), "the step's work in the line");
             // The processor time of the whole process: in the line when the machine gives it (a positive time per step: the
@@ -382,6 +671,95 @@ int main() {
         galaxy::pacing::presented(1);
         galaxy::pacing::reset_for_test(nullptr);
     }
+    // The recorder's seams: ten pictures showing a moment 5 ms behind make two jumps (in and out of them); described while a
+    // closed wipe covers the screen (g_screen_covered), none.
+    for (const bool covered : {false, true}) {
+        static std::vector<std::string> lines;
+        lines.clear();
+        galaxy::pacing::reset_for_test([](const std::string& text) { lines.push_back(text); });
+        const std::int64_t f = galaxy::qpc_frequency();
+        const std::int64_t base = galaxy::qpc_now();
+        const auto moment = [&](int i) { return base + static_cast<std::int64_t>(std::llround(i * static_cast<double>(f) / 60.0)); };
+        for (int i = 0; i <= 601; ++i) {
+            galaxy::pacing::step(moment(i));
+            const bool behind = i >= 300 && i < 310;
+            galaxy::render::g_screen_covered.store(covered && behind ? 1 : 0);
+            galaxy::pacing::describe(moment(i + 2), moment(i + 1) - (behind ? f / 200 : 0), moment(i), false);
+            galaxy::pacing::presented(static_cast<std::uint64_t>(i + 1));
+            if (i >= 2) galaxy::pacing::displayed(static_cast<std::uint64_t>(i - 1), moment(i), f / 60);
+        }
+        galaxy::render::g_screen_covered.store(-1);
+        const std::string l = lines.empty() ? std::string{} : lines.front();
+        const std::size_t at = l.find(" jumps=");
+        const double jumps = at == std::string::npos ? -1.0 : std::strtod(l.c_str() + at + 7, nullptr);
+        ok &= expect(jumps == (covered ? 0.0 : 2.0), covered ? "under a closed wipe: no jump" : "5 ms behind in play: two jumps");
+        galaxy::pacing::reset_for_test(nullptr);
+    }
+    // P-335: a renderer whose report of the refresh is not the display's (Android's loader answered 33.333 ms on a 120 Hz
+    // panel). The [pace] line's refresh is the display's, from the gaps of the pictures shown: 8.333 ms at 120 Hz (an
+    // in-between picture after each step's) and 16.667 at 60; a picture shown a refresh after the one before is on time, not
+    // doubled. The report taken as it came gave refresh_ms=33.333 and every picture doubled.
+    for (const int hz : {120, 60}) {
+        static std::vector<std::string> lines;
+        lines.clear();
+        galaxy::pacing::reset_for_test([](const std::string& text) { lines.push_back(text); });
+        const std::int64_t f = galaxy::qpc_frequency();
+        const std::int64_t base = galaxy::qpc_now();
+        const int per_step = hz / 60;
+        const auto refresh = [&](int k) { return base + static_cast<std::int64_t>(std::llround(k * static_cast<double>(f) / hz)); };
+        std::uint64_t id = 0;
+        for (int i = 0; i <= 601; ++i) {
+            galaxy::pacing::step(refresh(i * per_step));
+            for (int j = 0; j < per_step; ++j) {
+                const int k = i * per_step + j;
+                galaxy::pacing::describe(refresh(k + 2), refresh(k + 1), refresh(i * per_step), j != 0);
+                galaxy::pacing::presented(++id);
+                galaxy::pacing::displayed(id, refresh(k + 2), f / 30);  // the driver's 33.333 ms
+            }
+        }
+        const std::string l = lines.empty() ? std::string{} : lines.front();
+        const auto value = [&l](const char* key) {
+            const std::string k = std::string(" ") + key + "=";
+            const std::size_t at = l.find(k);
+            return at == std::string::npos ? std::nan("") : std::strtod(l.c_str() + at + k.size(), nullptr);
+        };
+        ok &= expect(close_to(value("refresh_ms"), 1000.0 / hz, 0.001),
+                     hz == 120 ? "a wrong report at 120 Hz: refresh_ms=8.333" : "a wrong report at 60 Hz: refresh_ms=16.667");
+        ok &= expect(value("doubled") == 0 && value("missed") == 0 && value("on_time") + 1 >= value("displayed") &&
+                         value("displayed") >= 590.0 * per_step,
+                     hz == 120 ? "120 Hz: every picture on time, none doubled" : "60 Hz: every picture on time, none doubled");
+        galaxy::pacing::reset_for_test(nullptr);
+    }
+    // A report that fits the pictures stays: 8.333 ms with a picture every second refresh (60 pictures on 120 Hz) is the
+    // display's, though the median gap is 16.667 ms.
+    {
+        galaxy::pacing::Window w = sixty(601, 2, -1);
+        const galaxy::pacing::Summary s = w.summarize(kRefresh120, kHz);
+        ok &= expect(close_to(s.refresh_ms, 1000.0 / 120, 0.001), "a report shorter than the gaps is kept");
+    }
+
+    // The planted fault (--diagnostics pace-fault, render/pace_fault.h): armed at the first call, one firing every 2 s,
+    // four refreshes long at the rate the display then runs at, counted.
+    {
+        galaxy::PaceFaultPlant plant;
+        ok &= expect(plant.take(kHz, kHz, 60.0).number == 0 && plant.take(3 * kHz - 1, kHz, 60.0).number == 0,
+                     "pace-fault: the first call arms, nothing fires within 2 s");
+        const galaxy::PaceFaultFiring first = plant.take(3 * kHz, kHz, 60.0);
+        ok &= expect(first.number == 1 && first.sleep_ns == 66'666'667 && first.refresh_hz == 60.0,
+                     "pace-fault: at 60 Hz four refreshes are 66.7 ms");
+        ok &= expect(plant.take(3 * kHz + 1, kHz, 120.0).number == 0, "pace-fault: once in 2 s");
+        const galaxy::PaceFaultFiring second = plant.take(5 * kHz + 7, kHz, 120.0);
+        ok &= expect(second.number == 2 && second.sleep_ns == 33'333'333, "pace-fault: at 120 Hz four refreshes are 33.3 ms");
+        const galaxy::PaceFaultFiring third = plant.take(60 * kHz, kHz, 0.0);
+        ok &= expect(third.number == 3 && third.sleep_ns == 66'666'667 && plant.take(60 * kHz, kHz, 0.0).number == 0,
+                     "pace-fault: an unknown rate is 60 Hz, and a late look fires once");
+        ok &= expect(plant.fired() == 3, "pace-fault: every firing counted");
+        galaxy::PaceFaultPlant run;
+        for (std::int64_t ms = 0; ms <= 80'000; ++ms) run.take(kHz + ms * (kHz / 1000), kHz, 120.0);
+        ok &= expect(run.fired() == 40, "pace-fault: 40 firings in 80 s");
+    }
+
+    ok &= still_cases();
 
     std::printf("%s\n", ok ? "pacing: every case holds" : "pacing: FAILED");
     return ok ? 0 : 1;

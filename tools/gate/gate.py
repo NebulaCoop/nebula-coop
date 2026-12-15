@@ -37,10 +37,14 @@ starts the game for a test goes through here.
          After the move the long run starts if none started in the last 20 hours. No speed measure starts at a move: a landing that
          plays the game has measured itself: measure/step/pc is the pair of the landing's build against the kept base (tools/gate/speedbase.py,
          section 10.2; the candidate becomes the base after a move that judged it), measure/step/tablet the single measure (its trusted
-         lines are kept in the history after the move); the nightly run measures too.
+         lines are kept in the history after the move); the nightly run measures too. A landing that builds the game judges its pacing:
+         pace/pc (tools/gate/pace.py, G10.1) plays the match cut to 30 s on Direct3D 12 and Vulkan after the PC's lanes and before
+         measure/step/pc; its load figures are kept in pace-history.tsv after the move, the readings the next landings are judged against.
+         --pace-fault plays it (and pace/tablet) with the planted stutter: it must fail.
 --long   level 3, on main's newest commit, under the long lock, at below-normal priority: the tablet's 102 stops
          against the PC's, a sanitizer build's tour, the soak, every disc on every renderer. Its parts are pieces of at most seven
-         minutes that give way to landings (tools/gate/long_parts.py); no speed part. At its end: tools/gate/long_results.py.
+         minutes that give way to landings (tools/gate/long_parts.py); its speed part is speed/anchor, first, a piece for each renderer.
+         At its end: tools/gate/long_results.py.
 long-start --why TEXT [--sha COMMIT] [options]: the long run of a commit (default origin/main), started by hand the way a move starts it, without
          the 20-hour rule; the reason is written in <work>/long-started.txt. A long lock held by a process that runs, or a start of the last 10 minutes, stops it.
 long-results RUN_FOLDER [--dry]: what follows from a long run's results: repairs, tool-fault lines, the report, new pictures.
@@ -54,7 +58,7 @@ land BRANCH [BRANCH ...] | land --queue: the landing queue (tools/gate/landing.p
 --scope GROUPS|auto|full: with --main (--move too), only the checks of these groups; what `land` runs on the batch's tip.
 --also NAMES: with --scope, and with `land` (a step's proof that asks for more): more checks, by name (comma-separated): the
          nightly's parts in ALSO_PARTS (stress, sanitizer/tour, soak, soak/long, replays/software, replays/rates, speed/anchor: the pair against
-         the anchor), or any check of the main level.
+         the anchor; pace/tablet: the tablet's pace suite at 60 and 120 Hz), or any check of the main level.
          They run after the checks the groups need have passed (a failed landing runs none), before measure/step/pc, one after
          another, as the nightly run runs them (every stop of a tour), so a landing with --also runs its groups' checks at that
          depth too. `stress` asked so counts a stress result as a fail. A name of the table whose part is not on main yet is refused
@@ -66,7 +70,7 @@ data list | adopt | path DISC | make DISC | clean: the game data by key (tools/g
 
 The machine (tools/gate/machine.py, docs/plan/04-GATE-AND-MAIN.md section 15): the gate is in one Windows job object that ends everything
 it started when it ends. A run that starts the game first checks the machine (machine_ready): leftover game processes ended, drive D:
-has the room the level needs (old run folders thinned first), an answering tablet holds this tree's test data (a tablet away is owed, not a stop), the graphics card and
+has the room the level needs (old run folders thinned first), an answering tablet holds this tree's test data (looked at under the tablet's lock; a tablet away is owed, not a stop), the graphics card and
 the PC have room for at least one game copy. What cannot be met is env (a row machine/<point>); the run plays as many game copies at
 once as fit (70% of the card's free memory and of the PC's, at most what the lanes ask for) and says "card shared" when other programs
 hold more than half the card.
@@ -78,7 +82,8 @@ Every check and every test ends as one kind (tools/gate/kinds.py; docs/plan/04-G
          another number of cases than it declares, or none;
   env    the machine was not fit: the tablet away, the drive full, another graphics card than the approved pictures
          name, a lock not had in time;
-  flake  it failed, then passed when run again alone (a line in <plan>/native/flakes.tsv); the third flake of one test
+  flake  it failed, then passed when run again alone, or the runner played it once more at once after a fault of the tool's
+         that one more play can clear (luma_test.py RETRIED) and it passed (a line in <plan>/native/flakes.tsv); the third flake of one test
          and renderer in seven days sets the test aside (<plan>/native/set-aside.tsv): it still runs and is reported,
          its fail does not count;
   main   it failed again alone and fails the same way on main's kept build (<build>/base-bins/<commit>): main is at
@@ -105,6 +110,7 @@ passed and whose move of main did not happen ends `VERDICT fail` (exit 1) only w
 moved, the push could not reach GitHub, a lock, GitHub not finishing) nothing was judged: `VERDICT not-judged`, exit 2.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import ctypes
 import datetime
@@ -124,18 +130,24 @@ HERE = pathlib.Path(__file__).resolve().parent
 TREE = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(TREE / "tools" / "verify"))
+import coverage as coverage_tool  # noqa: E402
 import gate_tour  # noqa: E402
 import gamedata  # noqa: E402
 import github_rule  # noqa: E402
+import icarus  # noqa: E402
 import kinds  # noqa: E402
 import landing  # noqa: E402
 import lockholder  # noqa: E402
 import long_parts  # noqa: E402
 import machine  # noqa: E402
+import measure_wait  # noqa: E402
 import noprompt  # noqa: E402
+import pace as pace_tool  # noqa: E402
+import quarantine  # noqa: E402
 import pictures as picture_tool  # noqa: E402
 import replays_rates  # noqa: E402
 import replays_software  # noqa: E402
+import reuse  # noqa: E402
 import scope  # noqa: E402
 import speedbase  # noqa: E402
 import strictness  # noqa: E402
@@ -144,6 +156,7 @@ import judged  # noqa: E402
 import sanitizer  # noqa: E402
 import stress  # noqa: E402
 import validate  # noqa: E402
+import both_paths  # noqa: E402
 
 LEVELS = ("quick", "main", "long", "final")
 # A landing's own level (tools/gate/scope.py, gate.py land): the checks of the groups a change needs, the 12 quick stops of
@@ -163,6 +176,9 @@ QUICK_STOPS = [
     "SandClockGalaxy 1", "IceVolcanoGalaxy 1", "HellProminenceGalaxy 1", "TeresaMario2DGalaxy 1",
     "SurfingLv1Galaxy 1", "CannonFleetGalaxy 1", "OceanPhantomCaveGalaxy 4", "FactoryGalaxy 1",
 ]
+# The tablet's tour of a landing that changes no Vulkan drawing (mend M-033, the owner's order of 11-29): a hub, water, lava and
+# the heaviest stop, of the twelve.
+TABLET_SHORT_STOPS = ["HoneyBeeKingdomGalaxy 1", "OceanRingGalaxy 1", "HellProminenceGalaxy 1", "OceanPhantomCaveGalaxy 4"]
 # The other regions' discs: their tours run on Direct3D 12 at the main level, since a region changes the game's data
 # (text, layouts, fonts), not what a renderer does with it; the long run plays them on every renderer. --quick plays
 # two of their stops (a hub and the heaviest).
@@ -345,7 +361,7 @@ class Gate:
     """One run: its checks' results. A dry run (dry=True) runs no check: it learns the level's check names and what
     each needs, for --only."""
 
-    def __init__(self, args, dry=False, known=None, planned=None, selected=None):
+    def __init__(self, args, dry=False, known=None, planned=None, selected=None, quarantined=None):
         self.args = args
         self.level = args.mode
         self.dry = dry
@@ -356,7 +372,11 @@ class Gate:
         self.selected = selected
         self.cases = {}
         self.picture_jobs = []
+        # Set when a renderer's lane has ended its tour (paths_check waits for it): {renderer: threading.Event}.
+        self.tour_over = {r: threading.Event() for r in RENDERERS}
+        self.tours = {}
         self.picture_calls = []
+        self.partial = set()          # (label, renderer) of the tours that play only the stops a declaration names: no picture of theirs is missing
         self.new_pictures = []
         self.runs_held = False
         self.tree = TREE
@@ -365,6 +385,7 @@ class Gate:
         self.main_ref = MAIN_REF
         self.open_rows = []
         self.flake_results = []       # the tests the run set aside: one repair is opened for each (stress.open_flake_repairs)
+        self.played_again = []        # (check, Cases, records) with a test the runner played once more and that passed (kinds.PLAYED_AGAIN)
         self.aside = kinds.read_aside(SET_ASIDE)
         self.verdict = None
         self.github = getattr(args, "github_form", None)   # how a landing meets GitHub: "first" (waited), "after" (read after the move)
@@ -373,6 +394,7 @@ class Gate:
         self.started = time.time()
         self.commit = git("rev-parse", "--short", "HEAD")
         self.dirty = git("status", "--porcelain") != ""
+        self.tree_hash = git("rev-parse", "HEAD^{tree}")
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.name = "%s-%s-%s" % (stamp, self.commit, args.mode)
         self.work = pathlib.Path(tempfile.mkdtemp()) if dry else pathlib.Path(args.work) / self.name
@@ -387,6 +409,10 @@ class Gate:
         self.layer_seen = {}          # the validate lane: {renderer: the layer error ids its first runs showed}
         self.measure_pending = []     # the landing's measures' pending files (measure.py --pending): kept when main moves
         self.measure_faulted = set()  # the checks that already left a line in tool-faults.tsv in this run
+        self.pace_work = []           # (check, work folder) of the landing's pace checks: kept when main moves (keep_pace)
+        # Which checks are new, so quarantined (quarantine.py): the counters file of the gate's work folder, and the names a plant run makes live.
+        # run_checks passes the real one (quarantine_of); a Gate made without it holds nothing back.
+        self.quarantine = quarantined or quarantine.Quarantine.inert()
         self.speed = {}               # the speed checks' outcome for the move (judged, owed, rebase), by check name
         self.tablet_screen = None     # the tablet's screen size (width, height) as the tablet's lane read it at its start, or None
         self.tablet_screen_read = threading.Event()   # set once the tablet's lane has read (or failed to read) it
@@ -402,6 +428,11 @@ class Gate:
         self.carried = {}             # a check whose tests ran in pieces: the seconds the pieces took, added to its row
         self.pieces = {}              # the long run: {(label, renderer): PiecedRun} of the checks whose tests run in pieces
         self.android_built = False
+        # The passes of an earlier run of the identical tree that this run does not play (reuse.py): rows of this run from its start.
+        self.reused = [] if dry else [dict(row) for row in getattr(args, "reused_rows", None) or ()]
+        for row in self.reused:
+            self.results.append(row)
+            print("%-34s %-7s %7.1f s  %s" % (row["check"], "reused", 0.0, row["detail"]), flush=True)
 
     def game_slot(self, weight=1):
         """A game copy's place among the copies that may run at once (machine_ready): `with g.game_slot(): ...` around a program
@@ -503,12 +534,14 @@ class Gate:
             self.needs.setdefault(name, set()).update(needs)
         return self.selected is None or name in self.selected
 
-    def record(self, name, state, seconds, detail, log=None, records=None, pending=False):
+    def record(self, name, state, seconds, detail, log=None, records=None, pending=False, quarantine=None):
         row = {"check": name, "state": state, "passed": state not in NOT_PASSED, "seconds": seconds, "detail": detail,
                "log": str(log) if log is not None and pathlib.Path(log).exists() else None,
                "records": default_records(state, detail) if records is None else records}
         if pending:
             row["pending"] = True
+        if quarantine is not None:
+            row["quarantine"] = quarantine
         with self.lock:
             self.rows().append(row)
             print("%-34s %-7s %7.1f s  %s" % (name, "again" if pending else LABELS.get(state, state), seconds, detail),
@@ -540,6 +573,8 @@ class Gate:
             if cases is not None:
                 records, state = kinds.judge_cases(cases, self.known.get(name, {}), self.aside, bool(passed))
                 detail = with_notes(detail, records) if detail else kinds.describe(cases, records)
+                if any(r["note"] == kinds.PLAYED_AGAIN for r in records):
+                    self.played_again.append((name, cases, records))  # its flake lines are written in settle, once every lane has ended
             elif fail_kind == "owed" and not passed:
                 state, records = "owed", default_records("owed", detail)
             else:
@@ -554,9 +589,18 @@ class Gate:
             state, detail = "fail", "it runs, so its line in planned.tsv must go; " + detail
             records = [kinds.record("-", "fail", detail)]
         pending = (cases is not None and cases.source is not None and any(kinds.needs_second_run(r) for r in records))
+        # A new check is report only: a failure of the change's (kind fail) is said and refuses nothing until it has passed on main
+        # quarantine.NEEDED times. A fault of the tool, the machine's or a check that was owed is judged as before.
+        passes = None if name in self.planned else self.quarantine.passes("check", name)
+        held = None
+        if passes is not None:
+            held = {"passes": passes, "needed": quarantine.NEEDED, "ran": state}
+            detail = "%s%s" % (quarantine.VERDICT % (passes, quarantine.NEEDED), ("; it failed: " + detail) if state == "fail" else (": " + detail))
+            if state == "fail":
+                state, records, pending, cases = "pass", [], False, None
         if pending:
             self.cases[name] = cases
-        self.record(name, state, round(time.time() - t0, 1), detail, log, records, pending=pending)
+        self.record(name, state, round(time.time() - t0, 1), detail, log, records, pending=pending, quarantine=held)
         return state not in NOT_PASSED
 
     def missing(self, name, why, needs=()):
@@ -581,11 +625,17 @@ class Gate:
 
     def settle(self):
         """After every lane has ended: each test that is fail is run once more alone, a pass is flake; one that fails
-        again is run alone on main's build. The rows' states are settled and printed again."""
+        again is run alone on main's build. The rows' states are settled and printed again. A test the runner played once
+        more after a fault of the tool's and that then passed (kinds.PLAYED_AGAIN) gets its line in the flakes file here, as
+        a flake of a second run does."""
         pending = [r for r in self.results if r.get("pending")]
-        if self.dry or not pending:
+        if self.dry or not (pending or self.played_again):
             return
         settler = kinds.Settler(FLAKES, SET_ASIDE, self.commit, say=lambda text: print("gate.py: " + text, flush=True))
+        for name, cases, records in self.played_again:
+            for r in records:
+                if r["note"] == kinds.PLAYED_AGAIN:
+                    settler.flake(name, cases, r["test"], r["message"])
         for row in pending:
             cases = self.cases[row["check"]]
             if STOPPED.is_set():
@@ -648,7 +698,7 @@ class Gate:
             shutil.copyfile(path, keep.with_suffix(".json"))
             shutil.copyfile(path.with_suffix(".txt"), keep.with_suffix(".txt"))
             print("recorded:", keep.with_suffix(".txt"))
-        for line in aside_line + new_line:
+        for line in aside_line + new_line + reuse.note(self.reused):
             print("gate.py: " + line)
         for text in self.open_rows:
             print("gate.py: ledger row to open: " + text)
@@ -679,6 +729,11 @@ class Gate:
             out["machine"] = list(self.machine_notes)
         if self.github:
             out["github"] = self.github
+        facts = getattr(self.args, "reuse_facts", None)
+        if facts:
+            out["tree"], out["reuse_facts"] = self.tree_hash, facts     # what a later run of this tree must match to keep a pass
+        if self.reused:
+            out["reused"] = {r["check"]: r["reused"] for r in self.reused}
         path = pathlib.Path(self.args.out) if self.args.out else self.work / "result.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
@@ -689,7 +744,8 @@ class Gate:
             ", ".join("%d %s" % (n, s if s != "fail" else "failed") for s, n in counts.items() if n), seconds)
         aside_line = ["set aside (still run, do not count): " + ", ".join(aside)] if aside else []
         new_line = [self.new_pictures_line()] if self.new_pictures else []
-        lines = aside_line + new_line + [head] + ["  machine: " + n for n in self.machine_notes] + [
+        lines = aside_line + new_line + [head] + ["  " + n for n in reuse.note(self.reused)] + [
+            "  machine: " + n for n in self.machine_notes] + [
             "  %-34s %-7s %s" % (r["check"], r["state"], r["detail"]) for r in self.results]
         path.with_suffix(".txt").write_text("\n".join(lines + self.lines) + "\n", encoding="utf-8")
         return out, path, head, aside_line, new_line
@@ -823,7 +879,8 @@ LANE = threading.local()
 
 def run(cmd, log, env=None, cwd=None, timeout=None):
     """Runs cmd with its output in log; returns the exit code (124: timed out; 125: stopped, stop_runs). In a lane that
-    asks it (LANE.below_normal), the program and its children run at below-normal priority."""
+    asks it (LANE.below_normal), the program and its children run at below-normal priority; one that asks LANE.normal_priority
+    starts them at normal priority even where this process is below it (the long run's speed/anchor)."""
     with open(log, "ab") as f:
         f.write(("$ %s\n" % " ".join(str(c) for c in cmd)).encode())
         f.flush()
@@ -833,6 +890,8 @@ def run(cmd, log, env=None, cwd=None, timeout=None):
         e = dict(os.environ)
         e.update(env or {})
         flags = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0) if getattr(LANE, "below_normal", False) else 0
+        if getattr(LANE, "normal_priority", False):
+            flags = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0)
         process = subprocess.Popen([str(c) for c in cmd], stdout=f, stderr=subprocess.STDOUT, env=e, cwd=cwd,
                                    creationflags=flags)
         with CHILDREN_LOCK:
@@ -985,7 +1044,7 @@ def build_failure(text):
     return total, ("%s: %s" % (step, said) if said else last_line(text))[:200]
 
 
-def build_windows(g, root=None, bin_dir=None, sanitize="", coverage=False):
+def build_windows(g, root=None, bin_dir=None, sanitize="", coverage=False, ready=None):
     """The game modules (clang) and every Windows program with the unit tests and the test extension (MSVC), into the
     build root; then the bin folder the harness runs. `sanitize`: the game modules with those sanitizers, `coverage`:
     counting the lines and functions they run, each in a build root and bin folder of its own."""
@@ -999,7 +1058,8 @@ def build_windows(g, root=None, bin_dir=None, sanitize="", coverage=False):
         pak = ["-Pak", g.args.pak] if g.args.pak else []
         code = run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", HERE / "build_windows.ps1",
                     "-Tree", TREE, "-Root", root, "-Bin", bin_dir, *pak, "-Jobs", g.args.jobs, *seed]
-                   + (["-Sanitize", sanitize] if sanitize else []) + (["-Coverage"] if coverage else []), log)
+                   + (["-Sanitize", sanitize] if sanitize else []) + (["-Coverage"] if coverage else [])
+                   + (["-HostToolsReady", ready] if ready else []), log)
         text = pathlib.Path(log).read_text(encoding="utf-8", errors="replace")
         fails = [l for l in text.splitlines() if l.startswith("FAILED:")]
         cache_again(g, text, "build/windows-asan" if sanitize else "build/windows-coverage" if coverage else "build/windows")
@@ -1180,26 +1240,68 @@ GUARDED = HERE / "tests" / "guarded.py"
 GUARD_LOG = "guard-%s.log"      # beside the script's work folder (a script may remove its own folder, with the log in it)
 
 
-def scripts(g, paths, extra=()):
+def remove_temp(folder):
+    """Removes a self-test's temporary folder; read-only files (git's objects) too. What a process still holds is left."""
+    def writable(function, path, _):
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o700)
+            function(path)
+    shutil.rmtree(folder, onerror=writable)
+
+
+def scripts(g, paths, extra=(), workers=1, alone=()):
     """Python self-tests without the game, each with its own work folder: passes when every one exits 0 and none reached the live
     state. Each script starts through tests/guarded.py with NEBULA_SELF_TEST=1 and a log file of its own (selftest_guard.py): a
-    script whose log is not empty fails whatever its exit code, and the detail names the script and the first path."""
+    script whose log is not empty fails whatever its exit code, and the detail names the script and the first path.
+    `workers` above 1 (mend M-017): that many scripts play side by side, the largest files started first, each with a temporary
+    folder of its own (TEMP, TMP, TMPDIR) and an output file of its own (self-<name>.log), appended whole to the check's log when
+    it ends; the scripts `alone` names (by file stem) play after them, one at a time, in the machine's temporary folder."""
     def fn(log):
-        bad, reached = [], []
-        for path in paths:
+        below = getattr(LANE, "below_normal", False)
+        writing = threading.Lock()
+
+        def one(path):
+            """(passed, why it reached the live state or "") of one script."""
             out = g.work / ("self-" + path.stem)
             out.mkdir(parents=True, exist_ok=True)
             guard_log = g.work / (GUARD_LOG % path.stem)
             guard_log.write_text("", encoding="utf-8")
             args = [a.replace("{out}", str(out)) for a in extra]
-            code = run([sys.executable, "-X", "utf8", "-I", GUARDED, path, *args], log, cwd=TREE, timeout=900,
-                       env={"NEBULA_SELF_TEST": "1", "NEBULA_SELF_TEST_LOG": str(guard_log)})
+            env = {"NEBULA_SELF_TEST": "1", "NEBULA_SELF_TEST_LOG": str(guard_log)}
+            own, temp = log, None
+            if workers > 1:
+                own = g.work / ("self-%s.log" % path.stem)
+                own.write_bytes(b"")
+                if path.stem not in alone:
+                    temp = tempfile.mkdtemp(prefix="self-")
+                    env.update(TEMP=temp, TMP=temp, TMPDIR=temp)
+            LANE.below_normal = below      # a thread of the pool starts its program as the lane does
+            started = time.monotonic()
+            try:
+                code = run([sys.executable, "-X", "utf8", "-I", GUARDED, path, *args], own, cwd=TREE, timeout=900, env=env)
+            finally:
+                if temp is not None:
+                    remove_temp(temp)
+            if workers > 1:
+                with writing, open(log, "ab") as f:
+                    f.write(pathlib.Path(own).read_bytes())
+                    f.write(("\n(self-test %s: exit %d in %.1f s)\n" % (path.stem, code, time.monotonic() - started)).encode())
             touched = next((l.strip() for l in guard_log.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()), "")
             if touched:
-                reached.append("%s reached the live state: %s" % (path.stem, touched))
-                bad.append(path.stem)
-            elif code != 0:
-                bad.append(path.stem)
+                return False, "%s reached the live state: %s" % (path.stem, touched)
+            return code == 0, ""
+
+        results = {}
+        if workers > 1:
+            together = sorted((p for p in paths if p.stem not in alone), key=lambda p: -p.stat().st_size)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                for path, result in zip(together, pool.map(one, together)):
+                    results[path] = result
+        for path in paths:
+            if path not in results:
+                results[path] = one(path)
+        bad = [p.stem for p in paths if not results[p][0]]
+        reached = [results[p][1] for p in paths if results[p][1]]
         detail = "%d of %d pass" % (len(paths) - len(bad), len(paths))
         if not paths:
             return False, "no script to run: nothing ran", None, "tool"
@@ -1218,6 +1320,28 @@ HARNESS_SELF = sorted([*(TREE / "tools" / "lumacore").glob("harness_*_test.py"),
                        *(TREE / "tools" / "test_driver" / "tests").glob("*_test.py"),
                        *(TREE / "tools" / "gate" / "tests").glob("*_test.py"),
                        *(TREE / "tools" / "measure" / "tests").glob("*_test.py")])
+# The harness's own tests that play by themselves, after the others, in the machine's own temporary folder (scripts' `alone`):
+# each shares something of the machine with whatever runs beside it, or depends on that folder. By file stem, with why.
+HARNESS_ALONE = {
+    "cmake_copy_guard_test": "reads a sentence in CMake's wrapped message, whose line breaks move with the temporary folder's length",
+}
+
+
+def self_workers(g=None):
+    """How many of harness/self's scripts play side by side: half the processors, at least one. In a run that also judges
+    pacing or speed (times_something) they play one at a time: those checks go on beside the self-tests."""
+    return 1 if g is not None and times_something(g) else max(1, (os.cpu_count() or 2) // 2)
+
+
+def times_something(g):
+    """Whether this run holds a check that judges time: pacing or speed, on the PC or the tablet (a run of a level that
+    measures, MEASURE_LEVELS, with every check of its level or with one of these among the selected)."""
+    if getattr(g, "level", None) not in MEASURE_LEVELS:      # a stand-in run object without a level judges nothing
+        return False
+    timed = (PACE_PC_CHECK, PACE_TABLET_CHECK, MEASURE_PC_CHECK, MEASURE_TABLET_CHECK, ANCHOR_CHECK)
+    return g.selected is None or any(name in g.selected for name in timed)
+
+
 # The game description's tools on their fixtures, with the game build's compile commands.
 DESCRIPTION_SELF = sorted((TREE / "tools" / "lumacore").glob("*_fixture_test.py"))
 
@@ -1441,7 +1565,8 @@ def harness(g, suite, renderer, label, device=None, bin_dir=None, env=None, judg
         elif problem is None and not passes and code == 0 and not judged_only(source, work, renderer):
             problem = "the runner exited 0 though a test did not pass"
         cases = kinds.Cases(results, declared, problem, renderer, None if device else source, final=source.final,
-                            extra=source.counted, stress=stress_lane, stress_fails=stress_fails)
+                            extra=source.counted, stress=stress_lane, stress_fails=stress_fails,
+                            again=kinds.played_again(work, source.suite_dir, renderer))
         return passes and problem is None, "", cases
     return fn
 
@@ -1458,16 +1583,56 @@ def judged_only(source, work, renderer):
 ENV_EXIT = 3  # luma_test.py ENV_EXIT: the runner could not start because the machine was not fit
 
 
+def measure_lock(args):
+    """The speed measure's lock, beside the gate lock (D:/NebulaWork/plan/measure.lock)."""
+    return pathlib.Path(args.gate_lock).parent / "measure.lock"
+
+
+def measure_busy(args):
+    """"" when no speed measure holds the measurement lock, else one plain line (long_parts.measure_held)."""
+    return long_parts.measure_held(measure_lock(args).parent, process_alive, lambda lock: lock_holder(lock)[1])
+
+
+@contextlib.contextmanager
+def measure_phase(g):
+    """Holds measure-phase.lock beside the gate lock while a run's measures of this PC run, one after the other, so that no build
+    or test started by hand begins in the pause between two of them (tools/gate/measure_wait.py waits for it as for
+    measure.lock; what the gate itself starts never waits). Taken only when a measure of this PC will run; a lock a living
+    process holds is left alone, and only the lock taken here is freed. A lock that cannot be taken stops nothing."""
+    lock = holder = None
+    if (not g.dry and g.level in MEASURE_LEVELS and getattr(g.args, "gate_lock", "") and not landing_failed(g)
+            and (g.wanted(PACE_PC_CHECK, DATA) or g.wanted(MEASURE_PC_CHECK, DATA))):
+        path = pathlib.Path(g.args.gate_lock).parent / measure_wait.PHASE
+        holder = "gate measure phase %s %s" % (getattr(g, "commit", "?"), lockholder.named())
+        try:
+            if path.is_dir() and measure_wait.holder_of(path) is None:
+                shutil.rmtree(path, ignore_errors=True)      # its holder has ended
+            path.mkdir()
+            (path / "holder.txt").write_text(holder + "\n", encoding="utf-8")
+            lock = path
+        except OSError as error:
+            print("gate.py: the measure phase's lock %s was not taken (%s): a build started by hand waits for each measure only" % (
+                path, error), flush=True)
+    try:
+        yield
+    finally:
+        if lock is not None and lock_holder(lock)[0] == holder:
+            shutil.rmtree(lock, ignore_errors=True)
+
+
 def start_soak(g, minutes=None):
     """The soak (tools/gate/soak.py, file 00 section 4.2): two hours of random input on each renderer (`minutes`: another length),
-    in processes of its own, started so it runs beside the Android part. Returns the process and its log (soak-run.log: the
-    check's own log is soak.log, N-1065)."""
+    in processes of its own, started so it runs beside the Android part. Its games stand still while a speed measure holds
+    measure.lock (--yield-lock, tools/gate/yielding.py), so a landing's measure beside it plays on a quiet machine. Returns the
+    process and its log (soak-run.log: the check's own log is soak.log, N-1065)."""
     log = g.work / "soak-run.log"
     out = log.open("wb")
     process = subprocess.Popen([sys.executable, "-X", "utf8", "-I", str(HERE / "soak.py"), "run", "--bin", str(g.bin),
                                 "--pak", getattr(g, "pak", "") or g.args.pak, "--work", str(g.work / "soak"), "--minutes",
                                 str(g.args.soak_minutes if minutes is None else minutes),
-                                "--who", "gate"], stdout=out, stderr=subprocess.STDOUT, cwd=g.args.build_root)
+                                "--who", "gate"] +
+                               (["--yield-lock", str(measure_lock(g.args))] if getattr(g.args, "gate_lock", "") else []),
+                               stdout=out, stderr=subprocess.STDOUT, cwd=g.args.build_root)
     out.close()
     return process, log
 
@@ -1542,6 +1707,12 @@ def measure_figures_text(state, figures):
         else:
             parts.append("%s %s (median %s)" % (name, kinds.say_number(f["value"]), kinds.say_number(f["median"])))
     says = ["%s: %s" % (n, f["anchor"]["says"]) for n, f in judged if isinstance(f.get("anchor"), dict) and f["anchor"].get("says")]
+    # The tablet's render thread (M-026): pictures per step, and the time per step or per picture that is not judged, stand
+    # beside the judged figures.
+    if "cpu_render_picture_ms" in figures:
+        parts += ["%s %s (shown)" % (n, kinds.say_number(figures[n]["value"]))
+                  for n in ("pictures_per_step", "cpu_render_ms", "cpu_render_picture_ms")
+                  if n in figures and not figures[n].get("judged") and figures[n].get("value") is not None]
     head = {"ok": "holds", "better": "better", "no-baseline": "no baseline yet"}[state]
     return "%s: %s" % (head, "; ".join(parts + says) if parts or says else "no judged figure")
 
@@ -1616,6 +1787,7 @@ def measure_step(g):
         apk = test_apk(g.args)
         cmd = measure_command(g.commit, g.bin, g.android_bin, apk if apk.is_file() else None, work, g.args, g.pak,
                               g.paks_text(), runs=run_name, pending=pending, device_wait=g.args.tablet_wait)
+        cmd += ["--floor-ms", "%g" % SPEED_FLOOR_MS]     # a time of a step or a picture: past its band AND by more than this
         limit = measure_limit(g.args.tablet_wait)
         g.measure_pending.append(pending)
         code = run(cmd, log, timeout=limit)
@@ -1672,6 +1844,16 @@ def measure_tablet(g, device=None):
 # build against a kept build (tools/gate/speedbase.py) with `measure.py pair`, the gate reading result.json and the --pending table as data.
 SPEED_ROOT = speedbase.ROOT
 ANCHOR_CHECK = "speed/anchor"
+SPEED_FLOOR_MS = 0.1          # a speed check's time of a step or a picture is worse only past its band AND by more than this
+ANCHOR_DRIFT_MS = 0.3         # the long run: such a time this far over the anchor is worse, whatever its band
+# The long run: the loads' own work over the route, the game thread's time inside the loads (measure.py load_work_ms; the planner's
+# orders of 11-30: the work is judged, not the steps waited), is worse only when the median of the rounds is over the anchor's by more
+# than both of these.
+LOAD_DRIFT_MS = 250.0
+LOAD_DRIFT_PART = 0.25
+# measure/step/pc: the memory is worse when its median rise over the rounds is over this, whatever its band (the planner's order of
+# 11-30: a rise like R-009's, 54 MB, is refused at landing; the calibrated bands of this PC, 4.7 to 23 %, let 60 MB through).
+PAIR_MEMORY_RISE_MB = 48
 PAIR_ROUNDS = 3
 PAIR_ROUND_SECONDS = 150      # a round took 121 s on this PC (measured 2026-11-21); the limit has room for a slower one
 PAIR_FIXED_SECONDS = 120
@@ -1695,10 +1877,18 @@ def pair_limit(renderers):
 
 def pair_command(g, kept, check, work, pending, renderers):
     """measure.py pair of the candidate's build (this run's bins and game data) against the kept build `kept`. No gate lock option: the
-    landing holds it. Both sides keep their own game data."""
+    landing holds it. Both sides keep their own game data. A step's or picture's time is judged by the median of three rounds with the
+    floor of SPEED_FLOOR_MS (the planner's orders of 11-30, the owner's word of 11-30): speed/anchor judges every figure by the median,
+    always in three rounds; the landing's own pair makes three rounds once one figure is worse (or its memory rose over half of
+    PAIR_MEMORY_RISE_MB), judges its memory by the median too, refuses a median memory rise over PAIR_MEMORY_RISE_MB whatever the
+    band, and judges its other figures "worse in all three"."""
+    verdict = ["--verdict", "median" if check == ANCHOR_CHECK else "median-times", "--floor-ms", "%g" % SPEED_FLOOR_MS]
+    if check != ANCHOR_CHECK:
+        verdict += ["--memory-rise-mb", "%g" % PAIR_MEMORY_RISE_MB]
     return [sys.executable, "-X", "utf8", "-I", str(MEASURE), "pair", "--base", str(kept.bins), "--cand", str(g.bin),
             "--runs", ",".join(renderers), "--work", str(work), "--pending", str(pending), "--base-pak", str(kept.pak),
-            "--cand-pak", str(g.pak), "--base-commit", kept.commit, "--cand-commit", g.commit, "--name", check, "--who", g.args.who]
+            "--cand-pak", str(g.pak), "--base-commit", kept.commit, "--cand-commit", g.commit, "--name", check,
+            "--who", g.args.who] + verdict
 
 
 def candidate_runs(g, renderers, folder):
@@ -1722,7 +1912,8 @@ def calibrate_hint(g, renderers):
 
 def pair_step(g, check, kind, folder, renderers):
     """A pair check of the landing: the candidate against the kept build `kind` (`base` for measure/step/pc, `anchor` for speed/anchor).
-    The row: pass (every figure ok, better or accepted), `worse` (a figure worse in all three rounds: the landing fails), or owed -
+    The row: pass (every figure ok, better or accepted), `worse` (a step's or picture's time whose median over three rounds is worse,
+    for speed/anchor any figure's; for the landing's other figures worse in all three rounds: the landing fails), or owed -
     no kept build yet, not calibrated on this PC, the pair could not run (one line in tool-faults.tsv), or the kept build can no longer
     run the route while the candidate's does: the kept build then moves to the candidate after the move, unjudged. g.speed[check] says
     what the move does with it (judged, owed, rebase)."""
@@ -1763,10 +1954,94 @@ def pair_step(g, check, kind, folder, renderers):
 
 def anchor_part(g):
     """`--also speed/anchor`: the candidate against the anchor on every renderer, judged as the pair of the landing is (worse fails with
-    kind `worse`). Where the anchor cannot run today's route the check is owed and the anchor becomes the candidate after the move."""
+    kind `worse`). Where the anchor cannot run today's route the check is owed and the anchor becomes the candidate after the move.
+    No landing plays it (the planner's order of 11-30: the long run does, every night; tools/gate/landing.py NIGHTLY_ONLY): a plant run
+    asks for it so."""
     if not g.wanted(ANCHOR_CHECK, DATA) or g.dry:
         return
     g.check(ANCHOR_CHECK, pair_step(g, ANCHOR_CHECK, speedbase.ANCHOR, "speed-anchor", list(PAIR_RENDERERS)), DATA)
+
+
+def anchor_nightly(g):
+    """`speed/anchor` in the long run, every time it runs (the planner's order of 11-30; before it a landing alone asked for it, and none
+    did from 11-24 to 11-30): one check, a piece of the long run for each renderer."""
+    if not g.wanted(ANCHOR_CHECK, DATA) or g.dry:
+        return
+    g.check(ANCHOR_CHECK, nightly_anchor_step(g), DATA)
+
+
+def anchor_drift(work, renderer):
+    """The lines of the per-step and per-picture times that the long run's pair in `work` read more than ANCHOR_DRIFT_MS over the anchor (its
+    result.json's rise_ms, the median over the rounds); none where there is no readable result (the pair's own row says that)."""
+    try:
+        figures = json.loads((pathlib.Path(work) / "result.json").read_text(encoding="utf-8"))["runs"][renderer]["figures"]
+        rises = {f: e.get("rise_ms") for f, e in figures.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    return ["%s.%s drifted %+.3f ms over the anchor, more than %g ms" % (renderer, f, rise, ANCHOR_DRIFT_MS)
+            for f, rise in sorted(rises.items()) if isinstance(rise, (int, float)) and rise > ANCHOR_DRIFT_MS]
+
+
+def anchor_loads(work, renderer):
+    """(kind, line) rows of the long run's loads against the anchor (result.json's `loads` of the pair in `work`: the game thread's
+    work inside them): `worse` when the candidate's median is over the anchor's by more than LOAD_DRIFT_MS and by more than
+    LOAD_DRIFT_PART of it; `owed` when a pair that ran gives no such figure; none where there is no readable result (the pair's own
+    row says that). The loads' length with the steps waited is said in the line and judges nothing."""
+    try:
+        run_of = json.loads((pathlib.Path(work) / "result.json").read_text(encoding="utf-8"))["runs"][renderer]
+        if run_of.get("state") == "tool":
+            return []
+        loads = run_of.get("loads")
+        if loads is None:
+            return [("owed", "%s: no load's work was read from the pair's runs: the loads are not judged" % renderer)]
+        base, cand = float(loads["median"]), float(loads["value"])
+        wall = loads.get("wall")
+        waited = "" if not wall else "; with the steps waited they took %.0f to %.0f ms, shown only" % (wall[0], wall[1])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return []
+    rise = cand - base
+    if not (rise > LOAD_DRIFT_MS and rise > LOAD_DRIFT_PART * base):
+        return []
+    return [("worse", "%s.loads drifted %+.0f ms over the anchor (%.0f to %.0f ms of the game thread's work in the loads over the "
+             "route), more than %g ms and %.0f %%%s" % (renderer, rise, base, cand, LOAD_DRIFT_MS, LOAD_DRIFT_PART * 100.0, waited))]
+
+
+def nightly_anchor_step(g):
+    """The long run's speed/anchor: for each renderer one piece (`speed anchor R`, under the gate lock for itself, a landing first between
+    two pieces) that plays and judges it as a landing's pair does (pair_step), at normal priority, as the landing's pair is measured and its
+    bands were made (the long run itself is below it). The check is the worst of the three: worse when any renderer is worse, else tool when
+    the tool raised in one, else owed when one did not play or could not be judged, else pass. A step's or picture's time more than
+    ANCHOR_DRIFT_MS over the anchor makes it worse too (anchor_drift), and loads whose own work is far over it (anchor_loads). A long
+    run moves no main, so it keeps no ratios and moves no anchor."""
+    def fn(log):
+        said = {}
+        for renderer in PAIR_RENDERERS:
+            def piece(renderer=renderer):
+                part_log = g.work / ("speed-anchor-%s.log" % renderer)
+                before = getattr(LANE, "normal_priority", False)
+                LANE.normal_priority = True
+                try:
+                    said[renderer] = pair_step(g, ANCHOR_CHECK, speedbase.ANCHOR, "speed-anchor-" + renderer, [renderer])(part_log)
+                except Exception as e:  # noqa: BLE001 - the other renderers are still measured; this one is the tool's
+                    said[renderer] = (False, "%s: %s" % (type(e).__name__, e), None, "tool")
+                finally:
+                    LANE.normal_priority = before
+            locked_part(g, "speed anchor " + renderer, piece)
+        rows = []
+        for renderer in PAIR_RENDERERS:
+            found = said.get(renderer, (False, "its piece did not run", None, "owed"))
+            rows.append(("pass" if found[0] else found[3], "%s: %s" % (renderer, found[1])))
+            if renderer in said:
+                # The drift row: a figure far over the anchor is worse in the long run, which opens a repair, even inside its band.
+                rows += [("worse", line) for line in anchor_drift(g.work / ("speed-anchor-" + renderer), renderer)]
+                rows += anchor_loads(g.work / ("speed-anchor-" + renderer), renderer)
+        pathlib.Path(log).write_text("".join("%s %s\n" % row for row in rows), encoding="utf-8")
+        for kind in ("worse", "tool", "owed"):
+            found = [text for state, text in rows if state == kind]
+            if found:
+                return False, "; ".join(found), None, kind
+        return True, "; ".join(text for _, text in rows)
+    return fn
 
 
 def keep_speed(g, landed, args):
@@ -1816,14 +2091,17 @@ def lanes_without(lanes, taken):
 
 def pc_tail(g, stops):
     """The PC's last checks, in this order and one at a time: tour/tablet-pc (when the tablet's screen size is known: else tablet_after plays it
-    once the tablet's tour has reported it), then measure/step/pc, unless a check of the PC's lanes has not passed or a part was asked for by name
-    (`--also`: the pair then stays last, as it always was)."""
+    once the tablet's tour has reported it), then pace/pc, then measure/step/pc, unless a check of the PC's lanes has not passed (the pair also
+    when a part was asked for by name: with `--also` it stays last, as it always was)."""
     def tail():
         g.tablet_screen_read.wait()
         if g.tablet_screen is not None and not g.dry:
             tablet_pc_tour(g, stops, g.tablet_screen)
-        if not getattr(g.args, "also", "") and getattr(g, "android_built", True) and not any(r.get("pending") for r in g.results):
-            measure_pc(g)
+        if getattr(g, "android_built", True) and not any(r.get("pending") for r in g.results):
+            with measure_phase(g):
+                pace_pc(g)
+                if not getattr(g.args, "also", "") and not any(r.get("pending") for r in g.results):
+                    measure_pc(g)
     return tail
 
 
@@ -1835,6 +2113,365 @@ def measure_pc(g):
     if g.dry or landing_failed(g) or any(r["check"] == MEASURE_PC_CHECK for r in g.results):
         return
     g.check(MEASURE_PC_CHECK, pair_step(g, MEASURE_PC_CHECK, speedbase.BASE, "measure-pc", pair_renderers(g)), DATA)
+
+
+# The pace checks (G10.1; tools/gate/pace.py, whose help holds the rules; the planner's brief AD). pace/pc: every landing that builds the
+# game (scope.py, the group `build`), the test match cut to about 30 s of play on Direct3D 12 and on Vulkan, in real time with the window
+# shown (the pace tests say "visible"), under the measurement lock, after the PC's lanes and before measure/step/pc; each run waits for a
+# quiet machine (no other game copy, as a long run's soak beside the landing) as long as the speed measure waits for one; a machine still
+# busy then plays nothing more, and the check ends env (not judged: the landing runs again on a fit machine, one ENV line in
+# tool-faults.tsv, as a measure that was not trusted), never a pacing finding. A renderer whose first run has a FAIL row is played
+# twice more and each row is judged on the median of the three (pace.py --again). pace/tablet: an extra check by name
+# (docs/plan/native/step-checks.tsv), the tablet's
+# suite at 60 and 120 Hz under the tablet's lock and the measurement lock, with the platform's records of the frames
+# (tools/gate/frametimeline.py, read by the trace processor the coordinator placed, PACE_TRACE_PROCESSOR); recorded until G10.2m
+# stores tests/pace/tablet-base.json, then refused only by the row against it (pace.BASELINE_ROW) and by the row of what the
+# platform offers (pace.PLATFORM_ROW, G10.3: a line of the game's report of the platform missing).
+# `--pace-fault` plays both with the planted stutter (--diagnostics pace-fault): the checks must then fail, their own proof.
+# The row against the stored baseline refuses by rate and row (pace.BASELINE_REFUSES, G10.4m: at 120 Hz the mean refreshes, at 60 Hz
+# none; the others are a report, M-011): with a stored file pace/tablet refuses what pace_tablet_reading names below (a baseline that
+# cannot judge a run is the tool's). The jumps the present times show refuse there only as a gross break (pace.BASELINE_GROSS).
+# G10.5 adds pace.HELD_BASELINE_ROW beside it (born in quarantine): at 120 and 60 Hz the rows of pace.HELD_BASELINE_REFUSES against
+# the bounds of clean 80 s runs; pace/tablet refuses by it too once it is live, and a plant run's `--live-row` makes it refuse the
+# planted sleep and the depth plant. The owner's bars (pace.OWNER_60_ROW, pace.OWNER_120_ROW) are quarantined rows owed by their steps
+# (quarantine-owners.tsv).
+# A row or a check that is new is report only until it has passed on main 5 times (tools/gate/quarantine.py, `--live-row`, section 18 of
+# docs/plan/04-GATE-AND-MAIN.md): the two pace checks hand pace.py the counters file and the rows a plant run makes live, and after a move
+# keep_pace and keep_quarantine write the passes.
+PACE = HERE / "pace.py"
+PACE_PC_CHECK = "pace/pc"
+PACE_TABLET_CHECK = "pace/tablet"
+PACE_PC_SUITE = TREE / "tests" / "pace" / "gate.json"
+PACE_TABLET_SUITE = TREE / "tests" / "pace" / "tablet.json"
+PACE_TABLET_BASE = TREE / "tests" / "pace" / "tablet-base.json"
+# Perfetto's trace processor for pace/tablet's traces: the environment's NEBULA_TRACE_PROCESSOR, else where the coordinator placed it.
+PACE_TRACE_PROCESSOR = os.environ.get("NEBULA_TRACE_PROCESSOR",
+                                      "D:/NebulaWork/tools/perfetto/windows-amd64/trace_processor_shell.exe")
+PACE_RENDERERS = ("d3d12", "vulkan")
+PACE_HISTORY = "pace-history.tsv"    # in the gate's work folder: main's readings (pace.py keep, after a move)
+PACE_LOCK_WAIT = 20.0                # minutes to wait for the measurement lock
+PACE_QUIET_MINUTES = 30.0            # minutes a PC run waits for a quiet machine: the speed measure's wait (tools/measure/quiet.py WAIT_MINUTES)
+# Time limits, in minutes: a run of the PC's suite is about a minute (the boot, 30 s of play, its start and end), and each renderer may
+# be played three times; the tablet's two tests of 80 s of play with the boot, the install and the removal. The waits come on top.
+PACE_PC_MINUTES = 12
+PACE_TABLET_MINUTES = 15
+# measure/full, the final check's full measures (file 00 4.3; file 04 3.4 and 10, N-1043): the PC's whole pace suite (the display's own
+# rate, 60, 120, 144 and unlimited) on every renderer, each played three times where a row fails, and the tablet's (60 and 120 Hz)
+# against its stored figures. Its minutes: the five tests of about a minute each, three plays, three renderers.
+MEASURE_FULL_CHECK = "measure/full"
+MEASURE_FULL_TABLET_CHECK = "measure/full/tablet"
+MEASURE_FULL_SUITE = TREE / "tests" / "pace" / "suite.json"
+MEASURE_FULL_RENDERERS = ("d3d12", "vulkan", "d3d11")
+MEASURE_FULL_MINUTES = 60
+
+
+def pace_fault_args(g):
+    return ["--diagnostics", "pace-fault"] if getattr(g.args, "pace_fault", False) else []
+
+
+QUARANTINE_FILE = "quarantine.tsv"   # in the gate's work folder: the passes of the new rows and checks (quarantine.py), kept after a move
+
+
+# The options of a run that decide what a check of it plays or how it is judged: a pass is kept only between runs that agree on them.
+REUSE_OPTIONS = ("mode", "also", "mods", "tablet", "serial", "tablet_short", "leave_regions", "pak", "paks", "build_root", "pace_fault",
+                 "live_row")
+
+
+def reuse_wanted(args):
+    """--reuse on or off; by default on for a landing's run (--move), never inside a self-test."""
+    given = getattr(args, "reuse", None)
+    if given is not None:
+        return given == "on"
+    return bool(getattr(args, "move", False)) and os.environ.get("NEBULA_SELF_TEST") != "1"
+
+
+def tablet_build(serial):
+    """The tablet's system build, for reuse.facts: raises when the tablet does not say it."""
+    machine.ensure_adb_server(android_module().Device("").adb_path)
+    code, said = android_module().Device(serial).shell("getprop ro.build.fingerprint", timeout=30)
+    if code != 0 or not said.strip():
+        raise OSError("the tablet %s gave no build fingerprint" % serial)
+    return said.strip()
+
+
+def take_earlier_passes(args, known, planned, selected, machine_facts=reuse.facts):
+    """The checks this run plays, after the passes it keeps from earlier runs of the identical tree are taken out (reuse.py):
+    `selected` as given when nothing is kept. Sets args.reuse_facts (filed with the run's result) and args.reused_rows."""
+    args.reuse_facts, args.reused_rows = None, []
+    if not reuse_wanted(args) or args.mode not in reuse.LEVELS or git("status", "--porcelain") != "":
+        return selected
+    try:
+        dry = run_checks(args, known, planned, dry=True)
+        shutil.rmtree(dry.work, ignore_errors=True)
+        every = set(selected) if selected is not None else set(dry.needs)
+        tablet = None
+        if args.tablet and run_has_tablet_part(args, args.mode, every):
+            tablet = lambda: tablet_build(args.tablet)
+        args.reuse_facts = machine_facts({name: getattr(args, name, None) for name in REUSE_OPTIONS}, args.discs,
+                                         [quarantine_file(args), SET_ASIDE, pathlib.Path(args.work) / PACE_HISTORY], tablet)
+        tree = git("rev-parse", "HEAD^{tree}")
+        passes = reuse.earlier_passes(args.work, tree, args.reuse_facts)
+        play, kept = reuse.split(every, dry.needs, passes)
+        if not kept:
+            return selected
+        args.reused_rows = reuse.taken_rows(kept, passes, tree)
+    except Exception as error:  # noqa: BLE001 - what cannot be decided plays everything
+        print("gate.py: reuse: every check is played (%s: %s)" % (type(error).__name__, error), flush=True)
+        args.reused_rows = []
+        return selected
+    print("gate.py: reuse: %d checks passed on the identical tree before and are not played again; played: %s" % (
+        len(kept), ", ".join(sorted(play))), flush=True)
+    return play | set(planned)      # a planned check keeps its row
+
+
+def quarantine_file(args):
+    """The counters file of the new rows and checks; "" where the run has no work folder."""
+    work = getattr(args, "work", None)
+    return str(pathlib.Path(work) / QUARANTINE_FILE) if work else ""
+
+
+def quarantine_of(args, dry=False):
+    """What is new in this run (quarantine.Quarantine): the counters file of the gate's work folder, the names a plant run makes live.
+    A dry run's reads the counters only if a name is asked, which a dry run never does."""
+    return quarantine.Quarantine(quarantine_file(args), getattr(args, "live_row", None) or (), deferred=dry)
+
+
+def pace_quarantine_args(args):
+    """pace.py's options for the new rows: the counters file, and the rows a plant run makes live."""
+    out = ["--quarantine", quarantine_file(args)] if quarantine_file(args) else []
+    for name in getattr(args, "live_row", None) or ():
+        out += ["--live-row", name]
+    return out
+
+
+def pace_reading(work, code, renderers, refusing=None):
+    """What a run of pace.py says: (passed, detail, None, kind). Every renderer asked must have a run with rows; the detail names each
+    run's verdict, its FAIL rows, its loads row, and a first run that failed and was played again. `refusing`: the measures whose FAIL
+    refuses (pace/tablet against its baseline); the other FAIL rows are named and refuse nothing. None: every FAIL row refuses."""
+    if code == 124:
+        return False, "its time limit", None, "tool"
+    if code == 125:
+        return False, "the run was stopped", None, "tool"
+    try:
+        runs = json.loads((pathlib.Path(work) / "pace.json").read_text(encoding="utf-8"))
+        said = json.loads((pathlib.Path(work) / "pace-run.json").read_text(encoding="utf-8"))
+        harness, busy = said.get("harness_exit", {}), said.get("not_quiet", {})
+    except (OSError, ValueError, AttributeError) as error:
+        if code == pace_tool.LOCK_HELD:
+            return False, "the measurement lock stayed held %g minutes" % PACE_LOCK_WAIT, None, "env"
+        return False, "no readable pace.json (exit %d): %s: %s" % (code, type(error).__name__, kinds.first_line(error)), None, "tool"
+    parts, kinds_seen = [], []
+    for renderer in renderers:
+        mine = [r for r in runs if r.get("renderer") == renderer]
+        if not mine and renderer in busy:
+            # Not played: the machine stayed busy (pace.py's quiet wait ran out). The machine's to answer, not the change's.
+            kinds_seen.append("env")
+            parts.append("%s: not played, the machine was not quiet: %s" % (renderer, busy[renderer]))
+            continue
+        if not mine:
+            exit_code = harness.get(renderer)
+            kinds_seen.append("env" if exit_code == ENV_EXIT else "tool")
+            parts.append("%s: no run (the harness's exit %s)" % (renderer, exit_code))
+            continue
+        for r in mine:
+            rows = r.get("rows", [])
+            bad = ["%s %s" % (m, v) for m, v, _, verdict in rows if verdict == "FAIL" and (refusing is None or m in refusing)]
+            named = ["%s %s" % (m, v) for m, v, _, verdict in rows if verdict == "FAIL" and refusing is not None and m not in refusing]
+            loads = ["loads %s (%s)" % (v, verdict) for m, v, _, verdict in rows if m == "loads"]
+            again = " (played again)" if (pathlib.Path(work) / pace_tool.FIRST / renderer).is_dir() else ""
+            text = "%s: %s%s" % (r.get("run_key", renderer), ("FAIL " + "; ".join(bad)) if bad else "pass", again)
+            if bad:
+                kinds_seen.append("fail")
+            if named:
+                text += " (recorded, not refused: %s)" % "; ".join(named)
+            report = ["%s %s" % (m, v) for m, v, _, verdict in rows if verdict.startswith("quarantined") and (r.get("quarantine") or {}).get(m, {}).get("verdict") == "FAIL"]
+            if report:
+                text += " (quarantined, would have failed, refused nothing: %s)" % "; ".join(report)
+            parts.append(text + (", " + loads[0] if loads and not bad else ""))
+    # A failure of the change's comes first; then the tool's; then the machine's.
+    kind = next((k for k in ("fail", "tool", "env") if k in kinds_seen), "fail")
+    # pace.py's exit 1 says a FAIL row; with `refusing`, one of the rows that refuse nothing may be all it was.
+    exited = code == 0 or (refusing is not None and code == 1 and bool(runs))
+    return exited and not kinds_seen, "; ".join(parts) or "no run", None, kind
+
+
+def pace_pc_command(g, work):
+    """The command pace/pc runs (pace_step; gate_line_test feeds it through pace.py's own parser and suite reading)."""
+    return [sys.executable, "-X", "utf8", "-I", str(PACE), "run", "--bin", str(g.bin), "--work", str(work),
+            "--suite", str(PACE_PC_SUITE), "--renderers", ",".join(PACE_RENDERERS), "--again",
+            "--history", str(pathlib.Path(g.args.work) / PACE_HISTORY), "--lock-wait", "%g" % PACE_LOCK_WAIT,
+            "--quiet-minutes", "%g" % PACE_QUIET_MINUTES, "--paks", g.paks_text()] + pace_fault_args(g) + pace_quarantine_args(g.args)
+
+
+def pace_tablet_command(g, work, apk):
+    """The command pace/tablet runs (pace_tablet_part; gate_line_test reads it as pace_pc_command)."""
+    return [sys.executable, "-X", "utf8", "-I", str(PACE), "run", "--bin", str(g.android_bin), "--work", str(work),
+            "--suite", str(PACE_TABLET_SUITE), "--device", g.args.tablet, "--device-lock", g.args.tablet_lock,
+            "--device-wait", "%g" % g.args.tablet_wait, "--apk", str(apk), "--pak", g.pak or g.args.pak,
+            "--history", str(pathlib.Path(g.args.work) / PACE_HISTORY), "--lock-wait", "%g" % PACE_LOCK_WAIT,
+            "--paks", g.paks_text(), "--trace-processor", PACE_TRACE_PROCESSOR] + (
+            ["--baseline", str(PACE_TABLET_BASE)] if PACE_TABLET_BASE.is_file() else []) + pace_fault_args(g) + pace_quarantine_args(g.args)
+
+
+def measure_full_command(g, work):
+    """The command measure/full runs on this PC: pace/pc's, with the whole suite on every renderer."""
+    return [sys.executable, "-X", "utf8", "-I", str(PACE), "run", "--bin", str(g.bin), "--work", str(work),
+            "--suite", str(MEASURE_FULL_SUITE), "--renderers", ",".join(MEASURE_FULL_RENDERERS), "--again",
+            "--history", str(pathlib.Path(g.args.work) / PACE_HISTORY), "--lock-wait", "%g" % PACE_LOCK_WAIT,
+            "--quiet-minutes", "%g" % PACE_QUIET_MINUTES, "--paks", g.paks_text()] + pace_fault_args(g) + pace_quarantine_args(g.args)
+
+
+def measure_full(g):
+    """measure/full and measure/full/tablet, the final check's last checks, once every lane, the soak and the speed anchor have
+    ended: every measure of file 00 4.3 that pace.py reads, on every PC renderer at every rate of the suite (a FAIL row refuses),
+    and on the tablet at 60 and 120 Hz against its stored figures (as pace/tablet judges). The tablet away, or no test app built:
+    the tablet's check is owed."""
+    if g.level != "final":
+        return
+    if g.wanted(MEASURE_FULL_CHECK, DATA) and not g.dry:
+        def pc(log):
+            work = g.work / "measure-full-pc"
+            code = run(measure_full_command(g, work), log,
+                       timeout=int(60 * (MEASURE_FULL_MINUTES + PACE_LOCK_WAIT + 9 * PACE_QUIET_MINUTES)))
+            return pace_reading(work, code, MEASURE_FULL_RENDERERS)
+        g.check(MEASURE_FULL_CHECK, pc, DATA)
+    needs = ("build/android",) + DATA
+    if not g.wanted(MEASURE_FULL_TABLET_CHECK, needs) or g.dry:
+        return
+    if not g.android_built:
+        g.missing(MEASURE_FULL_TABLET_CHECK, "the run built no Android test app", needs)
+        return
+    if not g.args.tablet:
+        g.owe(MEASURE_FULL_TABLET_CHECK, "no tablet is named (--tablet): the tablet's full measures are owed", needs)
+        return
+    machine.ensure_adb_server(android_module().Device("").adb_path)
+    if not android_module().Device(g.args.tablet).answers():
+        g.owe(MEASURE_FULL_TABLET_CHECK, "%s does not answer adb: the tablet's full measures are owed" % g.args.tablet, needs)
+        return
+
+    def tablet(log):
+        work = g.work / "measure-full-tablet"
+        apk = test_apk(g.args)
+        if not apk.is_file():
+            return False, "the test app %s is not there" % apk, None, "tool"
+        cmd = pace_tablet_command(g, work, apk)
+        code = run(cmd, log, timeout=int(60 * (PACE_TABLET_MINUTES + PACE_LOCK_WAIT + g.args.tablet_wait)))
+        return pace_tablet_reading(work, code, "--baseline" in cmd)
+    g.check(MEASURE_FULL_TABLET_CHECK, tablet, needs)
+
+
+def pace_step(g):
+    def fn(log):
+        work = g.work / "pace-pc"
+        cmd = pace_pc_command(g, work)
+        code = run(cmd, log, timeout=int(60 * (PACE_PC_MINUTES + PACE_LOCK_WAIT + 6 * PACE_QUIET_MINUTES)))
+        g.pace_work.append((PACE_PC_CHECK, work))
+        reading = pace_reading(work, code, PACE_RENDERERS)
+        if reading[3] == "env":
+            measure_fault(g, PACE_PC_CHECK, "ENV", "the pace check was not judged: " + reading[1])
+        return reading
+    return fn
+
+
+def pace_pc(g):
+    """pace/pc, after the PC's lanes with the machine alone and before measure/step/pc. A landing that has failed already does not run it."""
+    if g.level not in MEASURE_LEVELS or not g.wanted(PACE_PC_CHECK, DATA):
+        return
+    if g.dry or landing_failed(g) or any(r["check"] == PACE_PC_CHECK for r in g.results):
+        return
+    g.check(PACE_PC_CHECK, pace_step(g), DATA)
+
+
+def pace_tablet_part(g):
+    """`--also pace/tablet`: the tablet's pace suite. No tablet named, or one that does not answer adb: owed."""
+    needs = ("build/android",) + DATA
+    if not g.wanted(PACE_TABLET_CHECK, needs) or g.dry:
+        return
+    if not g.android_built:
+        g.missing(PACE_TABLET_CHECK, "the landing built no Android test app", needs)
+        return
+    if not g.args.tablet:
+        g.owe(PACE_TABLET_CHECK, "no tablet is named (--tablet): the tablet's pace check is owed", needs)
+        return
+    machine.ensure_adb_server(android_module().Device("").adb_path)
+    if not android_module().Device(g.args.tablet).answers():
+        g.owe(PACE_TABLET_CHECK, "%s does not answer adb: the tablet's pace check is owed" % g.args.tablet, needs)
+        return
+
+    def fn(log):
+        work = g.work / "pace-tablet"
+        apk = test_apk(g.args)
+        if not apk.is_file():
+            return False, "the test app %s is not there" % apk, None, "tool"
+        cmd = pace_tablet_command(g, work, apk)
+        stored = "--baseline" in cmd
+        code = run(cmd, log, timeout=int(60 * (PACE_TABLET_MINUTES + PACE_LOCK_WAIT + g.args.tablet_wait)))
+        g.pace_work.append((PACE_TABLET_CHECK, work))
+        return pace_tablet_reading(work, code, stored)
+    g.check(PACE_TABLET_CHECK, fn, needs)
+
+
+def pace_tablet_reading(work, code, stored):
+    """pace/tablet's verdict from its run of pace.py. With a stored baseline only the rows against it (and G10.5's held row beside the
+    old one, quarantined until it is live), the owner's bars (quarantined until they are live) and the row of what the platform offers
+    (G10.3) refuse, and a run the baseline row could not judge (another method, no frames: "not measured") is the tool's.
+    Without one (until G10.2m stores it) the rows are recorded and refuse nothing."""
+    if stored:
+        passed, detail, tests, kind = pace_reading(work, code, ("vulkan",),
+                                                   refusing=(pace_tool.BASELINE_ROW, pace_tool.HELD_BASELINE_ROW, pace_tool.PLATFORM_ROW,
+                                                             pace_tool.OWNER_60_ROW, pace_tool.OWNER_120_ROW))
+        try:
+            runs = json.loads((pathlib.Path(work) / "pace.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            runs = []
+        unjudged = ["%s: %s" % (r.get("run_key"), verdict) for r in runs for m, _v, _t, verdict in r.get("rows", [])
+                    if m == pace_tool.BASELINE_ROW and verdict.startswith("not measured")]
+        if passed and unjudged:
+            return False, "the baseline could not judge: " + "; ".join(unjudged), None, "tool"
+        return passed, detail, tests, kind
+    passed, detail, tests, kind = pace_reading(work, code, ("vulkan",))
+    if kind != "fail":
+        return passed, detail, tests, kind
+    return True, "recorded, no baseline yet: " + detail
+
+
+def keep_pace(g, landed, args):
+    """After main moved: each pace check of the landing that passed keeps its readings in the gate's pace-history.tsv (pace.py keep), the
+    readings later landings' load rows are judged against. A keep that fails changes nothing about the landing: one printed line and one
+    line in tool-faults.tsv."""
+    passed = {r["check"] for r in g.results if r["passed"] and r["state"] == "pass"}
+    for check, work in g.pace_work:
+        if check not in passed or not (pathlib.Path(work) / "pace.json").is_file():
+            continue
+        try:
+            done = subprocess.run([sys.executable, "-X", "utf8", "-I", str(PACE), "keep", str(work), "--history",
+                                   str(pathlib.Path(args.work) / PACE_HISTORY), "--commit", landed,
+                                   "--quarantine", quarantine_file(args)],
+                                  capture_output=True, text=True, timeout=120)
+            code, said = done.returncode, kinds.first_line((done.stdout or "") + (done.stderr or ""))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            code, said = 2, "%s: %s" % (type(error).__name__, error)
+        print("gate.py: " + said, flush=True)
+        if code != 0:
+            g.measure_faulted.discard("pace/keep")
+            measure_fault(g, "pace/keep", "TOOL", "the pace readings were not kept (exit %d): %s" % (code, said))
+
+
+def keep_quarantine(g, landed, args):
+    """After main moved: each check of the landing that was quarantined and passed gets one pass for this main commit (quarantine.keep: a
+    commit counted already gives none; a failure counts for nothing). The pace rows were kept by keep_pace. A fault here changes nothing
+    about the landing: one printed line and one line in tool-faults.tsv."""
+    outcomes = {r["check"]: r["state"] == "pass" and r["quarantine"]["ran"] == "pass"
+                for r in g.results if r.get("quarantine") and r["state"] in ("pass", "fail")}
+    if not outcomes or not quarantine_file(args):
+        return
+    try:
+        for line in quarantine.keep(quarantine_file(args), "check", outcomes, landed[:9]):
+            print("gate.py: quarantine: " + line, flush=True)
+    except OSError as error:
+        print("gate.py: the quarantine counters were not kept: %s: %s" % (type(error).__name__, error), flush=True)
+        g.measure_faulted.discard("quarantine/keep")
+        measure_fault(g, "quarantine/keep", "TOOL", "the quarantine counters were not kept: %s: %s" % (type(error).__name__, error))
 
 
 def tablet_gap_lines(live):
@@ -1983,6 +2620,69 @@ def build_android(g):
     return fn
 
 
+REAL_BUILD_ANDROID = build_android
+
+
+def early_android_wanted(g):
+    """Whether this run starts build/android beside build/windows. The early build does not go through the run's checks, so a
+    self-test, which plays those as fakes, starts it only with a builder of its own: never the real one."""
+    if os.environ.get("NEBULA_SELF_TEST") == "1" and build_android is REAL_BUILD_ANDROID:
+        return False
+    return not (g.args.no_build or g.dry) and g.args.mode not in ("quick", "long") and g.wanted("build/android")
+
+
+class EarlyAndroid:
+    """build/android beside build/windows (mend M-033, the owner's order of 11-29). The Android build runs the shader tools of this
+    run's Windows build: it starts when that build has written `mark` (they are built), or when it has ended and passed. A
+    Windows build that fails before the mark starts none. `check` is the row's function: it gives the early build's result once;
+    a second run of the check (the tests' second run) builds again."""
+
+    def __init__(self, g, build=None, poll=1.0):
+        self.mark = pathlib.Path(g.args.build_root) / "host-tools.ready"
+        self.mark.parent.mkdir(parents=True, exist_ok=True)
+        self.mark.unlink(missing_ok=True)
+        self.log = g.work / "build-android-early.log"
+        self.build, self.poll = build or build_android(g), poll
+        self.over, self.passed = threading.Event(), False
+        self.out, self.error, self.seconds, self.taken = None, None, 0.0, False
+        self.thread = threading.Thread(target=self._go, name="android-early", daemon=True)
+        self.thread.start()
+
+    def _go(self):
+        while not self.mark.is_file():
+            if self.over.wait(self.poll) and not self.mark.is_file():
+                if self.passed:
+                    break
+                return
+        started = time.time()
+        try:
+            self.out = self.build(self.log)
+        except Exception as e:  # noqa: BLE001 - raised again in the check, which says it as the tool's
+            self.error = e
+        self.seconds = time.time() - started
+
+    def windows_over(self, passed):
+        """The Windows build has ended. When the run cannot go on (`passed` False) this waits for what has started."""
+        self.passed = passed
+        self.over.set()
+        if not passed:
+            self.thread.join()
+
+    def check(self, again):
+        def fn(log):
+            if self.taken:
+                return again(log)
+            self.taken = True
+            self.thread.join()
+            if self.error is not None:
+                raise self.error
+            if self.out is None:
+                return again(log)
+            shutil.copyfile(self.log, log)
+            return (self.out[0], "%s; built beside the Windows build, %d s" % (self.out[1], self.seconds)) + tuple(self.out[2:])
+        return fn
+
+
 def device_step(g, step):
     """luma_test_android.py prepare (install the test app, fill its game.pak from the copy kept on the tablet: B14 part 2) or remove, on the
     gate's tablet. The `machine:` lines it prints (what is kept, no room, no hash tool) join the run's machine notes; exit 3 of prepare
@@ -2114,6 +2814,8 @@ def queue_order(lock, alive):
 def locks_for(mode, patterns, gate_lock, long_lock):
     """The locks a gate of this level takes: the gate lock at every level but the long run (--only runs too), the long
     lock for the long and final runs of all their checks."""
+    if device_only(mode, patterns):
+        return []
     locks = [gate_lock] if mode in ("quick", "main", "final", LAND_LEVEL) else []
     if mode in ("long", "final") and not patterns:
         locks.append(long_lock)
@@ -2238,7 +2940,7 @@ def picture_result(g, label, renderer, place, log, keep_new=True):
     cmd = [sys.executable, "-X", "utf8", "-I", HERE / "pictures.py", "check", "--runs", work, "--renderer", renderer,
            "--place", place, "--manifest", pathlib.Path(g.tree) / picture_tool.MANIFEST_NAME, "--store", PICTURE_STORE,
            "--changes", pathlib.Path(g.tree) / picture_tool.CHANGES_NAME]
-    if g.level not in SHORT_LEVELS:
+    if g.level not in SHORT_LEVELS and (label, renderer) not in g.partial:
         cmd.append("--complete")
     if keep_new:
         cmd += ["--new-out", g.work / "new-pictures" / tag]
@@ -2293,7 +2995,8 @@ def picture_recheck(g):
 def declared_check(g):
     """Every line of PICTURES-CHANGE.txt names a differing picture some picture check took (a line that names none is stale:
     tool). When the tablet's part was owed, its pictures were not taken, so a stale line cannot be told from one for them:
-    env."""
+    env. A step's landing (LAND_LEVEL, mend M-006) plays the 12 quick stops only: a line no picture of theirs used waits for the
+    section's full check, which judges it (a line a step's landing used is marked, pictures.STEP_MARK, and is not stale there)."""
     def fn(log):
         entries = picture_tool.gather(g.work, PICTURE_STORE)
         path = pathlib.Path(g.tree) / picture_tool.CHANGES_NAME
@@ -2303,6 +3006,9 @@ def declared_check(g):
             return False, str(error), None, "tool"
         if not unused:
             return True, "every declared change names a differing picture" if path.is_file() else "no declared change"
+        if g.level == LAND_LEVEL:
+            return True, "%d declared change%s name no picture of the 12 quick stops: the section's full check judges %s" % (
+                len(unused), "" if len(unused) == 1 else "s", "it" if len(unused) == 1 else "them")
         owed = any(r["state"] == "owed" for r in g.results)
         text = "; ".join("%s line %d: %s" % (picture_tool.CHANGES_NAME, n, t) for n, t in unused[:4])
         if owed:
@@ -2318,7 +3024,8 @@ def approve_pictures(g, commit, say=print):
     not) when it could not be done. Nothing to approve: the tested commit."""
     if not g.new_pictures:
         return commit, None
-    sha, why = picture_tool.approve_landing(g.tree, g.work, PICTURE_STORE, lambda: picture_recheck(g), GIT, say=say)
+    sha, why = picture_tool.approve_landing(g.tree, g.work, PICTURE_STORE, lambda: picture_recheck(g), GIT, say=say,
+                                            carry=g.level == LAND_LEVEL)
     if why is not None:
         return commit, why
     return sha or commit, None
@@ -2333,12 +3040,15 @@ def mods_on(g):
     return getattr(g, "mods", "off") != "off" and MOD_TESTS.exists()
 
 
-def mod_tests(g, renderer, bin_dir=None, label="mods", more_env=None):
+def mod_tests(g, renderer, bin_dir=None, label="mods", more_env=None, only=(), device=None, quick=None):
     """The mod tests on one renderer, through the mods' own entry point (it builds the test mods with LumaLink, then
     runs them side by side, --mod-parallel at a time, each game in its own folder): every suite of tests/mods and of
     the pinned LumaLink's tests/game, or at the quick level the quick set (tests/mods/quick.json, one or more of every
     suite). `bin_dir`: another build's bin folder (the sanitizer build's), `label` its runs' name, `more_env` more for
-    the games' environment. Passes when it exits 0; its rows name each test that did not pass."""
+    the games' environment, `only` the tests (suite/test) to run instead of the set. `device`: an Android device's serial
+    (the test app prepared and its lock held by the caller): the tests run there one at a time, on the Android build's
+    test bin, with mods built for the device. `quick` True or False chooses the quick set or all, in place of the level's
+    choice. Passes when it exits 0; its rows name each test that did not pass."""
     def fn(log):
         work = g.work / ("runs-%s-%s" % (label, renderer))
         env = watch_env(renderer, dict(more_env or {}, LUMA_TEST_PAKS=g.paks_text()))
@@ -2351,12 +3061,17 @@ def mod_tests(g, renderer, bin_dir=None, label="mods", more_env=None):
                 pathlib.Path(log).write_text("%s\n" % stop, encoding="utf-8")
                 return False, str(stop)
             env["LUMALINK"], env["LUMALINK_TREE"] = str(program), str(checkout)
-        cmd = [sys.executable, "-X", "utf8", "-I", MOD_TESTS, "--bin", bin_dir or g.bin, "--work", work, "--renderer",
-               renderer, "--lock", g.work / ("harness-%s-%s.lock" % (label, renderer)), "--commit", g.commit, "--jobs", g.args.jobs,
-               "--parallel", str(g.args.mod_parallel)]
-        if g.level in SHORT_LEVELS or g.mods == "short":
+        cmd = [sys.executable, "-X", "utf8", "-I", MOD_TESTS, "--bin", g.android_bin if device else (bin_dir or g.bin), "--work",
+               work, "--renderer", renderer, "--lock", g.work / ("harness-%s-%s.lock" % (label, renderer)), "--commit", g.commit,
+               "--jobs", g.args.jobs, "--parallel", "1" if device else str(g.args.mod_parallel)]
+        if device:
+            cmd += ["--device", device]
+        if only:
+            for name in only:
+                cmd += ["--only", name]
+        elif (g.level in SHORT_LEVELS or g.mods == "short") if quick is None else quick:
             cmd += ["--set", "quick"]
-        with game_slot(g, g.args.mod_parallel):
+        with contextlib.nullcontext() if device else game_slot(g, g.args.mod_parallel):
             code = run(cmd, log, env=env, cwd=g.args.build_root)
         for d in work.rglob("bin"):
             if d.is_dir():
@@ -2861,11 +3576,120 @@ def long_command(sha, args, tree=LONG_TREE):
     return cmd + (["--tablet", args.tablet] if args.tablet else [])
 
 
+# The owner's order of 11-29 (mend M-032): the long run once a night. A move starts it, and a part of it takes gate.lock, only
+# inside the night's window; the window closes 15 minutes before 07:00, so a piece taken last has ended by then.
+LONG_NIGHT = "01:00-06:45"
+LIVE_GATE_LOCK = "D:/NebulaWork/plan/gate.lock"
+
+
+def window_text(text):
+    """--long-night's value: `off`, or HH:MM-HH:MM."""
+    if text != "off" and not re.match(r"^[0-2]\d:[0-5]\d-[0-2]\d:[0-5]\d$", text):
+        raise argparse.ArgumentTypeError("HH:MM-HH:MM or off, not %r" % text)
+    return text
+
+
+def long_night(args):
+    """The window of this run's long-run rule, "" for none: --long-night when given, else LONG_NIGHT for a run on the machine's
+    own gate lock outside a self-test."""
+    given = getattr(args, "long_night", None)
+    if given is None:
+        live = pathlib.Path(getattr(args, "gate_lock", "") or ".") == pathlib.Path(LIVE_GATE_LOCK)
+        given = LONG_NIGHT if live and os.environ.get("NEBULA_SELF_TEST") != "1" else "off"
+    return "" if given == "off" else given
+
+
+def night_now(window, when):
+    """Whether `when` is inside the window (always, with no window)."""
+    if not window:
+        return True
+    first, last = window.split("-")
+    return first <= when.strftime("%H:%M") < last
+
+
 LONG_BY_HAND_GAP_MINUTES = 10.0
+LONG_HELD = "long-held.tsv"   # in the gate's work folder: one line for each automatic start a hold stopped
+
+
+def start_long_held(args, sha, now=None):
+    """The hold on the automatic long start (gate.py long-hold): "" when there is none, else what stops this start, after the
+    start is written to <work>/long-held.tsv (time, commit, since when the hold stands), so that no held start is lost."""
+    import long_results
+    held = long_results.long_hold(args.long_lock)
+    if held is None:
+        return ""
+    since, who, why = held
+    record = pathlib.Path(args.work) / LONG_HELD
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with open(record, "a", encoding="utf-8", newline="\n") as f:
+        f.write("%s\t%s\t%s\n" % ((now or datetime.datetime.now()).isoformat(timespec="seconds"), sha, since))
+    return ("the automatic long start is held since %s by %s (%s); this start of main %s is written in %s and the run stays due "
+            "(gate.py long-release)" % (since, who, why, sha[:9], LONG_HELD))
+
+
+def long_hold_parser(release=False):
+    """The options of `gate.py long-hold` and `gate.py long-release`: a run's options and the hold's reason."""
+    p = parser()
+    p.prog = "gate.py long-release" if release else "gate.py long-hold"
+    p.add_argument("--why", default="", help="why the automatic long start is held")
+    return p
+
+
+def long_hold_main(argv, release=False, now=None):
+    """gate.py long-hold --why TEXT [--who NAME]: no move starts the long run until gate.py long-release [--who NAME]. The hold is
+    long-hold.txt beside the long lock; the board and the status page show it. A start by hand (long-start) is not held. Exit 0
+    done, 2 not (no reason given, held already, or nothing to release)."""
+    import long_results
+    args = long_hold_parser(release).parse_args(["--main"] + list(argv))
+    now = now or datetime.datetime.now()
+    path = long_results.hold_file(args.long_lock)
+    held = long_results.long_hold(args.long_lock)
+
+    def say(text):
+        print("gate.py " + text, flush=True)
+        board_line(args.board, "%s NOTICE: %s" % (args.who, text))
+    if not release:
+        why = " ".join(args.why.split())
+        if not why:
+            print("gate.py long-hold: --why TEXT is needed", file=sys.stderr)
+            return 2
+        if held is not None:
+            print("gate.py long-hold: held already since %s by %s (%s)" % held, file=sys.stderr)
+            return 2
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("%s\t%s\t%s\n" % (now.isoformat(timespec="seconds"), " ".join(str(args.who).split()), why),
+                        encoding="utf-8")
+        say("long-hold: the automatic long start is held since %s: %s." % (now.isoformat(timespec="seconds"), why))
+        return 0
+    if held is None:
+        print("gate.py long-release: the automatic long start is not held", file=sys.stderr)
+        return 2
+    starts = long_results.held_starts(args.work, held[0])
+    path.unlink()
+    said = "long-release: the automatic long start is free again (held since %s)." % held[0]
+    if starts:
+        said += (" %d start%s held, the newest of main %s: the run is still due; the next move starts it, or now: gate.py long-start "
+                 "--why TEXT." % (len(starts), " was" if len(starts) == 1 else "s were", starts[-1][1][:9]))
+    else:
+        said += " No start was held."
+    say(said)
+    return 0
+
+
+def long_start_busy(args):
+    """"" when no long run's start has to wait for a landing, else the landing queue's line (mend M-017): a row waiting, or
+    running under a runner that lives (long_parts.LandingWatch). A move's own rows are not another landing: the run's --covers
+    names them, and they are `running` until the runner has read the move."""
+    own = {n.strip() for n in str(getattr(args, "covers", "") or "").split(",") if n.strip()} if getattr(args, "move", False) else set()
+    watch = landing_watch(args)
+    rows = watch.rows
+    watch.rows = lambda: [(branch, state) for branch, state in rows() if not (state == landing.RUNNING and branch in own)]
+    return watch.busy()
 
 
 def start_long(sha, args, tree=LONG_TREE, source=TREE, popen=subprocess.Popen, now=None, why=""):
-    """After a move: when a long run is due and the long lock is free, brings the long run's tree to `sha` and starts
+    """After a move: when a long run is due, the long lock is free and no other landing waits or runs (long_start_busy), brings
+    the long run's tree to `sha` and starts
     the run there, detached and below normal priority (it lowers itself too, below_normal), its output in
     <work>/long-<sha>.log. Returns (command or None, what happened) for the board.
     `why` (gate.py long-start): a start by hand. The 20-hour rule is not asked, and the reason is written after the commit in
@@ -2879,8 +3703,16 @@ def start_long(sha, args, tree=LONG_TREE, source=TREE, popen=subprocess.Popen, n
                 return None, "a long run was started less than %d minutes ago (long-started.txt)" % LONG_BY_HAND_GAP_MINUTES
     elif not long_due(args.work, now=now):
         return None, "no long run is due: the last one started less than %d hours ago" % LONG_EVERY_HOURS
+    held = "" if why else start_long_held(args, sha, now)
+    if held:
+        return None, held
+    if not why and not night_now(long_night(args), now or datetime.datetime.now()):
+        return None, "a move starts the long run only at night (%s): main %s stays due (gate.py long-start)" % (long_night(args), sha[:9])
     if not long_lock_free(args.long_lock):
         return None, "the long lock is held (%s)" % lock_holder(args.long_lock)[0]
+    busy = long_start_busy(args)
+    if busy:
+        return None, "%s: a long run starts only when the queue is empty and no landing runs" % busy
     problem = long_tree_at(sha, tree, source)
     if problem is not None:
         return None, "its tree %s could not be brought to %s: %s" % (tree, sha[:9], problem)
@@ -2941,12 +3773,12 @@ def android_module():
     return module
 
 
-def take_device_lock_wait(path, who, wait_minutes, sleep=time.sleep):
+def take_device_lock_wait(path, who, wait_minutes, sleep=time.sleep, clock=time.time):
     """The device's lock, waited for up to wait_minutes (a main gate and the long run share the tablet through it)."""
-    deadline = time.time() + 60.0 * wait_minutes
+    deadline = clock() + 60.0 * wait_minutes
     while True:
         held = take_device_lock(path, who)
-        if held is None or time.time() >= deadline:
+        if held is None or clock() >= deadline:
             return held
         sleep(30.0)
 
@@ -2956,7 +3788,30 @@ def tablet_needs():
     built = ("build/android",)
     return {"tablet/prepare": built + ("data/RMGE01", "tablet/remove"), "android/tablet": built + ("tablet/prepare",),
             "tour/tablet": built + ("tablet/prepare",), "tablet/remove": (), "tour/tablet-pc": DATA,
-            "replays/tablet": ("tour/tablet", "tour/tablet-pc"), "pictures/tablet": ("tour/tablet",)}
+            "replays/tablet": ("tour/tablet", "tour/tablet-pc"), "pictures/tablet": ("tour/tablet",),
+            "mods/tablet-quick": built + ("tablet/prepare",), "mods/tablet": built + ("tablet/prepare",)}
+
+
+# The mod tests on the tablet (N-2043, file 04 sections 3.2 and 3.3): the quick set in the main level's tablet part, every
+# test in the long run's. Only with the mods switch on (tools/gate/scope.tsv or --mods). The final check (the owner's split of
+# 12-07): its tablet part plays the quick set, so the gate lock frees with the PC's checks; every test on the tablet is a run of
+# its own, --final --only mods/tablet (DEVICE_ONLY), which takes the tablet's lock and not the gate lock, beside the PC's work.
+TABLET_MODS = {"main": "mods/tablet-quick", "long": "mods/tablet", "final": "mods/tablet-quick"}
+DEVICE_ONLY = ("mods/tablet",)
+
+
+def device_only(mode, patterns):
+    """True for a final run of the tablet's checks alone (--final --only mods/tablet): no gate lock, the tablet's lock only."""
+    return mode == "final" and bool(patterns) and all(p in DEVICE_ONLY for p in patterns)
+
+
+def tablet_mods_check(g):
+    """The name of the tablet's mod check for this run's level, or None (no mods, or a level without it)."""
+    if not mods_on(g):
+        return None
+    if device_only(g.level, [s.strip() for s in (getattr(g.args, "only", "") or "").split(",") if s.strip()]):
+        return "mods/tablet"
+    return TABLET_MODS.get(g.level)
 
 
 def tablet_part(g, stops, device=None, pc_tail=True):
@@ -2969,6 +3824,8 @@ def tablet_part(g, stops, device=None, pc_tail=True):
     # The tablet's pictures have rows of their own (place tablet, N-1040) for the main level's twelve stops; the long run's tour
     # takes more.
     checks = TABLET_CHECKS + (("pictures/tablet",) if g.level in ("main", LAND_LEVEL) else ())
+    mods_check = tablet_mods_check(g)
+    checks += (mods_check,) if mods_check else ()
     wanted = [n for n in checks if g.wanted(n, needs[n])]
     if g.dry or not wanted:
         return
@@ -3011,6 +3868,9 @@ def tablet_part(g, stops, device=None, pc_tail=True):
                 g.check("tour/tablet", harness(g, tour, "vulkan", "tour-tablet", g.args.tablet))
                 if "pictures/tablet" in wanted:
                     g.check("pictures/tablet", pictures(g, "tour-tablet", "vulkan", "tablet"), ("tour/tablet",))
+                if mods_check and device.answers():
+                    g.check(mods_check, mod_tests(g, "vulkan", label="mods-tablet", device=g.args.tablet,
+                                                  quick=mods_check == "mods/tablet-quick"), needs[mods_check])
                 if not device.answers():
                     gone = "the tablet left adb"
                     g.owe_last(gone)
@@ -3080,9 +3940,10 @@ def tablet_after(g, stops):
 
 # The checks of a run that start the game (on this computer or the tablet), and those that never do: a run whose checks are all of
 # the second kind (documents, tools, builds) asks nothing of the machine. A test pins that every check of every level is in one.
-GAME_CHECKS = ("start/", "engine/", "tour", "mods", "soak", "coverage", "android/", "tablet/", "measure/", "speed/", "validate/", "stress/")
-NO_GAME_CHECKS = ("repo/", "build/", "data/", "unit/", "rust", "lumalink", "import/", "harness/", "description/", "pictures/",
-                  "replays/", "github", "part/", "lane/", "gate/")
+GAME_CHECKS = ("start/", "engine/", "tour", "mods", "two-mods", "soak", "coverage", "android/", "tablet/", "measure/", "speed/", "validate/",
+               "stress/", "pace/")
+NO_GAME_CHECKS = ("repo/", "build/", "data/", "unit/", "rust", "fuzz/", "lumalink", "import/", "harness/", "description/",
+                  "pictures/", "replays/", "github", "part/", "lane/", "gate/")
 # The locks a held gate, long run or measure keeps: a game process that one of them may own is never ended as a leftover.
 MACHINE_LOCKS = ("gate.lock", "long.lock", "measure.lock", "move.lock")
 
@@ -3164,11 +4025,11 @@ class RealTablet:
         return android_module().kept_report(self.device)
 
     def push(self, pak):
-        """The test data pushed again (luma_test_android.py push-data): (ok, what it said)."""
+        """The test data pushed again (luma_test_android.py push-data): (ok, what it said). Called while this run holds the tablet's
+        lock (machine_ready), so the push asks for none."""
         log = self.g.work / "machine-push-data.log"
         code = run([sys.executable, "-X", "utf8", "-I", TREE / "tools" / "lumacore" / "luma_test_android.py", "push-data",
-                    "--device", self.serial, "--pak", pak, "--who", "gate", "--device-lock", self.g.args.tablet_lock], log,
-                   timeout=3600)
+                    "--device", self.serial, "--pak", pak, "--who", "gate"], log, timeout=3600)
         return code == 0, last_line(pathlib.Path(log).read_text(encoding="utf-8", errors="replace"))
 
 
@@ -3202,11 +4063,52 @@ class GateProbes(machine.Probes):
             return None, "the game data could not be looked up: %s" % error
 
 
+def tablet_owed_note(g, state):
+    """The machine note of a tablet that does not answer or is not authorised (adb's `state`): no stop, its part is owed."""
+    return "the tablet %s %s: its part is owed and the rest of the run is judged" % (
+        g.args.tablet, "is not authorised for this computer (unlock it and accept the USB debugging question)"
+        if state == "unauthorized" else "does not answer adb (%s)" % (
+            "not listed: not plugged in, or its USB is off" if state == "absent" else state))
+
+
+def tablet_data(g, probes, device):
+    """Point 3 of machine_ready, called while this run holds the tablet's lock: the test data on the tablet is this tree's (another
+    store version is pushed again), and what is kept there is said in the machine notes. None, or why the run cannot go on."""
+    notes = g.machine_notes
+    state = device.state()          # asked again: the tablet may have left while its lock was waited for
+    if state != "device":
+        notes.append(tablet_owed_note(g, state))
+        return None
+    want = probes.tree_store_version()
+    installed, have = device.data()
+    if installed and have != want:
+        pak, problem = probes.data_pak(g, want)
+        if problem:
+            return problem
+        on_it = "none it can read" if have is None else "store version %d" % have
+        if pak is None:
+            notes.append("the test data on the tablet is %s, this tree's is %d; the data is not made yet, the run pushes it" % (
+                on_it, want))
+        else:
+            ok, said = device.push(pak)
+            if not ok:
+                return ("the test data on the tablet is %s, this tree's is store version %d, and pushing it again failed: %s" % (
+                    on_it, want, said))
+            notes.append("the test data on the tablet was %s, this tree's is %d: pushed again" % (on_it, want))
+    elif not installed:
+        notes.append("the test app is not on the tablet: the run installs it and fills its data from the copy kept there")
+    if hasattr(device, "kept"):
+        kept = device.kept()
+        notes.append("game data kept on the tablet: %s, %s" % (kept[0], "%.1f GB" % (kept[1] / 1e9)) if kept else
+                     "no game data is kept on the tablet: the run pushes it once and keeps it")
+    return None
+
+
 def machine_ready(g, asked, tablet, soak=0, probes=None, learned=None):
     """Before a run that starts the game: can this machine carry it? In this order, each a row of kind env with one plain line when
     it cannot be met (the run then ends not judged; nothing else runs): leftover game processes ended; drive D: has the room the
-    level needs, old run folders thinned first; the tablet, when it answers, holds this tree's test data (pushed again when it does
-    not; a tablet that does not answer is not a stop, its part is owed); the graphics card and the PC's memory have room for at least one copy of the game (waited for up to four
+    level needs, old run folders thinned first; the tablet, when it answers, holds this tree's test data (read and pushed again under
+    its lock, waited for up to --tablet-wait minutes; a tablet that does not answer is not a stop, its part is owed); the graphics card and the PC's memory have room for at least one copy of the game (waited for up to four
     hours). Sets how many copies run at once (g.slots: what fits, at most `asked`, a place kept for the soak), and starts the
     thread that reads the game processes' use of the card. What it did is in g.machine_notes, for the run's summary. True when the
     run goes on. A tablet that does not answer or is not authorised is no point of these: its part is owed (tablet_part)."""
@@ -3252,43 +4154,31 @@ def machine_ready(g, asked, tablet, soak=0, probes=None, learned=None):
             return fail("machine/disk", "drive D: has %s free, a %s run needs %d GB, and thinning the old run folders did not free "
                         "enough (%d thinned, %s freed)" % (machine.gb(free), g.level, need // machine.GB, runs, machine.gb(freed)))
 
-    # 3. The tablet.
+    # 3. The tablet. Its data is read, and pushed, under its lock alone (mend M-022): another run's test app, of any store version,
+    # may be on it while that run holds the lock. A lock not had within --tablet-wait is env; the long run goes on, because each of
+    # its tablet pieces takes the lock itself and its prepare fills the data.
     if tablet:
         probes.adb_server(g)
         device = probes.tablet(g)
         state = device.state()
+        held = None
+        if state == "device":
+            held = take_device_lock_wait(g.args.tablet_lock, "gate %s" % g.name, g.args.tablet_wait, sleep=probes.sleep,
+                                         clock=probes.clock)
         if state != "device":
-            # Not an env stop: the tablet may be away for a day and the run is judged without it. Its part is owed by the existing
-            # mechanism (tablet_part: the tablet does not answer adb).
-            notes.append("the tablet %s %s: its part is owed and the rest of the run is judged" % (
-                g.args.tablet, "is not authorised for this computer (unlock it and accept the USB debugging question)"
-                if state == "unauthorized" else "does not answer adb (%s)" % (
-                    "not listed: not plugged in, or its USB is off" if state == "absent" else state)))
-            device = None
-        installed, have, want = False, None, None
-        if device is not None:
-            want = probes.tree_store_version()
-            installed, have = device.data()
-        if installed and have != want:
-            pak, problem = probes.data_pak(g, want)
+            notes.append(tablet_owed_note(g, state))
+        elif held is None:
+            try:
+                problem = tablet_data(g, probes, device)
+            finally:
+                shutil.rmtree(g.args.tablet_lock, ignore_errors=True)
             if problem:
                 return fail("machine/tablet", problem)
-            on_it = "none it can read" if have is None else "store version %d" % have
-            if pak is None:
-                notes.append("the test data on the tablet is %s, this tree's is %d; the data is not made yet, the run pushes it" % (
-                    on_it, want))
-            else:
-                ok, said = device.push(pak)
-                if not ok:
-                    return fail("machine/tablet", "the test data on the tablet is %s, this tree's is store version %d, and pushing "
-                                "it again failed: %s" % (on_it, want, said))
-                notes.append("the test data on the tablet was %s, this tree's is %d: pushed again" % (on_it, want))
-        elif device is not None and not installed:
-            notes.append("the test app is not on the tablet: the run installs it and fills its data from the copy kept there")
-        if device is not None and hasattr(device, "kept"):
-            kept = device.kept()
-            notes.append("game data kept on the tablet: %s, %s" % (kept[0], "%.1f GB" % (kept[1] / 1e9)) if kept else
-                         "no game data is kept on the tablet: the run pushes it once and keeps it")
+        else:
+            why = "the tablet's lock stayed held %g minutes: %s" % (g.args.tablet_wait, held)
+            if g.level != "long":
+                return fail("machine/tablet", why)
+            notes.append(why + "; its test data is not looked at here: the long run's tablet pieces take the lock themselves")
 
     # 4. The graphics card and the PC's memory.
     learned = learned or machine.Learned(MACHINE_JSON)
@@ -3339,14 +4229,28 @@ def build_part(g):
     g.check("repo/scripts", parse_scripts(g))
     g.check("repo/code", repo_code(g))
     g.check("repo/strictness", repo_strictness(g))
-    if not g.args.no_build and g.check("build/windows", build_windows(g)) is False:
-        return False
+    early = None
+    if early_android_wanted(g):
+        early = g.early_android = EarlyAndroid(g)
+    if not g.args.no_build:
+        built = False
+        try:
+            built = g.check("build/windows", build_windows(g, ready=early.mark if early else None)) is not False
+        finally:
+            if early:
+                early.windows_over(built)
+        if not built:
+            return False
     # The game data by key, found or made with this build's importer (a disc's data under the tree's own importer is another
     # key, so a change of the importer is played on the data it makes). Nothing that runs the game can run without it.
     if not g.args.pak and g.check("data/RMGE01", data_check(g, US_DISC), ("build/windows",)) is False:
+        if early:
+            early.thread.join()      # nothing of this run goes on after it ends
         return False
+    # The other discs' data at a landing's level too (mend M-017): its engine tests name those discs. Their tours stay the main
+    # level's; a landing whose groups hold no engine test leaves these checks out (tools/gate/scope.py).
     if not g.args.paks:
-        for disc in REGION_DISCS if g.level != LAND_LEVEL else ():
+        for disc in REGION_DISCS:
             g.check("data/%s" % disc, data_check(g, disc), ("build/windows",))
     return True
 
@@ -3359,7 +4263,7 @@ def unit_part(g):
         g.check("start/%s" % r, start_check(g, r), ("build/windows",))
 
 
-def cpu_lane(g, discs_proved, with_self=True):
+def cpu_lane(g, discs_proved, with_self=True, harness=True):
     """The checks that start no game (Rust, LumaLink, the collision proof, the harness's and the descriptions' own
     tests): a lane beside the game lanes at below-normal priority (N-1070). One after another they held the quick gate
     for 500 s before any game ran. `with_self` False: the tools' self-tests are left to self_lane (a landing, B14 part 3: the
@@ -3378,26 +4282,144 @@ def cpu_lane(g, discs_proved, with_self=True):
                 else:
                     g.missing("import/collision/%s" % disc, "no %s image in %s (--discs)" % (disc, g.args.discs))
             if with_self:
-                self_checks(g)
+                self_checks(g, harness)
         finally:
             LANE.below_normal = False
     lane.copies = 0      # it starts no game
     return lane
 
 
-def self_checks(g):
-    g.check("harness/self", scripts(g, HARNESS_SELF, ("--work", "{out}")))
+ICARUS_STOP_SECONDS = 600    # how long a run that did not pass waits for the lane to stop its task there
+
+
+class IcarusBeside:
+    """The Icarus lane beside a landing's own checks (mend M-032, the owner's order of 11-29): started with them, never waited
+    for by them; main moves only when both have passed. What the lane says nothing of refuses nothing (icarus.py)."""
+
+    def __init__(self, host, plan, commit, names, make=None):
+        self.cancel, self.refused = threading.Event(), []
+        self.commit, self.names = commit, names
+        make = make or (lambda host, cancel: icarus.Lane(icarus.Ssh(host, cancel=cancel)))
+        lane = self.lane = make(host, self.cancel)
+
+        def go():
+            outcome = lane.precheck(TREE, commit, plan, names)
+            if outcome is not None:
+                self.refused = [(check, message) for check, _, message in outcome.failures]
+        self.thread = threading.Thread(target=go, name="icarus", daemon=True)
+        self.thread.start()
+
+    def end(self, wait):
+        """[(check, message)] Icarus refused. `wait` False (this run did not pass): the run there is stopped."""
+        if not wait and self.thread.is_alive():
+            self.cancel.set()
+        self.thread.join(None if wait else ICARUS_STOP_SECONDS)
+        return list(self.refused)
+
+    def wait_for(self, thread):
+        """Waits for a thread of the lane; a run that is stopped (stop_runs) stops the lane's run on Icarus."""
+        while thread.is_alive():
+            if STOPPED.is_set():
+                self.cancel.set()
+            thread.join(1.0)
+
+    def verdict(self, tree):
+        """harness/self for `tree`: (icarus.PASS, line), (icarus.FAIL, line) or (icarus.NONE, why). Waits for the lane beside, then
+        asks Icarus for the check alone when that run gave no verdict (icarus.Lane.self_verdict)."""
+        self.wait_for(self.thread)
+        said = [(icarus.NONE, "the lane broke")]
+
+        def ask():
+            try:
+                said[0] = self.lane.self_verdict(TREE, self.commit, tree, self.names, STOPPED.is_set)
+            except Exception as error:  # noqa: BLE001 - a fault of the lane is no verdict
+                said[0] = (icarus.NONE, "the lane broke: %s: %s" % (type(error).__name__, error))
+        asking = threading.Thread(target=ask, name="icarus-self", daemon=True)
+        asking.start()
+        self.wait_for(asking)
+        return said[0]
+
+
+def icarus_rows(g, refused):
+    """Each step Icarus refused as a failed check of the run: the verdict follows, and main does not move."""
+    for check, message in refused:
+        g.late(check, "fail", message)
+
+
+SELF_MEASURE_WAIT_MINUTES = 60.0       # how long harness/self on this PC waits for a speed or pace measure that runs
+
+
+def measure_still_held(g):
+    """"" when no speed or pace measure holds measure.lock, waited for up to SELF_MEASURE_WAIT_MINUTES; else why."""
+    if not getattr(g.args, "gate_lock", ""):
+        return ""
+    lock = measure_lock(g.args)
+    said = measure_wait.wait(lock=lock, minutes=SELF_MEASURE_WAIT_MINUTES, environ={},
+                             say=lambda text: print("gate.py: harness/self: " + text, flush=True))
+    return "a measure still holds %s after %g minutes" % (lock, SELF_MEASURE_WAIT_MINUTES) if said == "went on" else ""
+
+
+def harness_self(g, here):
+    """harness/self's check (mend M-033, the owner's order of 11-29): the verdict Icarus gave the identical clean tree, a pass or a
+    fail; when none is filed, the one the lane beside this run gets there. `here` (the scripts on this PC) runs only when Icarus
+    gives none, and never beside a speed or pace measure: a run that judges time registers this check after them
+    (harness_waits), and a measure of another process is waited for (one that does not end: env, not judged)."""
+    def check(log):
+        tree = git("rev-parse", "HEAD^{tree}")
+        state, text, why = None, "", ""
+        said = icarus.proved(g.args, g.dirty, tree, "harness/self")
+        beside = getattr(g.args, "icarus_beside", None)
+        if said is not None:
+            state, text = icarus.PASS, said
+        elif beside is not None and not g.dirty:
+            state, text = beside.verdict(tree)
+            if state == icarus.NONE:
+                why = text
+        else:
+            said = icarus.failed(g.args, g.dirty, tree, "harness/self")
+            if said is not None:
+                state, text = icarus.FAIL, said
+        if state in (icarus.PASS, icarus.FAIL):
+            pathlib.Path(log).write_text(text + "\n", encoding="utf-8")
+            return state == icarus.PASS, text
+        held = measure_still_held(g)
+        if held:
+            return False, "not run on this PC: " + held, None, "env"
+        if why:
+            print("gate.py: harness/self runs on this PC, Icarus gave no verdict: %s" % why, flush=True)
+        out = here(log)
+        if why:
+            out = (out[0], "%s; on this PC, no verdict from Icarus: %s" % (out[1], why)) + tuple(out[2:])
+        return out
+    return check
+
+
+def harness_waits(g):
+    """Whether harness/self comes after everything of this run that judges time, not in a lane beside it."""
+    return times_something(g)
+
+
+def self_checks(g, harness=True):
+    if harness:
+        g.check("harness/self", harness_self(g, scripts(g, HARNESS_SELF, ("--work", "{out}"), workers=self_workers(g), alone=HARNESS_ALONE)))
     commands = pathlib.Path(g.args.build_root) / "game" / "compile_commands.json"
     g.check("description/self", scripts(g, DESCRIPTION_SELF, ("--commands", str(commands), "--out", "{out}")),
             ("build/windows",))
 
 
-def self_lane(g):
+def harness_self_last(g):
+    """harness/self of a run that judges time: after its pace and speed checks, with nothing else of the run going on, so as many
+    scripts side by side as in a run that judges none (self_workers)."""
+    if harness_waits(g):
+        g.check("harness/self", harness_self(g, scripts(g, HARNESS_SELF, ("--work", "{out}"), workers=self_workers(), alone=HARNESS_ALONE)))
+
+
+def self_lane(g, harness=True):
     """The tools' and the descriptions' own tests as a lane of their own at below-normal priority (it starts no game; no build runs in it)."""
     def lane():
         LANE.below_normal = True
         try:
-            self_checks(g)
+            self_checks(g, harness)
         finally:
             LANE.below_normal = False
     lane.copies = 0
@@ -3414,9 +4436,12 @@ def engine_lane(g, r):
     return lane
 
 
-def tour_lane(g, tour, label, r, needs=DATA, pieced=None):
-    """One tour on one renderer, with its pictures. `pieced`: the long run played its stops in pieces (PiecedRun); this reads them."""
+def tour_lane(g, tour, label, r, needs=DATA, pieced=None, partial=False):
+    """One tour on one renderer, with its pictures. `pieced`: the long run played its stops in pieces (PiecedRun); this reads them.
+    `partial`: the tour holds only some stops (a sibling play): the pictures of the others are not missing."""
     def lane():
+        if partial:
+            g.partial.add((label, r))
         g.check("%s/%s" % (label, r), harness(g, tour, r, label, pieced=pieced), needs)
         g.picture_jobs.append(("pictures/%s/%s" % (label, r), label, r, ("%s/%s" % (label, r),)))
     return lane
@@ -3436,8 +4461,55 @@ def picture_part(g):
 def mods_lane(g, r):
     def lane():
         g.check("mods/%s" % r, mod_tests(g, r), DATA)
+        if r == TWO_MODS_RENDERER and g.level in TWO_MODS_LEVELS:
+            g.check("two-mods", two_mods_check(g, r), DATA + ("mods/%s" % r,))
     lane.copies = g.args.mod_parallel     # each mods lane plays --mod-parallel games at once
     return lane
+
+
+# The two-mod tests (N-2045, file 04 section 3.2): every test of tests/mods whose mods are two or more, at the main level.
+TWO_MODS_RENDERER = "d3d12"
+TWO_MODS_LEVELS = ("main", "final")
+
+
+def two_mod_tests(root=None):
+    """suite/test of every test of tests/mods that loads two or more mods, in order of name."""
+    root = pathlib.Path(root) if root is not None else TREE / "tests" / "mods"
+    out = []
+    for path in sorted(root.glob("*/*/test.json")):
+        try:
+            mods = json.loads(path.read_text(encoding="utf-8")).get("mods") or []
+        except ValueError:
+            continue
+        if len(mods) >= 2:
+            out.append("%s/%s" % (path.parent.parent.name, path.parent.name))
+    return out
+
+
+def two_mods_check(g, renderer, root=None, run_tests=None):
+    """The two-mod tests on one renderer: their rows in the mods lane's log (mods/<renderer>) where it ran them and they
+    passed; the others (a short mod set, a test that did not pass there) run again here by name. Passes when every one
+    passed; a test that ran nowhere is a failure, as is a tree with none."""
+    def fn(log):
+        names = two_mod_tests(root)
+        if not names:
+            pathlib.Path(log).write_text("no test of tests/mods loads two mods\n", encoding="utf-8")
+            return False, "no test of tests/mods loads two mods"
+        lane_log = g.work / ("mods-%s.log" % renderer)
+        seen = verdicts(lane_log, renderer) if lane_log.exists() else {}
+        again = [n for n in names if seen.get(n) != "pass"]
+        if again:
+            (run_tests or mod_tests)(g, renderer, label="two-mods", only=again)(log)
+            seen.update(verdicts(log, renderer) if pathlib.Path(log).exists() else {})
+        else:
+            pathlib.Path(log).write_text("every two-mod test passed in %s\n" % lane_log.name, encoding="utf-8")
+        mine = {n: seen.get(n, "not-run") for n in names}
+        bad = [n for n in names if mine[n] != "pass"]
+        detail = "%d of %d two-mod tests pass (%d run here)" % (len(names) - len(bad), len(names), len(again))
+        if bad:
+            detail += "; not: " + ", ".join("%s %s" % (n, mine[n]) for n in bad[:6]) + (" ..." if len(bad) > 6 else "")
+        return not bad, detail
+    return fn
 
 
 # The validate lane (tools/gate/validate.py): the runner's --gpu-validation 1, and its time limits four times the usual.
@@ -3506,6 +4578,58 @@ def validate_lane(g, r, tour):
         g.check("validate/%s" % r, validate_check(g, r, tour), DATA)
     lane.copies = 1
     lane.part = "validate"
+    return lane
+
+
+def scope_plan(args, changed_paths=None):
+    """(the plan of --scope, None), with args.paths_new set, or (None, why it is refused). `changed_paths`: () -> (the changed files,
+    why they cannot be told), by default the tree's against main. A landing's scope comes from `gate.py land` as text (GateChecker): the
+    changed files are read for it too, so that a change of switched code plays paths/* whatever the text names."""
+    changed_paths = changed_paths or (lambda: scope.changed_paths(GIT, TREE, MAIN_REF))
+    if args.scope == "auto":
+        paths, why = changed_paths()
+        if why:
+            return None, why
+        plan = scope.plan_for(paths, scope.read_table())
+    else:
+        groups, full = scope.groups_from_text(args.scope)
+        plan = scope.Plan(groups, full, [], {})
+        paths, why = changed_paths()
+        if why:
+            paths = None
+    args.paths_new = paths_asked(plan.groups, paths)
+    return plan, None
+
+
+def paths_asked(groups, changed):
+    """Whether a run with a scope plays paths/* (R3.2a, the switched steps' new path): the group `paths` named, or a changed file
+    switched code (scope.SWITCHED_CODE). `changed`: the files the change touches, None when they cannot be told (the group alone)."""
+    return "paths" in groups or (changed is not None and scope.touches(changed, scope.SWITCHED_CODE))
+
+
+def paths_groups(args):
+    """--paths-groups as the plan line names them ("plain-unlit blended"), or "" for every group."""
+    return " ".join(n.strip() for n in (getattr(args, "paths_groups", "") or "").split(",") if n.strip())
+
+
+def paths_check(g, renderer, tour):
+    """paths/<renderer> (FRAME-MODEL 2.7.4, R3.2a; a check for each renderer so the three play side by side): the 12 stops played
+    again with `paths new [groups]` (--paths-groups, else every switched group), each picture held stop by stop to the same gate
+    run's normal tour (tour/<renderer>, never a reference): equal within 1, the step hashes equal (tools/gate/both_paths.py); the
+    step hashes also as recorded. The judge waits for tour/<renderer> to end (its first run, or its second run alone in settle)."""
+    groups = paths_groups(g.args) or "every switched group"
+    normal = HarnessSource(g, g.tours["tour"], renderer, "tour")
+
+    def judge(source, work, results):
+        g.tour_over[renderer].wait()
+        held = both_paths.held_results(work, source.suite_dir, normal.first_work(), normal.suite_dir, renderer, results, groups)
+        return judged.hash_results(work, held)
+    return harness(g, tour, renderer, "paths", judge=judge)
+
+
+def paths_lane(g, r, tour):
+    def lane():
+        g.check("paths/%s" % r, paths_check(g, r, tour), DATA + ("tour/%s" % r,))
     return lane
 
 
@@ -3581,13 +4705,29 @@ def stress_lane(g):
     return lane
 
 
-def write_tours(g, stops, region_stops):
-    """The tour and the other discs' tours: {label: suite.json}."""
+def write_tours(g, stops, region_stops, siblings=None):
+    """The tour and the other discs' tours: {label: suite.json}. `siblings`: the stops ("Stage N") of PICTURES-CHANGE.txt that the other
+    discs play on the renderers their main-level tour does not (sibling_stops): each disc's tour of those, as `sibling-<disc>`."""
     tours = {"tour": gate_tour.write(g.work / "tour", stops)}
     step_hash.with_hash(tours["tour"].parent)
     for disc in REGION_DISCS:
         tours["tour-%s" % disc] = gate_tour.write(g.work / ("tour-%s" % disc), region_stops, disc)
+        if siblings:
+            tours["sibling-%s" % disc] = gate_tour.write(g.work / ("sibling-%s" % disc), siblings, disc)
     return tours
+
+
+def sibling_stops(g):
+    """The stops the tree's PICTURES-CHANGE.txt names that the other discs must also play on Direct3D 11 and Vulkan, as "Stage N" (the
+    long run compares those rows; a landing's main level plays the other discs on Direct3D 12 only): [] when no line names a stop, or
+    when the file cannot be read (the picture checks say so)."""
+    try:
+        declarations = picture_tool.read_declarations(pathlib.Path(g.tree) / picture_tool.CHANGES_NAME)
+    except picture_tool.DeclarationError:
+        return []
+    names = gate_tour.test_names()
+    wanted = set(picture_tool.declared_stops(declarations, names))
+    return ["%s %d" % (stage, scenario) for name, (_, stage, scenario) in zip(names, gate_tour.stops()) if name in wanted]
 
 
 def replay_part(g, renderers):
@@ -3619,7 +4759,9 @@ def android_lane(g, stops, pc_tail=True):
             if not pc_tail:
                 g.tablet_screen = read_tablet_screen(g)
                 g.tablet_screen_read.set()
-            g.android_built = g.args.no_build or g.check("build/android", build_android(g)) is not False
+            early = getattr(g, "early_android", None)
+            build = early.check(build_android(g)) if early else build_android(g)
+            g.android_built = g.args.no_build or g.check("build/android", build) is not False
             if not pc_tail:
                 g.android_over.set()
             measure_tablet(g)
@@ -3735,14 +4877,23 @@ def coverage_check(g, bin_dir, tour, parts=None):
             runs = [(n, parts[n]) for n, _ in runs]
         if mods_on(g):
             runs.append(("mods", mod_tests(g, "d3d12", bin_dir=bin_dir, label="mods-coverage", more_env=env)))
-        said = []
+        said, played = [], []
         for name, part in runs:
-            said.append("%s %s" % (name, part(out / ("%s.log" % name))[1]))
+            result = part(out / ("%s.log" % name))
+            said.append("%s %s" % (name, result[1]))
+            played.append((name, result))
         with open(log, "a", encoding="utf-8") as f:
             f.write("runs: %s\n" % "; ".join(said))
+        # A run that did not play (no test, or a test that ended as the tool's or the machine's fault) counted nothing of its own:
+        # the share it leaves is not the share of the tests, so none is made, no history line is written, and the check is owed.
+        missing = coverage_tool.missing_runs(played)
         raws = sorted(counts.glob("*.profraw"))
-        if not raws:
-            return False, "no process wrote counts; runs: " + "; ".join(said)
+        if missing or not raws:
+            reason = "; ".join(missing) if missing else "no process wrote counts"
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("coverage: could not measure: %s\n" % reason)
+            shutil.rmtree(counts, ignore_errors=True)
+            return False, "could not measure, no share and no history line: %s" % reason, None, "owed"
         llvm = LLVM_BIN
         merged = out / "counts.profdata"
         # Hundreds of files: their names in a list, past the command line's length.
@@ -3771,6 +4922,8 @@ def locked_part(g, name, fn):
     """Runs one part of the long run under the gate lock, taken through the queue and freed at the part's end, so a
     waiting gate runs between two parts (Planner 11-18 03:44, condition 4). Other levels hold the lock for the whole
     run (main()), so the part just runs. A part whose lock is not had within --wait is a failed check, part/<name>.
+    The long run's part waits for a speed measure too (measure.lock), as every build and test run does, and gives the gate lock
+    back when a measure took its lock between the look and the gate lock.
     Returns what fn returns, None when it did not run."""
     if g.dry or g.args.mode != "long":
         return fn()
@@ -3778,11 +4931,15 @@ def locked_part(g, name, fn):
     watch = landing_watch(g.args)
     started = PART_CLOCK()
     deadline = started + 60.0 * g.args.wait
+    window = long_night(g.args)
     while True:
+        # Never in the day (mend M-032): the part waits for the night before it looks for the lock; --wait counts from then.
+        if wait_for_night(window, name):
+            deadline = PART_CLOCK() + 60.0 * g.args.wait
         # Landings first (B15 point 10): the part does not take the lock while a branch waits or runs in the landing queue. A branch
         # that arrives between the look and the lock is let go first too: the lock is given back and the look made again.
         why = long_parts.wait_clear(watch, max(0.0, (deadline - PART_CLOCK()) / 60.0), say=print, sleep=PART_SLEEP, clock=PART_CLOCK,
-                                    poll=PART_POLL[0])
+                                    poll=PART_POLL[0], extra=lambda: measure_busy(g.args))
         if why:
             g.record("part/" + name, "env", 0.0, "not run: " + why)
             return None
@@ -3791,9 +4948,12 @@ def locked_part(g, name, fn):
         if held is not None:
             g.record("part/" + name, "env", 0.0, "not run: " + held)
             return None
-        if not watch.busy():
+        landed, measured = watch.busy(), measure_busy(g.args)
+        day = bool(window) and not night_now(window, datetime.datetime.fromtimestamp(PART_CLOCK()))
+        if not landed and not measured and not day:
             break
-        free_gate_lock(g.args.gate_lock, holder, g.args.board, g.args.who, "part %s: a landing came first" % name)
+        free_gate_lock(g.args.gate_lock, holder, g.args.board, g.args.who,
+                       "part %s: %s came first" % (name, "a landing" if landed else "a speed measure" if measured else "the day"))
     taken = PART_CLOCK()
     try:
         return fn()
@@ -3801,6 +4961,18 @@ def locked_part(g, name, fn):
         if hasattr(g, "part_log"):
             g.part_log.append({"part": name, "waited": round(taken - started, 1), "held": round(PART_CLOCK() - taken, 1)})
         free_gate_lock(g.args.gate_lock, holder, g.args.board, g.args.who, "part %s done" % name)
+
+
+def wait_for_night(window, name):
+    """Waits, holding no lock, while a long run's part may not take gate.lock. True when it waited."""
+    def open_now():
+        return night_now(window, datetime.datetime.fromtimestamp(PART_CLOCK()))
+    if not window or open_now():
+        return False
+    print("gate.py: long run part %s waits: the long run takes gate.lock only at night (%s)" % (name, window), flush=True)
+    while not open_now():
+        PART_SLEEP(PART_POLL[0])
+    return True
 
 
 # The long run's clock and sleep, which a self-test replaces.
@@ -3828,7 +5000,7 @@ def beside_part(g, name, fn):
     def measuring():
         if long_parts.TABLET_BESIDE_MEASURE:
             return ""
-        return long_parts.measure_held(pathlib.Path(g.args.gate_lock).parent, process_alive, lambda lock: lock_holder(lock)[1])
+        return measure_busy(g.args)
 
     started = PART_CLOCK()
     while True:
@@ -3983,13 +5155,18 @@ class TabletTrack:
         self.pc, self.pc_next, self.no_screen = None, 0, False
         self.needs = tablet_needs()
         self.wanted = []
+        self.mods_check = None
 
     def event(self, i):
         return self.events.setdefault(i, threading.Event())
 
     def start(self):
         g = self.g
-        self.wanted = [n for n in TABLET_CHECKS if g.wanted(n, self.needs[n])]
+        self.mods_check = tablet_mods_check(g)
+        checks = TABLET_CHECKS + ((self.mods_check,) if self.mods_check else ())
+        self.wanted = [n for n in checks if g.wanted(n, self.needs[n])]
+        if self.mods_check not in self.wanted:
+            self.mods_check = None
         if g.dry:
             g.check("build/android", build_android(g))
             return
@@ -4037,6 +5214,9 @@ class TabletTrack:
                     gone = out
                     break
                 self.event(i).set()
+            if gone is None and self.mods_check:
+                ran, out = beside_part(g, "tablet mods", lambda: self.mods_piece(device))
+                gone = ("a tablet piece did not start: " + out) if not ran else (out or None)
             if gone is None and not self.problem():
                 self.rows()
                 self.complete = True
@@ -4048,6 +5228,33 @@ class TabletTrack:
         finally:
             self.sized.set()
             self.finished.set()
+
+    def mods_piece(self, device):
+        """Every mod test on the tablet (mods/tablet, N-2043) under the tablet's lock: install, the tests, remove. None, or why the
+        tablet is gone."""
+        g = self.g
+        held = take_device_lock_wait(g.args.tablet_lock, "gate %s" % g.name, g.args.tablet_wait)
+        if held is not None:
+            return "the tablet's lock stayed held %g minutes: %s" % (g.args.tablet_wait, held)
+        gone = None
+        try:
+            ok, detail = device_step(g, "prepare")(g.work / "tablet-prepare-mods.log")[:2]
+            self.prepared.append((ok, detail))
+            if not ok:
+                if not device.answers():
+                    gone = "the tablet left adb"
+            else:
+                g.check(self.mods_check, mod_tests(g, "vulkan", label="mods-tablet", device=g.args.tablet, quick=False),
+                        self.needs[self.mods_check])
+                if not device.answers():
+                    gone = "the tablet left adb"
+        finally:
+            if gone is None and device.answers():
+                self.removed.append(device_step(g, "remove")(g.work / "tablet-remove-mods.log")[:2])
+            else:
+                self.removed.append(None)
+            shutil.rmtree(g.args.tablet_lock, ignore_errors=True)
+        return gone
 
     def problem(self):
         """Why the pieces cannot be read as one: an install that failed while the tablet answered ('' when none)."""
@@ -4162,14 +5369,16 @@ class TabletTrack:
 
 
 def long_run(g, tours):
-    """The long run's checks that play the game, in the order of the parts: the tablet's pieces start beside; the PC's parts follow one
-    after another (the tours of every disc and renderer, the validate lane, the sanitizer build and its tour, the coverage build and its
-    runs, the stress lane), the PC's pieces of the tablet's stops between them as the tablet's pieces are done."""
+    """The long run's checks that play the game, in the order of the parts: speed/anchor first (a piece for each renderer, so that the
+    night that starts a long run measures it); then the tablet's pieces start beside; the PC's parts follow one after another (the tours of
+    every disc and renderer, the validate lane, the sanitizer build and its tour, the coverage build and its runs, the stress lane), the
+    PC's pieces of the tablet's stops between them as the tablet's pieces are done."""
+    anchor_nightly(g)
     track = TabletTrack(g)
     track.start()
     try:
         for part in (lambda: pc_tour_pieces(g, tours), lambda: validate_pieces(g, tours), lambda: sanitizer_pieces(g),
-                     lambda: coverage_pieces(g), lambda: locked_part(g, "stress", lambda: stress_part(g))):
+                     lambda: coverage_pieces(g), lambda: locked_part(g, "stress", lambda: stress_part(g)), lambda: fuzz_part(g)):
             part()
             track.pc_pieces(block=False)
         track.pc_pieces(block=True)
@@ -4240,6 +5449,42 @@ def replays_rates_check(g):
     return fn
 
 
+# Each fuzz target's time in a long run: a piece of its own, within the seven minutes a piece holds the machine (long_parts.PIECE_SECONDS)
+# with its build; the importer's instrumented build, the first time in a run's folder, is the run's own.
+FUZZ_SECONDS = 300
+
+
+def fuzz_targets():
+    """The fuzz targets: tools/fuzz/<name>.cpp, each a libFuzzer program (tools/fuzz/fuzz.py)."""
+    return sorted(p.stem for p in (TREE / "tools" / "fuzz").glob("*_fuzz.cpp"))
+
+
+def fuzz_part(g):
+    """The fuzz targets (N-2046; file 04 section 3.3), one piece each under the gate lock: built and run for FUZZ_SECONDS from their stored
+    corpus (tests/fuzz/<name>, and tests/hostile for the cook's). A check `fuzz/<name>` each; an input that fails is kept in the tree's
+    tests/fuzz/<name>, so the corpus has it."""
+    for name in fuzz_targets():
+        check = "fuzz/%s" % name
+        if not g.wanted(check) or g.dry:
+            continue
+        locked_part(g, check, lambda check=check, name=name: g.check(check, fuzz_check(g, name)))
+
+
+def fuzz_check(g, name):
+    def fn(log):
+        code = run([sys.executable, "-X", "utf8", "-I", TREE / "tools" / "fuzz" / "fuzz.py", "run", "--work", g.work / "fuzz",
+                    "--seconds", str(FUZZ_SECONDS), "--only", name], log, cwd=TREE)
+        text = pathlib.Path(log).read_text(encoding="utf-8", errors="replace")
+        said = re.findall(r"^TARGET %s (pass|fail|skip) (.*)$" % re.escape(name), text, re.M)
+        if not said:
+            return False, "it said nothing of %s: %s" % (name, last_line(text)), None, "tool"
+        state, detail = said[-1]
+        if state == "skip":
+            return False, detail, None, "owed"  # a target this system does not build (fuzz.py NOT_HERE)
+        return code == 0 and state == "pass", detail
+    return fn
+
+
 class AlsoPart:
     def __init__(self, run, checks):
         self.run, self.checks = run, checks
@@ -4253,6 +5498,8 @@ ALSO_PARTS = {
     "replays/software": AlsoPart(lambda g: replays_software_part(g), ("replays/software",)),
     "replays/rates": AlsoPart(lambda g: replays_rates_part(g), ("replays/rates",)),
     "speed/anchor": AlsoPart(lambda g: anchor_part(g), ("speed/anchor",)),
+    "pace/tablet": AlsoPart(lambda g: pace_tablet_part(g), ("pace/tablet",)),
+    "fuzz": AlsoPart(lambda g: fuzz_part(g), ("fuzz/*",)),
 }
 # Two lengths of one soak: they share a work folder and a log, so a landing asks for one.
 ALSO_ONE_OF = ("soak", "soak/long")
@@ -4278,7 +5525,7 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
     side by side (section 7), each renderer's engine tests and tours in a lane of their own, each other disc's tour,
     the mod tests per renderer, the Android build with the tablet; then what compares their runs. A dry run returns the
     Gate (its names and needs) without running any."""
-    g = Gate(args, dry=dry, known=known, planned=planned, selected=selected)
+    g = Gate(args, dry=dry, known=known, planned=planned, selected=selected, quarantined=quarantine_of(args, dry))
     level = args.mode
     if not dry and run_starts_game(selected):
         soak = 1 if level in ("long", "final") and (selected is None or "soak" in selected) else 0
@@ -4299,7 +5546,9 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
     if level != "long" and g.mods != "off" and not MOD_TESTS.exists():
         g.missing("mods", "the mod tests are not in the tree (tools/lumacore/mod_tests.py, mods M0)")
     soak = start_soak(g) if level in ("long", "final") and not g.dry and g.wanted("soak", DATA) else None
-    tours = write_tours(g, QUICK_STOPS if short else None, QUICK_REGION_STOPS if short else None)
+    # A stop PICTURES-CHANGE.txt names is also played by the other discs on the renderers their tour does not play (sibling_stops).
+    siblings = sibling_stops(g) if level == "main" else []
+    tours = write_tours(g, QUICK_STOPS if short else None, QUICK_REGION_STOPS if short else None, siblings)
     # Region discs: Direct3D 12 at the quick and main levels; every renderer in the long run and the final check.
     region_renderers = RENDERERS if level in ("long", "final") else ("d3d12",)
     if level == "long":
@@ -4312,16 +5561,24 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
         # own: the speed pair does not wait for them (the proof of B14 part 3).
         discs_proved = ("RMGE01",) if short else ("RMGE01",) + REGION_DISCS
         split_self = level in MEASURE_LEVELS and not PAIR_WAITS_FOR_SELF
-        lanes = [cpu_lane(g, discs_proved, with_self=not split_self)] + ([self_lane(g)] if split_self else [])
+        harness = not (level in MEASURE_LEVELS and harness_waits(g))     # else after the checks that judge time (harness_self_last)
+        lanes = [cpu_lane(g, discs_proved, with_self=not split_self, harness=harness)] + (
+            [self_lane(g, harness)] if split_self else [])
         for r in renderers:
             def renderer_lane(r=r):
-                engine_lane(g, r)()
-                tour_lane(g, tours["tour"], "tour", r)()
+                try:
+                    engine_lane(g, r)()
+                    tour_lane(g, tours["tour"], "tour", r)()
+                finally:
+                    g.tour_over[r].set()     # paths/<r> holds its pictures to this tour's (paths_check)
             lanes.append(renderer_lane)
         for disc in REGION_DISCS if level != LAND_LEVEL else ():
             def region_lane(disc=disc):
                 for r in region_renderers:
                     tour_lane(g, tours["tour-%s" % disc], "tour-%s" % disc, r, DATA + ("data/%s" % disc,))()
+                for r in RENDERERS if siblings else ():
+                    if r not in region_renderers:
+                        tour_lane(g, tours["sibling-%s" % disc], "tour-%s" % disc, r, DATA + ("data/%s" % disc,), partial=True)()
             lanes.append(region_lane)
         if mods_on(g):
             lanes += [mods_lane(g, r) for r in renderers]
@@ -4329,7 +5586,9 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
         if not quick:
             # The main level's tablet part is the twelve quick stops; the long run's (and the final check's) all of them. In a landing the PC's
             # half of the part (tour/tablet-pc) and the speed pair are played by the PC beside the tablet's lane (B14 part 3).
-            tablet_stops = QUICK_STOPS if level in ("main", LAND_LEVEL) else None
+            tablet_stops = tablet_stops_of(args) if level in ("main", LAND_LEVEL) else None
+            if level == "main" and tablet_stops == TABLET_SHORT_STOPS:
+                g.partial.add(("tour-tablet", "vulkan"))     # fewer stops: its pictures are not asked to be complete
             lanes.append(android_lane(g, tablet_stops, pc_tail=level not in MEASURE_LEVELS))
         if level in ("long", "final"):
             lanes += [sanitizer_lane(g), coverage_lane(g)]
@@ -4337,6 +5596,13 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
             # The debug layers' messages (T12): one lane for each renderer, beside the others in a landing, a part of its own in the long run.
             vtour = validate_tour(g, tours)
             lanes += [validate_lane(g, r, vtour) for r in RENDERERS]
+        if level != "quick" and getattr(args, "paths_new", False):
+            # The switched steps' new path (R3.2a): only for a change of switched code (scope.SWITCHED_CODE). The 12 stops again, the plan
+            # the same but the paths line, held to the normal tour's pictures of this run.
+            g.tours = tours
+            ptour = gate_tour.write(g.work / "tour-paths", QUICK_STOPS, paths=("new " + paths_groups(args)).strip())
+            step_hash.with_hash(ptour.parent)
+            lanes += [paths_lane(g, r, ptour) for r in RENDERERS]
         if level in MEASURE_LEVELS and any(getattr(l, "part", "") == "tablet" for l in lanes):
             tablet_lanes = [l for l in lanes if getattr(l, "part", "") == "tablet"]
             g.lanes_with_tail(lanes_without(lanes, tablet_lanes), tablet_lanes, pc_tail(g, tablet_stops), wait_for_cpu_lane=PAIR_WAITS_FOR_SELF)
@@ -4346,6 +5612,7 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
             g.lanes(lanes)
         if level == "final":
             stress_part(g)       # the final check is the main and long levels on one commit: the stress lane follows the others
+            fuzz_part(g)         # and the long run's fuzz targets after it
     if level == "long" and not g.dry and g.layer_seen:
         try:
             validate_gone(g, validate.read_known())
@@ -4364,11 +5631,12 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
         locked_part(g, "again", g.settle)
     picture_part(g)
     replay_part(g, renderers)
+    if level == "final":
+        anchor_nightly(g)    # the long run's speed/anchor, which the final check has too: here once the soak and every lane have ended
+        measure_full(g)      # and then the full measures (N-1043), with the machine alone
     if level in MEASURE_LEVELS:
-        also_parts(g)
-        # Last, with the machine alone (the landing holds the gate lock, measure.py takes measure.lock): a landing that has failed
-        # already does not measure.
-        measure_pc(g)
+        pc_measures(g)
+        harness_self_last(g)
     if every and not getattr(g.args, "move", False):
         # With --move the gate waits for GitHub after its own checks, outside gate.lock (main()).
         github_part(g)
@@ -4376,6 +5644,24 @@ def run_checks(args, known=None, planned=None, selected=None, dry=False):
     if not dry:
         g.write()
     return g
+
+
+def pc_measures(g):
+    """The end of a measuring run on this PC: pace/pc, the parts asked for by name, measure/step/pc, last, with the machine alone
+    (the landing holds the gate lock, measure.py takes measure.lock; a landing that has failed already does not measure). The
+    measure phase's lock covers both measures and the pause between them; with parts asked for by name between them (a soak,
+    say), it covers each measure alone."""
+    if not getattr(g.args, "also", ""):
+        with measure_phase(g):
+            pace_pc(g)
+            also_parts(g)      # nothing is asked for: no check
+            measure_pc(g)
+        return
+    with measure_phase(g):
+        pace_pc(g)
+    also_parts(g)
+    with measure_phase(g):
+        measure_pc(g)
 
 
 def select(names_needs, patterns):
@@ -4390,7 +5676,7 @@ def select(names_needs, patterns):
     return chosen
 
 
-TABLET_NAMES = TABLET_CHECKS + ("pictures/tablet",)
+TABLET_NAMES = TABLET_CHECKS + ("pictures/tablet",) + tuple(sorted(set(TABLET_MODS.values())))
 
 
 def level_needs(args, level, known, planned):
@@ -4419,6 +5705,29 @@ def also_problem(args, also, known, planned):
     return "; ".join(parts)
 
 
+def landing_level(plan, also):
+    """The level a landing of a plan that is not full has: its own (LAND_LEVEL: the 12 quick stops, on the three renderers and the tablet
+    when the plan can move a picture) unless it is a section's full check that can move a picture (the groups `section` and `pictures`:
+    every picture the main level compares), plays the other discs' tours (the group `regions`, which only that level has) or asks
+    for checks by name (the nightly's depth), which are of the main level."""
+    return "main" if also or (plan.takes_pictures and (plan.is_section or scope.REGIONS in plan.groups)) else LAND_LEVEL
+
+
+def narrow_tours(args, paths, table, tree):
+    """What a landing's changed files leave out of its tours (mend M-033): `args.tablet_short` (the tablet plays
+    TABLET_SHORT_STOPS) when no Vulkan drawing changed, `args.leave_regions` (no tour of the other discs) when no text,
+    region or data code changed. Neither while the tree declares a picture change (PICTURES-CHANGE.txt: every approved
+    picture it may move is taken) or when the changed files are not known."""
+    declared = (pathlib.Path(tree) / picture_tool.CHANGES_NAME).is_file()
+    args.tablet_short = not declared and scope.untouched(paths, table, scope.VULKAN_DRAWING, scope.NOT_VULKAN_DRAWING)
+    args.leave_regions = not declared and scope.untouched(paths, table, scope.REGION_CODE)
+
+
+def tablet_stops_of(args):
+    """The stops of the tablet's tour at a main gate or a landing."""
+    return TABLET_SHORT_STOPS if getattr(args, "tablet_short", False) else QUICK_STOPS
+
+
 def landing_selection(args, plan, also, known, planned):
     """The checks of a landing with a plan that is not full: those of the plan's groups, and those `also` names, each with what
     it needs, from a dry run of the level the landing has (args.mode: the main level when there is an --also, else the landing's
@@ -4426,6 +5735,11 @@ def landing_selection(args, plan, also, known, planned):
     dry = run_checks(args, known, planned, dry=True)
     shutil.rmtree(dry.work, ignore_errors=True)
     selected = scope.select(dry.needs, plan.groups)
+    if getattr(args, "paths_new", False):
+        selected |= select(dry.needs, ["paths/*"])
+    if getattr(args, "leave_regions", False):
+        theirs = [p % d for d in REGION_DISCS for p in ("tour-%s/*", "pictures/tour-%s/*")]
+        selected = {n for n in selected if not any(fnmatch.fnmatchcase(n, p) for p in theirs)}
     if also:
         patterns = [p for n in also for p in (ALSO_PARTS[n].checks if n in ALSO_PARTS else (n,))]
         selected |= select(dry.needs, patterns)
@@ -4446,6 +5760,9 @@ def parser(land=False):
         p.add_argument("--live", default=os.environ.get("NEBULA_LIVE", "D:/NebulaWork/plan/native"),
                        help="the folder of tool-faults.tsv (the step tool's live folder)")
         p.add_argument("--wait-minutes", type=float, default=600.0, help="how long a caller waits for another runner")
+        p.add_argument("--icarus", default=None,
+                       help="the second PC every batch is proved on beside the main gate (tools/gate/icarus.py): its SSH name, or 'off'; "
+                            "by default NEBULA_ICARUS, else '%s' for the machine's own queue" % icarus.HOST)
     mode = p.add_mutually_exclusive_group(required=not land)
     for level in LEVELS:
         mode.add_argument("--" + level, dest="mode", action="store_const", const=level)
@@ -4459,6 +5776,9 @@ def parser(land=False):
                         "GitHub (each written to the tool-fault record as ENV with the first line of its log), and the run "
                         "judges by the new result. For a red whose log shows a download or an install failing, not the game")
     if land:
+        p.add_argument("--section", action="store_true",
+                       help="the section's full check (the step tool gives it at the last step of a package, or the fourth step since "
+                            "the last check): the main level's whole set, whatever the changed files are")
         p.add_argument("--github", choices=("first",), default=None,
                        help="`first`: this landing waits for GitHub's `must` jobs before main moves (the step tool uses it for a "
                             "repair of a red job of GitHub, so the fix is proven there first)")
@@ -4472,6 +5792,12 @@ def parser(land=False):
         p.add_argument("--runner-lock", default=str(landing.RUNNER_LOCK), help=argparse.SUPPRESS)
         p.add_argument("--queue-file", default=str(landing.QUEUE),
                        help="the long run: the landing queue its parts look at before they take the gate lock")
+        p.add_argument("--icarus", default="",
+                       help="--scope: the second PC (its SSH name) whose lane runs beside this run; `gate.py land`'s runner gives it, "
+                            "and a plant run may")
+    p.add_argument("--icarus-proofs", default=None,
+                   help="the folder of the Icarus lane's proofs: harness/self is left out where one of this very tree says it passed. "
+                        "By default a landing reads %s and no other run reads any" % icarus.PROOFS)
     p.add_argument("--only", default="", help="only these checks (shell patterns, comma-separated) and what they need")
     p.add_argument("--scope", default="",
                    help="--main: only the checks of the groups a change needs (tools/gate/scope.py): GROUP[,GROUP...], 'auto' "
@@ -4491,6 +5817,9 @@ def parser(land=False):
     p.add_argument("--paks", default=os.environ.get("NEBULA_GATE_PAKS", ""),
                    help="the other discs' game.paks, DISC=path joined by the path separator: the tests with a \"disc\"; "
                         "by default found by key like the US data")
+    p.add_argument("--paths-groups", default="",
+                   help="paths/*: the switched groups on the new path, comma-separated (Game/Render/RenderPath.hpp's names: "
+                        "a group landing's own group, so a difference names it); by default every group")
     p.add_argument("--work", default=os.environ.get("NEBULA_GATE_WORK", "D:/NebulaWork/build/gate-runs"))
     p.add_argument("--discs", default=os.environ.get("NEBULA_GATE_DISCS", "D:/NebulaWork/discs"),
                    help="a folder of disc images named by disc (RMGE01.wbfs, RMGP01.rvz, RMGJ01.rvz): the collision proof")
@@ -4510,11 +5839,14 @@ def parser(land=False):
     p.add_argument("--tablet", default=os.environ.get("NEBULA_GATE_TABLET", ""),
                    help="the main, long and final levels: the tablet's serial (its part is owed when it does not answer)")
     p.add_argument("--tablet-lock", default=os.environ.get("NEBULA_GATE_TABLET_LOCK", "D:/NebulaWork/plan/tablet.lock"))
-    p.add_argument("--tablet-wait", type=float, default=20.0, help="minutes to wait for a held tablet lock before the "
-                                                                   "tablet's part is owed")
+    p.add_argument("--tablet-wait", type=float, default=20.0, help="minutes to wait for a held tablet lock: after them the "
+                                                                   "machine check is env, a tablet part is owed")
     p.add_argument("--android-deps", default=os.environ.get("NEBULA_GATE_ANDROID_DEPS", "D:/NebulaWork/deps"),
                    help="build_apk.ps1 -Deps: SDL, Vulkan-Headers, volk, VMA and glslang's sources")
-    p.add_argument("--gate-lock", default=os.environ.get("NEBULA_GATE_LOCK", "D:/NebulaWork/plan/gate.lock"),
+    p.add_argument("--long-night", type=window_text, default=None,
+                   help="the long run: the hours (HH:MM-HH:MM, or off) in which a move starts it and its parts take gate.lock; by "
+                        "default %s on the machine's own gate lock" % LONG_NIGHT)
+    p.add_argument("--gate-lock", default=os.environ.get("NEBULA_GATE_LOCK", LIVE_GATE_LOCK),
                    help="the lock one main gate (or final check) at a time holds")
     p.add_argument("--long-lock", default=os.environ.get("NEBULA_GATE_LONG_LOCK", "D:/NebulaWork/plan/long.lock"),
                    help="the lock one long run (or final check) at a time holds")
@@ -4528,8 +5860,16 @@ def parser(land=False):
     p.add_argument("--covers", default="", help="what the run answers for (commits, packages), for the board")
     p.add_argument("--soak-minutes", type=int, default=int(os.environ.get("NEBULA_GATE_SOAK_MINUTES", "120")),
                    help="the long run: the soak's minutes on each renderer")
+    p.add_argument("--live-row", action="append", default=[],
+                   help="a check or pace row that is live in this run whatever its passes on main (a plant run's: the new row it plants "
+                        "a fault in is refused); main's counters are never touched by a run that does not move main")
+    p.add_argument("--pace-fault", action="store_true",
+                   help="pace/pc and pace/tablet play with the planted stutter (--diagnostics pace-fault): they must fail (their proof)")
     p.add_argument("--serial", action="store_true",
                    help="run the parts one after another, not side by side (the proof of section 7)")
+    p.add_argument("--reuse", choices=("on", "off"), default=None,
+                   help="keep the passes of an earlier run of the identical tree, level, options, tools and tablet (tools/gate/"
+                        "reuse.py); on by default for a landing's run, off for every other")
     p.add_argument("--without-quick", action="store_true",
                    help="--main without --move: run without a passed quick gate of the same commit")
     return p
@@ -4587,6 +5927,10 @@ def run_main(argv, left):
         return speedbase.main(argv[1:])
     if argv and argv[0] == "long-start":
         return long_start_main(argv[1:])
+    if argv and argv[0] == "long-hold":
+        return long_hold_main(argv[1:])
+    if argv and argv[0] == "long-release":
+        return long_hold_main(argv[1:], release=True)
     if argv and argv[0] == "long-results":
         import long_results
         return long_results.run_cli(sys.modules[__name__], argv[1:])
@@ -4611,20 +5955,45 @@ def run_main(argv, left):
         if args.mode != "main" or patterns:
             return refuse("--scope goes with --main alone: the checks of the groups a change needs")
         try:
-            if args.scope == "auto":
-                paths, why = scope.changed_paths(GIT, TREE, MAIN_REF)
-                if why:
-                    return refuse(why)
-                plan = scope.plan_for(paths, scope.read_table())
-            else:
-                groups, full = scope.groups_from_text(args.scope)
-                plan = scope.Plan(groups, full, [], {})
+            plan, why = scope_plan(args)
+            if why:
+                return refuse(why)
+            if args.paths_new:
+                print("gate.py: switched code changed: the 12 stops on the three renderers are played again with `paths new` "
+                      "(paths/*: each picture equal to the normal tour's of this run, the step hashes equal)", flush=True)
         except scope.ScopeError as error:
             return refuse("tools/gate/scope.tsv or --scope is wrong:\n  " + "\n  ".join(error.problems))
         print("gate.py: scope: " + "; ".join(scope.describe(plan)), flush=True)
-        if not plan.full and not also:
-            args.mode = LAND_LEVEL
-        elif also and not plan.full:
+        if args.scope == "auto" and also:
+            also, left_out = scope.also_for(plan, also)
+            if left_out:
+                args.also = ",".join(also)
+                print("gate.py: %s left out: no changed file is Android, render or pacing code (the owner's order of 11-29)" %
+                      ", ".join(left_out), flush=True)
+        if not plan.full and scope.REGIONS in plan.groups and not plan.is_section:
+            print("gate.py: the text table changed: the landing is of the main level and takes every picture that level compares "
+                  "(the engine tests and every stop of the tour on the three renderers, the two other discs on Direct3D 12, the "
+                  "tablet), without the debug layers and the speed measures", flush=True)
+        elif not plan.full and plan.takes_pictures and not plan.is_section:
+            print("gate.py: the change can move a picture: a step's landing plays the 12 quick stops on the three renderers and the "
+                  "tablet's 12 stops, with their pictures and replays; the rest of the main level's pictures, the debug layers and the "
+                  "speed measures are the section's full check (gate.py land --section)", flush=True)
+        if not plan.full and plan.takes_pictures and plan.is_section:
+            print("gate.py: the section's full check: the landing is of the main level and takes every picture that level compares "
+                  "(the engine tests and every stop of the tour on the three renderers, the two other discs on Direct3D 12, the tablet's "
+                  "12 stops%s)" % (", and every stop a PICTURES-CHANGE.txt line names on the other discs' Direct3D 11 and Vulkan"
+                                   if (pathlib.Path(TREE) / picture_tool.CHANGES_NAME).is_file() else ""), flush=True)
+        if not plan.full:
+            changed, why = scope.changed_paths(GIT, TREE, MAIN_REF)
+            narrow_tours(args, [] if why else changed, scope.read_table(), TREE)
+            if args.tablet_short and "tablet12" in plan.groups:
+                print("gate.py: no changed file is Vulkan drawing: the tablet's tour plays %d stops, not the 12 named here (the owner's "
+                      "order of 11-29)" % len(TABLET_SHORT_STOPS), flush=True)
+            args.mode = landing_level(plan, also)
+            if args.leave_regions and args.mode == "main":
+                print("gate.py: no changed file is text, region or data code: no tour of %s unless asked for by name (the owner's order "
+                      "of 11-29)" % " or ".join(REGION_DISCS), flush=True)
+        if also and not plan.full:
             print("gate.py: and, asked for by name: %s. The landing keeps the main level so that they run as the nightly run runs "
                   "them (every stop of a tour)." % ", ".join(also), flush=True)
     if args.move and (args.mode not in ("main", LAND_LEVEL) or patterns or args.no_build):
@@ -4743,7 +6112,12 @@ def run_main(argv, left):
         print(kinds.verdict_line("fail"), flush=True)
         return 1
     code, summary, g, moved_line = 2, "it ended before writing a result", None, None
+    if not patterns:
+        selected = take_earlier_passes(args, known, planned, selected)
     watch = GithubWatch(rule, candidate).start() if rule is not None else None
+    host, beside = getattr(args, "icarus", ""), None
+    if plan is not None and host not in ("", "off", None):
+        beside = args.icarus_beside = IcarusBeside(host, plan, commit, [args.covers])
     try:
         try:
             g = run_checks(args, known, planned, selected)
@@ -4765,6 +6139,18 @@ def run_main(argv, left):
             code, summary = 1, "stopped: " + watch.red
             board_line(args.board, "%s NOTICE: main gate %s on %s stopped: %s." % (args.who, g.name, commit[:9],
                                                                                     watch.red))
+        if beside is not None:
+            ran_clean = code == 0
+            if ran_clean:
+                # The machine is free while this process waits for Icarus; main moves only when both have passed.
+                for lock in taken:
+                    free_gate_lock(lock, holder, args.board, args.who, "its checks passed; it waits for Icarus")
+                taken = []
+            refused = beside.end(wait=ran_clean)
+            if refused:
+                icarus_rows(g, refused)
+                code, summary = g.code, "refused on Icarus: " + ", ".join(check for check, _ in refused)
+                board_line(args.board, "%s NOTICE: main gate %s on %s: %s." % (args.who, g.name, commit[:9], summary))
         if args.mode == "long" and not patterns and g is not None:
             long_results_step(g, args)
         owed = [r["check"] for r in g.results if r["state"] == "owed"]
@@ -4858,6 +6244,8 @@ def run_main(argv, left):
                 except OSError as e:
                     print("gate.py: the move was not written to history.tsv (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
                 keep_measures(g, args)
+                keep_pace(g, landed, args)
+                keep_quarantine(g, landed, args)
                 rebase_tablet_after_gap(g, args)
                 keep_speed(g, landed, args)
                 summary = "passed, %s, main moved to %s" % (
@@ -4878,6 +6266,8 @@ def run_main(argv, left):
                 elif what.startswith("its tree"):
                     board_line(args.board, "%s NOTICE: main moved to %s; no long run started: %s." % (args.who, landed[:9], what))
     finally:
+        if beside is not None:
+            beside.end(wait=False)
         if g is not None and g.runs_held:
             g.prune_runs()
         for lock in taken:
@@ -4984,13 +6374,19 @@ class GateChecker:
                "--status", a.status, "--gate-lock", a.gate_lock, "--long-lock", a.long_lock, "--tablet-lock", a.tablet_lock,
                "--tablet-wait", str(a.tablet_wait), "--paks", a.paks, "--discs", a.discs, "--jobs", a.jobs,
                "--wait", str(a.wait), "--github-wait", str(a.github_wait),
-               "--landing-runner", str(os.getpid()), "--runner-lock", str(getattr(a, "runner_lock", landing.RUNNER_LOCK))]
+               "--landing-runner", str(os.getpid()), "--runner-lock", str(getattr(a, "runner_lock", landing.RUNNER_LOCK)),
+               "--queue-file", str(getattr(a, "queue_file", landing.QUEUE))]
         if a.pak:
             cmd += ["--pak", a.pak]
         if a.tablet:
             cmd += ["--tablet", a.tablet]
         if a.mods:
             cmd += ["--mods", a.mods]
+        if getattr(a, "icarus_proofs", None) is not None:
+            cmd += ["--icarus-proofs", a.icarus_proofs]
+        host = icarus.host_of(a) if hasattr(a, "queue_file") else ""
+        if host:
+            cmd += ["--icarus", host]
         if a.github_again:
             cmd += ["--github-again", "--live", a.live, "--agent", a.agent]
         if also:
@@ -5052,6 +6448,8 @@ def land_main(argv):
             print("gate.py: " + why, file=sys.stderr)
             print(kinds.verdict_line("not-judged"), flush=True)
             return landing.EXIT_NOT_JUDGED
+    if args.section:
+        also.append(landing.SECTION_CHECK)     # the queue keeps it with the branch: the batch is run as the section's full check
     if args.github == "first":
         also.append(landing.GITHUB_FIRST)      # the queue keeps it with the branch: the batch is run with `github-first`
     sys.path.insert(0, str(TREE / "tools" / "plan"))

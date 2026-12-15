@@ -7,6 +7,7 @@
 #include "Game/System/SaveErrorSequence.hpp"
 #include "Game/System/SaveRequest.hpp"
 #include "Game/System/SaveDataHandler.hpp"
+#include "Game/System/NebulaPresetSave.hpp"
 #include "Game/System/UserFile.hpp"
 #include "Game/Util/LayoutUtil.hpp"
 #include "Game/Util/NerveUtil.hpp"
@@ -150,7 +151,7 @@ bool SaveDataHandleSequence::startQuietSave() {
 
 // mSucceeded is the game's own sequences' answer: left as it was. A refused write is logged; the game's next save
 // writes the same files (the forgotten ids are applied at every save) and shows its own error window if it fails too.
-// A sequence the game starts meanwhile takes over; its request waits for this one (SaveDataHandler::waitRequest).
+// A sequence the game starts meanwhile takes over; its request is queued behind this one (SaveDataHandler::isDone).
 void SaveDataHandleSequence::exeQuietSave() {
     if (MR::isFirstStep(this)) {
         mSaveDataHandler->requestSaveSaveData();
@@ -159,7 +160,8 @@ void SaveDataHandleSequence::exeQuietSave() {
         return;
     }
     if (mSaveDataHandler->getLastResult() != SaveRequest::Result_Done) {
-        nebula_log("save: the quiet save (a mod's values forgotten) was refused (%d); the next save writes them out\n",
+        nebula_log("save: the quiet save (a mod's values forgotten, or an older save converted) was refused (%d); the next "
+                   "save writes the files out\n",
                    static_cast< int >(mSaveDataHandler->getLastResult()));
     }
     setNerve(GET_NERVE_ANON(SaveDataHandleSequenceNoOperation));
@@ -394,12 +396,24 @@ void SaveDataHandleSequence::exeSaveAllWithoutWindow() {
     }
 }
 
-// The save, then its copies, then an old save: the first that can be read. Nothing there starts new; only damaged
-// files, and the player is asked.
+// The save, then its copies: the first that can be read. With none there, a console save an earlier version left
+// (the importer's, given at the start) is converted once and written at once as Nebula.sav. Nothing there starts new;
+// only damaged files, and the player is asked.
 void SaveDataHandleSequence::exePreLoad() {
     if (MR::isFirstStep(this)) {
         if (!mSaveDataHandler->requestLoadSaveData(mSaveCopyLoading)) {
             mSaveCopyLoading = 0;
+            // Dev Mode's preset first: its folder is its own, never the player's, so no import is meant for it.
+            if (!mSaveDamaged && (NebulaPresetSave::start(mSaveDataHandler) || mSaveDataHandler->acceptStartImport())) {
+                mSucceeded = true;
+                mPreLoadState = 1;
+                if (!mIsNoSaveMode && !mIsCorrupted) {
+                    setNerve(GET_NERVE_ANON(SaveDataHandleSequenceQuietSave));
+                } else {
+                    setNerve(GET_NERVE_ANON(SaveDataHandleSequenceNoOperation));
+                }
+                return;
+            }
             mPreLoadState = 2;
             if (mSaveDamaged) {
                 mSaveDamaged = false;
@@ -457,6 +471,12 @@ void SaveDataHandleSequence::exePreLoadDone() {
         mSucceeded = true;
         mPreLoadState = 1;
 
+        // An older form's save (a version 4 Nebula.sav): its files, converted, written at once as Nebula.sav, so the
+        // next start reads them as they are.
+        if (mSaveDataHandler->wasConverted() && !mIsNoSaveMode && !mIsCorrupted) {
+            setNerve(GET_NERVE_ANON(SaveDataHandleSequenceQuietSave));
+            return;
+        }
         setNerve(GET_NERVE_ANON(SaveDataHandleSequenceNoOperation));
     }
 }

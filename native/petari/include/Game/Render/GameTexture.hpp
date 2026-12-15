@@ -2,7 +2,12 @@
 
 #include <NebulaGpu.h>
 #include <nebula_cooked_texture.h>
+#include <nebula_frame_list.h>
 #include <nebula_math.h>
+
+namespace SiteTextures {
+    void resample(SiteTexture* pTexture);  // Game/Render/TypedDraw.hpp
+}
 
 // Input edge for BTI and particle files; never a model's native texture API.
 struct CookedResTIMG {
@@ -91,8 +96,22 @@ public:
     void set(const ResTIMG* pInfo);
     // A model's texture: no file record (info() is null).
     void set(const ModelTexture& rTexture);
+    // Another picture's image and sampling (a frame copy put in a file texture's place): what it draws from now on.
+    void set(const GameTexture& rOther) {
+        mInfo = rOther.mInfo;
+        mImage = rOther.mImage;
+        mSite = rOther.mSite;
+        mShareAcross = rOther.mShareAcross;
+        mShareDown = rOther.mShareDown;
+        decide();
+    }
     void set(const CookedResTIMG* pSource) {
         mSourceInfo = ResTIMG::fromCooked(*pSource);
+        set(&mSourceInfo);
+    }
+    // A cooked file's texture (its NebulaTextureInfo and the record after it), sampled as the file says.
+    void set(const NebulaTextureInfo* pSource) {
+        mSourceInfo = ResTIMG::fromNative(*pSource);
         set(&mSourceInfo);
     }
     // How it is sampled from now on (NEBULA_WRAP_*, NEBULA_FILTER_*).
@@ -101,18 +120,27 @@ public:
         mSite.mWrapT = wrapT;
         mSite.mMinFilter = minFilter;
         mSite.mMagFilter = magFilter;
+        SiteTextures::resample(&mSite);  // the frame reads mSite.mSampler, not the numbers (since R4.9)
+        decide();
     }
     void setFilter(u8 minFilter, u8 magFilter) {
         mSite.mMinFilter = minFilter;
         mSite.mMagFilter = magFilter;
+        SiteTextures::resample(&mSite);
+        decide();
     }
     // Its image moved (a copy the game made of it).
     void setImage(u8* pImage) {
         mImage = pImage;
         mSite.mImage = pImage;
+        decide();
     }
-    // The frame as drawn so far into an image the game writes.
-    void copyFrame();
+    // The renderer's texture and the sampler decided when it was set (P-155, R4.0): what a draw's table names. The id is
+    // found by the image once and kept while RenderTexture's generation stays.
+    const NebulaFrameTexture& frameTexture() const;
+    // The frame as drawn so far into an image the game writes; `listOnly`: read by this frame's draws and the next
+    // frame's before its own copy, never later (Frame::copyFrame).
+    void copyFrame(bool listOnly = false);
 
     const SiteTexture& site() const {
         return mSite;
@@ -141,6 +169,8 @@ public:
 
 private:
     void makeImage(u32 width, u32 height, u8 layout);
+    // The sampler of mSite in the renderer's terms, decided once; the id found again at the next frameTexture().
+    void decide();
 
     SiteTexture mSite = {};
     const ResTIMG* mInfo = nullptr;
@@ -150,4 +180,6 @@ private:
     f32 mShareAcross = 1.0f;
     f32 mShareDown = 1.0f;
     ResTIMG mSourceInfo = {};
+    mutable NebulaFrameTexture mFrame = {};
+    mutable u32 mFrameGeneration = 0xFFFFFFFFu;
 };

@@ -9,10 +9,11 @@ contentType: reference
 
 | | `system` | `system.clipboard` | `system.links` |
 |---|---|---|---|
-| What it does | Facts about the platform and the game, and the window's display | Reads and writes text and pictures on the clipboard | Opens web pages in the player's browser |
-| Version | 1.0 | 1.0 | 1.0 |
+| What it does | Facts about the platform and the game, the window's display, and the live pause | Reads and writes text and pictures on the clipboard | Opens web pages in the player's browser |
+| Version | 1.2 | 1.0 | 1.0 |
 | Header | `luma_system.h` | `luma_system.h` | `luma_system.h` |
 | Permission | None | `system.clipboard` | `system.links` |
+| C import | `LUMA_SERVICE(slot, "system", "1.2")` | `LUMA_SERVICE(slot, "system.clipboard", "1.0")` | `LUMA_SERVICE(slot, "system.links", "1.0")` |
 | LumaScript | `use svc.system` | `use svc.system.clipboard`, then `clipboard.get_text(...)` | `use svc.system.links`, then `links.open(...)` |
 
 The clipboard and links never make the game wait. Each call copies what you give it and returns at once. The work runs on the thread the platform needs, and the answer arrives as an event at a frame's start.
@@ -49,6 +50,37 @@ system.display() -> system.Display
 
 Game thread. Returns `LUMA_OK`. A null `out`, or an `out->size` below 56 (the 1.0 struct), is `LUMA_E_ARGUMENT`, reported. The call reads a copy the platform keeps, so it makes no system call. Compare `changes` with the value you read last to know whether anything changed.
 
+### set_live_pause
+
+1.1. Keeps the game playing while the player has the settings menu open, for a mod whose game must not stop, such as one that plays with others online.
+
+```c
+int32_t (*set_live_pause)(const LumaMod* mod, uint32_t on);
+```
+
+```lumascript
+system.set_live_pause(on: u32) -> bool
+```
+
+Game thread. `on` is 1 to hold the live pause and 0 to let it go. It is off at the start.
+
+While any mod holds it:
+
+* The settings menu does not hold the game. The scene, its sound and its music go on under the menu.
+* While the menu is open, the player's own controls go to the menu and give the game nothing (the controller at rest). Input your mod injects with the `input` service still reaches the game.
+* The HOME Menu still holds the game.
+* A benchmark does not start. The settings menu's **Run benchmark** is refused, and the menu says that a mod keeps the game running.
+
+Your mod's hold ends when your mod stops, crashes or is taken out, and every mod's hold ends when the game returns to the title screen or the file select. Call it again when your mod needs it once more, such as when a file is in play again.
+
+| Status | When |
+|---|---|
+| `LUMA_OK` | Held, or let go. Letting go when your mod does not hold it is also `LUMA_OK`. |
+| `LUMA_E_BUSY` | A benchmark runs. Nothing changes. An answer, not reported. Letting go is never refused. |
+| `LUMA_E_ARGUMENT` (reported) | `on` is not 0 or 1. |
+
+The game's log notes each mod that holds or lets go of it.
+
 ## system structs
 
 ### LumaSystemFacts
@@ -63,7 +95,7 @@ Game thread. Returns `LUMA_OK`. A null `out`, or an `out->size` below 56 (the 1.
 | `renderer` | `LumaSystemRenderer` | `system.Renderer` | The renderer the game draws with this session. |
 | `region` | `LumaSystemRegion` | `system.Region` | The disc's region. |
 | `lumacore_major` | `uint32_t` | `u32` | LumaCore's major version: 1. |
-| `lumacore_minor` | `uint32_t` | `u32` | LumaCore's minor version: 0. |
+| `lumacore_minor` | `uint32_t` | `u32` | LumaCore's minor version, such as 5 for LumaCore 1.5. |
 | `clipboard_images` | `uint32_t` | `u32` | 1 when this platform's clipboard carries pictures. 0 when `get_image` and `set_image` answer `LUMA_E_ABSENT`. |
 | `game_id` | `char[8]` | `text` | The disc's ID, such as `RMGE01`. |
 | `language` | `char[16]` | `text` | The language the game plays in, by the game's folder name, such as `UsEnglish` or `JpJapanese`. |
@@ -71,6 +103,9 @@ Game thread. Returns `LUMA_OK`. A null `out`, or an `out->size` below 56 (the 1.
 | `locale` | `char[40]` | `text` | The player's system locale in BCP 47 form, such as `en-US`, `pt-BR` or `zh-Hant-TW`. `und` when unknown. |
 | `os` | `char[64]` | `text` | The system's name and version for people, such as `Windows 11 (26200)`. Empty when unknown. |
 | `gpu` | `char[128]` | `text` | The renderer's device, such as `NVIDIA GeForce RTX 4070`. Empty when unknown. |
+| `dev_mode` | `uint32_t` | `u32` | 1 when Nebula runs in dev mode, started by LumaLink's dev session. 0 otherwise. Needs `system` 1.2 or later: a mod built for an earlier version doesn't get it. |
+
+Its size in version 1.0 is 320 bytes, and in version 1.2, 328 bytes.
 
 `clipboard_images` is 1 on Windows, macOS, iOS, Android and Linux, except a Linux session whose clipboard offers no data types.
 
@@ -181,13 +216,13 @@ wait clipboard.get_image() -> bytes?
 
 Game thread. Returns `LUMA_PENDING` with the request. An `IMAGE` event follows, whose `value` is `width << 32 | height`. Where `clipboard_images` is 0, it returns `LUMA_E_ABSENT`, an answer. A null `fn` or `out` is `LUMA_E_ARGUMENT`. A fifth open request is `LUMA_E_LIMIT`. Both are reported.
 
-The pixels come with the event as `data`. To know the picture's size, call it with a closure and read `e.value`: the width is `e.value >> 32` and the height is `e.value & 0xFFFFFFFF`.
+The pixels come with the event as `data`. To know the picture's size, read the event's `value`: the width is `value >> 32` and the height is `value & 0xFFFFFFFF`.
 
 The clipboard's picture is read from PNG. Windows also reads its own bitmap formats, and Linux and Apple systems also read BMP, JPEG or TIFF as the platform offers them. A picture the game cannot decode gives `LUMA_E_FORMAT`.
 
 ### take_image
 
-Copies the pixels inside the `IMAGE` event's call. C only.
+Copies the pixels inside the `IMAGE` event's call. C only: LumaScript takes the pixels for you, `width * height * 4` bytes of RGBA in `data`.
 
 ```c
 int32_t (*take_image)(const LumaMod* mod, LumaHandle request, uint8_t* rgba, uint64_t size);
@@ -263,6 +298,8 @@ Returns `LUMA_OK`. A handle that is not your mod's open request is `LUMA_E_HANDL
 
 `handle` is the request's. None carries `data` of its own; the text and pictures come through the take functions.
 
+The kinds are the header's `LumaSystemClipboardEvent`:
+
 | Kind | Value | LumaScript record | `value` on `LUMA_OK` |
 |---|---|---|---|
 | `LUMA_SYSTEM_CLIPBOARD_EVENT_TEXT` | 1 | `clipboard.TextEvent`, with `data: text` | The text's length in bytes, with no NUL. |
@@ -322,6 +359,8 @@ Returns `LUMA_OK`. A handle that is not your mod's open request is `LUMA_E_HANDL
 
 ## system.links events
 
+The kinds are the header's `LumaSystemLinksEvent`:
+
 | Kind | Value | LumaScript record | Description |
 |---|---|---|---|
 | `LUMA_SYSTEM_LINKS_EVENT_LINK` | 1 | `links.LinkEvent` | `status` is `LUMA_OK` when the system took the link, or `LUMA_E_IO` when it refused it. `value` is 0. No data. |
@@ -359,7 +398,7 @@ The mod's `luma.json` lists the `system.clipboard` permission.
 | 140 | `System.LinkOpened` | Note | `{mod} opened a page on {site} in your browser.` |
 | 141 | `System.ClipboardRead` | Note | `{mod} read your clipboard.` |
 
-The services also use the common messages: `Service.Argument` (`out`, `url`, `text`, `width`, `height`, `size`, `fn`), `Service.Limit`, `Service.Handle`, `Service.Thread` and `Service.StructSize` (`LumaSystemFacts` 320 bytes, `LumaSystemDisplay` 56). For more information, see [Calling services](calling-services.md#mod-log-messages).
+The services also use the common messages: `Service.Argument` (`out`, `on`, `url`, `text`, `width`, `height`, `size`, `fn`), `Service.Limit`, `Service.Handle`, `Service.Thread` and `Service.StructSize` (`LumaSystemFacts` 320 bytes, `LumaSystemDisplay` 56). For more information, see [Calling services](calling-services.md#mod-log-messages).
 
 ## Further reading
 

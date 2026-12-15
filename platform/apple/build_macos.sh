@@ -76,9 +76,10 @@ done
 host_tree=
 for arch in $ordered; do
     common="-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$here/toolchain.cmake -DNEBULA_APPLE_LLVM=$tools/toolchain/llvm -DNEBULA_APPLE_LIBCXX=$tools/toolchain/libcxx -DNEBULA_APPLE_PLATFORM=macos -DNEBULA_APPLE_ARCH=$arch -DNEBULA_APPLE_SDK=$sdk"
-    # The players' build: ThinLTO for the game module (native/CMakeLists.txt NEBULA_LTO; plain where the linker cannot).
+    # The players' build: ThinLTO for the game module with the Itanium ABI's profile (native/CMakeLists.txt NEBULA_PGO;
+    # ThinLTO alone without it; no ThinLTO where the linker cannot).
     # shellcheck disable=SC2086
-    cmake -S "$root/native" -B "$work/macos-$arch/game" $common -DNEBULA_LTO=ON
+    cmake -S "$root/native" -B "$work/macos-$arch/game" $common -DNEBULA_PGO=ON
     # shellcheck disable=SC2086
     # Both game modules: the host loads libsmg_game_plain.dylib unless a mod's code needs the rows (no mod support: the
     # plain one only).
@@ -139,9 +140,9 @@ else
     cp "$work/macos-$1/game/libsmg_game_plain.dylib" "$app/Contents/Frameworks/libsmg_game_plain.dylib"
 fi
 
-# The programs' Metal libraries, when the build machine had Apple's compiler to make them (the same for every
-# processor: the first build's).
-for library in programs_2_4.metallib programs_3_0.metallib; do
+# The programs' and the renderer's own Metal libraries, when the build machine had Apple's compiler to make them (the
+# same for every processor: the first build's).
+for library in programs_2_4.metallib programs_3_0.metallib utility.metallib; do
     if [ -f "$host_tree/generated/$library" ]; then
         cp "$host_tree/generated/$library" "$app/Contents/Resources/$library"
     fi
@@ -166,6 +167,9 @@ else
     # The Info.plist's player texts in every language the game ships.
     python3 "$root/tools/package_text.py" apple "$app/Contents/Resources"
 fi
+# Nebula's license and the notices of what the app carries, with the license texts they name (BoringSSL's, FidelityFX FSR
+# 1's, ...): the app holds none of the repository's other files. Before the signature, which covers them.
+python3 -I "$root/tools/package_notices.py" "$app/Contents/Resources"
 
 # The icon: every size of the iconset from the 1024 px picture.
 iconset="$work/Nebula.iconset"

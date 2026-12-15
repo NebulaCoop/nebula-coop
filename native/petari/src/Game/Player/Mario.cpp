@@ -505,7 +505,7 @@ void Mario::checkForceGrounding() {
 void Mario::fixHeadFrontVecByGravity() {
     Vec3f startGroundNorm(mGroundNorm);
 
-    if (MR::diffAngleAbs(mActor->mCamDirZ, mActor->mPrevCamDirZ) >= MR::toRadian(45.0f) && isStickOn()) {
+    if (mActor->getCameraTurn() >= MR::toRadian(45.0f) && isStickOn()) {
         mCameraTurnHold = true;
         mDrawStates.moveDirKept = true;
 
@@ -1201,11 +1201,8 @@ void Mario::inputStick() {
         mStickPos.y = 0.0f;
     }
 
-    mStickPos.x = 1.5f * mStickPos.x;
-    mStickPos.y = 1.5f * mStickPos.y;
-
-    mStickPos.x = MR::clamp(mStickPos.x, -1.0f, 1.0f);
-    mStickPos.y = MR::clamp(mStickPos.y, -1.0f, 1.0f);
+    // The stick arrives as a circle whose edge is the Nunchuk's full reach (the host's nunchuk_stick, P-084): the disc's
+    // 1.5 gain and per-axis clamp, which made a Nunchuk's two thirds full and a diagonal square, are not taken again.
 
     mPrevStickPower = mStickPos.z;
 
@@ -1310,19 +1307,19 @@ void Mario::updateSoundCode() {
     Mario* pPlayer = getPlayer();
     if (pPlayer->mMovementStates.onGround) {
         if (mGroundPolygon->isValid()) {
-            soundCode = MR::getSoundCodeIndex(mGroundPolygon->getAttributes());
+            soundCode = MR::getSoundCodeIndex(mGroundPolygon);
         }
     } else if (mShadowPolygon->isValid()) {
-        soundCode = MR::getSoundCodeIndex(mShadowPolygon->getAttributes());
+        soundCode = MR::getSoundCodeIndex(mShadowPolygon);
     }
 
     if (isStatusActive(MarioStatus_Wall)) {
         if (mMovementStates.frontWall) {
-            soundCode = MR::getSoundCodeIndex(mFrontWallTriangle->getAttributes());
+            soundCode = MR::getSoundCodeIndex(mFrontWallTriangle);
         } else if (mMovementStates.backWall) {
-            soundCode = MR::getSoundCodeIndex(mBackWallTriangle->getAttributes());
+            soundCode = MR::getSoundCodeIndex(mBackWallTriangle);
         } else if (mMovementStates.sideWall) {
-            soundCode = MR::getSoundCodeIndex(mSideWallTriangle->getAttributes());
+            soundCode = MR::getSoundCodeIndex(mSideWallTriangle);
         }
     }
 

@@ -35,13 +35,7 @@ std::string_view replaced_file_name(std::string_view request_name) noexcept {
 }
 
 SaveFolders save_folders(std::string_view code) {
-    std::string hex;
-    for (const char c : code) {
-        const unsigned byte = static_cast<unsigned char>(c);
-        hex.push_back("0123456789abcdef"[byte >> 4u]);
-        hex.push_back("0123456789abcdef"[byte & 15u]);
-    }
-    return {"/" + std::string(code), "/title/00010000/" + hex + "/data"};
+    return {"/" + std::string(code)};
 }
 
 Result read(const std::filesystem::path& folder, std::string_view name, void* buffer, std::uint32_t capacity,
@@ -79,9 +73,10 @@ std::uint32_t little_u32(const unsigned char* bytes) {
     return std::uint32_t{bytes[0]} | std::uint32_t{bytes[1]} << 8 | std::uint32_t{bytes[2]} << 16 | std::uint32_t{bytes[3]} << 24;
 }
 
-// A file that begins with the same tag as the new contents and a higher format number (the word after the tag) was
-// written by a newer build: copied to <name>.v<format> before the write, once, so the two backups never rotate it out.
-void keep_newer(const std::filesystem::path& path, std::string_view contents) noexcept {
+// A file that begins with the same tag as the new contents and another format number (the word after the tag): a
+// newer build's, or an older format the game has converted (Nebula.sav version 4, SaveDataHandler.cpp). Copied to
+// <name>.v<format> before the write, once, so the two backups never rotate it out.
+void keep_other_format(const std::filesystem::path& path, std::string_view contents) noexcept {
     try {
         if (contents.size() < 8) {
             return;
@@ -93,7 +88,7 @@ void keep_newer(const std::filesystem::path& path, std::string_view contents) no
             return;
         }
         const std::uint32_t had = little_u32(head + 4);
-        if (had <= little_u32(reinterpret_cast<const unsigned char*>(contents.data()) + 4)) {
+        if (had == little_u32(reinterpret_cast<const unsigned char*>(contents.data()) + 4)) {
             return;
         }
         in.close();
@@ -120,7 +115,7 @@ Result write(const std::filesystem::path& folder, std::string_view name, const v
         // The last two saves stay beside it, for a player whose newest file is damaged.
         std::error_code error;
         if (backups == Backups::kKeep && std::filesystem::is_regular_file(path, error)) {
-            keep_newer(path, contents);
+            keep_other_format(path, contents);
             std::filesystem::path first = path;
             first += ".1";
             std::filesystem::path second = path;
@@ -152,37 +147,34 @@ Result remove(const std::filesystem::path& folder, std::string_view name) noexce
     }
 }
 
-namespace {
-
-std::int32_t load_status(const std::int32_t* status) noexcept {
-#if defined(__cpp_lib_atomic_ref)
-    // atomic_ref of a const type is C++26 (P3323), which Apple's libc++ does not build; the load writes nothing.
-    return std::atomic_ref<std::int32_t>(*const_cast< std::int32_t* >(status)).load(std::memory_order_acquire);
-#else  // libc++ without atomic_ref (Android NDK r28): the compiler's builtin, the same acquire load.
-    return __atomic_load_n(status, __ATOMIC_ACQUIRE);
-#endif
+bool wait_at_exit(const std::function<bool(std::chrono::milliseconds)>& wait_for, const std::function<ExitAnswer()>& ask,
+                  std::chrono::milliseconds slice, std::chrono::milliseconds unasked) {
+    std::chrono::milliseconds waited{0};
+    for (;;) {
+        if (wait_for(slice)) {
+            return true;
+        }
+        waited += slice;
+        switch (ask()) {
+        case ExitAnswer::kQuit:
+            return false;
+        case ExitAnswer::kCannotAsk:
+            if (waited >= unasked) {
+                return false;
+            }
+            break;
+        case ExitAnswer::kWait:
+            break;
+        }
+    }
 }
 
-}  // namespace
-
-void StatusBoard::store(std::int32_t* status, std::int32_t value) noexcept {
+void store_status(std::int32_t* status, std::int32_t value) noexcept {
 #if defined(__cpp_lib_atomic_ref)
     std::atomic_ref<std::int32_t>(*status).store(value, std::memory_order_release);
-#else
+#else  // libc++ without atomic_ref (Android NDK r28): the compiler's builtin, the same release store.
     __atomic_store_n(status, value, __ATOMIC_RELEASE);
 #endif
-    // Taken after the store: a waiter that saw the old value under the mutex is asleep before this notify.
-    { const std::lock_guard<std::mutex> lock(mutex_); }
-    stored_.notify_all();
-}
-
-bool StatusBoard::wait(const std::int32_t* status, std::int32_t pending) noexcept {
-    if (load_status(status) != pending) {
-        return false;
-    }
-    std::unique_lock<std::mutex> lock(mutex_);
-    stored_.wait(lock, [status, pending] { return load_status(status) != pending; });
-    return true;
 }
 
 }  // namespace galaxy::saves

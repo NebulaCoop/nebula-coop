@@ -9,6 +9,8 @@
    /badaccept  101 with a wrong Accept: ERROR LUMA_E_FORMAT, value 101.
    /missing    404: ERROR LUMA_E_FORMAT, value 404.
    /badtext    101, then a text frame not UTF-8: CLOSED LUMA_E_FORMAT 1007, and the server hears a close 1007.
+   /big        101; the client sends one binary message of 5 MiB, above the send queue's 4 MiB, with nothing else of the
+               mod's queued: LUMA_OK and SENT, and the server counts every byte of its frame (M-096).
    Mistakes at k 1: an http:// url, a protocol with a space, a null fn: ARGUMENT; ws_send before CONNECTED: CLOSED;
    send on a WebSocket: HANDLE. At CONNECTED: ws_send binary 2 and text not UTF-8: ARGUMENT. */
 #include "../loader/lt.h"
@@ -16,81 +18,11 @@
 
 static const LumaNetLocalService* net;
 
-/* ---- SHA-1 (FIPS 180-4) and base64, for the server's Accept ---- */
-
-static uint32_t rol(uint32_t v, int n) { return (v << n) | (v >> (32 - n)); }
-
-static void sha1(const uint8_t* data, uint32_t n, uint8_t out[20]) {
-    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
-    uint8_t block[64];
-    const uint64_t bits = (uint64_t)n * 8u;
-    const uint32_t total = ((n + 8u) / 64u + 1u) * 64u;
-    for (uint32_t at = 0; at < total; at += 64u) {
-        for (uint32_t i = 0; i < 64u; i++) {
-            const uint32_t k = at + i;
-            uint8_t b = 0;
-            if (k < n) b = data[k];
-            else if (k == n) b = 0x80u;
-            else if (k >= total - 8u) b = (uint8_t)(bits >> (8u * (total - 1u - k)));
-            block[i] = b;
-        }
-        uint32_t w[80];
-        for (int i = 0; i < 16; i++) {
-            w[i] = (uint32_t)block[i * 4] << 24 | (uint32_t)block[i * 4 + 1] << 16 | (uint32_t)block[i * 4 + 2] << 8 |
-                   block[i * 4 + 3];
-        }
-        for (int i = 16; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
-        for (int i = 0; i < 80; i++) {
-            uint32_t f, k;
-            if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999u; }
-            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
-            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
-            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
-            const uint32_t t = rol(a, 5) + f + e + k + w[i];
-            e = d; d = c; c = rol(b, 30); b = a; a = t;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
-    }
-    for (int i = 0; i < 5; i++) {
-        out[i * 4] = (uint8_t)(h[i] >> 24); out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(h[i] >> 8); out[i * 4 + 3] = (uint8_t)h[i];
-    }
-}
-
-static uint32_t base64(const uint8_t* in, uint32_t n, char* out) {
-    static const char abc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    uint32_t o = 0;
-    for (uint32_t i = 0; i < n; i += 3u) {
-        const uint32_t v = (uint32_t)in[i] << 16 | (i + 1u < n ? (uint32_t)in[i + 1] << 8 : 0u) |
-                           (i + 2u < n ? in[i + 2] : 0u);
-        out[o++] = abc[(v >> 18) & 63u];
-        out[o++] = abc[(v >> 12) & 63u];
-        out[o++] = i + 1u < n ? abc[(v >> 6) & 63u] : '=';
-        out[o++] = i + 2u < n ? abc[v & 63u] : '=';
-    }
-    out[o] = 0;
-    return o;
-}
-
-static uint32_t length_of(const char* s) { uint32_t n = 0; while (s[n]) n++; return n; }
-static int same(const void* a, const void* b, uint32_t n) {
-    const uint8_t* x = (const uint8_t*)a; const uint8_t* y = (const uint8_t*)b;
-    for (uint32_t i = 0; i < n; i++) if (x[i] != y[i]) return 0;
-    return 1;
-}
-static int starts(const char* text, uint32_t n, const char* with) {
-    const uint32_t m = length_of(with);
-    return n >= m && same(text, with, m);
-}
-static uint32_t put(char* to, uint32_t at, const char* s) {
-    for (uint32_t i = 0; s[i]; i++) to[at++] = s[i];
-    return at;
-}
+#include "ws_accept.h"
 
 /* ---- The server's connections ---- */
 
-enum { PATH_NONE, PATH_ECHO, PATH_BADACCEPT, PATH_MISSING, PATH_BADTEXT };
+enum { PATH_NONE, PATH_ECHO, PATH_BADACCEPT, PATH_MISSING, PATH_BADTEXT, PATH_BIG };
 typedef struct Conn {
     LumaHandle handle;
     int path;
@@ -99,9 +31,14 @@ typedef struct Conn {
     uint32_t have;
     int got_text, got_binary;
 } Conn;
-static Conn conns[4];
+static Conn conns[8];
 static uint32_t conn_count;
-static LumaHandle listener, c_echo, c_badaccept, c_missing, c_badtext;
+static LumaHandle listener, c_echo, c_badaccept, c_missing, c_badtext, c_big;
+/* /big: 5 MiB, its frame 14 bytes more (2, an 8-byte length, the 4-byte mask). */
+#define BIG_BYTES (5u << 20u)
+static uint8_t big[BIG_BYTES];
+static int32_t send_big = 99, big_sent;
+static uint64_t big_got;
 static uint16_t port;
 static int32_t connected_echo, chosen_chat, send_binary_2, send_bad_text, msg_echo, msg_binary, msg_frag, others;
 static int32_t pong_ok, server_close_code, server_close_1007, closed_status, closed_value, closed_reason;
@@ -201,7 +138,7 @@ static void on_event(void* user, const LumaEvent* event) {
     (void)user;
     const LumaHandle h = event->handle;
     if (event->kind == LUMA_NET_EVENT_ACCEPTED && h == listener) {
-        if (conn_count < 4u) {
+        if (conn_count < sizeof(conns) / sizeof(conns[0])) {
             conns[conn_count].handle = event->value;
             conns[conn_count].path = PATH_NONE;
             conn_count++;
@@ -210,6 +147,15 @@ static void on_event(void* user, const LumaEvent* event) {
     }
     Conn* c = conn_of(h);
     if (c != 0) {
+        if (event->kind == LUMA_NET_EVENT_DATA && c->path == PATH_BIG && c->upgraded) {
+            uint8_t sink[4096];
+            for (;;) {
+                const int64_t got = net->take(lt_mod, h, sink, sizeof(sink));
+                if (got <= 0) break;
+                big_got += (uint64_t)got;
+            }
+            return;
+        }
         if (event->kind == LUMA_NET_EVENT_DATA) {
             const int64_t got = net->take(lt_mod, h, c->in + c->have, sizeof(c->in) - c->have);
             if (got > 0) c->have += (uint32_t)got;
@@ -220,10 +166,15 @@ static void on_event(void* user, const LumaEvent* event) {
                         else if (starts(c->in, c->have, "GET /badaccept ")) c->path = PATH_BADACCEPT;
                         else if (starts(c->in, c->have, "GET /missing ")) c->path = PATH_MISSING;
                         else if (starts(c->in, c->have, "GET /badtext ")) c->path = PATH_BADTEXT;
+                        else if (starts(c->in, c->have, "GET /big ")) c->path = PATH_BIG;
                         answer_upgrade(c, c->in, i + 4u);
                         const uint32_t used = i + 4u;
                         for (uint32_t j = used; j < c->have; j++) c->in[j - used] = c->in[j];
                         c->have -= used;
+                        if (c->path == PATH_BIG) {
+                            big_got += c->have;  /* the message's first bytes, come with the request */
+                            c->have = 0;
+                        }
                         break;
                     }
                 }
@@ -270,6 +221,14 @@ static void on_event(void* user, const LumaEvent* event) {
         closed_badtext_value = (int32_t)event->value;
     } else if (h == c_badtext && event->kind == LUMA_NET_EVENT_CONNECTED) {
         /* expected before its CLOSED */
+    } else if (h == c_big) {
+        if (event->kind == LUMA_NET_EVENT_CONNECTED) {
+            send_big = net->ws_send(lt_mod, h, big, BIG_BYTES, 1u);
+        } else if (event->kind == LUMA_NET_EVENT_SENT) {
+            big_sent++;
+        } else {
+            others++;
+        }
     } else {
         others++;
     }
@@ -305,6 +264,8 @@ static void step(int32_t k) {
         lt_fact("missing", net->ws_connect(lt_mod, url, 0, on_event, 0, &c_missing));
         url_for(url, "/badtext");
         lt_fact("badtext", net->ws_connect(lt_mod, url, 0, on_event, 0, &c_badtext));
+        url_for(url, "/big");
+        lt_fact("big", net->ws_connect(lt_mod, url, 0, on_event, 0, &c_big));
     }
     if (k == 2) {
         lt_fact("connected_echo", connected_echo);
@@ -327,6 +288,10 @@ static void step(int32_t k) {
         lt_fact("closed_badtext_value", closed_badtext_value);
         lt_fact("server_close_1007", server_close_1007);
         lt_fact("send_after_close", net->ws_send(lt_mod, c_echo, "x", 1u, 0u));
+        lt_fact("send_big", send_big);
+        lt_fact("big_sent", big_sent);
+        lt_fact("big_got", (long long)big_got);
+        lt_fact("close_big", net->close(lt_mod, c_big));
         lt_fact("others", others);
         lt_fact("close_listener", net->close(lt_mod, listener));
     }

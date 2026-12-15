@@ -7,6 +7,7 @@
 #include "galaxy/render/texture_store.h"
 #include "galaxy/render/idle_clock.h"
 #include "render/core/frame_core.h"
+#include "render/core/sampler_renewal.h"
 
 #include <nebula_frame_list.h>
 
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace galaxy::render {
 
@@ -31,7 +33,127 @@ constexpr SamplerKey kDefaultSamplerKey{1u | (1u << 2u) | (1u << 4u) | (5u << 5u
 constexpr unsigned kUpscalerSgsr2 = 5u;
 constexpr unsigned kUpscalerMetalFx = 6u;
 
+// MTLSamplerDescriptor.lodBias: macOS 26 and iOS 26 (Apple's reference), declared from those SDKs on.
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+#define NEBULA_MTL_SAMPLER_LOD_BIAS 1
+#else
+#define NEBULA_MTL_SAMPLER_LOD_BIAS 0
+#endif
+
+#if NEBULA_MTL_SAMPLER_LOD_BIAS
+// Whether the device applies a sampler's lodBias: one pixel drawn at level 0 of a texture whose level 2 is white, through
+// a sampler biased by 2. macOS 26.6 on an M1 Max takes the property and ignores it (the level drawn stays 0), so the
+// system version alone does not say.
+API_AVAILABLE(macos(26.0), ios(26.0))
+bool device_applies_lod_bias() {
+    static const char* const kSource =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct V { float4 pos [[position]]; float2 uv; };\n"
+        "vertex V probe_vs(uint id [[vertex_id]]) {\n"
+        "    const float2 p = float2((id << 1) & 2, id & 2);\n"
+        "    V o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = p; return o;\n"
+        "}\n"
+        "fragment float4 probe_fs(V i [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "    return t.sample(s, i.uv, bias(0.0));\n"
+        "}\n";
+    @autoreleasepool {
+        id<MTLDevice> const device = metal_device();
+        NSError* error = nil;
+        id<MTLLibrary> const library = [device newLibraryWithSource:@(kSource) options:nil error:&error];
+        if (library == nil) {
+            return false;
+        }
+        MTLRenderPipelineDescriptor* const pipeline = [MTLRenderPipelineDescriptor new];
+        pipeline.vertexFunction = [library newFunctionWithName:@"probe_vs"];
+        pipeline.fragmentFunction = [library newFunctionWithName:@"probe_fs"];
+        pipeline.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+        id<MTLRenderPipelineState> const state = [device newRenderPipelineStateWithDescriptor:pipeline error:&error];
+        constexpr unsigned kSize = 16u;
+        MTLTextureDescriptor* const levels =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:kSize height:kSize mipmapped:YES];
+        id<MTLTexture> const texture = [device newTextureWithDescriptor:levels];
+        MTLTextureDescriptor* const one =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:kSize height:kSize mipmapped:NO];
+        one.usage = MTLTextureUsageRenderTarget;
+        one.storageMode = MTLStorageModeShared;
+        id<MTLTexture> const target = [device newTextureWithDescriptor:one];
+        MTLSamplerDescriptor* const biased = [MTLSamplerDescriptor new];
+        biased.minFilter = biased.magFilter = MTLSamplerMinMagFilterNearest;
+        biased.mipFilter = MTLSamplerMipFilterNearest;
+        biased.lodBias = 2.0f;
+        id<MTLSamplerState> const sampler = [device newSamplerStateWithDescriptor:biased];
+        id<MTLCommandQueue> const queue = [device newCommandQueue];
+        if (state == nil || texture == nil || target == nil || sampler == nil || queue == nil) {
+            return false;
+        }
+        for (NSUInteger level = 0; level < texture.mipmapLevelCount; ++level) {
+            const unsigned side = std::max(1u, kSize >> level);
+            const std::vector<std::uint8_t> texels(std::size_t{side} * side, level == 2u ? 255u : 0u);
+            [texture replaceRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:level withBytes:texels.data() bytesPerRow:side];
+        }
+        MTLRenderPassDescriptor* const pass = [MTLRenderPassDescriptor new];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLCommandBuffer> const commands = [queue commandBuffer];
+        id<MTLRenderCommandEncoder> const encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        [encoder setRenderPipelineState:state];
+        [encoder setFragmentTexture:texture atIndex:0];
+        [encoder setFragmentSamplerState:sampler atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+        [commands commit];
+        [commands waitUntilCompleted];
+        if (commands.status != MTLCommandBufferStatusCompleted) {
+            return false;
+        }
+        std::uint8_t texel = 0u;
+        [target getBytes:&texel bytesPerRow:kSize fromRegion:MTLRegionMake2D(kSize / 2u, kSize / 2u, 1, 1) mipmapLevel:0];
+        return texel > 127u;
+    }
+}
+#endif
+
+// Whether the samplers take a level bias. Otherwise the settings' bias goes to the programs (program_mip_bias), and a
+// texture's own bias (the game's, a replacement's) is folded into the sampler's level range (sampler_for).
+bool sampler_takes_lod_bias() noexcept {
+#if NEBULA_MTL_SAMPLER_LOD_BIAS
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        static const bool applied = device_applies_lod_bias();
+        return applied;
+    }
+#endif
+    return false;
+}
+
+float settings_lod_bias(const RenderConfig& cfg) noexcept {
+    return static_cast<float>(std::clamp(cfg.texture_lod_bias, 0u, 8u)) * 0.5f;
+}
+
+// A map's own level bias as a sampler would add it (sampler_for: lodBias within [-16, 15.984375]), for the programs to add
+// (program.hlsli TABLE_BIAS); none for a sampler without levels, which draws the first level whatever the bias.
+float table_lod_bias(const SamplerKey& key) noexcept {
+    const std::uint32_t minf = (key.filter >> 5u) & 7u;
+    if ((minf & 3u) == 0u) {
+        return 0.0f;
+    }
+    return std::clamp(key.lod_bias, -16.0f, 15.984375f);
+}
+
+void note_lod_bias_form(bool sampler) {
+    static bool noted = false;
+    if (!noted) {
+        noted = true;
+        std::fprintf(stderr, "[samplers] lod bias: %s\n", sampler ? "sampler" : "program");
+    }
+}
+
 }  // namespace
+
+float RendererMtl::program_mip_bias() const {
+    return sampler_takes_lod_bias() ? 0.0f : settings_lod_bias(get_render_config());
+}
 
 // ---- textures and samplers of the draws ----
 
@@ -66,7 +188,9 @@ mtl::Object RendererMtl::sampler_for(const SamplerKey& key, const RenderConfig& 
         default: return MTLSamplerAddressModeRepeat;
         }
     };
-    const float cfg_bias = static_cast<float>(std::clamp(cfg.texture_lod_bias, 0u, 8u)) * 0.5f;
+    const bool sampler_bias = sampler_takes_lod_bias();
+    note_lod_bias_form(sampler_bias);
+    const float cfg_bias = settings_lod_bias(cfg);
     const unsigned anisotropy = std::clamp(cfg.anisotropic_filtering, 1u, 16u);
     const bool mag_linear = (key.filter & 16u) != 0u;
     const std::uint32_t minf = (key.filter >> 5u) & 7u;
@@ -90,19 +214,45 @@ mtl::Object RendererMtl::sampler_for(const SamplerKey& key, const RenderConfig& 
                                : mip_mode == 2u || use_anisotropic ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
         descriptor.maxAnisotropy = use_anisotropic ? anisotropy : 1u;
         if (mip_mode != 0u) {
-            descriptor.lodMinClamp = key.min_lod;
-            descriptor.lodMaxClamp = key.max_lod > key.min_lod ? key.max_lod : key.min_lod;
+            float min_lod = key.min_lod;
+            float max_lod = key.max_lod > key.min_lod ? key.max_lod : key.min_lod;
+            if (!sampler_bias && bindless_ && key.lod_bias != 0.0f) {
+                // The array form, whose programs take no bias of the sampler's own (the bound tables carry it to them,
+                // TABLE_BIAS): the texture's own bias moves the end of the level range it points past, so the level
+                // drawn at the range's start is the one the bias picks there. Close, not exact: a level the bias would
+                // pick only further in is cut off (Beach Bowl's shallows draw as opaque as the deep sea).
+                if (key.lod_bias > 0.0f) {
+                    min_lod = std::min(max_lod, min_lod + key.lod_bias);
+                } else {
+                    max_lod = std::max(min_lod, max_lod + key.lod_bias);
+                }
+            }
+            descriptor.lodMinClamp = min_lod;
+            descriptor.lodMaxClamp = max_lod;
         }
-        // The level bias: Metal's sampler takes one (its descriptor's lodBias), named in the SDK from macOS 15 and
-        // iOS 18 and present before them.
-        const float bias = std::clamp(key.lod_bias + (authored ? 0.0f : cfg_bias), -16.0f, 16.0f);
-        if (bias != 0.0f && [descriptor respondsToSelector:NSSelectorFromString(@"setLodBias:")]) {
-            [descriptor setValue:@(bias) forKey:@"lodBias"];
+        // The level bias, in the sampler where Metal takes one (lodBias, S4.6 within [-16, 15.999]); before macOS 26 and
+        // iOS 26 the programs add the settings' part (program_mip_bias, the scene-kind maps' frame bias).
+#if NEBULA_MTL_SAMPLER_LOD_BIAS
+        if (sampler_bias) {
+            if (@available(macOS 26.0, iOS 26.0, *)) {
+                const float bias = std::clamp(key.lod_bias + (authored ? 0.0f : cfg_bias), -16.0f, 15.984375f);
+                descriptor.lodBias = bias;
+            }
+        }
+#endif
+        if (!sampler_bias && key.lod_bias != 0.0f) {
+            static bool noted = false;
+            if (!noted) {
+                noted = true;
+                std::fprintf(stderr, "[samplers] a texture's own lod bias (%.2f) %s: the sampler takes none\n",
+                             static_cast<double>(key.lod_bias),
+                             bindless_ ? "moves its level range" : "goes to the programs with the draw's table");
+            }
         }
         descriptor.supportArgumentBuffers = bindless_ ? YES : NO;
         id<MTLSamplerState> const made = [metal_device() newSamplerStateWithDescriptor:descriptor];
         if (made == nil) {
-            throw std::runtime_error("[samplers] a sampler could not be made");
+            throw std::runtime_error("device lost: [samplers] a sampler could not be made");
         }
         const mtl::Object sampler = own(made);
         samplers_.emplace(cache_key, sampler);
@@ -126,9 +276,9 @@ void RendererMtl::fill_sampler_array(mtl::Object sampler) {
 
 std::uint32_t RendererMtl::sampler_slot(const SamplerKey& key) {
     const RenderConfig cfg = get_render_config();
-    const auto allocation = sampler_slots_.get_or_allocate(make_sampler_slot_key(key, cfg));
-    if (allocation.index >= sampler_array_slots_) {
-        throw std::runtime_error("[samplers] more new samplers in one frame than the sampler array holds");
+    const auto allocation = sampler_slots_.get_within(make_sampler_slot_key(key, cfg), sampler_array_slots_);
+    if (allocation.stand_in && sampler_slots_.nears() == 1u) {
+        std::fprintf(stderr, "[samplers] the array is full inside a frame: new samplers draw with near ones until the next frame\n");
     }
     if (allocation.created) {
         write_sampler(allocation.index, sampler_for(key, cfg));
@@ -184,14 +334,6 @@ gpu::Table RendererMtl::texture_table_for(const TextureHandle* handles, unsigned
 
 gpu::Table RendererMtl::persistent_texture_table(const TextureHandle* handles, unsigned count, const TextureStore& cache,
                                                  gpu::Table old) {
-    const std::uint64_t completed = completed_fence_value();
-    std::erase_if(retired_tables_, [&](const RetiredTable& retired) {
-        if (retired.fence > completed) {
-            return false;
-        }
-        free_tables_.push_back(retired.table);
-        return true;
-    });
     if (old.ptr != 0u) {
         retire_texture_table(old);
     }
@@ -208,7 +350,7 @@ gpu::Table RendererMtl::persistent_texture_table(const TextureHandle* handles, u
 }
 
 void RendererMtl::retire_texture_table(gpu::Table table) {
-    retired_tables_.push_back({reinterpret_cast<mtl::BoundTextures*>(table.ptr), last_submitted_ + 1u});
+    retire_ring_.retire(frame_slot_, [this, bound = reinterpret_cast<mtl::BoundTextures*>(table.ptr)] { free_tables_.push_back(bound); });
 }
 
 // A bound table's samplers (without arrays); the maps past `count` read the default sampler.
@@ -222,67 +364,108 @@ gpu::Table RendererMtl::sampler_table_for(const SamplerKey* keys, unsigned count
         return gpu::Table{reinterpret_cast<std::uint64_t>(it->second.get())};
     }
     auto table = std::make_unique<mtl::BoundSamplers>();
+    // Where the samplers add no bias, each map's own goes to the programs with the table (program.hlsli TABLE_BIAS).
+    const bool program_bias = !sampler_takes_lod_bias();
     for (unsigned i = 0; i < mtl::kBoundTableSlots; ++i) {
-        table->samplers[i] = sampler_for(i < count ? keys[i] : kDefaultSamplerKey, cfg);
+        const SamplerKey& key = i < count ? keys[i] : kDefaultSamplerKey;
+        table->samplers[i] = sampler_for(key, cfg);
+        table->lod_bias[i] = program_bias ? table_lod_bias(key) : 0.0f;
+        table->biased = table->biased || table->lod_bias[i] != 0.0f;
     }
     const gpu::Table made{reinterpret_cast<std::uint64_t>(table.get())};
     sampler_tables_.emplace(std::move(table_key), std::move(table));
     return made;
 }
 
-// Between frames: the samplers made again when the settings change, which also makes the walker ask for its lists or
-// tables again. With arrays the sampler array starts again when it is nearly full too, slot 0 the default sampler
-// (wrap, linear, mip point, every level) and the slots written once the GPU is past the frames that read them; else
-// the default table of draws without samplers of their own is made again.
+// Between frames, with nothing recorded (core::renew_samplers): the samplers start again beside the old ones when the
+// settings change, the array is nearly full, or half the samplers the array may hold are made (without arrays, the
+// array's length of the other renderers: the caches stay bounded by the game's own states). A new sampler array, or a
+// new default table, every slot the default sampler (wrap, linear, mip point, every level); what the frames in flight
+// read goes to the retire ring, and the walker writes its lists or tables again (sampler_generation).
 void RendererMtl::reset_sampler_frame() {
     const RenderConfig cfg = get_render_config();
-    const std::uint32_t config = sampler_config_key(cfg);
-    if (bindless_) {
-        const bool full = sampler_slots_.used() + sampler_frame_room(sampler_array_slots_) > sampler_array_slots_;
-        if (sampler_slots_ready_ && config == sampler_config_ && !full) {
-            return;
+    const unsigned used = sampler_slots_.used();
+    struct Samplers {
+        RendererMtl& renderer;
+        const RenderConfig& cfg;
+        [[nodiscard]] std::size_t samplers_made() const noexcept { return renderer.samplers_.size(); }
+        void make_samplers(core::RetireRing& ring, unsigned slot, std::uint32_t config, bool all) {
+            renderer.replace_samplers(ring, slot, cfg, config, all);
         }
-        if (sampler_slots_ready_ && full) {
-            std::fprintf(stderr, "[samplers] %u of %u slots made: the array starts again once the GPU is past them\n",
-                         sampler_slots_.used(), sampler_array_slots_);
+    } samplers{*this, cfg};
+    const std::size_t crowd = bindless_ ? std::max<std::size_t>(sampler_array_slots_ / 2u, 1u) : kSamplerHeapSlots;
+    bool restarted = false;
+    if (core::renew_samplers(samplers, retire_ring_, frame_slot_,
+                             {bindless_ ? &sampler_slots_ : nullptr, sampler_config_, sampler_slots_ready_, sampler_generation_},
+                             sampler_config_key(cfg), sampler_array_slots_, sampler_frame_room(sampler_array_slots_), crowd,
+                             &restarted) &&
+        restarted) {
+        std::fprintf(stderr, "[samplers] %u of %u slots, %zu samplers made: new ones beside the old\n", used,
+                     sampler_array_slots_, samplers_.size());
+    }
+}
+
+std::shared_ptr<mtl::Buffer> RendererMtl::make_sampler_array() const {
+    std::shared_ptr<mtl::Buffer> array = mtl::Context::get().create_buffer(std::uint64_t{sampler_array_slots_} * 8u,
+                                                                           mtl::Storage::Shared, "sampler array");
+    if (!array) {
+        throw std::runtime_error("device lost: the sampler array could not be made");
+    }
+    return array;
+}
+
+// The old array (or the old tables) and the samplers of other settings (every one when `all`) go to the retire ring:
+// released once this slot's fence has passed.
+void RendererMtl::replace_samplers(core::RetireRing& ring, unsigned slot, const RenderConfig& cfg, std::uint32_t config,
+                                   bool all) {
+    std::vector<mtl::Object> gone;
+    std::erase_if(samplers_, [&](auto& entry) {
+        if (!all && entry.first.config == config) {
+            return false;
         }
-        if (sampler_slots_ready_ && last_submitted_ != 0u) {
-            wait_for_fence_value(last_submitted_);
-        }
-        if (sampler_slots_ready_ && config != sampler_config_) {
-            // The samplers of the settings before: a device counts every distinct sampler an array may hold.
-            for (auto& [key, sampler] : samplers_) {
+        gone.push_back(entry.second);
+        return true;
+    });
+    if (!gone.empty()) {
+        ring.retire(slot, [gone = std::move(gone)]() mutable {
+            for (mtl::Object& sampler : gone) {
                 mtl::release(sampler);
             }
-            samplers_.clear();
+        });
+    }
+    if (bindless_) {
+        // The first array is the one made at the start; a start again makes its own.
+        if (sampler_slots_ready_ && sampler_array_) {
+            ring.retire(slot, std::move(sampler_array_));
+            sampler_array_ = make_sampler_array();
         }
-        sampler_slots_.reset();
-        sampler_slots_ready_ = true;
-        sampler_config_ = config;
-        ++sampler_generation_;
         fill_sampler_array(sampler_for(kDefaultSamplerKey, cfg));
         return;
     }
-    if (default_sampler_table_.ptr != 0u && config == sampler_config_) {
-        return;
+    std::vector<std::unique_ptr<mtl::BoundSamplers>> tables;
+    tables.reserve(sampler_tables_.size());
+    for (auto& [key, table] : sampler_tables_) {
+        tables.push_back(std::move(table));
+    }
+    sampler_tables_.clear();
+    if (!tables.empty()) {
+        ring.retire(slot, std::move(tables));
     }
     std::array<SamplerKey, mtl::kBoundTableSlots> keys{};
     keys.fill(kDefaultSamplerKey);
     default_sampler_table_ = sampler_table_for(keys.data(), mtl::kBoundTableSlots);
-    sampler_config_ = config;
-    ++sampler_generation_;
 }
 
 gpu::Address RendererMtl::zero_stream(std::uint32_t bytes) {
     if (bytes > zero_stream_bytes_) {
         // Frames in flight read the old one: it goes with them.
         if (zero_vertices_) {
-            frames_[frame_slot_].retired_buffers.push_back(std::move(zero_vertices_));
+            retire_ring_.retire(frame_slot_, std::move(zero_vertices_));  // upload memory: not in the textures' count
         }
         zero_stream_bytes_ = std::max(bytes, 1u << 16u);
         UploadBuffer memory = gpu::create_upload_memory(device(), zero_stream_bytes_, "zero stream");
         if (!memory) {
-            throw std::runtime_error("the zero stream could not be made");
+            throw std::runtime_error("device lost: the zero stream could not be made");
         }
         std::memset(memory.cpu, 0, zero_stream_bytes_);
         zero_vertices_ = std::move(memory.buffer);
@@ -317,8 +500,8 @@ bool RendererMtl::parallel_record_begin(const std::uint8_t* chunk_aux, unsigned 
     record_aux_.assign(chunk_aux, chunk_aux + chunk_count);
     record_encoders_.assign(chunk_count, nullptr);
     record_runs_.clear();
-    record_width_ = scene_.color->width;
-    record_height_ = scene_.color->height;
+    record_width_ = live_->color->width;
+    record_height_ = live_->color->height;
     @autoreleasepool {
         for (std::size_t first = 0; first < record_aux_.size();) {
             const unsigned aux = effective_draw_aux(record_aux_[first]);
@@ -335,7 +518,7 @@ bool RendererMtl::parallel_record_begin(const std::uint8_t* chunk_aux, unsigned 
             id<MTLParallelRenderCommandEncoder> const parallel =
                 [commands_of(commands_) parallelRenderCommandEncoderWithDescriptor:descriptor];
             if (parallel == nil) {
-                throw std::runtime_error("a parallel pass could not begin");
+                throw std::runtime_error("device lost: a parallel pass could not begin");
             }
             parallel.label = @"parallel recording";
             for (std::size_t chunk = first; chunk < next; ++chunk) {
@@ -372,8 +555,8 @@ bool RendererMtl::parallel_record_in_pass(const std::uint8_t* chunk_aux, unsigne
     record_aux_.assign(chunk_aux, chunk_aux + chunk_count);
     record_encoders_.assign(chunk_count, nullptr);
     record_runs_.clear();
-    record_width_ = scene_.color->width;
-    record_height_ = scene_.color->height;
+    record_width_ = live_->color->width;
+    record_height_ = live_->color->height;
     // The encoders run in the order they are made: the draws before, the chunks, then pass_ again for those after.
     if (mirrored_store_ != nullptr) {
         mirrored_store_->backend().set_open_pass(nullptr);
@@ -388,7 +571,7 @@ bool RendererMtl::parallel_record_in_pass(const std::uint8_t* chunk_aux, unsigne
         pass_ = own([parallel renderCommandEncoder]);
     }
     if (pass_ == nullptr) {
-        throw std::runtime_error("the scene pass could not go on after its chunks");
+        throw std::runtime_error("device lost: the scene pass could not go on after its chunks");
     }
     attach_scene_encoder();
     return true;
@@ -398,10 +581,10 @@ void RendererMtl::parallel_record_chunk(unsigned chunk, const gpu::DrawOp* ops, 
     @autoreleasepool {
         const mtl::Object pass = record_encoders_[chunk];
         if (bindless_ && mirrored_store_ != nullptr) {
-            const mtl::Object targets[] = {scene_.color->texture,
-                                           scene_.depth->texture,
-                                           scene_.ms_color ? scene_.ms_color->texture : nullptr,
-                                           scene_.ms_depth ? scene_.ms_depth->texture : nullptr,
+            const mtl::Object targets[] = {live_->color->texture,
+                                           live_->depth->texture,
+                                           live_->ms_color ? live_->ms_color->texture : nullptr,
+                                           live_->ms_depth ? live_->ms_depth->texture : nullptr,
                                            motion_.motion ? motion_.motion->texture : nullptr,
                                            motion_.reactive ? motion_.reactive->texture : nullptr,
                                            motion_.layer_color ? motion_.layer_color->texture : nullptr,
@@ -522,8 +705,13 @@ bool RendererMtl::temporal_mode() const {
            (upscaler == kUpscalerMetalFx && mtl::Context::get().caps().metalfx_temporal);
 }
 
+// SGSR 2 reads no reactive mask, nor MetalFX before macOS 14.4 and iOS 17.4 (reads_reactive): the scene writes none.
 bool RendererMtl::motion_pass_only() const {
-    return get_render_config().upscaler == kUpscalerSgsr2;
+    const unsigned upscaler = get_render_config().upscaler;
+    if (upscaler == kUpscalerSgsr2) {
+        return true;
+    }
+    return upscaler == kUpscalerMetalFx && temporal_ && temporal_kind_ == kUpscalerMetalFx && !temporal_->reads_reactive();
 }
 
 void RendererMtl::prepare_temporal_upscaler() {
@@ -531,9 +719,9 @@ void RendererMtl::prepare_temporal_upscaler() {
     const FrameMap render_map = scene_extent_;
     const FrameMap output_map = upscale_output_;
     if (!temporal_mode() || output_map.empty() || render_map.width > output_map.width) {
+        // Frames in flight may still read the old upscaler: it goes with this frame's slot.
         if (temporal_) {
-            wait_for_gpu_idle();
-            temporal_.reset();
+            retire_ring_.retire(frame_slot_, std::move(temporal_));
         }
         temporal_render_w_ = temporal_render_h_ = 0u;
         temporal_output_w_ = temporal_output_h_ = 0u;
@@ -553,8 +741,7 @@ void RendererMtl::prepare_temporal_upscaler() {
         return;
     }
     if (temporal_) {
-        wait_for_gpu_idle();
-        temporal_.reset();
+        retire_ring_.retire(frame_slot_, std::move(temporal_));
     }
     temporal_history_valid_ = false;
     temporal_render_w_ = rw;
@@ -567,7 +754,8 @@ void RendererMtl::prepare_temporal_upscaler() {
         ? mtl::create_sgsr2_upscaler(rw, rh, ow, oh, draw_layout_.scene_color)
         : mtl::create_metalfx_upscaler(rw, rh, ow, oh, draw_layout_.scene_color, draw_layout_.scene_color);
     if (temporal_) {
-        std::cout << "[Renderer] " << temporal_->name() << " " << rw << "x" << rh << " -> " << ow << "x" << oh << "\n";
+        std::cout << "[Renderer] " << temporal_->name() << " " << rw << "x" << rh << " -> " << ow << "x" << oh
+                  << " reactive=" << (temporal_->reads_reactive() ? 1 : 0) << "\n";
     }
 }
 
@@ -576,12 +764,12 @@ bool RendererMtl::scene_temporal_begin(float& jitter_x, float& jitter_y) {
     jitter_y = 0.0f;
     scene_temporal_ = false;
     scene_motion_ = false;
-    const unsigned rw = scene_map_.width;
+    const unsigned rw = live_map_->width;
     const unsigned ow = temporal_output_w_;
     // The upscaler is replaced only by begin_frame (prepare_temporal_upscaler).
     if (!temporal_ || !temporal_mode() || output_scene_active_ || target_pass_active_ ||
-        frame_extent_.width != temporal_render_w_ || frame_extent_.height != temporal_render_h_ || rw > temporal_render_w_ ||
-        scene_map_.height > temporal_render_h_) {
+        live_extent_->width != temporal_render_w_ || live_extent_->height != temporal_render_h_ || rw > temporal_render_w_ ||
+        live_map_->height > temporal_render_h_) {
         temporal_history_valid_ = false;
         return false;
     }
@@ -613,11 +801,11 @@ void RendererMtl::trim_idle_effect_targets() {
     }
     // The output set and the wide set are the live scene target while a swap holds them; between scenes they are idle
     // sets of their own.
-    if (alt_scene_.color && !output_scene_active_ && !scene_.wide && idle_since(output_scene_used_step_)) {
+    if (alt_scene_.color && !output_scene_active_ && !live_->wide && idle_since(output_scene_used_step_)) {
         destroy_scene_set(alt_scene_);
         alt_scene_map_ = alt_scene_extent_ = FrameMap{};
     }
-    if (wide_scene_.color && !scene_.wide && !output_scene_active_ && !target_pass_active_ &&
+    if (wide_scene_.color && !live_->wide && !output_scene_active_ && !target_pass_active_ &&
         idle_since(wide_scene_used_step_)) {
         destroy_scene_set(wide_scene_);
     }
@@ -625,7 +813,7 @@ void RendererMtl::trim_idle_effect_targets() {
 
 bool RendererMtl::ensure_motion_targets() {
     motion_used_step_ = idle_clock();
-    if (motion_.motion && motion_.map == frame_extent_) {
+    if (motion_.motion && motion_.map == *live_extent_) {
         return true;
     }
     retire(std::move(motion_.motion));
@@ -636,8 +824,8 @@ bool RendererMtl::ensure_motion_targets() {
     reactive_scene_ = false;
     motion_.map = FrameMap{};
     mtl::Context& context = mtl::Context::get();
-    const std::uint32_t width = scene_.color->width;
-    const std::uint32_t height = scene_.color->height;
+    const std::uint32_t width = live_->color->width;
+    const std::uint32_t height = live_->color->height;
     const std::uint32_t use = mtl::kUseTarget | mtl::kUseSample;
     gpu::TextureRef motion = context.create_texture(width, height, 1u, draw_layout_.motion, use, mtl::Storage::Private, "motion vectors");
     gpu::TextureRef reactive = context.create_texture(width, height, 1u, draw_layout_.reactive, use, mtl::Storage::Private, "reactive mask");
@@ -662,7 +850,7 @@ bool RendererMtl::ensure_motion_targets() {
     motion_.reactive = std::move(reactive);
     motion_.layer_color = std::move(layer_color);
     motion_.layer_trans = std::move(layer_trans);
-    motion_.map = frame_extent_;
+    motion_.map = *live_extent_;
     // The layer targets start as an empty layer (nothing added, everything let through), as clear_layer_targets leaves
     // them, so a read before the first layer window sees that; the others start at zero.
     end_scene_pass("ensure_motion_targets");
@@ -711,15 +899,15 @@ void RendererMtl::clear_layer_targets() {
 bool RendererMtl::begin_cleared_motion_scene(std::uint32_t clear_rgba) {
     // scene_temporal_begin's conditions, which the scene's begin tests next.
     if (scene_pass_open_ || target_pass_active_ || output_scene_active_ || !temporal_ || !temporal_mode() ||
-        frame_extent_.width != temporal_render_w_ || frame_extent_.height != temporal_render_h_ ||
-        scene_map_.width > temporal_render_w_ || scene_map_.height > temporal_render_h_ || scene_.samples != 1u ||
+        live_extent_->width != temporal_render_w_ || live_extent_->height != temporal_render_h_ ||
+        live_map_->width > temporal_render_w_ || live_map_->height > temporal_render_h_ || live_->samples != 1u ||
         !ensure_motion_targets()) {
         return false;
     }
     if (!motion_pass_only()) {
         clear_motion_targets(false);  // the reactive mask, while no pass is open
     }
-    const SceneClearValues clear = make_scene_clear_values(clear_rgba, 0u);
+    const SceneClearValues clear = make_scene_clear_values(clear_rgba);
     begin_scene_pass_with(1u, &clear, false, "begin_cleared_motion_scene");
     motion_cleared_ = true;
     return true;
@@ -768,17 +956,17 @@ bool RendererMtl::record_temporal_upscale(const FrameMap& output) {
     const GpuPassScope scope{*this, GpuPass::Upscale};
     // The scene's rectangle within the scaler's render size (dynamic resolution's step: the upscale names the size it
     // reads).
-    if (!temporal_ || !motion_.motion || !scene_.color || !alt_scene_.color || frame_extent_.width != temporal_render_w_ ||
-        frame_extent_.height != temporal_render_h_ || scene_map_.width > temporal_render_w_ ||
-        scene_map_.height > temporal_render_h_ || scene_map_.empty() || output.width != temporal_output_w_ ||
-        output.height != temporal_output_h_ || scene_.wide) {
+    if (!temporal_ || !motion_.motion || !live_->color || !alt_scene_.color || live_extent_->width != temporal_render_w_ ||
+        live_extent_->height != temporal_render_h_ || live_map_->width > temporal_render_w_ ||
+        live_map_->height > temporal_render_h_ || live_map_->empty() || output.width != temporal_output_w_ ||
+        output.height != temporal_output_h_ || live_->wide) {
         temporal_history_valid_ = false;
         return false;
     }
     mtl::TemporalUpscaleInputs in{};
     in.commands = commands_;
-    in.color = scene_.color.get();
-    in.depth = scene_.depth.get();
+    in.color = live_->color.get();
+    in.depth = live_->depth.get();
     in.motion = motion_.motion.get();
     in.reactive = motion_.reactive.get();
     in.output = alt_scene_.color.get();
@@ -787,8 +975,8 @@ bool RendererMtl::record_temporal_upscale(const FrameMap& output) {
     in.fov_y = scene_lens_[2];
     in.view = scene_view_;
     in.view_known = scene_view_known_;
-    in.render_width = scene_map_.width;
-    in.render_height = scene_map_.height;
+    in.render_width = live_map_->width;
+    in.render_height = live_map_->height;
     in.output_width = output.width;
     in.output_height = output.height;
     in.jitter_x = scene_jitter_[0];
@@ -808,7 +996,7 @@ bool RendererMtl::record_temporal_upscale(const FrameMap& output) {
 bool RendererMtl::begin_output_scene(bool resolve_msaa_only) {
     if (resolve_msaa_only) {
         const FrameMap output = output_frame_for_window();
-        if (output_scene_active_ || scene_temporal_ || scene_.samples <= 1u || output != scene_map_) {
+        if (output_scene_active_ || scene_temporal_ || live_->samples <= 1u || output != *live_map_) {
             return false;
         }
         return enter_output_scene(output);
@@ -820,11 +1008,11 @@ bool RendererMtl::begin_output_scene(bool resolve_msaa_only) {
     }
     if (temporal) {
         const FrameMap upscaled_map(temporal_output_w_, temporal_output_h_);
-        if (!upscaled_map.empty() && upscaled_map.width >= scene_map_.width &&
+        if (!upscaled_map.empty() && upscaled_map.width >= live_map_->width &&
             ensure_output_set(upscaled_map, temporal_ && temporal_->writes_output()) && record_temporal_upscale(upscaled_map)) {
             swap_scene_sets();
             bind_scene();
-            clear_scene(0u, false, false, true);
+            clear_scene(0u, false, true);
             return true;
         }
         temporal_history_valid_ = false;
@@ -833,10 +1021,10 @@ bool RendererMtl::begin_output_scene(bool resolve_msaa_only) {
     // Nebula's screens with small text are drawn at the window's resolution whatever the HUD's. Dynamic resolution's
     // rectangle: the rest of the frame (post AA's result, the 2D layer, the display picture) at the output's size,
     // whatever the step (the HUD never follows it).
-    const bool rectangle = scene_map_ != frame_extent_;
+    const bool rectangle = *live_map_ != *live_extent_;
     const bool full = temporal || rectangle || render_hud_at_output(get_render_config()) || sharp_2d_requested();
-    if (!full || output.empty() || (output.width < scene_map_.width && !rectangle) ||
-        (!temporal && !rectangle && output.width == scene_map_.width)) {
+    if (!full || output.empty() || (output.width < live_map_->width && !rectangle) ||
+        (!temporal && !rectangle && output.width == live_map_->width)) {
         return false;
     }
     return enter_output_scene(output);
@@ -850,16 +1038,22 @@ bool RendererMtl::enter_output_scene(const FrameMap& output) {
     if (!ensure_output_set(output, false)) {
         return false;
     }
-    const FramePassGeometry sampling = frame_pass_geometry(output.width, output.height, scene_map_);
+    const FramePassGeometry sampling = frame_pass_geometry(output.width, output.height, *live_map_);
     const bool display_filter = sampling.step_x == 1.0f && sampling.step_y == 1.0f;
     // The drawn part (dynamic resolution's rectangle) bounds every sample.
     const FrameMap part = scene_part();
     const SceneConversionShaderConstants constants =
         make_scene_conversion_constants(kCopyLayoutDisplay, sampling.src_x, sampling.src_y, sampling.step_x, sampling.step_y,
                                         static_cast<float>(part.width), static_cast<float>(part.height));
+    // The scene's samples end here: their resolve is sampled and the output target takes the set's place for the rest
+    // of the frame. Where the list writes the colour whole first, the pass resolves them without storing them (P-006):
+    // on a tiled GPU they never leave tile memory.
+    samples_end_ = live_->samples > 1u && scene_color_fresh_ && !samples_kept_;
+    end_scene_pass("enter_output_scene");
+    samples_end_ = false;
     swap_scene_sets();
     bind_scene();
-    const SceneClearValues clear = make_scene_clear_values(0u, 0u);
+    const SceneClearValues clear = make_scene_clear_values(0x000000FFu);
     begin_scene_pass(&clear, "enter_output_scene");
     utility_draw(pass_,
                  scene_pass_pipeline(display_filter ? mtl::UtilityShader::DisplayFilterPs : mtl::UtilityShader::SceneConversionPs,

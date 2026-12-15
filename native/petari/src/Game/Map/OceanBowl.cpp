@@ -1,6 +1,8 @@
 #include "Game/Map/OceanBowl.hpp"
+#include "Game/LiveActor/ClippingJudge.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/Render/BandStrips.hpp"
 #include "Game/Map/OceanBowlBloomDrawer.hpp"
 #include "Game/Map/OceanBowlPoint.hpp"
 #include "Game/Map/WaterAreaHolder.hpp"
@@ -157,12 +159,13 @@ void OceanBowl::movement() {
     const Vec3f& rCenter = getPoint(cCenterPoint, cCenterPoint)->mPosition;
     f32 distToPlayer = MR::calcDistanceToPlayer(mPosition);
 
-    if ((MR::isCameraInWater() && WaterAreaFunction::getCameraWaterInfo()->mOceanBowl != this) || distToPlayer > sClippingDistance + mRadius) {
-        mIsClipped = true;
+    // Not drawn when the camera is in other water or the player is far. With the switch on the waves still move then, and
+    // calcWaterInfo's height, which gameplay reads, follows them (P-191).
+    mIsClipped = (MR::isCameraInWater() && WaterAreaFunction::getCameraWaterInfo()->mOceanBowl != this) || distToPlayer > sClippingDistance + mRadius;
+    if (mIsClipped && !MR::getClippingJudge()->isRunAll()) {
         return;
     }
 
-    mIsClipped = false;
     Vec3f toPlayer(*MR::getPlayerPos());
     toPlayer.sub(rCenter);
     f32 sideDist = mSide.dot(toPlayer);
@@ -322,10 +325,11 @@ void OceanBowl::draw() const {
     }
 
     const SiteMaterial material = loadMaterial();
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
+    KeptStrips< VertexPCT4 > strips(site, mStrips);
 
     for (s32 x = 0; x < cPointNum - 1; x++) {
-        VertexPCT4* vtx = site.vertices< VertexPCT4 >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, cPointNum * 2);
+        VertexPCT4* vtx = strips.strip(cPointNum * 2);
 
         for (s32 y = 0; y < cPointNum; y++) {
             const OceanBowlPoint* pNext = getPoint(x + 1, y);
@@ -341,6 +345,7 @@ void OceanBowl::draw() const {
                       mVtxTex2Array[tex + 2], mVtxTex2Array[tex + 3], mVtxTex3Array[tex + 2], mVtxTex3Array[tex + 3]};
         }
     }
+    strips.finish();
 }
 
 SiteMaterial OceanBowl::loadMaterial() const {
@@ -349,7 +354,7 @@ SiteMaterial OceanBowl::loadMaterial() const {
     // its alpha (added under water), depth tested, not written.
 
     const bool inWater = MR::isCameraInWater();
-    GameTexture screenTexture(MR::getScreenResTIMG());
+    const GameTexture& screenTexture = MR::getScreenTexture();
     SiteMaterial material;
     material.init(NEBULA_SHADER_OCEAN_BOWL,
                        inWater ? SiteMaterial::BLEND_ADD_ALPHA : SiteMaterial::BLEND_ALPHA, NEBULA_COMPARE_LEQUAL,

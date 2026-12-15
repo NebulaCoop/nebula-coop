@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Game/Util/TextRuns.hpp"
 
 namespace Ui {
     class TextBox;
@@ -28,11 +29,14 @@ namespace NebulaText {
     // null when there is no such row.
     const char16_t* english(const char* pId);
     // A talk in the game's balloon for MessageData (Nebula_<id>), its pages in the played language: AchievementLuma
-    // (LumaGreeting, then LumaBoard); null for another id.
-    const char16_t* getTalk(const char* pId);
-    // Whether pMessage is (a page of) a talk getTalk gave.
-    bool isTalk(const char16_t* pMessage);
-    // TalkTextFormer, as a talk's page shows in pBox: a talk of getTalk's has its lines broken where they would run
-    // past the box, as the box measures them (font, size, spacing, the player's name). Other text is left alone.
-    void fitTalk(const char16_t* pMessage, Ui::TextBox* pBox);
+    // (LumaGreeting, then LumaBoard); none for another id.
+    TextRuns getTalk(const char* pId);
+    // Whether rText is the talk getTalk gave.
+    bool isTalk(const TextRuns& rText);
+    // TalkTextFormer, as a talk shows in pBox: a talk of getTalk's has its lines broken where they would run past the
+    // box, as the box measures them (font, size, spacing), and *pText is the talk then. Other text is left alone.
+    void fitTalk(TextRuns* pText, Ui::TextBox* pBox);
+    // The settings fit test (MR::checkSettingsFit): the table's column `column` in place of the played language's, no
+    // override file read; that column's language, or null past the last. -1: the played language again (null).
+    const char* checkLanguage(s32 column);
 };  // namespace NebulaText

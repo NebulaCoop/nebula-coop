@@ -1,4 +1,5 @@
 #include "Game/Sound/EffectManager.hpp"
+#include <nebula_module.h>
 #include "Game/Sound/SoundHandles.hpp"
 #include "Game/Sound/SoundMemory.hpp"
 #include "Game/Sound/StdSoundInfo.hpp"
@@ -84,7 +85,7 @@ void EffectCategory::stop() {
 void EffectCategory::stopSoundID(SoundID id) {
     if (!id.isAnonymous()) {
         for (NebulaListLink< EffectSound >* i = mSeList.getFirst(); i != mSeList.getEnd(); i = i->getNext()) {
-            if ((u32)i->getObject()->getID() == (u32)id) {
+            if (i->getObject()->getID() == id) {
                 i->getObject()->stop();
             }
         }
@@ -113,37 +114,48 @@ EffectManager::EffectManager(bool setInstance) : SoundGlobal< EffectManager >(se
     mAudience = nullptr;
     mSeqDataMgr = nullptr;
     mSeCalc = nullptr;
+    mCategoryMgrs = nullptr;
+    mCategoryCount = 0;
     mParams.init();
     mSoundActivity.init();
 }
 
+void EffectManager::setCategoryCount(u32 groupCount, NebulaArena* pArena) {
+    const u32 count = categoryCountOf(groupCount);
+    if (count > 0x7FFFFFFFu) {
+        NEBULA_PANIC("the sound data has %u effect groups", groupCount);
+    }
+    mCategoryMgrs = new (pArena, 0) EffectCategory[count];
+    mCategoryCount = static_cast< int >(count);
+}
+
 void EffectManager::setCategoryArrangement(const CategoryArrangement& arrangement) {
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < cEffectCategoryNum && i < mCategoryCount; i++) {
         mCategoryMgrs[i].setMaxActiveSe(arrangement.mItems[i].mMaxActiveSe);
         mCategoryMgrs[i].setMaxInactiveSe(arrangement.mItems[i].mMaxInactiveSe);
     }
 }
 
 void EffectManager::stop() {
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         mCategoryMgrs[i].stop();
     }
 }
 
 void EffectManager::stop(u32 fadeTime) {
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         mCategoryMgrs[i].stop(fadeTime);
     }
 }
 
 void EffectManager::stopSoundID(SoundID id) {
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         mCategoryMgrs[i].stopSoundID(id);
     }
 }
 
 void EffectManager::initParams() {
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         mCategoryMgrs[i].getParams()->init();
     }
 }
@@ -164,6 +176,10 @@ EffectSound* EffectManager::newSe_(int category, u32 priority) {
     if (category < 0) {
         category = 0;
     }
+    if (!hasCategory(category)) {
+        nebula_log("audio: an effect of group %d refused (the effects have %d categories)\n", category, mCategoryCount);
+        return nullptr;
+    }
 
     EffectCategory* categoryMgr = &mCategoryMgrs[category];
     if (!categoryMgr->acceptsNewSe_(priority)) {
@@ -181,23 +197,23 @@ EffectSound* EffectManager::newSe_(int category, u32 priority) {
 
 void EffectManager::calc() {
     mParams.calc();
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         mCategoryMgrs[i].managerCalc_();
     }
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         mCategoryMgrs[i].freeDeadSe_();
     }
 }
 
 void EffectManager::mixOut() {
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         mCategoryMgrs[i].managerMixOut_(mParams, mSoundActivity);
     }
 }
 
 int EffectManager::getNumActiveSe() const {
     int num = 0;
-    for (int i = 0; i < cEffectCategoryNum; i++) {
+    for (int i = 0; i < mCategoryCount; i++) {
         num += mCategoryMgrs[i].getNumSe();
     }
     return num;

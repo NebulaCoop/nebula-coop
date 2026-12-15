@@ -114,7 +114,7 @@ bool has_id(const MiiFields& mii) {
     return std::any_of(mii.create_id.begin(), mii.create_id.end(), [](std::uint8_t b) { return b != 0u; });
 }
 
-// A create ID a console keeps (not temporary), read from an imported record.
+// A create ID a console keeps (not none, not temporary), read from an imported record; else the library gives one.
 bool stored_id(const MiiRecord& record) {
     const auto id = std::span<const std::byte>(record).subspan(0x18, 8);
     return std::any_of(id.begin(), id.end(), [](std::byte b) { return b != std::byte{0}; }) &&
@@ -176,7 +176,11 @@ struct Library {
     MiiCollection miis;
     bool loaded = false;
     bool damaged = false;  // the file exists and is not a library: imports leave it alone
+    bool unknown = false;  // whether the file is there could not be told: nothing loaded, nothing written
 };
+
+// A test's library file whose presence cannot be told (set_mii_library_check_fails).
+std::atomic<bool> gCheckFails{false};
 
 Library& library() {
     static Library instance;
@@ -196,7 +200,16 @@ void load(Library& lib) {
         return;
     }
     std::error_code error;
-    if (std::filesystem::exists(lib.file, error)) {
+    const bool there = std::filesystem::exists(lib.file, error);
+    if (error || gCheckFails.load()) {
+        // Not "no file" (P-285): seeding from the console database would write over a library that may be there. Nothing
+        // is loaded or written, and the next ask tries again.
+        lib.loaded = false;
+        lib.unknown = true;
+        return;
+    }
+    lib.unknown = false;
+    if (there) {
         const std::vector<std::byte> bytes = read_file(lib.file);
         std::optional<MiiCollection> read =
             read_mii_library(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
@@ -362,11 +375,12 @@ MiiMergeResult merge_miis(MiiCollection& library, std::span<const MiiRecord> mii
     std::uint32_t next_time = static_cast<std::uint32_t>(
         ((std::chrono::duration_cast<std::chrono::seconds>(now).count() - 1136073600) / 4) & 0x1FFFFFFF);
     for (MiiRecord record : miis) {
-        if (!stored_id(record) || (prepare && !prepare(record))) {
+        if (prepare && !prepare(record)) {
             ++result.invalid;
             continue;
         }
-        const bool placeholder = mii_placeholder_id(record);
+        // No create ID a console keeps (none, temporary, or a tool's placeholder): one of the library's own (P-268).
+        const bool placeholder = !stored_id(record) || mii_placeholder_id(record);
         MiiFields mii = decode_wii_mii(record);
         std::size_t id_at = held.size();
         bool duplicate = false;
@@ -386,8 +400,8 @@ MiiMergeResult merge_miis(MiiCollection& library, std::span<const MiiRecord> mii
             continue;
         }
         if (placeholder || id_at != held.size()) {
-            // A create ID of its own: its type bits kept (special or not), unique in the library.
-            const std::uint32_t type = static_cast<std::uint32_t>(mii.create_id[0] & 0xE0u) << 24u;
+            // A create ID of its own: its special bit kept, never temporary, unique in the library.
+            const std::uint32_t type = static_cast<std::uint32_t>(mii.create_id[0] & 0xC0u) << 24u;
             for (;;) {
                 set_create_id(mii, (type != 0u ? type : 0x80000000u) | (next_time++ & 0x1FFFFFFFu));
                 const bool taken = std::any_of(held.begin(), held.end(),
@@ -417,6 +431,12 @@ void set_mii_library(const std::filesystem::path& file, const std::filesystem::p
     lib.loaded = false;
 }
 
+void load_mii_library() {
+    Library& lib = library();
+    const std::lock_guard<std::mutex> lock(lib.mutex);
+    load(lib);
+}
+
 std::filesystem::path mii_import_folder() {
     Library& lib = library();
     const std::lock_guard<std::mutex> lock(lib.mutex);
@@ -441,6 +461,10 @@ MiiMergeResult import_mii_files(std::span<const std::filesystem::path> files, st
         load(lib);
         if (lib.damaged) {
             if (message != nullptr) *message = "THE MII LIBRARY FILE IS DAMAGED";
+            return total;
+        }
+        if (lib.unknown) {
+            if (message != nullptr) *message = "CANNOT READ";
             return total;
         }
         miis = lib.miis;
@@ -561,5 +585,13 @@ std::vector<std::pair<unsigned, MiiFields>> take_mii_installs() {
     lib.pending.store(false, std::memory_order_relaxed);
     return std::exchange(lib.installs, {});
 }
+
+namespace detail {
+
+void set_mii_library_check_fails(bool fails) noexcept {
+    gCheckFails.store(fails);
+}
+
+}  // namespace detail
 
 }  // namespace galaxy::host

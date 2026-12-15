@@ -2,10 +2,11 @@
 #include "Game/Sound/ChordInfo.hpp"
 #include "Game/Sound/RhythmSystem.hpp"
 #include "Game/Sound/SoundEngine.hpp"
+#include <cstring>
 #include <new>
 
 namespace {
-    const SeqPoint cAdsTable[4] = {{0, 0, 0x7fff}, {0, 0, 0x7fff}, {0, 0, 0}, {0xe, 0, 0}};
+    const SeqPoint cAdsTable[4] = {{0, 0, 32767.0f / 32768.0f}, {0, 0, 32767.0f / 32768.0f}, {0, 0, 0.0f}, {0xe, 0, 0.0f}};
     const OscData cEnvOsc = {Oscillator::TARGET_VOLUME, 1.0f, nullptr, nullptr, 1.0f, 0.0f};
     const OscData cPitchEnvOsc = {Oscillator::TARGET_PITCH, 1.0f, nullptr, nullptr, 1.0f, 0.0f};
 
@@ -212,9 +213,11 @@ void MeTrack::close() {
     }
 }
 
-void MeTrack::setSeqData(const u8* pData, u32 start) {
+void MeTrack::setSeqData(const MeProgramFile* pFile, u32 start) {
     mIsLocked = false;
-    mData = pData;
+    mFile = pFile;
+    mData = meData(pFile);
+    mLevels = meLevels(pFile);
     mStackDepth = 0;
     for (u32 i = 0; i < mStackRoom; i++) {
         mStack[i] = 0;
@@ -372,7 +375,7 @@ void MeTrack::noteEvent(u32 event, SoundNote* pNote, NebulaVoice* pVoice, MeChan
     }
 }
 
-void MeTrack::setOscAdsr(s16 attack, s16 decay, s16 sustainTime, s16 sustainLevel, u16 release) {
+void MeTrack::setOscAdsr(s16 attack, s16 decay, s16 sustainTime, f32 sustainLevel, u16 release) {
     mOscParam[0] = cEnvOsc;
     mOscParam[0].mTable = &mOscPoint[0];
     mOscPoint[0].mTime = attack;
@@ -626,13 +629,16 @@ void MeTrack::autoWait() {
 }
 
 u32 MeTrack::read16() {
-    const u32 value = static_cast< u32 >(mData[mCursor]) << 8 | mData[mCursor + 1];
+    u16 value;
+    memcpy(&value, mData + mCursor, sizeof(value));
     mCursor += 2;
     return value;
 }
 
 u32 MeTrack::read24() {
-    const u32 value = static_cast< u32 >(mData[mCursor]) << 16 | static_cast< u32 >(mData[mCursor + 1]) << 8 | mData[mCursor + 2];
+    // The low 24 bits of a little-endian value.
+    u32 value = 0;
+    memcpy(&value, mData + mCursor, 3);
     mCursor += 3;
     return value;
 }
@@ -731,9 +737,9 @@ s32 MeTrack::parse() {
         const u32 attack = read16();
         const u32 decay = read16();
         const u32 sustainTime = read16();
-        const u32 sustainLevel = read16();
+        const f32 sustainLevel = mLevels[read16()];
         const u32 release = read16();
-        setOscAdsr(static_cast< s16 >(attack), static_cast< s16 >(decay), static_cast< s16 >(sustainTime), static_cast< s16 >(sustainLevel),
+        setOscAdsr(static_cast< s16 >(attack), static_cast< s16 >(decay), static_cast< s16 >(sustainTime), sustainLevel,
                    static_cast< u16 >(release));
         return 0;
     }
@@ -742,7 +748,7 @@ s32 MeTrack::parse() {
         const u32 address = read24();
         MeTrack* track = newChild(index);
         if (track != nullptr) {
-            track->setSeqData(mData, address);
+            track->setSeqData(mFile, address);
         }
         return 0;
     }
@@ -876,16 +882,16 @@ s32 MeTrack::parse() {
         mDolby = static_cast< u8 >(read8()) / 127.0f;
         return 0;
     case 0x5A:
-        mVolume = static_cast< u16 >(read16()) / 32767.0f;
+        mVolume = mLevels[read16()];
         return 0;
     case 0x5B:
-        mPitchBend = static_cast< s16 >(read16()) / 32767.0f;
+        mPitchBend = mLevels[read16()];
         return 0;
     case 0x5C:
         mTrackInfo.mBendSense = static_cast< u8 >(read8());
         return 0;
     case 0x5D:
-        mFxMix = static_cast< u16 >(read16()) / 32767.0f;
+        mFxMix = mLevels[read16()];
         return 0;
     case 0x60:  // the register the note goes to
         mTrackInfo.mNoteReg = read8();

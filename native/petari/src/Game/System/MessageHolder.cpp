@@ -10,6 +10,10 @@
 #include "Game/System/NebulaLuigiText.hpp"
 #include <cstring>
 #include "Game/System/AssetFolder.hpp"
+#include "Game/System/Arenas.hpp"
+#include "Game/System/NebulaArena.hpp"
+#include "Game/System/NebulaHost.hpp"
+#include <nebula_module.h>
 
 namespace {
     const char* const cSystemMessageArc = "/Memory/SystemMessage";
@@ -25,12 +29,12 @@ bool MessageData::getMessageDirect(TalkMessageInfo* pMessageInfo, const char* pM
     // A mod's words: a line of the game keeps its talk (camera set, sound, camera, talk and balloon type, area), a new line
     // takes the talk of the game's line it names as like, else an ordinary talk.
     const char* pLike = nullptr;
-    if (const char16_t* pWords = NebulaMods::text(pMessage, &pLike)) {
+    if (const TextRuns words = NebulaMods::text(pMessage, &pLike); !words.isNone()) {
         const s32 talkIndex = findMessageIndex(pLike != nullptr ? pLike : pMessage);
         if (talkIndex < 0 || !getMessage(pMessageInfo, static_cast< u32 >(talkIndex))) {
             *pMessageInfo = TalkMessageInfo();
         }
-        pMessageInfo->mMessage = pWords;
+        pMessageInfo->mText = words;
         return true;
     }
 
@@ -38,13 +42,12 @@ bool MessageData::getMessageDirect(TalkMessageInfo* pMessageInfo, const char* pM
     // its balloon, with its voice and camera) and Nebula's words in the played language.
     static const char cNebula[] = "Nebula_";
     if (MR::isEqualStringPrefix(pMessage, cNebula)) {
-        const char16_t* pText = NebulaText::getTalk(pMessage + sizeof(cNebula) - 1);
-        const s32 templateIndex = findMessageIndex("AstroGalaxy_Tico034");
-        if (pText == nullptr || templateIndex < 0 || static_cast< u32 >(templateIndex) >= getMessageNum()) {
+        const TextRuns text = NebulaText::getTalk(pMessage + sizeof(cNebula) - 1);
+        if (text.isNone() || mNebulaTalkIndex < 0 || static_cast< u32 >(mNebulaTalkIndex) >= getMessageNum()) {
             return false;
         }
-        getMessage(pMessageInfo, templateIndex);
-        pMessageInfo->mMessage = pText;
+        getMessage(pMessageInfo, mNebulaTalkIndex);
+        pMessageInfo->mText = text;
         return true;
     }
     s32 messageIndex = findMessageIndex(pMessage);
@@ -61,8 +64,8 @@ bool MessageData::getMessage(TalkMessageInfo* pMessageInfo, u32 index) const {
         return false;
     }
 
-    const MessageRecord& rRecord = mMessages[index];
-    pMessageInfo->mMessage = mText + rRecord.mText;
+    const MessageRecord& rRecord = mFile.getRecord(index);
+    pMessageInfo->mText = mFile.getText(index);
     pMessageInfo->mCameraSetID = rRecord.mCameraSetID;
     pMessageInfo->mSoundId = rRecord.mSoundId;
     pMessageInfo->mCameraType = rRecord.mCameraType;
@@ -70,7 +73,7 @@ bool MessageData::getMessage(TalkMessageInfo* pMessageInfo, u32 index) const {
     pMessageInfo->mAreaId = rRecord.mAreaId;
     pMessageInfo->mAlreadyReadId = rRecord.mAlreadyReadId;
     pMessageInfo->mBalloonType = rRecord.mBalloonType;
-    pMessageInfo->mMessage = NebulaLuigiText::fit(*this, index, pMessageInfo->mMessage);
+    pMessageInfo->mText = NebulaLuigiText::fit(*this, index, pMessageInfo->mText);
 
     return true;
 }
@@ -78,8 +81,8 @@ bool MessageData::getMessage(TalkMessageInfo* pMessageInfo, u32 index) const {
 TalkNode* MessageData::findNode(const char* pMessage) const {
     s32 messageIndex = findMessageIndex(pMessage);
 
-    for (u32 i = 0; i < mFile->mNodeNum; i++) {
-        TalkNode* pNode = &mNodes[i];
+    for (u32 i = 0; i < mFile.getNodeNum(); i++) {
+        TalkNode* pNode = &mFile.getNodes()[i];
 
         if (pNode->mNodeType == TalkNodeType_Message && static_cast< s32 >(pNode->mIndex) == messageIndex) {
             return pNode;
@@ -90,18 +93,36 @@ TalkNode* MessageData::findNode(const char* pMessage) const {
 }
 
 TalkNode* MessageData::getNode(u32 index) const {
-    return &mNodes[index];
+    return &mFile.getNodes()[index];
 }
 
 TalkNode* MessageData::getBranchNode(u32 index) const {
-    return &mNodes[mBranches[index]];
+    return &mFile.getNodes()[mFile.getBranches()[index]];
 }
 
 bool MessageData::isValidBranchNode(u32 index) const {
-    return mBranches[index] != cNoNode;
+    return mFile.getBranches()[index] != cNoNode;
 }
 
-MessageHolder::MessageHolder() : mSystemMessageData(nullptr), mGameMessageData(nullptr), mSceneMessageData(nullptr) {
+MessageHolder::MessageHolder()
+    : mSystemMessageData(nullptr), mGameMessageData(nullptr), mSceneMessageData(nullptr), mTextReloadTaken(0) {
+}
+
+void MessageHolder::reloadIfAsked() {
+    const u32 asked = NebulaHost::option(NEBULA_OPTION_DEV_TEXT_RELOAD);
+    if (asked == mTextReloadTaken) {
+        return;
+    }
+    mTextReloadTaken = asked;
+    if (mGameMessageData != nullptr) {
+        // Kept for the session, as the start's are.
+        NebulaArena::CurrentScope scope(Arenas::permanent());
+        if (MR::reloadArchive(::cMessageArc, Arenas::permanent()) != nullptr) {
+            mGameMessageData = new MessageData(::cMessageArc);
+            nebula_log("messages: read again (Dev Mode)\n");
+        }
+    }
+    NebulaHost::gameContext(NEBULA_CONTEXT_DEV_TEXT_READ, static_cast< s32 >(asked));
 }
 
 void MessageHolder::initSceneData() {
@@ -129,54 +150,57 @@ MessageData* MessageSystem::getSceneMessageData() {
 }
 
 MessageData::MessageData(const char* pArchiveName)
-    : mIDTable(nullptr), mFile(nullptr), mMessages(nullptr), mText(nullptr), mNodes(nullptr), mBranches(nullptr) {
+    : mIDTable(nullptr), mFile(), mIndex(), mNebulaTalkIndex(-1) {
     AssetFolder* pArchive = MR::getArchive(pArchiveName);
 
-    u8* msgData = (u8*)pArchive->getResource("Message.bmg");
+    AssetFolder::Resource message;
+    pArchive->findResource("Message.bmg", &message);
+    u8* msgData = static_cast< u8* >(message.mData);
     u8* mapData = (u8*)pArchive->getResource("MessageId.tbl");
 
     mIDTable = new Table();
     mIDTable->attach(mapData);
 
-    mFile = reinterpret_cast< const MessageFileHeader* >(msgData);
-    if (mFile->mMagic[0] != 'N' || mFile->mMagic[1] != 'M' || mFile->mMagic[2] != 'S' || mFile->mMagic[3] != 'G') {
+    const u32 size = message.mSize;
+    const MessageFileHeader* const pHeader = reinterpret_cast< const MessageFileHeader* >(msgData);
+    if (size < sizeof(MessageFileHeader) || pHeader->mMagic[0] != 'N' || pHeader->mMagic[1] != 'M' || pHeader->mMagic[2] != 'S' ||
+        pHeader->mMagic[3] != 'G') {
         NEBULA_PANIC("%s: Message.bmg the importer did not cook", pArchiveName);
     }
-    mMessages = reinterpret_cast< const MessageRecord* >(msgData + mFile->mMessageOffset);
-    mText = reinterpret_cast< const char16_t* >(msgData + mFile->mTextOffset);
-    mNodes = reinterpret_cast< TalkNode* >(msgData + mFile->mNodeOffset);
-    mBranches = reinterpret_cast< const u32* >(msgData + mFile->mBranchOffset);
-}
-
-s32 MessageData::findMessageIndex(const char* pMessage) const {
-    TableIter iter = mIDTable->findElementBinary("MessageId", pMessage);
-    if (iter == mIDTable->end()) {
-        return -1;
+    if (!mFile.attach(msgData, size)) {
+        NEBULA_PANIC("%s: Message.bmg is not whole (NMSG version %u, this game reads %u)", pArchiveName,
+                     static_cast< unsigned >(pHeader->mVersion), static_cast< unsigned >(cMessageFileVersion));
     }
 
-    s32 messageIndex = -1;
-    iter.getValue("Index", &messageIndex);
-
-    return messageIndex;
-}
-
-const char* MessageData::findMessageName(u32 index) const {
     const s32 idColumn = mIDTable->searchItemInfo("MessageId");
     const s32 indexColumn = mIDTable->searchItemInfo("Index");
     if (idColumn < 0 || indexColumn < 0) {
-        return nullptr;
+        NEBULA_PANIC("%s: MessageId.tbl has no MessageId or Index column", pArchiveName);
     }
-
-    for (int i = 0; i < mIDTable->getNumEntries(); i++) {
-        s32 value = -1;
+    const s32 rows = mIDTable->getNumEntries();
+    mIndex.reset(static_cast< u32 >(rows));
+    for (s32 i = 0; i < rows; i++) {
         const char* pName = nullptr;
-        if (mIDTable->getValueFast(i, indexColumn, &value) && static_cast< u32 >(value) == index &&
-            mIDTable->getValueFast(i, idColumn, &pName)) {
-            return pName;
+        s32 index = -1;
+        if (!mIDTable->getValueFast(i, idColumn, &pName) || !mIDTable->getValueFast(i, indexColumn, &index) || index < 0) {
+            NEBULA_PANIC("%s: MessageId.tbl row %d is not a message id and a number", pArchiveName, static_cast< int >(i));
         }
+        // The first row of an id is the one a fetch finds.
+        mIndex.add(pName, static_cast< u32 >(index));
     }
+    mNebulaTalkIndex = findMessageIndex("AstroGalaxy_Tico034");
+}
 
-    return nullptr;
+s32 MessageData::findMessageIndex(const char* pMessage) const {
+    if (pMessage == nullptr) {
+        return -1;
+    }
+    const u32 index = mIndex.find(pMessage);
+    return index == MR::NameIndex::cNoValue ? -1 : static_cast< s32 >(index);
+}
+
+const char* MessageData::findMessageName(u32 index) const {
+    return mIndex.nameOf(index);
 }
 
 void MessageHolder::initSystemData() {

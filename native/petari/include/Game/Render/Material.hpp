@@ -5,135 +5,15 @@
 #include <nebula_math.h>
 #include <nebula_model.h>
 #include "Game/Render/Clip.hpp"
+#include "Game/Render/LayoutRows.hpp"
+#include "Game/Render/MaterialSources.hpp"
+#include "Game/Render/SwapTables.hpp"
 
 class Joint;
 class Mesh;
 class Model;
 class ModelData;
 class TypedDraw;
-
-// Values fog is drawn with.
-struct FogInfo {
-    u8 mType;
-    f32 mStartZ;
-    f32 mEndZ;
-    f32 mNearZ;
-    f32 mFarZ;
-    NebulaColor8 mColor;
-};
-
-// A material's texture matrix: its animated part and how it is made.
-struct CoordMatrixInfo {
-    u8 mProjection;
-    u8 mInfo;
-    Vec mCenter;
-    TextureTransform mSRT;
-    Mtx44 mEffectMtx;
-};
-
-// The coordinate matrix mode numbers of the cooked material table.
-enum CoordMatrixMode {
-    CoordMatrixMode_None,
-    CoordMatrixMode_EnvmapBasic,
-    CoordMatrixMode_ProjmapBasic,
-    CoordMatrixMode_ViewProjmapBasic,
-    CoordMatrixMode_ViewProjmapBasic2,  // made as ViewProjmapBasic
-    CoordMatrixMode_ProjmapBasic2,      // made as ProjmapBasic
-    CoordMatrixMode_EnvmapOld,
-    CoordMatrixMode_Envmap,
-    CoordMatrixMode_Projmap,
-    CoordMatrixMode_ViewProjmap,
-    CoordMatrixMode_EnvmapOldEffectMtx,
-    CoordMatrixMode_EnvmapEffectMtx,
-};
-
-// A matrix place in a material's coordinate: the identity, or matrix n at NEBULA_COORD_MATRIX0 + n * 3.
-enum : u32 {
-    NEBULA_COORD_IDENTITY = NEBULA_NONE32,
-};
-
-class CoordMatrix {
-public:
-    CoordMatrix();
-    void calc();
-    // mInfo.mInfo: the mode in bits 0-5, the Maya SRT order in bit 7.
-    u32 getMode() const {
-        return mInfo.mInfo & 0x3F;
-    }
-
-    bool isMaya() const {
-        return ((mInfo.mInfo >> 7) & 1) != 0;
-    }
-
-    // Every other mode with a matrix has eye space as its input.
-    bool readsEye() const {
-        return getMode() != CoordMatrixMode_None && !followsView();
-    }
-
-    bool followsView() const {
-        const u32 mode = getMode();
-        return mode == CoordMatrixMode_ProjmapBasic || mode == CoordMatrixMode_ProjmapBasic2 || mode == CoordMatrixMode_Projmap ||
-               mode == CoordMatrixMode_EnvmapOldEffectMtx || mode == CoordMatrixMode_EnvmapEffectMtx;
-    }
-
-    CoordMatrixInfo& getInfo() {
-        return mInfo;
-    }
-    Mtx& getMtx() {
-        return mMtx;
-    }
-    void setEffectMtx(const Mtx mtx);
-
-    CoordMatrixInfo mInfo;
-
-private:
-    Mtx mMtx;
-};
-
-// A coordinate of a material: what generates it and through which of its matrices.
-struct MaterialCoord {
-    u8 mType;
-    u8 mSource;
-    u32 mMatrix;
-
-    void setMatrix(u32 matrix) {
-        mMatrix = matrix;
-    }
-};
-
-// A material's slot n: map n, coordinate n and matrix n.
-struct MaterialSlot {
-    u32 mTextureIndex;     // NEBULA_NONE32: no texture
-    MaterialCoord mCoord;
-    CoordMatrix* mMatrix;  // null: none; set once, its place kept while the slots grow
-};
-
-// A material's slots, as many as anything names; a slot past them grows them. A copy owns its slots and matrices.
-class MaterialSlots {
-public:
-    MaterialSlots() : mSlots(nullptr), mCount(0) {}
-    MaterialSlots(const MaterialSlots& rOther);
-    MaterialSlots& operator=(const MaterialSlots&) = delete;
-    ~MaterialSlots();
-
-    u32 count() const {
-        return mCount;
-    }
-    const MaterialSlot* find(u32 n) const {
-        return n < mCount ? &mSlots[n] : nullptr;
-    }
-    MaterialSlot& at(u32 n) {
-        if (n >= mCount) {
-            grow(n + 1);
-        }
-        return mSlots[n];
-    }
-    void grow(u32 count);
-
-private:
-    MaterialSlot* mSlots;
-    u32 mCount;
-};
 
 // A frame texture's sampler fields from a model's sampler (FRAME-MODEL 2.10).
 inline void setFrameSampler(NebulaFrameTexture& rOut, const NebulaModelSampler& rSampler) {
@@ -180,56 +60,27 @@ public:
         return mData;
     }
 
-    // Slots 0 to getSlotCount() - 1 hold every map, coordinate and matrix the material has.
+    // Slots 0 to getSlotCount() - 1 hold every map, coordinate and matrix the material has (its sources, mSources).
     u32 getSlotCount() const {
-        return mSlots.count();
+        return mSources.getSlotCount();
     }
     CoordMatrix* getCoordMatrix(u32 index) const {
-        const MaterialSlot* pSlot = mSlots.find(index);
-        return pSlot != nullptr ? pSlot->mMatrix : nullptr;
+        return mSources.getCoordMatrix(index);
     }
-    void setCoordMatrix(u32 index, const CoordMatrix& rMatrix);
-    MaterialCoord* getCoord(u32 index) {
-        touch();
-        return &mSlots.at(index).mCoord;
+    void setCoordMatrix(u32 index, const CoordMatrix& rMatrix) {
+        mSources.setCoordMatrix(index, rMatrix);
     }
     u32 getCoordCount() const {
-        return mGx->coord_count;
+        return mFileSources->coord_count;
     }
     u32 getTextureIndex(u32 map) const {
-        const MaterialSlot* pSlot = mSlots.find(map);
-        return pSlot != nullptr ? pSlot->mTextureIndex : NEBULA_NONE32;
+        return mSources.getTextureIndex(map);
     }
     void setTextureIndex(u32 map, u32 number) {
-        mSlots.at(map).mTextureIndex = number;
-        mTextureStamp++;
-    }
-    NebulaColor8* getMaterialColor(u32 index) {
-        touch();
-        return &mMaterialColor[index];
-    }
-    void setMaterialColor(u32 index, const NebulaColor8* pColor) {
-        mMaterialColor[index] = *pColor;
-        touch();
-    }
-    NebulaColor8* getAmbientColor(u32 index) {
-        touch();
-        return &mAmbientColor[index];
-    }
-    NebulaColor16* getRegisterColor(u32 index) {
-        touch();
-        return &mRegisters[index];
-    }
-    NebulaColor8* getConstantColor(u32 index) {
-        touch();
-        return &mConstants[index];
-    }
-    FogInfo* getFog() {
-        touch();
-        return &mFog;
+        mSources.setTextureIndex(map, number);
     }
     bool hasAmbient() const {
-        return (mGx->flags & NEBULA_MATERIAL_HAS_AMBIENT) != 0;
+        return (mFileSources->flags & NEBULA_SOURCES_AMBIENT) != 0;
     }
 
     bool usesMap(u32 map) const {
@@ -243,10 +94,6 @@ public:
         return channel < 4 && (mFile->light_masks[channel] & (1u << light)) != 0;
     }
 
-    void touch() {
-        mStamp++;
-    }
-
     // The form wanted, or -1 when the model was not cooked with it.
     struct FormKey {
         u8 mReplace;
@@ -258,61 +105,79 @@ public:
     s32 findForm(const FormKey& rKey) const;
     const NebulaModelFormEntry* getForm(s32 index) const;
 
-    // A form's rows as this material fills them: NEBULA_ROW_* in the form's order, vertex rows then pixel rows.
-    void fillRows(const NebulaModelFormEntry& rForm, f32 (*pOut)[4]) const;
-    // One row by its number.
-    void fillRow(u32 row, f32* pOut) const;
+    // The value of the source CROW names (NEBULA_SOURCE_*, its index), from the material's sources as they stand: `*pRows`
+    // rows (3 for a coordinate's matrix, 0 for a source the list or the cook gives). A billboard's coordinate that reads
+    // the eye is its matrix as it is: the picture's view turns it (R3.7).
+    void fillSource(u32 source, u32 index, f32 (*pOut)[4], u32* pRows) const;
+
+    // A model's own copy (Model::ownMaterial): what it hands the renderer is its own from here.
+    void startCopy();
+    // FRAME-MODEL 2.11: a material written since its load has an instance, the render thread's record
+    // of its sources' values, made at its first write. Once a list: the sources that took another value since the last
+    // list it wrote (all of them at its first write, and after a long time unnamed) go into the list. The instance's id
+    // (the material has it from when it was made: it does not depend on what is drawn first), or NEBULA_NONE32 for a
+    // material as it was loaded.
+    u32 instanceOf();
 
     const NebulaModelMatl* mFile;
-    const NebulaModelGx* mGx;  // the console's fields, until E3 step 3's last landing
+    const NebulaModelSources* mFileSources;  // what the file starts its sources from
     ModelData* mData;
     Material* mNext;
     Mesh* mMesh;
     Joint* mJoint;
     u32 mIndex;
-    MaterialSlots mSlots;
-    NebulaColor8 mMaterialColor[2];
-    NebulaColor8 mAmbientColor[2];
-    NebulaColor16 mRegisters[4];
-    NebulaColor8 mConstants[4];
-    FogInfo mFog;
-    u32 mStamp;
-    u32 mTextureStamp;
+    // What its rows are made from: colours, fog, maps, coordinates and their matrices. A setter that changes one moves
+    // its stamp (FRAME-MODEL 2.11); the getters mark nothing.
+    MaterialSources mSources;
 
     // What it has handed the renderer, form by form.
     struct FormState {
-        u32 mSlot;
-        u32 mSlotStamp;
         u32 mTable;
         u32 mTableStamp;
         u32 mTableDataStamp;
+        SwapTables mSwaps;  // the tables of draws that swap one map's image (MaterialDraw::tableOf)
         u32 mPipeline;
         u32 mPipelineState;
         u64 mPipelineLayout;  // meshLayoutKey
-        u32 mConstantsFrame;
-        u32 mConstantsStamp;
-        u32 mConstantsIndex;
-        u32 mConstantsAmbient;  // MaterialAmbient::generation() when the frame's rows were filled
+        // The form's block (material_form_register) and the record of it in the list last written.
+        u32 mFormSlot;
+        u32 mNewList;  // the list (Frame::listId) the record was made in
+        u32 mNewIndex;
+        u32 mNewInstance;
+        u32 mNewAmbient;
+        u32 mNewCamera;
         u32* mCoordRows;
         u32 mCoordRowCount;
         bool mAnalysed;
         bool mReadsAmbient;
+        bool mEyeRows;  // its block has rows the picture's view turns (NEBULA_SOURCE_EYE_ON_BILLBOARD)
     };
     FormState* formState(s32 index);
 
     FormState* mForms;
-    u32 mSourceHash;  // the model's name and its own, from frame to frame and for ray tracing
+    u32 mSourceHash;  // the model's name and its own, from frame to frame
     bool mFollowsView;
-};
+    u32 mLoadStamp;  // mSources' stamp as init left it
 
-// The light environment's ambient colours (0-1 floats): a material with its own sets them, an actor's light after that,
-// and they stay for the materials after it.
-namespace MaterialAmbient {
-    void set(u32 channel, NebulaColor8 color);
-    const f32* get(u32 channel);
-    // Moves whenever a colour takes another value.
-    u32 generation();
-}  // namespace MaterialAmbient
+    // A source of the instance and the value last written into a list.
+    struct InstanceSource {
+        u8 mSource;  // NEBULA_SOURCE_*
+        u8 mRows;
+        u16 mReserved;
+        u32 mIndex;
+        f32 mSent[3][4];
+    };
+    struct Instance {
+        u32 mId;  // given when the material is made (init, startCopy); never 0 after
+        bool mBuilt;  // mSources made (the first write)
+        u32 mSentStamp;
+        u32 mFrame;  // the list that last named it
+        bool mFresh;
+        u32 mSourceCount;
+        InstanceSource* mSources;  // every source the material's forms name that a write can change
+    };
+    Instance mInstance;
+};
 
 // Where a mesh keeps a vertex input, or the zero stream: appended to `pInputs` at pDesc->input_count, which counts it.
 void meshLayoutInput(NebulaPipelineDesc* pDesc, NebulaLayoutInput* pInputs, u16 semantic, const NebulaModelMesh& rMesh);
@@ -356,6 +221,9 @@ public:
     void setMaterialColor(u32 channel, NebulaColor8 color);
     void setAmbient(u32 channel, NebulaColor8 color);
     void setFog(f32 start, f32 end, f32 nearZ, f32 farZ, NebulaColor8 color);
+    // The fog's start and end made from the place (x, y, z) at `strength` in each picture's view (MR::calcFogStartEnd's
+    // rule), not the step's main camera: a mirror's view and a picture between two steps have their own.
+    void setFogAnchor(f32 x, f32 y, f32 z, f32 strength);
     // The draw's pipeline state in place of the material's.
     void setState(u32 state);
     u32 getState() const;
@@ -381,6 +249,7 @@ private:
         Edit_Fog = 1u << 7,
         Edit_Coord = 1u << 8,  // mCoordEdits
         Edit_Scale0 = 1u << 9,
+        Edit_FogAnchor = 1u << 10,
     };
 
     // A coordinate's rows and a map's image this set-up changes, in the frame's memory.
@@ -399,7 +268,8 @@ private:
 
     void clear();
     s32 resolveForm();
-    void applyEdits(const u32* pRows, u32 count, f32 (*pOut)[4]) const;
+    // The set-up's edits as the record's own sources, in the frame's memory.
+    const NebulaFrameSource* ownSources(u32* pCount) const;
     void drawFlat(Model* pModel, Mesh* pMesh);
     u32 constantsOf(s32 formIndex, const NebulaModelFormEntry& rForm);
     u32 tableOf(s32 formIndex, const NebulaModelFormEntry& rForm);
@@ -411,7 +281,6 @@ private:
     u32 mEdits;
     bool mHasOverride;
     bool mHasState;
-    bool mZeroAlphaRef;
     bool mCoordinateTexture;
     u32 mState;
     ImageEdit* mImageEdits;
@@ -422,6 +291,7 @@ private:
     f32 mMaterialColors[2][4];
     f32 mAmbient[2][4];
     f32 mFogValues[2][4];
+    f32 mFogAnchor[4];
     f32 mScale0[4];
     f32 mFlatColor[4];
     s32 mForm;

@@ -7,6 +7,7 @@
 #include "Game/System/NebulaArena.hpp"
 #include "Game/System/NebulaHost.hpp"
 #include <nebula_cooked_texture.h>
+#include "NebulaPaletteTexture.hpp"
 #include <nebula_game_api.h>
 #include "nebula_module.h"
 #include <cstring>

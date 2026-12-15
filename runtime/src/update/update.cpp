@@ -2,6 +2,7 @@
 // The update check's rules and its service (update.h). The platform's transport and install step are in
 // update_transport_*.cpp and update_install_*.cpp.
 #include "update_internal.h"
+#include "galaxy/path_text.h"
 
 #include "galaxy/atomic_file.h"
 #include "galaxy/platform_paths.h"
@@ -510,7 +511,10 @@ detail::Transport& transport_of(Service& s) { return s.transport != nullptr ? *s
 
 std::filesystem::path cache_path(Service& s) {
     const std::filesystem::path data = !s.data.empty() ? s.data : nebula_data_directory();
-    return data.empty() ? std::filesystem::path() : data / "update-check.json";
+    if (data.empty()) {
+        return std::filesystem::path();
+    }
+    return data / "update-check.json";
 }
 
 std::int64_t now_seconds() {
@@ -563,9 +567,9 @@ std::string format_time(std::int64_t seconds) {
     return text;
 }
 
-Kept read_kept(Service& s) {
+// update-check.json as it is on disk. Called with the service's lock released: a read never holds it (P-307).
+Kept read_kept(const std::filesystem::path& path) {
     Kept kept;
-    const std::filesystem::path path = cache_path(s);
     if (path.empty()) return kept;
     std::ifstream in(path, std::ios::binary);
     if (!in) return kept;
@@ -593,6 +597,20 @@ Kept read_kept(Service& s) {
         kept.release = std::move(release);
     }
     return kept;
+}
+
+// The kept answer in memory, read from update-check.json first when it is not: the read with the lock released, the
+// first answer set kept (P-307).
+void load_kept(Service& s) {
+    std::filesystem::path path;
+    {
+        std::lock_guard lock(s.mutex);
+        if (s.kept) return;
+        path = cache_path(s);
+    }
+    Kept read = read_kept(path);
+    std::lock_guard lock(s.mutex);
+    if (!s.kept) s.kept = std::move(read);
 }
 
 void write_kept(const std::filesystem::path& path, const Kept& kept) {
@@ -706,12 +724,19 @@ void start_check(Service& s) {
 
 void begin(std::string_view installed_version) {
     Service& s = service();
+    std::filesystem::path path;
+    {
+        std::lock_guard lock(s.mutex);
+        if (s.check) return;
+        path = cache_path(s);
+    }
+    Kept read = read_kept(path);  // the disk, with the lock released
     std::lock_guard lock(s.mutex);
     if (s.check) return;
     s.installed = std::string(installed_version);
     s.asset = detail::platform_asset(is_beta(installed_version));
     if (s.asset.empty()) return;
-    s.kept = read_kept(s);
+    s.kept = std::move(read);
     const Kept& kept = *s.kept;
     const std::int64_t now = now_seconds();
     if (!kept.enabled) return;
@@ -748,8 +773,9 @@ std::optional<Release> poll() { return offer(0); }
 
 void skip(std::string_view version) {
     Service& s = service();
+    load_kept(s);
     std::unique_lock lock(s.mutex);
-    Kept kept = s.kept ? *s.kept : read_kept(s);
+    Kept kept = s.kept ? *s.kept : Kept{};
     if (!kept.readable) kept.checked = 0;  // no answer yet: the next start checks
     if (!kept.skipped.empty() && compare_versions(kept.skipped, version) >= 0) return;
     kept.skipped = std::string(version);
@@ -760,16 +786,17 @@ void skip(std::string_view version) {
 
 bool check_enabled() {
     Service& s = service();
+    load_kept(s);
     std::lock_guard lock(s.mutex);
-    if (!s.kept) s.kept = read_kept(s);
-    return s.kept->enabled;
+    return !s.kept || s.kept->enabled;
 }
 
 void set_check_enabled(bool on) {
     Service& s = service();
+    load_kept(s);
     {
         std::lock_guard lock(s.mutex);
-        if (!s.kept) s.kept = read_kept(s);
+        if (!s.kept) s.kept = Kept{};
         if (s.kept->enabled == on) return;
         s.kept->enabled = on;
         if (!s.kept->readable) s.kept->checked = 0;  // no answer yet: the next start checks
@@ -788,6 +815,7 @@ bool check_now(std::string_view installed_version) {
         std::lock_guard check_lock(running->mutex);
         if (!running->done) return false;
     }
+    load_kept(s);
     std::lock_guard lock(s.mutex);
     if (s.check != running) return false;  // another caller started one meanwhile
     if (s.installed.empty()) {
@@ -795,7 +823,7 @@ bool check_now(std::string_view installed_version) {
         s.asset = detail::platform_asset(is_beta(installed_version));
     }
     if (s.asset.empty()) return false;
-    if (!s.kept) s.kept = read_kept(s);
+    if (!s.kept) s.kept = Kept{};  // load_kept above read the file; set again meanwhile (reset): an empty answer
     start_check(s);
     return true;
 }
@@ -974,6 +1002,89 @@ bool manifest_takes(const Manifest& manifest, std::string_view version, std::str
     return !manifest.version.empty() && manifest.version == version && compare_versions(manifest.version, installed) > 0 &&
            manifest.sha256.size() == 64u && manifest.size != 0u && manifest.size <= kMaxPackageBytes && !asset.empty() &&
            manifest.asset == asset;
+}
+
+std::filesystem::path versioned_root(const std::filesystem::path& program) {
+    if (program.empty() || !program.has_parent_path() || program.parent_path().filename() != "versions") return {};
+    const std::filesystem::path root = program.parent_path().parent_path();
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(root / "current.json", error) ||
+        !std::filesystem::is_regular_file(root / "nebula-launch", error)) {
+        return {};
+    }
+    return root;
+}
+
+bool install_versioned(const std::filesystem::path& root, const std::filesystem::path& unpacked, std::string_view running,
+                       std::string& error) {
+    namespace fs = std::filesystem;
+    std::error_code failure;
+    std::string version;
+    {
+        std::ifstream file(unpacked / "support" / "VERSION");
+        std::getline(file, version);
+    }
+    while (!version.empty() && (version.back() == '\r' || version.back() == ' ')) version.pop_back();
+    // A version is one folder name: the package's own, never a path out of versions/.
+    if (version.empty() || version == "." || version == ".." || version.find_first_of("/\\") != std::string::npos ||
+        version == running) {
+        error = "the package names no new version";
+        return false;
+    }
+    const fs::path files = unpacked / "files";
+    const fs::path launcher = unpacked / "support" / "nebula-launch";
+    const fs::path uninstaller = unpacked / "support" / "uninstall.sh";
+    if (!fs::is_directory(files, failure) || !fs::is_regular_file(launcher, failure) || !fs::is_regular_file(uninstaller, failure)) {
+        error = "the package is not whole";
+        return false;
+    }
+    const fs::path versions = root / "versions";
+    const fs::path target = versions / version;
+    const fs::path fresh = versions / (version + ".new");
+    fs::remove_all(fresh, failure);
+    fs::create_directories(fresh, failure);
+    fs::copy(unpacked / "files", fresh, fs::copy_options::recursive | fs::copy_options::copy_symlinks, failure);
+    if (failure) {
+        fs::remove_all(fresh, failure);
+        error = "could not copy the new version";
+        return false;
+    }
+    constexpr fs::perms kRunnable = fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec |
+                                    fs::perms::others_read | fs::perms::others_exec;
+    for (const char* program : {"nebula", "nebula-import"}) {
+        if (fs::is_regular_file(fresh / program, failure)) fs::permissions(fresh / program, kRunnable, failure);
+    }
+    fs::remove_all(target, failure);
+    fs::rename(fresh, target, failure);
+    if (failure) {
+        fs::remove_all(fresh, failure);
+        error = "could not put the new version in place";
+        return false;
+    }
+    for (const char* script : {"nebula-launch", "uninstall.sh"}) {
+        const fs::path next = root / (std::string(script) + ".new");
+        fs::copy_file(unpacked / "support" / script, next, fs::copy_options::overwrite_existing, failure);
+        if (!failure) fs::permissions(next, kRunnable, failure);
+        if (!failure) fs::rename(next, root / script, failure);
+        if (failure) {
+            fs::remove(next, failure);
+            fs::remove_all(target, failure);
+            error = std::string("could not replace ") + script;
+            return false;
+        }
+    }
+    const std::string current = "{\n  \"version\": \"" + version + "\",\n  \"previous\": \"" + std::string(running) + "\"\n}\n";
+    if (!galaxy::io::write_file_atomically(root / "current.json", current)) {
+        fs::remove_all(target, failure);
+        error = "could not write current.json";
+        return false;
+    }
+    // install.sh keeps only the new version; the running one stays too, for the game now running and for rollback.
+    for (const fs::directory_entry& entry : fs::directory_iterator(versions, failure)) {
+        const std::string name = galaxy::path_text(entry.path().filename());
+        if (name != version && name != running) fs::remove_all(entry.path(), failure);
+    }
+    return true;
 }
 
 void set_transport_for_tests(Transport* transport) { service().transport = transport; }

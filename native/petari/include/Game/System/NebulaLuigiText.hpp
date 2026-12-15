@@ -10,77 +10,85 @@ class MessageData;
 // lost-Luigi mission's lines stay as the game has them. Only this game's player counts, so in co-op each player reads
 // the lines for their own character.
 namespace NebulaLuigiText {
-    // pText (the game's text for its message `index` in rData), or for a Luigi player and a line above, a copy without
+    // rText (the game's text for its message `index` in rData), or for a Luigi player and a line above, the text without
     // the pages that name Luigi (System_PlayerName100, in the played language).
-    const char16_t* fit(const MessageData& rData, u32 index, const char16_t* pText);
+    TextRuns fit(const MessageData& rData, u32 index, const TextRuns& rText);
 
-    // Whether the `units` units at pText (no tag cut in two) name pName outside a tag.
-    inline bool names(const char16_t* pText, s32 units, const char16_t* pName) {
-        for (s32 at = 0; at < units;) {
-            if (pText[at] == cMessageTagEscape && at + 1 < units) {
-                const s32 tag = getMessageTagUnits(pText[at + 1]);
-                at += tag > 0 ? tag : 1;
+    // Whether a next-page tag (<1:1>) is the run.
+    inline bool isPageRun(const TextRuns& rText, const MessageRun& rRun) {
+        return rRun.mKind == MessageRunKind_Tag && rText.getTag(rRun).mGroup == MessageTagGroup_Display &&
+               rText.getTag(rRun).mTag == cMessageTagNextPage;
+    }
+
+    // Whether the runs first to end of rText name pName (its code points, 0 after them) outside a tag: text runs next to
+    // each other read as one, a tag ends a word.
+    inline bool names(const TextRuns& rText, u32 first, u32 end, const char32_t* pName) {
+        for (u32 run = first; run < end; run++) {
+            if (rText.mRuns[run].mKind != MessageRunKind_Text) {
                 continue;
             }
-            s32 i = 0;
-            while (pName[i] != 0 && at + i < units && pText[at + i] == pName[i]) {
-                i++;
+            for (u32 code = 0; code < rText.mRuns[run].mCount; code++) {
+                u32 atRun = run;
+                u32 atCode = code;
+                u32 i = 0;
+                while (pName[i] != 0) {
+                    while (atRun < end && rText.mRuns[atRun].mKind == MessageRunKind_Text && atCode >= rText.mRuns[atRun].mCount) {
+                        atRun++;
+                        atCode = 0;
+                    }
+                    if (atRun >= end || rText.mRuns[atRun].mKind != MessageRunKind_Text ||
+                        rText.getText(rText.mRuns[atRun])[atCode] != pName[i]) {
+                        break;
+                    }
+                    atCode++;
+                    i++;
+                }
+                if (pName[i] == 0) {
+                    return true;
+                }
             }
-            if (pName[i] == 0) {
-                return true;
-            }
-            at++;
         }
         return false;
     }
 
-    // pSrc into pDst (`capacity` units with the terminator) without its pages (each up to and with its next-page tag,
-    // <1:1>) that name pName outside a tag; its length, or -1 when it does not fit, pName is empty or every page names it.
-    inline s32 dropPagesNaming(char16_t* pDst, s32 capacity, const char16_t* pSrc, const char16_t* pName) {
-        if (pName == nullptr || pName[0] == 0) {
+    // rSrc's runs into pDst (`capacity` runs) without its pages (each up to and with its next-page tag) that name pName
+    // outside a tag; the number of runs, or -1 when they do not fit, pName is empty or every page names it. The runs
+    // still name rSrc's code points and tags, so the text is rSrc with pDst for its runs.
+    inline s32 dropPagesNaming(MessageRun* pDst, u32 capacity, const TextRuns& rSrc, const char32_t* pName) {
+        if (pName == nullptr || pName[0] == 0 || rSrc.isNone()) {
             return -1;
         }
-        s32 length = 0;
-        // Where the kept text's last next-page tag starts: a dropped last page takes it with it.
+        u32 length = 0;
+        // Where the kept text's last next-page tag is: a dropped last page takes it with it.
         s32 lastPageTag = -1;
         bool kept = false;
-        while (*pSrc != 0) {
+        for (u32 first = 0; first < rSrc.mRunNum;) {
             // The page: up to and with its next-page tag, or to the end.
-            s32 units = 0;
+            u32 end = first;
             bool pageTag = false;
-            while (pSrc[units] != 0) {
-                if (pSrc[units] == cMessageTagEscape && pSrc[units + 1] != 0) {
-                    const s32 tag = getMessageTagUnits(pSrc[units + 1]);
-                    pageTag = pSrc[units + 1] == cMessageTagNextPageHead && pSrc[units + 2] == cMessageTagNextPage;
-                    units += tag > 0 ? tag : 1;
-                    if (pageTag) {
-                        break;
-                    }
-                } else {
-                    units++;
+            while (end < rSrc.mRunNum) {
+                pageTag = isPageRun(rSrc, rSrc.mRuns[end++]);
+                if (pageTag) {
+                    break;
                 }
             }
-            if (names(pSrc, units, pName)) {
+            if (names(rSrc, first, end, pName)) {
                 if (!pageTag && lastPageTag >= 0) {
-                    length = lastPageTag;
+                    length = static_cast< u32 >(lastPageTag);
                     lastPageTag = -1;
                 }
             } else {
-                if (length + units >= capacity) {
+                if (length + (end - first) > capacity) {
                     return -1;
                 }
-                for (s32 i = 0; i < units; i++) {
-                    pDst[length++] = pSrc[i];
+                for (u32 run = first; run < end; run++) {
+                    pDst[length++] = rSrc.mRuns[run];
                 }
-                lastPageTag = pageTag ? length - 3 : -1;
+                lastPageTag = pageTag ? static_cast< s32 >(length) - 1 : -1;
                 kept = true;
             }
-            pSrc += units;
+            first = end;
         }
-        if (!kept) {
-            return -1;
-        }
-        pDst[length] = 0;
-        return length;
+        return kept ? static_cast< s32 >(length) : -1;
     }
 };  // namespace NebulaLuigiText

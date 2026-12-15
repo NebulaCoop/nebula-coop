@@ -123,6 +123,27 @@ u32 LumaSaveChunk::getSignature() const {
     return cSignature;
 }
 
+const char* LumaSaveChunk::getRecordName() const {
+    return "luma";
+}
+
+void LumaSaveChunk::writeRecord(SaveWriter& rWriter) const {
+    // A file that does not fit its room already is made again with more (SaveDataHandler): nothing said for it.
+    if (rWriter.isOver()) {
+        return;
+    }
+    // Too big for the room (serialize says so and writes nothing): an empty record.
+    const s32 written = serialize(rWriter.getBuffer() + rWriter.getPosition(), static_cast< u32 >(rWriter.getAvailable()));
+    (void)rWriter.take(written);
+}
+
+ChunkRead LumaSaveChunk::readRecord(SaveReader& rReader) {
+    const s32 size = rReader.getAvailable();
+    const ChunkRead result = deserialize(rReader.getCursor(), static_cast< u32 >(size));
+    rReader.skip(size);
+    return result;
+}
+
 s32 LumaSaveChunk::serialize(u8* pData, u32 size) const {
     const u32 needed = getDataSize();
     if (needed > size) {
@@ -143,11 +164,11 @@ s32 LumaSaveChunk::serialize(u8* pData, u32 size) const {
     return static_cast< s32 >(needed);
 }
 
-s32 LumaSaveChunk::deserialize(const u8* pData, u32 size) {
+ChunkRead LumaSaveChunk::deserialize(const u8* pData, u32 size) {
     initializeData();
     // A file saved when the data did not fit (serialize gave 0): no mods' data, nothing broken.
     if (size == 0) {
-        return 0;
+        return ChunkRead::Ok;
     }
     // Broken: said once. No memory for mods' data: the values are not there this time. Either way the file's game
     // data loads.
@@ -156,7 +177,7 @@ s32 LumaSaveChunk::deserialize(const u8* pData, u32 size) {
         fileNumber(file);
         sayFile(cCodeBroken, "Save.ChunkBroken", file);
     }
-    return 0;
+    return ChunkRead::Ok;
 }
 
 LumaSaveChunk::Result LumaSaveChunk::parse(const u8* pData, u32 size) {
@@ -252,27 +273,8 @@ void LumaSaveChunk::initializeData() {
     mNewer = false;
 }
 
-bool LumaSaveChunk::findInFile(const u8* pFile, u32 size, u32* pAt, u32* pChunkSize) {
-    if (pFile == nullptr || size < 4) {
-        return false;
-    }
-    u32 at = 4;
-    for (u32 i = 0; i < pFile[1]; i++) {
-        if (size - at < BinaryDataChunk::cDataOffset) {
-            return false;
-        }
-        const u32 chunkSize = MR::loadSaveU32(pFile + at + BinaryDataChunk::cSize);
-        if (chunkSize < BinaryDataChunk::cDataOffset || chunkSize > size - at) {
-            return false;
-        }
-        if (MR::loadSaveU32(pFile + at + BinaryDataChunk::cSignature) == cSignature) {
-            *pAt = at;
-            *pChunkSize = chunkSize;
-            return true;
-        }
-        at += chunkSize;
-    }
-    return false;
+bool LumaSaveChunk::findInFile(const u8* pFile, u32 size, u32* pSizeAt, u32* pDataAt, u32* pDataSize) {
+    return BinaryDataChunkHolder::findRecord(pFile, size, "luma", pSizeAt, pDataAt, pDataSize);
 }
 
 void LumaSaveChunk::forEachMod(void (*pFn)(void* pUser, const char* pId, u32 idLength, u32 bytes), void* pUser) const {

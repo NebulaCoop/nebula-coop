@@ -4,6 +4,8 @@
 #include "galaxy/render/renderer_common.h"
 #include "galaxy/render/post_process_settings.h"
 #include "galaxy/platform_time.h"
+#include "galaxy/precise_wait.h"
+#include "galaxy/render/present_clock.h"
 
 #if defined(_WIN32)
 #include "galaxy/windows_api.h"
@@ -19,18 +21,21 @@
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <iostream>
+#include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 namespace galaxy::render {
 
-// The capture shader (captures and the frame shown): samples the frame inside the capture's rectangle and writes the
-// channels the picture carries (SceneConversionShaderConstants). Colour stays in floating point; the target's format
-// rounds it once.
+// The capture shader (captures and the frame shown): samples the frame inside the capture's rectangle and writes every
+// channel (the picture's view reads the ones the game asked for, frame_copy_channels). Colour stays in floating point;
+// the target's format rounds it once.
 static constexpr char kConvPs[] = R"HLSL(
 cbuffer C : register(b0) {
     float4 src_xform;  // the rectangle's origin in frame pixels, then frame pixels per picture pixel
-    uint channels;     // NebulaTargetChannels; 4 the frame shown (not named `layout`: glslang's HLSL reserves it)
+    uint channels;     // 4 the frame shown, else 0 (not named `layout`: glslang's HLSL reserves it)
     float src_limit_x; // the source's pixels holding the picture (0: all of them)
     float src_limit_y;
 };
@@ -60,15 +65,7 @@ float4 main(V v) : SV_Target {
     }
     // A texture's channels are levels; the frame shown keeps light past white for a float picture (HDR output; an 8- or
     // 10-bit one clamps it as it writes).
-    c = channels == 4u ? max(c, 0.0) : saturate(c);
-    if (channels == 1u) {          // alpha in every channel
-        c = c.aaaa;
-    } else if (channels == 2u) {   // red in every channel
-        c = c.rrrr;
-    } else if (channels >= 3u) {   // colour, opaque
-        c.a = 1.0;
-    }
-    return c;
+    return channels == 4u ? max(c, 0.0) : saturate(c);
 }
 )HLSL";
 
@@ -98,6 +95,31 @@ float4 main(float4 pos : SV_Position) : SV_Target {
         discard;
     }
     return c;
+}
+)HLSL";
+
+// HDR output's 2D layer start without MSAA (layer_start_shader_source): the float scene into the layer and its kept start
+// in one draw, scene_conversion_shader_source's one tap a pixel with every channel ended at white.
+static constexpr char kLayerStartPs[] = R"HLSL(
+cbuffer C : register(b0) {
+    float4 src_xform;
+    uint channels;
+    float src_limit_x;
+    float src_limit_y;
+};
+Texture2D srctex : register(t0);
+SamplerState s_lin : register(s0);
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+struct Out { float4 layer : SV_Target0; float4 start : SV_Target1; };
+Out main(V v) {
+    float2 dims;
+    srctex.GetDimensions(dims.x, dims.y);
+    const float2 limit = src_limit_x > 0.0 ? float2(src_limit_x, src_limit_y) : dims;
+    const float2 centre = src_xform.xy + v.pos.xy * src_xform.zw;
+    Out o;
+    o.layer = saturate(srctex.SampleLevel(s_lin, clamp(centre, 0.5, limit - 0.5) / dims, 0));
+    o.start = o.layer;
+    return o;
 }
 )HLSL";
 
@@ -205,6 +227,10 @@ std::string_view layer_merge_shader_source() noexcept {
     return std::string_view{kLayerMergePs, sizeof(kLayerMergePs) - 1u};
 }
 
+std::string_view layer_start_shader_source() noexcept {
+    return std::string_view{kLayerStartPs, sizeof(kLayerStartPs) - 1u};
+}
+
 SceneConversionShaderConstants make_scene_conversion_constants(std::uint8_t channels, float src_x, float src_y,
                                                                float step_x, float step_y, float limit_x,
                                                                float limit_y) noexcept {
@@ -215,10 +241,10 @@ std::string_view constants_watch_shader_source() noexcept {
     return std::string_view{kConstantsWatchCs, sizeof(kConstantsWatchCs) - 1u};
 }
 
-SceneClearValues make_scene_clear_values(std::uint32_t rgba, std::uint8_t frame_format) noexcept {
+SceneClearValues make_scene_clear_values(std::uint32_t rgba) noexcept {
     const std::uint32_t r = rgba >> 24u, g = (rgba >> 16u) & 255u;
     const std::uint32_t b = (rgba >> 8u) & 255u;
-    const std::uint32_t a = (frame_format & 1u) != 0u ? rgba & 255u : 255u;
+    const std::uint32_t a = rgba & 255u;
     return {{{static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f,
               static_cast<float>(b) / 255.0f, static_cast<float>(a) / 255.0f}},
             0.0f};
@@ -286,6 +312,31 @@ SamplerSlotCache::Allocation SamplerSlotCache::get_or_allocate(const SamplerSlot
     return {index, true};
 }
 
+SamplerSlotCache::Allocation SamplerSlotCache::get_within(const SamplerSlotKey& key, unsigned limit) {
+    if (const auto it = slots_.find(key); it != slots_.end()) {
+        return {it->second, false};
+    }
+    if (cursor_ < limit) {
+        return get_or_allocate(key);
+    }
+    // Full: the made sampler of the same settings, filter and wrap whose levels and bias lie nearest, else the default.
+    unsigned best = kSamplerReservedSlots - 1u;
+    float best_distance = INFINITY;
+    for (const auto& [made, index] : slots_) {
+        if (made.config != key.config || made.sampler.filter != key.sampler.filter) {
+            continue;
+        }
+        const float distance = std::fabs(made.sampler.lod_bias - key.sampler.lod_bias) +
+            std::fabs(made.sampler.min_lod - key.sampler.min_lod) + std::fabs(made.sampler.max_lod - key.sampler.max_lod);
+        if (distance < best_distance || (distance == best_distance && index < best)) {
+            best_distance = distance;
+            best = index;
+        }
+    }
+    ++nears_;
+    return {best, false, true};
+}
+
 PresentPacer::PresentPacer() noexcept : frequency_(galaxy::qpc_frequency()) {}
 
 PresentPacer::~PresentPacer() {
@@ -336,7 +387,7 @@ void PresentPacer::sleep_before(double remaining_ms) {
 // The longest wait for a present's slot at the frame-rate cap.
 constexpr double kSmoothPresentMaxWaitUs = 2000.0;
 
-double PresentPacer::pace(unsigned vsync_interval, float max_fps) {
+double PresentPacer::pace(unsigned vsync_interval, float max_fps, bool hold) {
     // Gameplay is paced by the frame clock. A bounded render-thread wait
     // smooths the handoff to DXGI when a frame edge arrives a little early; the cap
     // keeps it from throttling the producer or hiding missing pictures behind
@@ -366,7 +417,10 @@ double PresentPacer::pace(unsigned vsync_interval, float max_fps) {
         now + static_cast<std::int64_t>(
                   (static_cast<double>(frequency_) * kSmoothPresentMaxWaitUs) /
                   1'000'000.0);
-    if (now < target && now < wait_limit) {
+    if (hold && now < target) {
+        galaxy::PreciseWait::for_this_thread().until(target);
+        now = galaxy::qpc_now();
+    } else if (now < target && now < wait_limit) {
         const double remaining_ms =
             static_cast<double>(std::min<std::int64_t>(target, wait_limit) - now) * 1000.0 /
             static_cast<double>(frequency_);
@@ -380,11 +434,57 @@ double PresentPacer::pace(unsigned vsync_interval, float max_fps) {
 
     const auto max_lag =
         static_cast<std::int64_t>(ticks_per_frame * 2.0);
+    // Holding, the next slot counts from this present's own moment: a late present never lets the next come closer.
     last_qpc_ =
-        now < target
+        (hold || now < target)
             ? now
             : ((now - target > max_lag) ? now : target);
     return wait_ms;
+}
+
+namespace {
+[[nodiscard]] const char* refresh_kind_name(RefreshKind kind) noexcept {
+    return kind == RefreshKind::kVariable ? "variable" : kind == RefreshKind::kFixed ? "fixed" : "not known";
+}
+}  // namespace
+
+bool RefreshAnswer::update(double mode_hz, bool can_vary, bool ask, RefreshKind system, double shortest_s) {
+    question_.told(system, shortest_s);
+    if (ask || std::abs(mode_hz - asked_mode_hz_) >= 0.5) {
+        // A new question, and point 2's margin measured again on the display it is now on.
+        asked_mode_hz_ = mode_hz;
+        question_.ask(held_period(mode_hz, galaxy::qpc_frequency()));
+        galaxy::PreciseWait::for_this_thread().lateness().reset();
+        proved_ = RefreshKind::kUnknown;
+    }
+    if (question_.proved() != proved_) {
+        proved_ = question_.proved();
+        std::cerr << "[pacing] the presents prove the display " << refresh_kind_name(proved_) << '\n';
+    }
+    const bool variable = question_.varies(can_vary);
+    if (variable != variable_) {
+        if (variable) {
+            std::cerr << "[pacing] vrr " << mode_hz << " Hz cap " << cap_hz(mode_hz)
+                      << (system != RefreshKind::kUnknown ? " (the system says)\n" : " (the presents prove)\n");
+        } else {
+            std::cerr << "[pacing] vrr off\n";
+        }
+    }
+    variable_ = variable;
+    g_variable_refresh.store(variable, std::memory_order_relaxed);
+    g_refresh_kind.store(static_cast<std::uint8_t>(system != RefreshKind::kUnknown ? system : proved_),
+                         std::memory_order_relaxed);
+    return variable;
+}
+
+double RefreshAnswer::cap_hz(double mode_hz) const {
+    return question_.cap_hz(mode_hz, galaxy::PreciseWait::for_this_thread().lateness().percentile_999_s(kStartMarginSeconds));
+}
+
+double RefreshAnswer::probe(bool can_vary, bool vsync, bool hears) {
+    const double hz = question_.probing(can_vary, vsync, hears) ? question_.probe_hz(galaxy::qpc_frequency()) : 0.0;
+    g_refresh_probe_hz.store(hz, std::memory_order_relaxed);
+    return hz;
 }
 
 namespace {
@@ -410,20 +510,28 @@ std::string dxgi_driver_version(IDXGIAdapter* adapter) {
 #endif
 
 void write_ppm_async(std::string path, std::vector<std::uint8_t> rgb, unsigned width, unsigned height) {
-    {
-        const std::lock_guard<std::mutex> hold(g_picture_files_lock);
-        ++g_picture_files_open;
+    const auto write = [](const std::string& to, const std::vector<std::uint8_t>& pixels, unsigned w, unsigned h) {
+        std::ofstream out(to, std::ios::binary | std::ios::trunc);
+        out << "P6\n" << w << ' ' << h << "\n255\n";
+        out.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+    };
+    // Shared, so a thread that cannot be made leaves the pixels here to write.
+    const auto pixels = std::make_shared<const std::vector<std::uint8_t>>(std::move(rgb));
+    // The lock is held while the thread is made: its count down waits for the count up below.
+    std::unique_lock<std::mutex> hold(g_picture_files_lock);
+    try {
+        std::thread([path, pixels, width, height, write] {
+            write(path, *pixels, width, height);
+            const std::lock_guard<std::mutex> done(g_picture_files_lock);
+            --g_picture_files_open;
+            g_picture_files_done.notify_all();
+        }).detach();
+    } catch (const std::system_error&) {
+        hold.unlock();
+        write(path, *pixels, width, height);  // no thread: written here
+        return;
     }
-    std::thread([path = std::move(path), rgb = std::move(rgb), width, height] {
-        {
-            std::ofstream out(path, std::ios::binary | std::ios::trunc);
-            out << "P6\n" << width << ' ' << height << "\n255\n";
-            out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
-        }
-        const std::lock_guard<std::mutex> hold(g_picture_files_lock);
-        --g_picture_files_open;
-        g_picture_files_done.notify_all();
-    }).detach();
+    ++g_picture_files_open;
 }
 
 // The scene's words (post_process_settings.h): here beside write_capture_rows, since the shader tools build this

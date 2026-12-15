@@ -1,10 +1,9 @@
 #include "Game/Screen/StarPointerController.hpp"
 #include "Game/Screen/StarPointerDirector.hpp"
+#include "Game/Screen/StarPointerSpace.hpp"
 #include "Game/Util/PlayerInputUtil.hpp"
 #include "Game/Util/MathUtil.hpp"
-#include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/StarPointerUtil.hpp"
-#include "Game/System/NebulaFrameClock.hpp"
 
 namespace {
     const s32 hIsOutScreenCounter = 5;
@@ -14,9 +13,9 @@ PointerInfo::PointerInfo() : mPos(0.0f, 0.0f), mInScreen(), mViewDistZ() {
 }
 
 StarPointerController::StarPointerController()
-    : mPadChannel(-1), mScreenPos(0.0f, 0.0f), mOutScreenTime(), mNextPastPosition(), mNextPastPointNum(),
-      mScreenDist(), mScreenSpeed(), mScreenVel(0.0f, 0.0f), mWorldVel(0.0f, 0.0f, 0.0f), mWorldPos(0.0f, 0.0f, 0.0f) {
-    mNextPastPosition = new Vec2f[16];
+    : mPadChannel(-1), mScreenPos(0.0f, 0.0f), mOutScreenTime(), mNextPastPosition(0.0f, 0.0f), mNextPastPointNum(),
+      mScreenDist(), mScreenSpeed(), mScreenVel(0.0f, 0.0f), mScreenDelta(0.0f, 0.0f), mRulePos(0.0f, 0.0f), mPastRulePos(0.0f, 0.0f),
+      mWorldVel(0.0f, 0.0f, 0.0f), mWorldPos(0.0f, 0.0f, 0.0f) {
 }
 
 bool StarPointerController::isOutScreenLong() const {
@@ -36,8 +35,7 @@ void StarPointerController::movement(bool isQueried) {
 // The point of the world under the pointer and its view depth, from the scene query (docs/engine/CONSOLE-FREE.md,
 // section 3) with the step's camera; a pointer outside the screen keeps its last point.
 void StarPointerController::updateWorldPos(bool isQueried) {
-    if (isQueried && MR::isInRange(mInfo.mPos.x, 0.0f, MR::getScreenWidth() - 1) &&
-        MR::isInRange(mInfo.mPos.y, 0.0f, MR::getScreenHeight() - 1)) {
+    if (isQueried && StarPointerSpace::isOnScreen(mInfo.mPos)) {
         MR::calcScenePointUnderScreen(&mWorldPos, mInfo.mPos, MR::getStarPointerViewMtx(), MR::getStarPointerProjMtx());
         mInfo.mViewDistZ = calcViewDistanceZ(mWorldPos, MR::getStarPointerViewMtx());
     }
@@ -51,20 +49,16 @@ void StarPointerController::updateWorldPos(bool isQueried) {
 }
 
 void StarPointerController::storePastPointingData() {
-    s32 pastCount = MR::min(MR::getPointerPastCount(mPadChannel), 16);
-    mNextPastPointNum = pastCount;
-
-    for (s32 idx = 0; idx < pastCount; idx++) {
-        calcPastPointingPosOnScreen(&mNextPastPosition[idx], idx);
+    mNextPastPointNum = MR::getPointerPastCount(mPadChannel) > 0 ? 1 : 0;
+    if (mNextPastPointNum != 0) {
+        calcPastPointingPosOnScreen(&mNextPastPosition, 0);
     }
 }
 
 void StarPointerController::calcPastPointingPosOnScreen(Vec2f* pPos, s32 idx) const {
-    MR::getPointerPastPos(pPos, idx, mPadChannel);
-    pPos->x += 1.0f;
-    pPos->y += 1.0f;
-    pPos->x *= MR::getScreenWidth() * 0.5f;
-    pPos->y *= static_cast< s32 >(NebulaFrameClock::cScreenLines) * 0.5f;
+    Vec2f picture;
+    MR::getPointerPastPos(&picture, idx, mPadChannel);
+    StarPointerSpace::pictureToScreen(pPos, picture);
 }
 
 void StarPointerController::updatePointerInfo() {
@@ -73,8 +67,12 @@ void StarPointerController::updatePointerInfo() {
         vec.x = mInfo.mPos.x;
         vec.y = mInfo.mPos.y;
 
+        mPastRulePos.set(mRulePos);
         if (mInfo.mInScreen && 10.0f < mScreenVel.length()) {
             forcePointerOut();
+            if (mInfo.mPos.x != vec.x || mInfo.mPos.y != vec.y) {
+                StarPointerSpace::screenToRules(&mRulePos, mInfo.mPos);
+            }
         }
 
         mInfo.mInScreen = false;
@@ -82,17 +80,23 @@ void StarPointerController::updatePointerInfo() {
         updateAdditionalInfo();
     } else {
         mScreenPos.set(mInfo.mPos);
+        mPastRulePos.set(mRulePos);
         mInfo.mInScreen = true;
-        mInfo.mPos.set(mNextPastPosition[0]);
+        mInfo.mPos.set(mNextPastPosition);
         StarPointerFunction::forceInsideScreenEdge(&mInfo.mPos);
+        Vec2f picture;
+        MR::getPointerPastPos(&picture, 0, mPadChannel);
+        StarPointerSpace::pictureToRules(&mRulePos, picture);
         mScreenDist = MR::getPointerDistance(mPadChannel);
         updateAdditionalInfo();
     }
 }
 
 void StarPointerController::updateAdditionalInfo() {
-    mScreenVel.set(mInfo.mPos);
-    mScreenVel.sub(mScreenPos);
+    mScreenDelta.set(mInfo.mPos);
+    mScreenDelta.sub(mScreenPos);
+    mScreenVel.set(mRulePos);
+    mScreenVel.sub(mPastRulePos);
     mScreenSpeed = mScreenVel.length();
     mWorldVel.set< f32 >(mScreenVel.x, -mScreenVel.y, 0.0f);
     Pos3f mtx;

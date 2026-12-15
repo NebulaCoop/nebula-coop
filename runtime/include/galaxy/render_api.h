@@ -68,8 +68,10 @@ std::string startup_failure();
 void set_frame_end_presents(bool enabled) noexcept;
 
 // Walks the frame list attached (attach_frame_list) and optionally presents: the newest picture, or black when
-// `black`. Nothing attached: at most a present.
-void render_frame(bool present_swap_chain = true, bool black = false);
+// `black`. Nothing attached: at most a present. `list_shows`: the game shows the attached list's picture (the frame
+// clock shows a picture and the start does not skip frames), so with in-between pictures its sequence starts as it
+// arrives (I-004); otherwise it is shown by the present the next step asks for.
+void render_frame(bool present_swap_chain = true, bool black = false, bool list_shows = false);
 // Simulation thread, as each step starts: the moment its step clock set for it (qpc_now() ticks). The frame the next
 // render_frame hands over arrives at that moment for the interpolation's clock, not when the thread got to run: a late
 // wake would otherwise move the frame's place in time. Used once; 0 or none: render_frame's own time.
@@ -89,9 +91,21 @@ bool finish_pictures(std::uint32_t limit_ms);
 // from an earlier run (a load, not a compile), so nothing need wait for them.
 struct PipelineProgress {
     std::uint32_t done = 0u, left = 0u;
+    // Forms the start's set left for a load's wait (the narrow scene's motion forms, texture target forms no run has drawn):
+    // made only while a scene's load waits for its pipelines, which then waits for these too.
+    std::uint32_t later = 0u;
     bool warm = false;
 };
 [[nodiscard]] PipelineProgress pipeline_progress() noexcept;
+// While a scene's load waits for its pipelines: the pipeline workers at the normal priority, not the lowest. Any thread.
+void set_pipelines_hurried(bool hurried) noexcept;
+// Deterministic runs, at a scene's load gate: the render thread makes every pipeline registered so far and every form left
+// for a load before its next picture (the workers hurried, the render thread waiting), so the scene's pictures find them made. Any thread.
+void drain_pipelines() noexcept;
+// The start check (P-346): the walks count their draws from here on, and the draws drawn so far (read once the render
+// thread is idle).
+void count_every_draw(bool on) noexcept;
+[[nodiscard]] std::uint64_t draws_counted() noexcept;
 [[nodiscard]] TextureStore& textures() noexcept;
 // The list the next render_frame hands over.
 void attach_frame_list(NebulaFrameList* list) noexcept;
@@ -184,11 +198,13 @@ void home_menu_point(unsigned answer) noexcept;
 void home_menu_choose(unsigned answer) noexcept;
 [[nodiscard]] bool native_window_input_captured() noexcept;
 // `was_down` is Win32 LPARAM bit 30. Repeated F1 messages are consumed without
-// toggling so keyboard autorepeat cannot flap the overlay.
+// toggling so keyboard autorepeat cannot flap the overlay. `shift`: a Shift key was held (Shift+Tab turns the
+// settings back a page).
 [[nodiscard]] bool native_settings_handle_window_key(
     std::uintptr_t virtual_key,
     bool was_down,
-    std::uint32_t normalized = 0u);
+    std::uint32_t normalized = 0u,
+    bool shift = false);
 // A key from a controller.
 bool native_settings_pad_key(std::uintptr_t virtual_key);
 // A mouse button while a binding waits for its input: true when it took it.
@@ -205,7 +221,12 @@ void native_settings_files_dropped(std::vector<std::filesystem::path> files);
 // that restarts the game is not made again.
 [[nodiscard]] std::vector<std::filesystem::path> native_settings_take_launch_imports();
 [[nodiscard]] bool native_settings_launch_imports_taken() noexcept;
-void native_settings_window_resized(unsigned width, unsigned height);
+// The player dragged the window to `width` x `height` on `monitor` (the device name the settings keep; empty: unknown):
+// the windowed size and the monitor, saved.
+void native_settings_window_resized(unsigned width, unsigned height, const char* monitor);
+// The system took the window into or out of full screen (macOS's green button, Window menu, Escape): DISPLAY MODE is
+// `mode` (kDisplayWindowed or kDisplayBorderless), saved (P-105).
+void native_settings_display_mode_changed(unsigned mode);
 // The graphics device lost at the renderer's next frame, as a driver reset loses it (an extension's lose_gpu_device).
 void lose_gpu_device() noexcept;
 // True while the renderer makes a new graphics device after a loss (a test run's stall watchdog leaves that time out).
@@ -241,7 +262,8 @@ struct NativeSettingsViewRow {
     bool buttons = false;     // its value is its buttons' words, '|' between them
     unsigned mod_list = 0u;   // the MODS page's lists: 1 off, 2 on (a mod, or the list's title)
     bool held = false;        // a mod picked up to move
-    bool shared = false;      // a binding with an input another control is bound to as well (both act together)
+    bool shared = false;      // shown red: a binding with an input another control is bound to as well (both act
+                              // together), or a mod on the MODS page's lists with errors
     unsigned slider_steps = 0u;  // a setting along a range: its steps, and the one it is at
     unsigned slider_at = 0u;
     bool text = false;           // a text (the player's name): pressed, it is edited in place
@@ -278,7 +300,8 @@ enum class NativeSettingsStatus : unsigned {
     ModAbout,         // a mod's description and pictures, a page at a time: long_text and picture, status_number the
                       // page's from 1, or -(page * 4 + 1 loading, 2 unreadable, 3 missing) for a picture not shown
                       // (next: Apply, before: Revert, back: Close)
-    ModRemoveAsk,     // remove the mod whose page is open? status_number 1: to the recycle bin (yes: Apply, no: Close)
+    ModRemoveAsk,     // remove the mod whose page is open? status_number 1: to the recycle bin; 2 more: the modpack it is a
+                      // member of, with all its members (yes: Apply, no: Close)
     ModForgetAsk,     // forget what a removed mod kept? (status_text: its id; yes: Apply, no: Close)
     BenchmarkAsk,     // restart and run the benchmark? (yes: Apply, no: Close)
     BenchmarkResults, // the benchmark's results, a page at a time: status_text the title, long_text the table
@@ -316,6 +339,14 @@ struct NativeSettingsGraph {
     std::vector<unsigned> stage_starts;
     bool operator==(const NativeSettingsGraph&) const = default;
 };
+// The footer's buttons (nebula_game_api.h NEBULA_SETTINGS_FOOTER_*).
+enum class NativeSettingsFooter : unsigned {
+    Page,  // Apply and Back
+    Done,  // one button with Apply's key (Apply): an import's result
+    Back,  // one button with Back's key (Close): back from a screen, or a question's safe no
+    None,  // none: the answer is on the screen's rows, or nothing is answered (a save being written)
+};
+inline constexpr std::size_t kNativeSettingsCrumbsMax = 3u;
 struct NativeSettingsView {
     bool open = false;
     unsigned page = 0u;
@@ -333,7 +364,17 @@ struct NativeSettingsView {
     std::string status_text;
     std::string long_text;
     std::shared_ptr<const NativeSettingsPicture> picture;
+    bool picture_header = false;  // the picture goes over the page's text (a mod's banner on its first ABOUT page)
     NativeSettingsGraph graph;  // the picture's plot when it is the benchmark's frame-time graph
+    // A question or a screen of its own is up (settings_subflow_locked): no page is turned, by key, button or swipe.
+    bool locked = false;
+    bool pending = false;  // changes wait to be applied
+    // A screen of its own: where it is, in parts shown in the pages' buttons' place (host words, "MODS", "LOG"; at most
+    // kNativeSettingsCrumbsMax); the last one a name shown as is when crumb_last_name. Empty on a page.
+    std::vector<std::string> crumbs;
+    bool crumb_last_name = false;
+    NativeSettingsFooter footer = NativeSettingsFooter::Page;
+    std::string footer_word;  // Done's or Back's word (a host word); empty: Apply's or Back's own
 };
 // The menu as it stands. The first call hands the drawing to the game: the overlay draws nothing of its own after.
 [[nodiscard]] NativeSettingsView native_settings_view();

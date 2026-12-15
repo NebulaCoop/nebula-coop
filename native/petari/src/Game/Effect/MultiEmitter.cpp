@@ -240,15 +240,16 @@ void MultiEmitter::setName(const char* pName) {
     mName = pCopy;
 }
 
-bool MultiEmitter::isEqualName(u16 hash) const {
-    return static_cast< u16 >(mHash) == hash;
-}
-
 bool MultiEmitter::isEqualName(const char* pName, u32 hash) const {
     return mName != nullptr && mHash == hash && MR::isEqualString(mName, pName);
 }
 
+// Null past the emitters (a keeper's empty emitter has none).
 ParticleEmitter* MultiEmitter::getParticleEmitter(int idx) const {
+    if (idx < 0 || idx >= mEmitters.size()) {
+        return nullptr;
+    }
+
     const SingleEmitter* pEmitter = &mEmitters[idx];
     if (pEmitter->isValid()) {
         return pEmitter->mEmitter;
@@ -350,7 +351,7 @@ void MultiEmitter::playEmitterOffClipped() {
 
 void MultiEmitter::setDrawOrder(s32 index) {
     for (auto& item : mEmitters) {
-        item.setGroupID(static_cast< u8 >(index));
+        item.setGroupID(static_cast< u32 >(index));
     }
 }
 
@@ -373,10 +374,10 @@ void MultiEmitter::allocateEmitter(const char* pName) {
     if (pName == nullptr) {
         pName = "";
     }
-    MR::InlineVector< u16, 32 > indices;
+    MR::InlineVector< u32, 32 > indices;
     bool numbered = !MR::hasStringSpace(pName) && !MR::isDigitStringTail(pName, 2);
     if (numbered) {
-        u16 index = 0;
+        u32 index = 0;
         while (MR::Effect::isExistInResource(&index, pName, indices.size())) {
             indices.push_back(index);
         }
@@ -388,7 +389,7 @@ void MultiEmitter::allocateEmitter(const char* pName) {
                 const MR::FormattedName name("%.*s", static_cast< int >(i - start), pName + start);
                 // A word the resources lack keeps its slot (callers address emitters by their place in the list:
                 // setGlobalRotation(.., idx)) with no resource, so it is never created.
-                u16 index = SingleEmitter::cNoResource;
+                u32 index = SingleEmitter::cNoResource;
                 if (!MR::Effect::isExistInResource(&index, name.c_str())) {
                     index = SingleEmitter::cNoResource;
                     if (name.c_str()[0] != 0) {  // two spaces together: an empty word, nothing to name
@@ -436,6 +437,6 @@ void MultiEmitter::createForeverEmitter() {
     }
 }
 
-void SingleEmitter::setGroupID(u8 groupId) {
+void SingleEmitter::setGroupID(u32 groupId) {
     mGroupId = groupId;
 }

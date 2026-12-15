@@ -91,7 +91,7 @@ namespace {
     }
 }  // namespace
 
-f32 Clip::value(const NebulaClipTrack& rTrack, f32 rest) const {
+f32 Clip::value(const NebulaClipTrack& rTrack, f32 rest, f32 at) const {
     if (rTrack.count == 0) {
         return rest;
     }
@@ -101,51 +101,40 @@ f32 Clip::value(const NebulaClipTrack& rTrack, f32 rest) const {
     }
     switch (rTrack.stride) {
     case NEBULA_TRACK_STEP:
-        if (mFrame < 0.0f) {
+        if (at < 0.0f) {
             return pValues[0];
         }
-        return mFrame >= rTrack.count ? pValues[rTrack.count - 1] : pValues[static_cast< int >(mFrame)];
+        return at >= rTrack.count ? pValues[rTrack.count - 1] : pValues[static_cast< int >(at)];
     case NEBULA_TRACK_STEP_NEAREST: {
-        if (mFrame < 0.0f) {
+        if (at < 0.0f) {
             return pValues[0];
         }
-        const u32 frame = static_cast< u32 >(mFrame + 0.5f);
+        const u32 frame = static_cast< u32 >(at + 0.5f);
         return frame >= rTrack.count ? pValues[rTrack.count - 1] : pValues[frame];
     }
     default:
-        return evaluateKeys(rTrack, pValues, mFrame);
+        return evaluateKeys(rTrack, pValues, at);
     }
 }
 
-f32 Clip::rotation(const NebulaClipTrack& rTrack) const {
-    return value(rTrack, 0.0f);
+f32 Clip::rotation(const NebulaClipTrack& rTrack, f32 at) const {
+    return value(rTrack, 0.0f, at);
 }
 
-u8 Clip::colorByte(const NebulaClipTrack& rTrack) const {
-    const f32 color = value(rTrack, 0.0f);
-    if (rTrack.count < 2 || rTrack.stride < NEBULA_TRACK_KEYS) {
-        return static_cast< u8 >(static_cast< int >(color));
-    }
-    if (color < 0.0f) {
-        return 0;
-    }
-    return color > 255.0f ? 255 : nebula_f32_to_u8(color);
-}
-
-bool Clip::getTransform(u32 joint, TransformInfo* pOut) const {
+bool Clip::getTransform(u32 joint, f32 at, TransformInfo* pOut) const {
     if (joint >= jointCapacity()) {
         return false;
     }
     const NebulaClipTrack* p = tracks() + joint * 9u;
-    pOut->mScale.x = value(p[0], 1.0f);
-    pOut->mRotation.x = rotation(p[1]);
-    pOut->mTranslate.x = value(p[2], 0.0f);
-    pOut->mScale.y = value(p[3], 1.0f);
-    pOut->mRotation.y = rotation(p[4]);
-    pOut->mTranslate.y = value(p[5], 0.0f);
-    pOut->mScale.z = value(p[6], 1.0f);
-    pOut->mRotation.z = rotation(p[7]);
-    pOut->mTranslate.z = value(p[8], 0.0f);
+    pOut->mScale.x = value(p[0], 1.0f, at);
+    pOut->mRotation.x = rotation(p[1], at);
+    pOut->mTranslate.x = value(p[2], 0.0f, at);
+    pOut->mScale.y = value(p[3], 1.0f, at);
+    pOut->mRotation.y = rotation(p[4], at);
+    pOut->mTranslate.y = value(p[5], 0.0f, at);
+    pOut->mScale.z = value(p[6], 1.0f, at);
+    pOut->mRotation.z = rotation(p[7], at);
+    pOut->mTranslate.z = value(p[8], 0.0f, at);
     return true;
 }
 
@@ -158,37 +147,27 @@ void Clip::getTextureTransform(u32 entry, TextureTransform* pOut) const {
     pOut->mTranslationY = value(p[4], 0.0f);
 }
 
-void Clip::getColor(u32 entry, NebulaColor8* pOut) const {
+// Colours as a material's sources take them: the clip's values (255ths) as 0-1 floats, as given (R3.11: not rounded
+// to the console's byte and 11-bit register forms, not held to their ranges).
+void Clip::getColor(u32 entry, f32* pOut) const {
     const NebulaClipTrack* p = tracks() + entry * 4u;
-    pOut->r = colorByte(p[0]);
-    pOut->g = colorByte(p[1]);
-    pOut->b = colorByte(p[2]);
-    pOut->a = colorByte(p[3]);
-}
-
-void Clip::getRegister(u32 entry, NebulaColor16* pOut) const {
-    const NebulaClipTrack* p = tracks() + entry * 4u;
-    s16* pChannels[4] = {&pOut->r, &pOut->g, &pOut->b, &pOut->a};
     for (u32 c = 0; c < 4; c++) {
-        const f32 color = value(p[c], 0.0f);
-        if (p[c].count < 2) {
-            *pChannels[c] = static_cast< s16 >(static_cast< int >(color));
-        } else if (color < -0x400) {
-            *pChannels[c] = -0x400;
-        } else if (color > 0x3FF) {
-            *pChannels[c] = 0x3FF;
-        } else {
-            *pChannels[c] = nebula_f32_to_s16(color);
-        }
+        pOut[c] = value(p[c], 0.0f) / 255.0f;
     }
 }
 
-void Clip::getConstant(u32 entry, NebulaColor8* pOut) const {
+void Clip::getRegister(u32 entry, f32* pOut) const {
+    const NebulaClipTrack* p = tracks() + entry * 4u;
+    for (u32 c = 0; c < 4; c++) {
+        pOut[c] = value(p[c], 0.0f) / 255.0f;
+    }
+}
+
+void Clip::getConstant(u32 entry, f32* pOut) const {
     const NebulaClipTrack* p = tracks() + (mFile->first_count + entry) * 4u;
-    pOut->r = colorByte(p[0]);
-    pOut->g = colorByte(p[1]);
-    pOut->b = colorByte(p[2]);
-    pOut->a = colorByte(p[3]);
+    for (u32 c = 0; c < 4; c++) {
+        pOut[c] = value(p[c], 0.0f) / 255.0f;
+    }
 }
 
 void Clip::getTexture(u32 entry, u32* pOut) const {

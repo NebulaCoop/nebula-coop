@@ -5,10 +5,13 @@
 // it, its display's refresh rate, the settings menu's per-present step, and (Vulkan) its surface. Implemented by
 // host_window_win32.cpp (Windows) and the SDL host's window (platform/sdl).
 
+#include "galaxy/picked_files.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/variable_refresh.h"
 #include "galaxy/render/window_owner.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -37,6 +40,21 @@ extern std::atomic<double> measured_present_hz;
 // The mouse wheel's turn the game has not taken yet (pointer_wheel in nebula_game_api.h), in 120ths of a notch,
 // positive away from the player; the settings menu takes the wheel itself while it shows.
 extern std::atomic<std::int32_t> pointer_wheel;
+// The mouse for mods (input 1.5's mouse_state and mouse_wheel), written by the window as the mouse moves (any thread):
+// the cursor in the client's pixels, the buttons held (left, right, middle, X1, X2: bits 0 to 4, LUMA_INPUT_MOUSE_*),
+// whether it is over the client, whether a mouse has been used this session, and the wheel's turn the mods have not
+// taken, in 120ths of a notch (the game's turn: none while the settings menu takes the wheel). The host hands them to
+// the input service at each game frame's start.
+extern std::atomic<float> mod_mouse_x;
+extern std::atomic<float> mod_mouse_y;
+extern std::atomic<std::uint32_t> mod_mouse_buttons;
+extern std::atomic<bool> mod_mouse_over;
+extern std::atomic<bool> mod_mouse_seen;
+extern std::atomic<std::int32_t> mod_wheel;
+// A mouse button (bit 0 to 4, as mod_mouse_buttons) pressed or let go.
+void mod_mouse_button(unsigned bit, bool down) noexcept;
+// The cursor at (x, y) in the client's pixels, over the client or not.
+void mod_mouse_at(float x, float y, bool over) noexcept;
 extern std::atomic<bool> borderless_active;
 // The last internal resolution refused for the video-memory budget (0: none).
 // The window is being moved or sized.
@@ -56,6 +74,13 @@ extern std::atomic<std::uint64_t> pending_resize_extent;
 // recreates both.
 extern std::atomic<bool> surface_withdrawn;
 extern std::timed_mutex surface_use;
+// The longest the renderer waits to take surface_use: the platform's own wait for it (Android: 2 s) before it lets the
+// surface go.
+inline constexpr std::chrono::seconds kSurfaceHandOver{2};
+// The platform stopped waiting for surface_use (Android: 2 s after surface_withdrawn) and let the surface go while the
+// renderer held it (P-281). The renderer presents nothing more into it and runs the device-lost path; it clears this when
+// it lets its own surface go, so a surface made after that never sees it.
+extern std::atomic<bool> surface_overdue;
 
 // Saves changed settings; false (kept dirty for a retry) when a file could not be written.
 bool flush_native_settings_if_dirty();
@@ -83,6 +108,14 @@ void show_window(NativeWindow window) noexcept;
 [[nodiscard]] bool window_unseen(NativeWindow window) noexcept;
 // The refresh rate of the display the window is on, or 0 when unknown.
 [[nodiscard]] double display_refresh_hz(NativeWindow window) noexcept;
+// The display mode's own rate, never its vblanks' (Windows: the mode's whole hertz; a display whose refreshes follow the
+// presents times them at the presents' rate); elsewhere the rate above. 0 when unknown.
+[[nodiscard]] double display_mode_hz(NativeWindow window) noexcept;
+// What the system says of that display (render/variable_refresh.h, G2.3.5): Android's Display.hasArrSupport (API 36),
+// a Mac screen's refresh-interval range (macOS 12), iOS fixed; kUnknown where no call says it (Windows, Linux), where
+// the presents prove it. `shortest_s` (may be null): the display's shortest interval where the system gives one
+// (seconds; 0 otherwise). Render thread.
+[[nodiscard]] RefreshKind system_refresh_kind(NativeWindow window, double* shortest_s = nullptr) noexcept;
 // The display's vblanks: the latest and the interval between them, on galaxy::qpc_now()'s clock (Windows: timed on
 // the window's monitor; Android: Choreographer's); false while not known.
 // An event set when the window is minimised or restored and when it closes (the main thread sleeps on it).
@@ -90,6 +123,10 @@ void set_state_wake(void* event) noexcept;
 // The grid as last timed, without starting the timing.
 [[nodiscard]] bool vblank_grid_known(std::int64_t& vblank, std::int64_t& period) noexcept;
 [[nodiscard]] bool vblank_grid(NativeWindow window, std::int64_t& vblank, std::int64_t& period) noexcept;
+// A present the renderer saw reach the display at `stamp` (galaxy::qpc_now()'s clock; `exact`: present timing's own
+// time, else the moment present wait returned after waiting): Linux's display clock is fitted from these
+// (platform/sdl/display_clock.cpp, I-005); every other platform has its own vblanks and takes nothing. Render thread.
+void note_present_shown(std::int64_t stamp, bool exact) noexcept;
 // Where the game's frames follow the display's vsync (Android): the latest frame slot, the frame period, the
 // display's vsync interval and now (CLOCK_MONOTONIC nanoseconds), for presents timed to it; else false.
 [[nodiscard]] bool present_grid(std::int64_t& slot_ns, std::int64_t& period_ns, std::int64_t& vsync_ns,
@@ -99,6 +136,9 @@ void set_state_wake(void* event) noexcept;
 void native_settings_present();
 // Opens the settings menu on that page (a tab's number), its first row chosen.
 void open_native_settings(unsigned page);
+// The open page's first row of that label chosen (not a heading), as the arrow keys choose one. False, and nothing
+// changes, when the menu is closed or its page has no such row.
+bool choose_native_settings_row(const std::string& label);
 // The settings menu on MODS, whose question then asks about the first mod that is on with code the player hasn't
 // answered for (one imported outside the game: Android's launcher, the mods folder). False, and nothing opens, when
 // none waits.
@@ -122,12 +162,15 @@ struct SettingsMonitor {
 void resize_window_client(unsigned width, unsigned height) noexcept;
 enum class FilePick { Miis, ModArchives, ModFolders, Saves };
 // The platform's file picker; `done` runs off the window's thread with what was chosen. Android picks documents
-// (no folders: ModFolders is not offered there) and hands over copies the game can read by path. Saves picks one file.
-void pick_files(FilePick kind, std::function<void(std::vector<std::filesystem::path>)> done);
+// (no folders: ModFolders is not offered there) and hands over copies the game can read by path, with the count of
+// those it could not copy and whether the device was full. Saves picks one file.
+void pick_files(FilePick kind, std::function<void(galaxy::PickedFiles)> done);
 // The platform's save dialog for a file the game made (an export): the player chooses where it goes, under `file`'s
-// name, and it is copied there. `done` runs off the window's thread.
+// name, and it is copied there. `kind` is the dialog's title and file type: the saves' .zip or a modpack's .lumas (it
+// was the saves' for a modpack too: MODQA-044). `done` runs off the window's thread.
 enum class SaveCopy { Saved, Cancelled, Failed };
-void save_copy(const std::filesystem::path& file, std::function<void(SaveCopy)> done);
+enum class SaveKind { Saves, Modpack };
+void save_copy(const std::filesystem::path& file, SaveKind kind, std::function<void(SaveCopy)> done);
 // Shows a folder of the game's in the platform's file manager; folders_open is false where none can (Android: the
 // app's own storage is private to it).
 void open_folder(const std::filesystem::path& folder);
@@ -176,6 +219,26 @@ void save_native_settings_now();
 // The window's Metal layer (a CAMetalLayer*, the window's to keep), which the Metal renderer draws to; null when the
 // window has none. Its drawable size is the renderer's to set.
 [[nodiscard]] void* metal_layer(NativeWindow window);
+// The Metal display link (CAMetalDisplayLink, macOS 14 and iOS 17), which times the display clock and gives the
+// layer's drawables, each with the time it will be shown: the layer it runs on (null: none, the older link and the
+// layer's own drawables as before). Nothing where the system has no such link.
+void metal_link_layer(void* layer) noexcept;
+// The extended dynamic range the window's display can show, as the main thread last read it: its brightest value over
+// SDR white (NSScreen maximumPotentialExtendedDynamicRangeColorComponentValue, UIScreen potentialEDRHeadroom); 1: SDR
+// only. Any thread.
+[[nodiscard]] float metal_edr_headroom() noexcept;
+// The link's next drawable (a retained CAMetalDrawable*, the caller's to release) and the time it will be shown
+// (CACurrentMediaTime's seconds), waiting up to `wait_ns`. False where no link gives drawables or none came in time
+// (a held link, a display that gives it no updates): the caller takes the layer's own.
+[[nodiscard]] bool metal_link_drawable(void*& drawable, double& shown_at, std::int64_t wait_ns) noexcept;
+// A drawable metal_link_drawable gave (retained; the call takes it) handed back unused, for the next picture to take,
+// unless the link has given a newer one meanwhile.
+void metal_link_give_back(void* drawable, double shown_at) noexcept;
+// The link gives the drawables, each shown at its update's time: the display holds a picture to it (false: no link, or
+// one let go of). Any thread.
+[[nodiscard]] bool metal_link_runs() noexcept;
+// In-between pictures fill the display's fastest rate (the display link asks that rate; else 60 with a range up to it).
+void set_display_fills(bool fills) noexcept;
 #endif
 
 #if defined(NEBULA_GPU_VULKAN)

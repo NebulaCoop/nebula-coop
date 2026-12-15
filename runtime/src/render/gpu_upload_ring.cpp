@@ -28,9 +28,16 @@ std::atomic<std::uint64_t> g_upload_ring_identity{1};
 void UploadRing::reset() noexcept {
     const gpu::UploadPlace place = place_;
     const std::size_t floor_capacity = floor_capacity_;
+    const std::size_t kept_bytes = kept_bytes_;
+    const bool kept_forgone = kept_forgone_;
+    const std::size_t span_limit = span_limit_;
+    // A buffer a worker still makes is waited for and dropped (never used by the GPU) as the future goes.
     *this = UploadRing{};
     place_ = place;
     floor_capacity_ = floor_capacity;
+    kept_bytes_ = kept_bytes;
+    kept_forgone_ = kept_forgone;
+    span_limit_ = span_limit;
 }
 
 void UploadRing::release_into(std::vector<gpu::BufferRef>& out) {
@@ -56,17 +63,33 @@ bool UploadRing::initialize(
     }
     // Everything that can fail runs before the current buffer is replaced.
     const std::size_t total = std::max(bytes_per_frame * frames_in_flight, capacity);
-    gpu::UploadMemory memory = gpu::create_upload_memory(device, total, name, place_);
+    if (span_limit_ != 0u && total > span_limit_) {
+        return false;
+    }
+    // The kept region takes what the span limit leaves past the segments (a whole number of pages), and asks for no more.
+    if (span_limit_ != 0u && total + kept_bytes_ > span_limit_) {
+        kept_bytes_ = (span_limit_ - total) & ~std::size_t{4095u};
+    }
+    const std::size_t kept = kept_bytes_;
+    gpu::UploadMemory memory = gpu::create_upload_memory(device, total + kept, name, place_);
     if (!memory) {
         return false;
     }
+    adopt(std::move(memory), device, name, bytes_per_frame, frames_in_flight, total, chunks, kept);
+    return true;
+}
+
+void UploadRing::adopt(gpu::UploadMemory memory, gpu::Device* device, const char* name, std::size_t bytes_per_frame,
+                       unsigned frames_in_flight, std::size_t total, bool chunks, std::size_t kept) {
     std::vector<std::uint64_t> generations(frames_in_flight, 0u);
     const gpu::Address gpu_base = memory.gpu;
     // GPU address ranges, so a DRED page-fault address can be attributed.
     std::cout << "[ring] name=" << (name != nullptr ? name : "") << " gpu=0x"
-              << std::hex << gpu_base << "-0x" << (gpu_base + total) << std::dec
-              << " bytes=" << total << " memory=" << (memory.local ? "video (CPU-mapped)" : "host") << '\n';
+              << std::hex << gpu_base << "-0x" << (gpu_base + total + kept) << std::dec
+              << " bytes=" << total << (kept != 0u ? " kept-bytes=" + std::to_string(kept) : std::string())
+              << " memory=" << (memory.local ? "video (CPU-mapped)" : "host") << '\n';
     local_ = memory.local;
+    writable_ = memory.writable;
     device_ = device;
     chunks_ = chunks;
     chunk_slots_.clear();
@@ -80,6 +103,11 @@ bool UploadRing::initialize(
     frames_in_flight_ = frames_in_flight;
     capacity_ = total;
     resource_identity_ = g_upload_ring_identity.fetch_add(1, std::memory_order_relaxed);
+    kept_identity_ = g_upload_ring_identity.fetch_add(1, std::memory_order_relaxed);
+    kept_size_ = kept;
+    kept_base_ = total;
+    kept_head_ = kept_tail_ = 0u;
+    kept_blocks_.clear();
     slot_generations_ = std::move(generations);
     segment_base_ = cursor_ = 0u;
     spill_cursor_ = spill_base();
@@ -98,6 +126,38 @@ bool UploadRing::initialize(
     frame_ready_ = false;
     segment_allocation_pending_ = true;
     peak_bytes_per_frame_ = 0u;
+}
+
+void UploadRing::make_in_background(gpu::Device* device, std::size_t capacity, gpu::UploadUse use) {
+    if (making_.valid() || device == nullptr || capacity == 0u) {
+        return;
+    }
+    making_capacity_ = capacity;
+    making_kept_ = kept_bytes_;
+    making_ = std::async(std::launch::async, [device, bytes = capacity + kept_bytes_, name = name_, place = place_, use] {
+        return gpu::create_upload_memory(device, bytes, name, place, use);
+    });
+}
+
+bool UploadRing::take_made(unsigned segments, bool chunks, bool wait, std::vector<gpu::BufferRef>& old, bool& failed) {
+    if (!making_.valid() || (!wait && making_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+        return false;
+    }
+    gpu::UploadMemory memory = making_.get();
+    const std::size_t capacity = making_capacity_;
+    const std::size_t kept = making_kept_;
+    making_capacity_ = 0u;
+    if (!memory) {
+        if (capacity > capacity_) {
+            failed = true;  // out of upload memory: the size it has, and no further growth
+            std::cerr << "[gpu-rings] grow " << name_ << " failed\n";
+        }
+        return false;
+    }
+    gpu::Device* const device = device_;
+    const char* const name = name_;
+    release_into(old);
+    adopt(std::move(memory), device, name, UploadRing::budget(capacity, segments), segments, capacity, chunks, kept);
     return true;
 }
 
@@ -147,6 +207,13 @@ void UploadRing::begin_frame(unsigned frame_slot) {
         }
     }
     active_slot_ = frame_slot;
+    // The oldest kept blocks released at least frames_in_flight frames ago: the GPU is past every frame that read them.
+    ++frame_count_;
+    while (!kept_blocks_.empty() && kept_blocks_.front().released != std::numeric_limits<std::uint64_t>::max() &&
+           kept_blocks_.front().released + frames_in_flight_ <= frame_count_) {
+        kept_head_ = kept_blocks_.front().end;
+        kept_blocks_.pop_front();
+    }
     if (frame_slot < chunk_slots_.size()) {
         chunk_slots_[frame_slot].clear();  // that slot's last frame has retired: its chunks go
     }
@@ -184,7 +251,7 @@ UploadRing::Allocation UploadRing::allocate_in_chunk(std::size_t size, std::size
     }
     chunk.size = wanted;
     chunk_bytes_made_ += wanted;
-    std::cout << "[ring] name=" << name_ << " chunk bytes=" << wanted << " (a frame took more than its segment and the spill)\n";
+    std::cerr << "[ring] name=" << name_ << " chunk bytes=" << wanted << " (a frame took more than its segment and the spill)\n";
     chunks.push_back(std::move(chunk));
     return place(chunks.back());
 }
@@ -220,6 +287,65 @@ UploadRing::Allocation UploadRing::try_allocate(std::size_t size, std::size_t al
         return take(size, alignment, out, wanted) == Miss::None ? out : Allocation{};
     } catch (...) {
         return {};
+    }
+}
+
+UploadRing::Kept UploadRing::keep(std::size_t size, std::size_t alignment) noexcept {
+    if (mapped_ == nullptr || size == 0u || alignment == 0u || (alignment & (alignment - 1u)) != 0u) {
+        return {};
+    }
+    // The region's size is a multiple of 4096, so a position's alignment is its offset's; no block wraps its end.
+    std::uint64_t at = kept_tail_ + ((std::uint64_t{0} - kept_tail_) & (alignment - 1u));
+    std::size_t offset = kept_size_ != 0u ? static_cast<std::size_t>(at % kept_size_) : 0u;
+    if (kept_size_ != 0u && size <= kept_size_ && offset + size > kept_size_) {
+        at += kept_size_ - offset;
+        offset = 0u;
+    }
+    if (size > kept_size_ || at + size - kept_head_ > kept_size_) {
+        if (kept_forgone_) {
+            return {};
+        }
+        // Room for eight such blocks (a list's, held over the lists and frames in flight) with the next buffer.
+        constexpr std::size_t kStep = std::size_t{1} << 20u;
+        std::size_t want = (size * 8u + kStep - 1u) / kStep * kStep;
+        if (span_limit_ != 0u) {
+            // As much as the span limit leaves past the segments; none asked when not even this block would fit.
+            const std::size_t room = span_limit_ > capacity_ ? (span_limit_ - capacity_) & ~std::size_t{4095u} : 0u;
+            want = std::min(want, room);
+            if (want < size) {
+                return {};
+            }
+        }
+        kept_bytes_ = std::max(kept_bytes_, want);
+        return {};
+    }
+    kept_tail_ = at + size;
+    kept_blocks_.push_back(KeptBlock{kept_tail_});
+    return Kept{Allocation{mapped_ + kept_base_ + offset, gpu_base_ + static_cast<gpu::Address>(kept_base_ + offset),
+                           kept_base_ + offset, nullptr},
+                kept_tail_};
+}
+
+bool UploadRing::kept_fits(std::size_t size, std::size_t alignment) const noexcept {
+    if (mapped_ == nullptr || size == 0u || alignment == 0u || (alignment & (alignment - 1u)) != 0u || size > kept_size_) {
+        return false;
+    }
+    // keep()'s placement: aligned at the tail, and past the region's end to its start where the block would wrap.
+    std::uint64_t at = kept_tail_ + ((std::uint64_t{0} - kept_tail_) & (alignment - 1u));
+    const std::size_t offset = static_cast<std::size_t>(at % kept_size_);
+    if (offset + size > kept_size_) {
+        at += kept_size_ - offset;
+    }
+    return at + size - kept_head_ <= kept_size_;
+}
+
+void UploadRing::release_kept(std::uint64_t end) {
+    // The block of that end, newest first (a list gives back its own block, most often a recent one).
+    for (auto block = kept_blocks_.rbegin(); block != kept_blocks_.rend(); ++block) {
+        if (block->end == end) {
+            block->released = frame_count_;
+            return;
+        }
     }
 }
 
@@ -295,6 +421,17 @@ bool remake_upload_rings(gpu::Device* device, std::span<const UploadRingSlot> ri
     bool made = false;
     for (const UploadRingSlot& slot : rings) {
         UploadRing& ring = *slot.ring;
+        if (!all && ring.making()) {
+            // The worker's buffer once made; waited for only by a frame that would not fit, and dropped when it is no larger
+            // (a shrink that more bytes overtook): the ring then grows at once below.
+            const bool now = ring.must_grow_now();
+            if (now && ring.making_capacity() <= ring.capacity()) {
+                ring.drop_made();
+            } else {
+                made |= ring.take_made(slot.segments, slot.chunks, now, old, failed);
+                continue;
+            }
+        }
         if (!all && !ring.wants_new_size()) {
             continue;
         }
@@ -305,19 +442,30 @@ bool remake_upload_rings(gpu::Device* device, std::span<const UploadRingSlot> ri
             failed = true;
             capacity = had;
         }
+        if (!all && capacity == had && !ring.kept_short()) {
+            continue;
+        }
+        const bool background = !all && !ring.must_grow_now();
         if (capacity != had) {
             std::cerr << "[gpu-rings] " << (capacity > had ? "grow " : "shrink ") << slot.name
-                      << " frame-high-water-kb=" << (ring.high_water() >> 10u) << " budget-kb=" << (ring.bytes_per_frame() >> 10u)
-                      << " mb=" << (had >> 20u) << "->" << (capacity >> 20u) << '\n';
+                      << " frame-high-water-kb=" << (ring.high_water() >> 10u) << " asked-kb=" << (ring.requested() >> 10u)
+                      << " budget-kb=" << (ring.bytes_per_frame() >> 10u) << " mb=" << (had >> 20u) << "->" << (capacity >> 20u)
+                      << (background ? " (made by a worker)" : " (made now)") << '\n';
+        }
+        if (background) {
+            ring.make_in_background(device, capacity, slot.use);
+            continue;
         }
         ring.release_into(old);
         made = true;
         if (ring.initialize(device, slot.name, UploadRing::budget(capacity, slot.segments), slot.segments, capacity, slot.chunks)) {
             continue;
         }
-        // Out of upload memory: the size it had, and no further growth.
+        // Out of upload memory: the size it had, no kept region (its users fall back to their own uploads), and no
+        // further growth.
         failed = true;
         std::cerr << "[gpu-rings] grow " << slot.name << " failed\n";
+        ring.forgo_kept();
         if (!ring.initialize(device, slot.name, UploadRing::budget(had, slot.segments), slot.segments, had, slot.chunks)) {
             throw std::runtime_error("upload ring resize failed");
         }
@@ -351,7 +499,7 @@ bool gpu_upload_heaps(Device* device) {
 
 }  // namespace
 
-UploadMemory create_upload_memory(Device* device, std::size_t bytes, const char* name, UploadPlace place) {
+UploadMemory create_upload_memory(Device* device, std::size_t bytes, const char* name, UploadPlace place, UploadUse) {
     UploadMemory out;
     if (device == nullptr || bytes == 0u) {
         return out;
@@ -371,6 +519,32 @@ UploadMemory create_upload_memory(Device* device, std::size_t bytes, const char*
     void* mapped = nullptr;
     const D3D12_RANGE no_read{0, 0};
     bool local = false;
+    bool writable = false;
+    if (place == UploadPlace::GpuWritable) {
+        // Unordered access: in video memory the CPU maps (a GPU upload heap), else in system memory with write-combined
+        // pages (a custom heap; an upload heap's buffer takes no unordered access), in the common state either way; one
+        // the device refuses leaves the upload heap below, which the GPU only reads.
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_HEAP_PROPERTIES heaps[2]{};
+        heaps[0].Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+        heaps[1].Type = D3D12_HEAP_TYPE_CUSTOM;
+        heaps[1].CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        heaps[1].MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        for (unsigned i = gpu_upload_heaps(device) ? 0u : 1u; i < 2u && !writable; ++i) {
+            if (SUCCEEDED(device->CreateCommittedResource(&heaps[i], D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                          nullptr, IID_PPV_ARGS(&buffer))) &&
+                SUCCEEDED(buffer->Map(0, &no_read, &mapped)) && mapped != nullptr) {
+                writable = true;
+                local = i == 0u;
+                break;
+            }
+            buffer.Reset();
+            mapped = nullptr;
+        }
+        if (!writable) {
+            rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        }
+    }
     if (place == UploadPlace::GpuLocal && gpu_upload_heaps(device)) {
         // In video memory the CPU writes: created in the common state (a buffer there is promoted to the read state a draw
         // needs), else as an upload heap's buffer is; a heap that refuses either leaves the upload heap below.
@@ -387,7 +561,7 @@ UploadMemory create_upload_memory(Device* device, std::size_t bytes, const char*
             mapped = nullptr;
         }
     }
-    if (!local &&
+    if (!local && !writable &&
         (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ,
                                                 nullptr, IID_PPV_ARGS(&buffer))) ||
          FAILED(buffer->Map(0, &no_read, &mapped)) || mapped == nullptr)) {
@@ -400,6 +574,7 @@ UploadMemory create_upload_memory(Device* device, std::size_t bytes, const char*
     out.gpu = buffer->GetGPUVirtualAddress();
     out.buffer = std::move(buffer);
     out.local = local;
+    out.writable = writable;
     return out;
 }
 

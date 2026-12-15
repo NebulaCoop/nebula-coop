@@ -225,6 +225,13 @@ struct Pixels {
     return close(display.width, reported.width) && close(display.height, reported.height) ? display : reported;
 }
 
+// The window's pixels the start check holds the swap chain to (P-345): SDL's pixel size, except for a full screen window, whose
+// size SDL makes from whole points times the scale (KDE's Wayland at 150 % on a 2560 x 1600 panel: 1707 x 1067 points, 2561 x
+// 1601 pixels): there the display's own pixels, by fullscreen_pixels, as the host's update_window_size gives the renderer.
+[[nodiscard]] inline Pixels expected_window_pixels(bool fullscreen, Pixels display, Pixels reported, double density) noexcept {
+    return fullscreen ? fullscreen_pixels(display, reported, density) : reported;
+}
+
 // A client size in pixels as the window system's own units at a density of pixels to a point (a window of 854 pixels at
 // 1.5 is 569 points, which is 854 pixels again).
 [[nodiscard]] inline unsigned window_points(unsigned pixels, double density) noexcept {
@@ -238,5 +245,41 @@ struct Pixels {
 [[nodiscard]] constexpr bool os_cursor_hidden(bool window_focused, bool window_minimized) noexcept {
     return window_focused && !window_minimized;
 }
+
+// A window size the player gives the window on a host that is not told when a drag ends (SDL: X11 and Wayland report
+// sizes only), kept as the windowed size as Windows keeps a drag's (WM_EXITSIZEMOVE, P-356). A size is the player's
+// when the window, windowed and not maximised, has held it for kHandSizeSettleMs and it is more than kHandSizeSlack
+// pixels from the size it was placed at (the system's rounding of a placed size to its units is not a choice). A
+// compositor that sizes the window itself (a tiling one) gives a size the player keeps too, as on that desktop it is the
+// window's size.
+class HandSize {
+public:
+    static constexpr std::uint64_t kHandSizeSettleMs = 500u;
+    static constexpr unsigned kHandSizeSlack = 2u;
+    // The window's client size now and the size it was placed at, `free` when it is windowed and not maximised: the size
+    // to keep, once, when it has settled.
+    [[nodiscard]] std::optional<std::pair<unsigned, unsigned>> step(std::uint64_t now_ms, unsigned width, unsigned height,
+                                                                     unsigned placed_width, unsigned placed_height,
+                                                                     bool free) noexcept {
+        const auto close_to = [](unsigned a, unsigned b) { return (a > b ? a - b : b - a) <= kHandSizeSlack; };
+        if (!free || width == 0u || height == 0u || (close_to(width, placed_width) && close_to(height, placed_height))) {
+            seen_.reset();
+            return std::nullopt;
+        }
+        if (!seen_ || seen_->first != width || seen_->second != height) {
+            seen_.emplace(width, height);
+            since_ms_ = now_ms;
+            return std::nullopt;
+        }
+        if (now_ms - since_ms_ < kHandSizeSettleMs) return std::nullopt;
+        const std::pair<unsigned, unsigned> kept = *seen_;
+        seen_.reset();
+        return kept;
+    }
+
+private:
+    std::optional<std::pair<unsigned, unsigned>> seen_;
+    std::uint64_t since_ms_ = 0u;
+};
 
 }  // namespace galaxy::render::desktop_display

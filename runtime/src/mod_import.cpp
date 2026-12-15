@@ -4,6 +4,7 @@
 #if defined(_WIN32)
 #include "galaxy/windows_api.h"
 #endif
+#include "galaxy/path_text.h"
 
 #include "galaxy/mod_import.h"
 
@@ -22,8 +23,11 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
+#include <set>
 #include <system_error>
 
 #if defined(_WIN32)
@@ -68,6 +72,8 @@ std::string folder_name(std::string name) {
     while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back();
     while (!out.empty() && (out.front() == '.' || out.front() == ' ')) out.erase(out.begin());
     if (out.empty()) return "Mod";
+    // The packs' own folder (packs_folder) is never a mod's.
+    if (lower(out) == "packs") return "packs-mod";
     // A name the system keeps for a device (CON, NUL.arc...) can't be a folder.
     return safe_path_part(out) ? out : "_" + out;
 }
@@ -82,6 +88,21 @@ bool system_clutter(const std::string& name) {
 // gigabytes and a hundred thousand files.
 constexpr std::uint64_t kImportByteLimit = std::uint64_t{256} << 30u;
 constexpr std::uint64_t kImportEntryLimit = 1000000u;
+// Free space an import leaves on the disk, for the system and the game (M-143).
+constexpr std::uint64_t kFreeReserve = std::uint64_t{1} << 30u;
+// A few megabytes of xz or deflate can stand for tens of gigabytes (M-143): past kRatioFree unpacked, an archive gives
+// at most kRatioMost bytes for each byte of it read. Packed game files and textures stay far below.
+constexpr std::uint64_t kRatioFree = std::uint64_t{64} << 20u;
+constexpr std::uint64_t kRatioMost = 200u;
+
+// What an import may write into `staging`: the disk's free space less kFreeReserve, and never past kImportByteLimit;
+// the limit alone when the disk does not say.
+std::uint64_t import_room(const fs::path& staging) {
+    std::error_code error;
+    const fs::space_info space = fs::space(staging, error);
+    if (error) return kImportByteLimit;
+    return std::min(kImportByteLimit, space.available > kFreeReserve ? space.available - kFreeReserve : 0u);
+}
 
 // An entry's path inside the staging folder; empty when it would leave it (absolute, a drive, `..`) or is clutter.
 fs::path safe_relative(std::string name) {
@@ -314,9 +335,13 @@ bool extract_archive(const fs::path& source, Writer& writer, ImportResult& resul
     }
     std::error_code error;
     writer.state.total = fs::file_size(source, error);
+    const std::uint64_t room = import_room(writer.staging);
     std::vector<char> buffer(1u << 20);
     archive_entry* entry = nullptr;
     std::uint64_t entries = 0;
+    // The files written, by their path in the archive: one the disk already holds in the fresh staging folder is a
+    // name it folds into another (a case clash) or a name given twice, which would leave the validator one of them.
+    std::set<std::string> written;
     for (;;) {
         const int next = archive_read_next_header(reader, &entry);
         if (next == ARCHIVE_EOF) break;
@@ -362,6 +387,11 @@ bool extract_archive(const fs::path& source, Writer& writer, ImportResult& resul
             continue;
         }
         fs::create_directories(target.parent_path(), error);
+        std::error_code exists_error;
+        if (!written.insert(utf8(relative)).second || fs::exists(target, exists_error)) {
+            result.message = "TWO FILES IN THE ARCHIVE HAVE THE SAME NAME ON THIS SYSTEM: " + utf8(relative);
+            return false;
+        }
         std::ofstream out(target, std::ios::binary | std::ios::trunc);
         if (!out) {
             result.message = "CANNOT WRITE: " + utf8(relative.filename()) + ". IS THE DISK FULL?";
@@ -382,11 +412,16 @@ bool extract_archive(const fs::path& source, Writer& writer, ImportResult& resul
                 return false;
             }
             result.bytes += static_cast<std::uint64_t>(read);
-            if (result.bytes > kImportByteLimit) {
+            const auto packed = static_cast<std::uint64_t>(std::max<la_int64_t>(archive_filter_bytes(reader, -1), 0));
+            if (result.bytes > kImportByteLimit || (result.bytes > kRatioFree && result.bytes / kRatioMost > packed)) {
                 result.message = "THE ARCHIVE UNPACKS TO TOO MUCH DATA";
                 return false;
             }
-            writer.state.done = static_cast<std::uint64_t>(archive_filter_bytes(reader, -1));
+            if (result.bytes > room) {
+                result.message = "THERE IS NOT ENOUGH FREE SPACE FOR THIS MOD";
+                return false;
+            }
+            writer.state.done = packed;
             writer.report();
             if (writer.cancelled()) {
                 result.message = "CANCELLED";
@@ -405,6 +440,10 @@ bool copy_folder(const fs::path& source, Writer& writer, ImportResult& result) {
         if (it->is_regular_file(error)) writer.state.total += it->file_size(error);
     }
     error.clear();
+    if (writer.state.total > import_room(writer.staging)) {
+        result.message = "THERE IS NOT ENOUGH FREE SPACE FOR THIS MOD";
+        return false;
+    }
     for (auto it = fs::recursive_directory_iterator(source, fs::directory_options::skip_permission_denied, error);
          !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
         if (system_clutter(utf8(it->path().filename()))) {
@@ -446,6 +485,125 @@ bool copy_folder(const fs::path& source, Writer& writer, ImportResult& result) {
 
 }  // namespace
 
+bool is_pack_file(const fs::path& path) {
+    return lower(utf8(path.extension())) == ".lumas";
+}
+
+fs::path packs_folder(const fs::path& mods_folder) {
+    return mods_folder / "packs";
+}
+
+ImportResult import_pack(const fs::path& source, const fs::path& mods_folder, const PackCheck& check,
+                         const std::function<void(const ImportProgress&)>& progress, const std::atomic<bool>* cancel) {
+    ImportResult result;
+    std::error_code error;
+    if (!fs::is_regular_file(source, error)) {
+        result.message = "NOT FOUND: " + utf8(source.filename());
+        return result;
+    }
+    if (!check) {
+        // A pack's members are trusted by their SHA-256 and their own checks: none placed unchecked (M-144).
+        result.refused = true;
+        result.message = "THE MOD CHECKER DID NOT LOAD: REINSTALL NEBULA";
+        return result;
+    }
+    PackFacts facts;
+    if (!check(source, facts, result) || result.refused || !galaxy::luma::valid_mod_id(facts.id)) {
+        result.ok = false;
+        result.refused = true;
+        result.title = facts.name.empty() ? (facts.id.empty() ? utf8(source.stem()) : facts.id) : facts.name;
+        result.message = "NOT IMPORTED: " + result.title;  // the result page lists the findings under it
+        return result;
+    }
+    result.id = facts.id;
+    result.title = facts.name.empty() ? facts.id : facts.name;
+    result.new_version = facts.version;
+    const fs::path packs = packs_folder(mods_folder);
+    fs::create_directories(packs, error);
+    Writer writer;
+    writer.staging = staging_folder(packs, facts.id);
+    writer.progress = &progress;
+    writer.cancel = cancel;
+    fs::create_directories(writer.staging, error);
+    if (error) {
+        result.message = "CANNOT WRITE TO THE MODS FOLDER: " + error.message();
+        return result;
+    }
+    const auto fail = [&](std::string message) {
+        std::error_code ignored;
+        fs::remove_all(writer.staging, ignored);
+        result.ok = false;
+        result.message = std::move(message);
+        return result;
+    };
+    if (!extract_archive(source, writer, result)) return fail(result.message);
+    // Each bundled member unpacked for the game (members/<id>), from its .luma as shipped; external members are the
+    // player's to fetch and are not placed.
+    for (const PackFacts::Member& member : facts.members) {
+        if (member.file.empty()) continue;
+        if (!galaxy::luma::valid_mod_id(member.id)) return fail("THIS DOWNLOAD IS DAMAGED. DOWNLOAD IT AGAIN");
+        Writer unpack;
+        unpack.staging = writer.staging / "members" / from_utf8(member.id);
+        unpack.cancel = cancel;
+        fs::create_directories(unpack.staging, error);
+        ImportResult inner;
+        if (!extract_archive(writer.staging / safe_relative(member.file), unpack, inner)) return fail(inner.message);
+        lift_top_folder(unpack.staging);
+        const std::optional<galaxy::luma::Manifest> manifest = galaxy::luma::read_manifest(unpack.staging);
+        if (!manifest || manifest->id != member.id) return fail("THIS DOWNLOAD IS DAMAGED. DOWNLOAD IT AGAIN");
+    }
+    const fs::path final_folder = packs / from_utf8(facts.id);
+    if (fs::exists(final_folder, error)) {
+        const auto read = [](const fs::path& file) {
+            std::ifstream in(file, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const std::string installed = read(final_folder / "pack.json");
+        if (!installed.empty() && installed == read(writer.staging / "pack.json")) {
+            // The same pack.json names every member by its SHA-256: the same pack, nothing to replace.
+            fs::remove_all(writer.staging, error);
+            result.already = true;
+            result.ok = true;
+            result.message = "ALREADY IN YOUR MODS: " + result.title;
+            return result;
+        }
+        result.replaced = true;
+        const std::vector<std::string> active = session_mods().active;
+        const std::string prefix = facts.id + "+";
+        const bool in_play = std::any_of(active.begin(), active.end(), [&](const std::string& id) { return id.starts_with(prefix); });
+        fs::path previous;
+        if (!in_play) {
+            previous = staging_folder(packs, facts.id + "-previous");
+            fs::rename(final_folder, previous, error);
+        }
+        if (in_play || error) {
+            const fs::path waiting = pending_folder(packs, facts.id);
+            std::error_code pending_error;
+            fs::remove_all(waiting, pending_error);
+            fs::rename(writer.staging, waiting, pending_error);
+            if (pending_error) return fail("IN USE: " + facts.id + ". CLOSE WHAT HAS ITS FILES OPEN AND TRY AGAIN");
+            result.pending = true;
+        } else {
+            fs::rename(writer.staging, final_folder, error);
+            if (error) {
+                fs::rename(previous, final_folder, error);
+                return fail("CANNOT MOVE THE MOD INTO PLACE");
+            }
+            fs::remove_all(previous, error);
+        }
+    } else {
+        fs::rename(writer.staging, final_folder, error);
+        if (error) return fail("CANNOT MOVE THE MOD INTO PLACE");
+    }
+    if (!result.pending) fs::remove_all(pending_folder(packs, facts.id), error);
+    writer.state.done = writer.state.total;
+    writer.report(true);
+    result.ok = true;
+    // As the menu translates it: the words before ": ", the name.
+    result.message = (result.replaced ? "UPDATED: " : "IMPORTED: ") + result.title;
+    return result;
+}
+
 bool is_mod_archive(const fs::path& path) {
     std::error_code error;
     if (!fs::is_regular_file(path, error)) return false;
@@ -467,13 +625,33 @@ bool is_mod_archive(const fs::path& path) {
 
 ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
                         const std::function<void(const ImportProgress&)>& progress, const std::atomic<bool>* cancel,
-                        const ImportCheck& check) {
+                        const ImportCheck& check, bool allow_older) {
     ImportResult result;
     std::error_code error;
     const bool folder = fs::is_directory(source, error);
     if (!folder && !fs::is_regular_file(source, error)) {
         result.message = "NOT FOUND: " + utf8(source.filename());
         return result;
+    }
+    // A .luma is a package by its name (luma.md 2): one that is not a zip, or holds no luma.json, is refused as a broken
+    // mod, never placed as files. The validator says why in its own words on the file the player gave (L100, L200).
+    const bool luma_file = !folder && lower(utf8(source.extension())) == ".luma";
+    const auto refuse_luma = [&]() {
+        result.ok = false;
+        result.id.clear();
+        result.title = utf8(source.filename());
+        result.findings.clear();
+        if (!check || check(source, std::string(), result) || !result.refused) {
+            result.refused = true;
+            if (result.findings.empty()) {
+                result.findings.push_back({true, 200u, result.title, result.title + " has no luma.json.", 0u, 0u});
+            }
+        }
+        result.message = "NOT IMPORTED: " + result.title;
+        return result;
+    };
+    if (luma_file && !is_mod_archive(source)) {
+        return refuse_luma();
     }
     if (!folder && !is_mod_archive(source)) {
         result.message = "NOT AN ARCHIVE NEBULA READS (ZIP, 7Z, RAR OR TAR): " + utf8(source.filename());
@@ -500,6 +678,11 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
         return result;
     }
     const bool copied = folder ? copy_folder(source, writer, result) : extract_archive(source, writer, result);
+    if (luma_file && copied && (result.files == 0u || !fs::is_regular_file(writer.staging / "luma.json", error))) {
+        // Its luma.json at the top (a .luma has no folder above it to lift).
+        fs::remove_all(writer.staging, error);
+        return refuse_luma();
+    }
     if (!copied || result.files == 0u) {
         if (copied) result.message = folder ? "THE FOLDER HOLDS NO FILES" : "THE ARCHIVE HOLDS NO FILES";
         fs::remove_all(writer.staging, error);
@@ -507,6 +690,13 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
         return result;
     }
     if (!folder) lift_top_folder(writer.staging);
+    // A Riivolution, files or loose mod where only converted mods play (M-105): never placed to show a problem later.
+    if (!plays_unconverted_mods() && unconverted_mod(writer.staging)) {
+        fs::remove_all(writer.staging, error);
+        result.title = result.id;
+        result.message = "NOT IMPORTED: " + result.id + ". CONVERT THIS MOD WITH LUMALINK ON A COMPUTER, THEN OPEN THE FILE HERE";
+        return result;
+    }
     const std::optional<galaxy::luma::Manifest> manifest = galaxy::luma::read_manifest(writer.staging);
     if (manifest && !manifest->id.empty()) {
         // A .luma is its id: the folder holding that id is the one updated, whatever its name (copied in by hand, or
@@ -553,6 +743,15 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
         result.message = "ALREADY IN YOUR MODS: " + result.title;
         return result;
     }
+    // An older version of the installed mod replaces it only when the player said so (M-106): asked first, nothing added.
+    if (manifest && !allow_older && !result.old_version.empty() && !result.new_version.empty() &&
+        galaxy::luma::compare_versions(result.new_version, result.old_version) < 0) {
+        fs::remove_all(writer.staging, error);
+        result.older = true;
+        result.title = manifest->name.fallback.empty() ? manifest->id : manifest->name.fallback;
+        result.message = "OLDER VERSION: " + result.title + " (" + result.old_version + " TO " + result.new_version + ")";
+        return result;
+    }
     // A package passes the check before anything is placed (validator.md 2 "at import"): refused, nothing is added.
     if (manifest && check && !check(writer.staging, result.id, result) && result.refused) {
         fs::remove_all(writer.staging, error);
@@ -566,9 +765,16 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
     const fs::path final_folder = mods_folder / from_utf8(result.id);
     fs::path previous;
     if (fs::exists(final_folder, error)) {
-        previous = staging_folder(mods_folder, result.id + "-previous");
-        fs::rename(final_folder, previous, error);
-        if (error) {
+        // A mod this run plays keeps its folder until the next start on every system (M-107): its files are read while
+        // the game plays, against the plan made from them at the start. Elsewhere the move aside fails only on Windows,
+        // where a program holds a file of it open.
+        const std::vector<std::string> active = session_mods().active;
+        const bool in_play = std::find(active.begin(), active.end(), result.id) != active.end();
+        if (!in_play) {
+            previous = staging_folder(mods_folder, result.id + "-previous");
+            fs::rename(final_folder, previous, error);
+        }
+        if (in_play || error) {
             // In use (Windows: a program has a file of it open): the update waits beside it for the next start.
             const fs::path waiting = pending_folder(mods_folder, result.id);
             std::error_code pending_error;
@@ -685,7 +891,7 @@ std::vector<ShippedMod> install_shipped_mods(const fs::path& shipped, const fs::
     std::vector<fs::path> files;
     for (fs::directory_iterator it(shipped, error), end; !error && it != end; it.increment(error)) {
         std::error_code kind;
-        if (it->is_regular_file(kind) && lower(it->path().extension().string()) == ".luma") files.push_back(it->path());
+        if (it->is_regular_file(kind) && lower(galaxy::path_text(it->path().extension())) == ".luma") files.push_back(it->path());
     }
     std::sort(files.begin(), files.end());
     std::vector<std::string> installed;
@@ -696,7 +902,7 @@ std::vector<ShippedMod> install_shipped_mods(const fs::path& shipped, const fs::
         if (!peek.id.empty() && !peek.installed.empty() && galaxy::luma::compare_versions(peek.installed, peek.version) >= 0) {
             continue;  // the player has this version or a later one
         }
-        ShippedMod mod{file.filename().string(), peek.id, peek.version, false, {}};
+        ShippedMod mod{galaxy::path_text(file.filename()), peek.id, peek.version, false, {}};
         const ImportResult result = import_mod(file, mods_folder);
         mod.ok = result.ok;
         if (result.ok) {
@@ -725,7 +931,7 @@ void note_shipped_mods(const fs::path& shipped, const fs::path& mods_folder) {
     if (!shipped.empty() && fs::is_directory(shipped, error)) {
         for (fs::directory_iterator it(shipped, error), end; !error && it != end; it.increment(error)) {
             std::error_code kind;
-            if (!it->is_regular_file(kind) || lower(it->path().extension().string()) != ".luma") continue;
+            if (!it->is_regular_file(kind) || lower(galaxy::path_text(it->path().extension())) != ".luma") continue;
             const ImportPeek peek = peek_import(it->path(), mods_folder);
             if (!peek.id.empty()) shipped_ids.insert(peek.id);
         }
@@ -768,7 +974,27 @@ bool remove_mod(const fs::path& mods_folder, const std::string& id, std::string*
     return true;
 }
 
+bool remove_pack(const fs::path& mods_folder, const std::string& pack_id, std::string* message) {
+    // The packs folder holds packs as the mods folder holds mods, with the same staging and pending names.
+    return remove_mod(packs_folder(mods_folder), pack_id, message);
+}
+
+namespace {
+
+void apply_pending_in(const fs::path& mods_folder);
+
+}  // namespace
+
 void apply_pending_updates(const fs::path& mods_folder) {
+    apply_pending_in(mods_folder);
+    std::error_code error;
+    const fs::path packs = packs_folder(mods_folder);
+    if (fs::is_directory(packs, error)) apply_pending_in(packs);
+}
+
+namespace {
+
+void apply_pending_in(const fs::path& mods_folder) {
     std::error_code error;
     std::vector<std::pair<fs::path, std::string>> waiting;
     // What an import or removal that was cut off (the game closed or crashed during it) left, by another run: its
@@ -827,5 +1053,7 @@ void apply_pending_updates(const fs::path& mods_folder) {
         fs::remove_all(previous, move_error);
     }
 }
+
+}  // namespace
 
 }  // namespace galaxy::mods

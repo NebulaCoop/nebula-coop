@@ -112,10 +112,40 @@ pub struct LumaReport {
     after_start: Vec<(CString, CString, u32)>,
     /// Made by luma_report_read_kept: no rule ran (luma_report_state 2).
     from_kept: bool,
+    /// The check could not finish (luma_report_state -2): the report holds one L807 Error and nothing is kept.
+    failed: bool,
     shown: RefCell<Option<(CString, LumaFinding)>>,
     shown_not_checked: RefCell<Option<CString>>,
     /// Why the input was not valid (for the developer's log, in English).
     invalid: Option<CString>,
+    /// luma_validate_pack's: the pack's own facts and its members (luma_pack_*).
+    pack: Option<Box<PackFacts>>,
+}
+
+/// A pack's facts as the C side reads them (luma_validate_pack).
+struct PackFacts {
+    name: Option<CString>,
+    saves_own: bool,
+    /// id, version, file, url, sha256, role, note; required, enabled_by_default; the member's own check ran and passed.
+    members: Vec<([Option<CString>; 7], bool, bool, i32)>,
+    /// member id, option key, value as text.
+    options: Vec<[CString; 3]>,
+}
+
+/// One member of a pack, as luma_pack_member_at gives it (luma_validate.h LumaPackMember).
+#[repr(C)]
+pub struct LumaPackMember {
+    pub size: u32,
+    pub id: *const c_char,
+    pub version: *const c_char,
+    pub file: *const c_char,
+    pub url: *const c_char,
+    pub sha256: *const c_char,
+    pub role: *const c_char,
+    pub note: *const c_char,
+    pub required: u32,
+    pub enabled_by_default: u32,
+    pub checked: i32,
 }
 
 thread_local! {
@@ -279,13 +309,39 @@ fn invalid(why: &str) -> *mut LumaReport {
         required: Vec::new(),
         after_start: Vec::new(),
         from_kept: false,
+        failed: false,
         shown: RefCell::new(None),
         shown_not_checked: RefCell::new(None),
         invalid: Some(c(why)),
+        pack: None,
     }))
 }
 
-unsafe fn run(input: &LumaValidateInput) -> Result<LumaReport, String> {
+/// A mod the check could not finish (M-144, M-150, M-161): its one L807 Error, state -2, nothing kept, so the game
+/// refuses it at import and at the start with the reason in the player's words; `detail` (English) is for the
+/// developer's log, through luma_report_invalid.
+fn failed(path: &std::path::Path, why: luma_validate::NotCheckedWhy, detail: &str) -> LumaReport {
+    let name = path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+    let report = luma_validate::not_checked(&name, why);
+    let strings = report.findings.iter().map(|f| [f.mod_id.as_deref().map(c), Some(c(&f.file)), f.pointer.as_deref().map(c)]).collect();
+    LumaReport {
+        report: Some(report),
+        kept: Vec::new(),
+        strings,
+        id: None,
+        version: None,
+        required: Vec::new(),
+        after_start: Vec::new(),
+        from_kept: false,
+        failed: true,
+        shown: RefCell::new(None),
+        shown_not_checked: RefCell::new(None),
+        invalid: Some(c(detail)),
+        pack: None,
+    }
+}
+
+unsafe fn run(input: &LumaValidateInput, pack: bool) -> Result<LumaReport, String> {
     let path = PathBuf::from(text(input.path).ok_or("path is null")?);
     let platform = text(input.platform).ok_or("platform is null")?;
     if !luma_validate::PLATFORMS.contains(&platform.as_str()) {
@@ -331,15 +387,25 @@ unsafe fn run(input: &LumaValidateInput) -> Result<LumaReport, String> {
         out.dedup();
         Some(out)
     };
+    // The game's description of itself is the install's: one that does not read refuses the mod (L807), and it is never
+    // checked again without it (M-161), which would leave the rules on its code and placements unchecked.
     let names = match &names_text {
         Some(t) => {
-            let mut n = Names { api: input.luma_api, ..Names::default() };
-            n.add_rows(t).map_err(|line| format!("names line {line}: not name, signature, kind, line"))?;
-            n.types = types_bytes.map(luma_validate::names::Types::from_json).transpose().map_err(|e| format!("types: {e}"))?;
-            n.services = services_bytes.map(luma_validate::names::Services::from_json).transpose().map_err(|e| format!("services: {e}"))?;
-            n.renderer_features = renderer_bytes.map(luma_validate::names::renderer_features_from_json).transpose().map_err(|e| format!("renderer: {e}"))?;
-            n.factory = placement_bytes.map(luma_validate::names::factory_from_json).transpose().map_err(|e| format!("placement: {e}"))?;
-            Some(n)
+            let read = || -> Result<Names, String> {
+                let mut n = Names { api: input.luma_api, ..Names::default() };
+                n.add_rows(t).map_err(|line| format!("names line {line}: not name, signature, kind, line"))?;
+                n.types = types_bytes.map(luma_validate::names::Types::from_json).transpose().map_err(|e| format!("types: {e}"))?;
+                n.services = services_bytes.map(luma_validate::names::Services::from_json).transpose().map_err(|e| format!("services: {e}"))?;
+                n.renderer_features = renderer_bytes.map(luma_validate::names::renderer_features_from_json).transpose().map_err(|e| format!("renderer: {e}"))?;
+                n.factory = placement_bytes.map(luma_validate::names::factory_from_json).transpose().map_err(|e| format!("placement: {e}"))?;
+                Ok(n)
+            };
+            match read() {
+                Ok(n) => Some(n),
+                Err(why) => {
+                    return Ok(failed(&path, luma_validate::NotCheckedWhy::SelfDescription, &format!("the game's self-description does not read: {why}")));
+                }
+            }
         }
         None => None,
     };
@@ -369,7 +435,9 @@ unsafe fn run(input: &LumaValidateInput) -> Result<LumaReport, String> {
         if store.is_some() { store_key.as_str() } else { "-" },
     );
     // Every other mod is given by its kept report; one that does not read is the caller's fault, never skipped.
+    // `position` counts the caller's list: a mod left out above this one is not counted (M-103).
     let mut installed: Vec<Installed> = Vec::new();
+    let mut left_out_above = 0usize;
     for (i, m) in list(input.installed, input.installed_count).iter().enumerate() {
         let file = text(m.file).ok_or_else(|| format!("installed[{i}]: file is null"))?;
         let saved = (!m.kept.is_null())
@@ -379,7 +447,7 @@ unsafe fn run(input: &LumaValidateInput) -> Result<LumaReport, String> {
         match saved.installed(&file, m.on != 0) {
             Some(mod_) => installed.push(mod_),
             // A mod whose luma.json gives no id was refused; it can only be off.
-            None if m.on == 0 => {}
+            None if m.on == 0 => left_out_above += usize::from(input.position != u32::MAX && (i as u64) < u64::from(input.position)),
             None => return Err(format!("installed[{i}] {file}: on, but its kept report has no id (it was refused)")),
         }
     }
@@ -396,10 +464,14 @@ unsafe fn run(input: &LumaValidateInput) -> Result<LumaReport, String> {
         store: store.as_ref().map(|s| s as &dyn Store),
     };
     let platforms = [platform.as_str()];
-    let position = (input.position != u32::MAX).then_some(input.position as usize);
+    let position = (input.position != u32::MAX).then(|| input.position as usize - left_out_above);
     // A placed mod is a folder laid out as the .luma is (luma.md 1); its kept report never stands for it (no
     // fingerprint), so every rule runs.
     let source = if path.is_dir() { Source::Folder(&path) } else { Source::File(&path) };
+    if pack {
+        let checked = luma_validate::pack::validate_pack(&luma_validate::pack::PackInput { source, game: Some(&game), installed: &installed, platforms: &platforms });
+        return Ok(pack_report(checked));
+    }
     let report = recheck(
         &Input { source, game: Some(&game), installed: &installed, platforms: &platforms, options: options.as_ref(), position },
         kept.as_ref(),
@@ -412,7 +484,64 @@ unsafe fn run(input: &LumaValidateInput) -> Result<LumaReport, String> {
         .map(|f| [f.mod_id.as_deref().map(c), Some(c(&f.file)), f.pointer.as_deref().map(c)])
         .collect();
     let (id, version, required, after_start) = from_touches(report.about.as_ref(), &report.touches);
-    Ok(LumaReport { report: Some(report), kept, strings, id, version, required, after_start, from_kept: false, shown: RefCell::new(None), shown_not_checked: RefCell::new(None), invalid: None })
+    Ok(LumaReport { report: Some(report), kept, strings, id, version, required, after_start, from_kept: false, failed: false, shown: RefCell::new(None), shown_not_checked: RefCell::new(None), invalid: None, pack: None })
+}
+
+/// A pack's report as a LumaReport: its findings (the pack's and its members'), the pack's id and version, its tier,
+/// and the facts luma_pack_* read. Nothing is kept: a pack is checked in full each time.
+fn pack_report(p: luma_validate::pack::PackReport) -> LumaReport {
+    let opt = |s: &Option<String>| s.as_deref().map(c);
+    let members = p
+        .members
+        .iter()
+        .map(|m| {
+            let checked = m.report.as_ref().map_or(-1, |r| i32::from(r.passed()));
+            (
+                [Some(c(&m.id)), Some(c(&m.version)), opt(&m.file), opt(&m.url), Some(c(&m.sha256)), opt(&m.role), opt(&m.note)],
+                m.required,
+                m.enabled_by_default,
+                checked,
+            )
+        })
+        .collect();
+    let options = p
+        .options
+        .iter()
+        .flat_map(|(member, values)| values.iter().map(move |(key, value)| [c(member), c(key), c(value)]))
+        .collect();
+    let facts = PackFacts { name: opt(&p.name), saves_own: p.saves_own, members, options };
+    let about = match (&p.id, &p.version) {
+        (Some(id), Some(version)) => Some(luma_validate::About { id: id.clone(), version: version.clone(), conflicts: Vec::new(), needs: Vec::new(), takes_over: Vec::new() }),
+        _ => None,
+    };
+    let report = Report {
+        findings: p.findings,
+        not_checked: Vec::new(),
+        touches: luma_validate::Touches::default(),
+        validator: luma_validate::VERSION,
+        format: luma_validate::FORMAT,
+        about,
+        fingerprint: None,
+        full: true,
+        tier: p.tier,
+    };
+    let strings = report.findings.iter().map(|f| [f.mod_id.as_deref().map(c), Some(c(&f.file)), f.pointer.as_deref().map(c)]).collect();
+    let (id, version, required, after_start) = from_touches(report.about.as_ref(), &report.touches);
+    LumaReport {
+        report: Some(report),
+        kept: Vec::new(),
+        strings,
+        id,
+        version,
+        required,
+        after_start,
+        from_kept: false,
+        failed: false,
+        shown: RefCell::new(None),
+        shown_not_checked: RefCell::new(None),
+        invalid: None,
+        pack: Some(Box::new(facts)),
+    }
 }
 
 type Facts = (Option<CString>, Option<CString>, Vec<(String, CString)>, Vec<(CString, CString, u32)>);
@@ -467,9 +596,11 @@ pub unsafe extern "C" fn luma_report_read_kept(kept: *const u8, kept_size: u64) 
                 required,
                 after_start,
                 from_kept: true,
+                failed: false,
                 shown: RefCell::new(None),
                 shown_not_checked: RefCell::new(None),
                 invalid: None,
+                pack: None,
             }))
         }
         Ok(None) => invalid("the kept report does not read (made by another validator form, cut short, or changed); check the mod in full"),
@@ -497,6 +628,64 @@ pub unsafe extern "C" fn luma_report_after_start(report: *const LumaReport, inde
     1
 }
 
+/// Which installed mods each mod's check against the others reads (luma_validate::cross, M-103).
+pub struct LumaCross {
+    reads: Vec<Vec<u32>>,
+}
+
+/// The plan for the mods `installed[0..count]` (in list order; `on` is not read): each kept report read once. Null
+/// when `installed` is null with a count, or the plan failed (a bug): the caller then checks each mod against every
+/// other, as without a plan. Give it back to luma_cross_free.
+///
+/// # Safety
+/// `installed` is null or valid for `count` entries, each `kept` null or valid for its `kept_size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn luma_cross_plan(installed: *const LumaInstalledMod, count: u32) -> *mut LumaCross {
+    if installed.is_null() && count != 0 {
+        return std::ptr::null_mut();
+    }
+    let mods = list(installed, count);
+    let planned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let facts: Vec<Option<luma_validate::cross::Facts>> = mods
+            .iter()
+            .map(|m| {
+                (!m.kept.is_null())
+                    .then(|| std::slice::from_raw_parts(m.kept, m.kept_size as usize))
+                    .and_then(Saved::parse)
+                    .and_then(|s| luma_validate::cross::Facts::of(&s))
+            })
+            .collect();
+        luma_validate::cross::plan(&facts)
+    }));
+    match planned {
+        Ok(reads) => Box::into_raw(Box::new(LumaCross { reads })),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// The indexes (into the plan's list, lowest first) of the mods mod `index`'s check reads, their number in `*count`;
+/// null with 0 past the last mod or for a null plan.
+///
+/// # Safety
+/// `cross` is null or from luma_cross_plan, not yet freed; `count` is null or writable. Valid until luma_cross_free.
+#[no_mangle]
+pub unsafe extern "C" fn luma_cross_of(cross: *const LumaCross, index: u32, count: *mut u32) -> *const u32 {
+    let reads = cross.as_ref().and_then(|c| c.reads.get(index as usize));
+    if let Some(out) = count.as_mut() {
+        *out = reads.map_or(0, |r| r.len() as u32);
+    }
+    reads.map_or(std::ptr::null(), |r| r.as_ptr())
+}
+
+/// # Safety
+/// `cross` is null or from luma_cross_plan, not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn luma_cross_free(cross: *mut LumaCross) {
+    if !cross.is_null() {
+        drop(Box::from_raw(cross));
+    }
+}
+
 /// Validates the mod at `input->path` against the running game. Never null; give it back to luma_report_free.
 ///
 /// # Safety
@@ -511,10 +700,126 @@ pub unsafe extern "C" fn luma_validate(input: *const LumaValidateInput) -> *mut 
         return invalid(&format!("input size is {}, not sizeof(LumaValidateInput) = {}", (*input).size, std::mem::size_of::<LumaValidateInput>()));
     }
     let input = &*input;
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(input))) {
+    let path = PathBuf::from(text(input.path).unwrap_or_default());
+    answer(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(input, false))), &path)
+}
+
+/// Checks the `.lumas` (or installed pack folder) at `input->path` against the running game, as luma_validate checks
+/// a mod: the pack's rules (L900 to L912) and each bundled member's own check. `kept`, `options` and `position` are
+/// not read. Never null; read with luma_report_* and luma_pack_*, give back to luma_report_free.
+///
+/// # Safety
+/// As luma_validate.
+#[no_mangle]
+pub unsafe extern "C" fn luma_validate_pack(input: *const LumaValidateInput) -> *mut LumaReport {
+    if input.is_null() {
+        return invalid("input is null");
+    }
+    if (*input).size as usize != std::mem::size_of::<LumaValidateInput>() {
+        return invalid(&format!("input size is {}, not sizeof(LumaValidateInput) = {}", (*input).size, std::mem::size_of::<LumaValidateInput>()));
+    }
+    let input = &*input;
+    let path = PathBuf::from(text(input.path).unwrap_or_default());
+    answer(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(input, true))), &path)
+}
+
+fn pack_of(report: *const LumaReport) -> Option<&'static PackFacts> {
+    // SAFETY: the caller's contract (a live report from luma_validate_pack) makes the borrow valid until it is freed.
+    unsafe { report.as_ref().and_then(|r| r.pack.as_deref()).map(|p| &*(p as *const PackFacts)) }
+}
+
+/// The pack's members in pack order; 0 for a report not of luma_validate_pack, or a pack.json that did not read.
+///
+/// # Safety
+/// `report` is null or from luma_validate_pack, not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn luma_pack_member_count(report: *const LumaReport) -> u32 {
+    pack_of(report).map_or(0, |p| p.members.len() as u32)
+}
+
+/// Member `index` into `*out` (its `size` set by the caller): 0, or -1 for a null out, a size below the struct's, an
+/// index past the count. Its texts live as long as the report.
+///
+/// # Safety
+/// As luma_pack_member_count; `out` is null or points at a LumaPackMember.
+#[no_mangle]
+pub unsafe extern "C" fn luma_pack_member_at(report: *const LumaReport, index: u32, out: *mut LumaPackMember) -> i32 {
+    let (Some(p), Some(out)) = (pack_of(report), out.as_mut()) else { return -1 };
+    if (out.size as usize) < std::mem::size_of::<LumaPackMember>() {
+        return -1;
+    }
+    let Some((texts, required, enabled, checked)) = p.members.get(index as usize) else { return -1 };
+    let at = |i: usize| texts[i].as_ref().map_or(std::ptr::null(), |t| t.as_ptr());
+    out.id = at(0);
+    out.version = at(1);
+    out.file = at(2);
+    out.url = at(3);
+    out.sha256 = at(4);
+    out.role = at(5);
+    out.note = at(6);
+    out.required = u32::from(*required);
+    out.enabled_by_default = u32::from(*enabled);
+    out.checked = *checked;
+    0
+}
+
+/// The pack's name (null: none read), and 1 when it plays from its own saves (`"saves": "own"`).
+///
+/// # Safety
+/// As luma_pack_member_count.
+#[no_mangle]
+pub unsafe extern "C" fn luma_pack_name(report: *const LumaReport) -> *const c_char {
+    pack_of(report).and_then(|p| p.name.as_ref()).map_or(std::ptr::null(), |n| n.as_ptr())
+}
+
+/// # Safety
+/// As luma_pack_member_count.
+#[no_mangle]
+pub unsafe extern "C" fn luma_pack_saves_own(report: *const LumaReport) -> u32 {
+    pack_of(report).map_or(0, |p| u32::from(p.saves_own))
+}
+
+/// The option values pack.json sets for its members: how many.
+///
+/// # Safety
+/// As luma_pack_member_count.
+#[no_mangle]
+pub unsafe extern "C" fn luma_pack_option_count(report: *const LumaReport) -> u32 {
+    pack_of(report).map_or(0, |p| p.options.len() as u32)
+}
+
+/// Option value `index`: the member's id, the option's key and its value as text; 0, or -1 past the count or for a
+/// null out pointer.
+///
+/// # Safety
+/// As luma_pack_member_count; each out pointer is null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn luma_pack_option_at(
+    report: *const LumaReport,
+    index: u32,
+    member: *mut *const c_char,
+    key: *mut *const c_char,
+    value: *mut *const c_char,
+) -> i32 {
+    let Some(p) = pack_of(report) else { return -1 };
+    let Some(o) = p.options.get(index as usize) else { return -1 };
+    let (Some(m), Some(k), Some(v)) = (member.as_mut(), key.as_mut(), value.as_mut()) else { return -1 };
+    *m = o[0].as_ptr();
+    *k = o[1].as_ptr();
+    *v = o[2].as_ptr();
+    0
+}
+
+/// The check's outcome as the C side gets it: a fault of the check's own (a panic) refuses the mod (L807, state -2),
+/// never taken unchecked (M-144, M-150).
+fn answer(outcome: std::thread::Result<Result<LumaReport, String>>, path: &std::path::Path) -> *mut LumaReport {
+    match outcome {
         Ok(Ok(r)) => Box::into_raw(Box::new(r)),
         Ok(Err(why)) => invalid(&why),
-        Err(payload) => invalid(&format!("the validator failed (a bug): {}", panic_text(payload.as_ref()))),
+        Err(payload) => {
+            let detail = format!("the validator failed (a bug): {}", panic_text(payload.as_ref()));
+            Box::into_raw(Box::new(failed(path, luma_validate::NotCheckedWhy::Failed, &detail)))
+        }
     }
 }
 
@@ -532,6 +837,30 @@ pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 
 #[cfg(test)]
 mod panic_tests {
+    /// A fault of the check's own refuses the mod (M-144, M-150): state -2, one L807 Error naming the mod's file,
+    /// nothing kept, the panic's text for the log; in every language the reason is said, never the panic's words.
+    #[test]
+    fn a_panic_refuses_the_mod() {
+        let outcome = std::panic::catch_unwind(|| -> Result<super::LumaReport, String> { panic!("index 7 past 3") });
+        let r = super::answer(outcome, std::path::Path::new("mods/ab.cd"));
+        unsafe {
+            assert_eq!(super::luma_report_state(r), -2);
+            assert_eq!((super::luma_report_count(r), super::luma_report_errors(r)), (1, 1));
+            let mut size = 7u64;
+            assert!(super::luma_report_kept(r, &mut size).is_null() || size == 0);
+            let why = std::ffi::CStr::from_ptr(super::luma_report_invalid(r)).to_string_lossy().into_owned();
+            assert!(why.contains("index 7 past 3"), "{why}");
+            for language in ["UsEnglish", "EuGerman", "JpJapanese"] {
+                let name = std::ffi::CString::new(language).unwrap();
+                let f = &*super::luma_report_at(r, 0, name.as_ptr());
+                assert_eq!((f.code, f.level), (807, 0));
+                let text = std::ffi::CStr::from_ptr(f.text).to_string_lossy().into_owned();
+                assert!(text.starts_with("ab.cd") && !text.contains("index 7") && !text.contains('{'), "{language}: {text}");
+            }
+            super::luma_report_free(r);
+        }
+    }
+
     #[test]
     fn a_panic_names_its_message() {
         let a = std::panic::catch_unwind(|| panic!("index 7 past 3")).unwrap_err();
@@ -544,7 +873,8 @@ mod panic_tests {
     }
 }
 
-/// Why the input was not valid (luma_report_state -1), in English for the developer's log; null otherwise.
+/// Why the input was not valid (luma_report_state -1) or the check could not finish (-2), in English for the
+/// developer's log; null otherwise.
 ///
 /// # Safety
 /// As luma_report_state.
@@ -554,13 +884,17 @@ pub unsafe extern "C" fn luma_report_invalid(report: *const LumaReport) -> *cons
 }
 
 /// 0: every rule ran; 1: a start's check (the whole-file rules from the kept report); 2: a kept report read by
-/// luma_report_read_kept (no rule ran); -1: the input was not valid (luma_report_invalid says why).
+/// luma_report_read_kept (no rule ran); -1: the input was not valid (luma_report_invalid says why); -2: the check
+/// could not finish: its one finding, an L807 Error, refuses the mod (luma_report_invalid says why, in English).
 ///
 /// # Safety
 /// `report` is null or from luma_validate or luma_report_read_kept, not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn luma_report_state(report: *const LumaReport) -> i32 {
     let Some(r) = report.as_ref() else { return -1 };
+    if r.failed {
+        return -2;
+    }
     match r.report.as_ref() {
         Some(rep) if rep.full => 0,
         Some(_) => 1,
@@ -680,6 +1014,20 @@ pub unsafe extern "C" fn luma_report_required_service(report: *const LumaReport,
 #[no_mangle]
 pub unsafe extern "C" fn luma_report_version(report: *const LumaReport) -> *const c_char {
     report.as_ref().and_then(|r| r.version.as_ref()).map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+/// How far the mod reaches (CONTRACT-M1-M2 4): 0 assets only, 1 data and stages, 2 code that imports services and
+/// other mods' functions only, 3 code that imports the game's own. -1 with no report (an input that was not valid, a
+/// failed check, a kept report read alone).
+///
+/// # Safety
+/// As luma_report_state.
+#[no_mangle]
+pub unsafe extern "C" fn luma_report_tier(report: *const LumaReport) -> i32 {
+    match report.as_ref() {
+        Some(r) if !r.failed => r.report.as_ref().map_or(-1, |rep| rep.tier.number() as i32),
+        _ => -1,
+    }
 }
 
 /// # Safety

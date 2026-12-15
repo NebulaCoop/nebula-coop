@@ -1,178 +1,124 @@
 #include "Game/Util/MessageUtil.hpp"
 #include "Game/Map/RaceManager.hpp"
 #include "Game/NPC/TalkMessageInfo.hpp"
-#include "Game/Screen/MessageTagSkipTagProcessor.hpp"
 #include "Game/System/MessageHolder.hpp"
 #include "Game/Util/MathUtil.hpp"
 #include "Game/Util/MessageTag.hpp"
 #include "Game/Util/SceneUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
-#include "Game/Util/ByteView.hpp"
 
 namespace MR {
-    const char16_t* getSystemMessageDirect(const char* pMessageId) {
+    TextRuns getSystemMessageDirect(const char* pMessageId) {
         TalkMessageInfo messageInfo = TalkMessageInfo();
 
         MessageSystem::getSystemMessageDirect(&messageInfo, pMessageId);
 
-        return messageInfo.mMessage;
+        return messageInfo.mText;
     }
 
-    const char16_t* getGameMessageDirect(const char* pMessageId) {
+    TextRuns getGameMessageDirect(const char* pMessageId) {
         TalkMessageInfo messageInfo = TalkMessageInfo();
 
         MessageSystem::getGameMessageDirect(&messageInfo, pMessageId);
 
-        return messageInfo.mMessage;
+        return messageInfo.mText;
     }
 
-    const char16_t* getLayoutMessageDirect(const char* pMessageId) {
+    TextRuns getLayoutMessageDirect(const char* pMessageId) {
         TalkMessageInfo messageInfo = TalkMessageInfo();
 
         MessageSystem::getLayoutMessageDirect(&messageInfo, pMessageId);
 
-        return messageInfo.mMessage;
+        return messageInfo.mText;
     }
 
-    const char16_t* getCurrentGalaxyNameOnCurrentLanguage() {
+    TextRuns getCurrentGalaxyNameOnCurrentLanguage() {
         return getGalaxyNameOnCurrentLanguage(getCurrentStageName());
     }
 
-    const char16_t* getCurrentScenarioNameOnCurrentLanguage() {
+    TextRuns getCurrentScenarioNameOnCurrentLanguage() {
         s32 selectedScenarioNo = getCurrentSelectedScenarioNo();
         s32 scenarioNo = selectedScenarioNo != -1 ? selectedScenarioNo : getCurrentScenarioNo();
 
         return getScenarioNameOnCurrentLanguage(getCurrentStageName(), scenarioNo);
     }
 
-    const char16_t* getRaceNameOnCurrentLanguage(int raceId) {
+    TextRuns getRaceNameOnCurrentLanguage(int raceId) {
         return getGameMessageDirect(RaceManagerFunction::getRaceMessageId(raceId));
     }
 
     bool isExistGameMessage(const char* pMessageId) {
         TalkMessageInfo messageInfo = TalkMessageInfo();
 
-        return MessageSystem::getGameMessageDirect(&messageInfo, pMessageId) &&
-               getStringLengthWithMessageTag(messageInfo.mMessage) != 0;
+        if (!MessageSystem::getGameMessageDirect(&messageInfo, pMessageId)) {
+            return false;
+        }
+        const TextRuns& rText = messageInfo.mText;
+        return findRunsPageEnd(rText, TextRunReader::begin()) != TextRunReader::normal(rText, TextRunReader::begin());
     }
 
-    const char16_t* getMessageLine(char16_t* pDst, u32 capacity, const char16_t* pMessage, u32 line) {
+    bool findMessageLine(const TextRuns& rText, u32 line, TextRunPos* pBegin, TextRunPos* pEnd) {
+        const TextRunPos pageEnd = findRunsPageEnd(rText, TextRunReader::begin());
+        TextRunReader reader(rText, pageEnd);
         u32 currentLine = 0;
-
-        // No message (an id the text lacks) has no lines: the empty line.
-        if (pMessage == nullptr) {
-            pMessage = u"";
-        }
-
-        while (*pMessage != 0) {
+        *pBegin = reader.GetPos();
+        for (;;) {
+            const TextRunPos at = reader.GetPos();
+            u32 code = 0;
+            const MessageTagRecord* pTag = nullptr;
+            const TextRunReader::Item item = reader.Next(&code, &pTag);
+            const bool lineEnds = item == TextRunReader::Item_End || (item == TextRunReader::Item_Char && code == u'\n');
+            if (!lineEnds) {
+                continue;
+            }
             if (currentLine == line) {
-                break;
+                *pEnd = at;
+                return true;
             }
-
-            if (*pMessage == cMessageTagEscape) {
-                pMessage++;
-                MessageEditorMessageTag tag(pMessage);
-                pMessage += tag.getSkipLength();
-
-                if (tag.isGroupTagId(MessageTagGroup_Display, cMessageTagNextPage)) {
-                    break;
-                }
-            } else {
-                if (*pMessage == u'\n') {
-                    currentLine++;
-                }
-
-                pMessage++;
+            if (item == TextRunReader::Item_End) {
+                return false;
             }
+            currentLine++;
+            *pBegin = reader.GetPos();
         }
-
-        for (u32 count = 0; count < capacity; count++) {
-            if (*pMessage == cMessageTagEscape) {
-                *pDst++ = *pMessage++;
-                MessageEditorMessageTag tag(pMessage);
-
-                for (s32 i = 0; i < static_cast< s32 >(tag.getSkipLength()); i++) {
-                    *pDst = *pMessage;
-                    pMessage++;
-                    pDst++;
-                }
-            }
-
-            if (*pMessage == u'\n' || *pMessage == 0) {
-                break;
-            }
-
-            *pDst = *pMessage;
-
-            if (count < capacity - 1) {
-                pDst++;
-                pMessage++;
-            }
-        }
-
-        *pDst = 0;
-        return pDst;
     }
 
-    s32 countMessageLine(const char16_t* pMessage) {
+    s32 countMessageLine(const TextRuns& rText) {
         s32 count = 1;
-
-        // No message (an id the text lacks) is one empty line.
-        if (pMessage == nullptr) {
-            return count;
-        }
-
-        while (*pMessage != 0) {
-            if (*pMessage == cMessageTagEscape) {
-                pMessage++;
-                MessageEditorMessageTag tag(pMessage);
-                pMessage += tag.getSkipLength();
-
-                if (tag.isGroupTagId(MessageTagGroup_Display, cMessageTagNextPage)) {
-                    break;
-                }
-            } else {
-                if (*pMessage == u'\n') {
-                    count++;
-                }
-
-                pMessage++;
-            }
-        }
-
-        return count;
-    }
-
-    s32 countMessageChar(const char16_t* pMessage) {
-        if (pMessage == nullptr) {
-            return 0;
-        }
-
-        s32 count = 0;
-
-        while (*pMessage != 0) {
-            if (*pMessage == cMessageTagEscape) {
-                pMessage++;
-                MessageEditorMessageTag tag(pMessage);
-                pMessage += tag.getSkipLength();
-
-                if (tag.getGroup() == MessageTagGroup_Picture) {
-                    count++;
-                } else if (tag.getGroup() == MessageTagGroup_Number) {
-                    count += countMessageFigure(readBytes< s32 >(tag.getParamPtr(0)));
-                } else if (tag.getGroup() == MessageTagGroup_Localize) {
-                    count += 3;
-                } else if (tag.getGroup() == MessageTagGroup_String) {
-                    count += countMessageChar(tag.getParamString());
-                } else if (tag.isGroupTagId(MessageTagGroup_Display, cMessageTagNextPage)) {
-                    break;
-                }
-            } else {
-                pMessage++;
+        TextRunReader reader(rText, findRunsPageEnd(rText, TextRunReader::begin()));
+        u32 code = 0;
+        const MessageTagRecord* pTag = nullptr;
+        for (TextRunReader::Item item = reader.Next(&code, &pTag); item != TextRunReader::Item_End; item = reader.Next(&code, &pTag)) {
+            if (item == TextRunReader::Item_Char && code == u'\n') {
                 count++;
             }
         }
+        return count;
+    }
 
+    s32 countMessageChar(const TextRuns& rText) {
+        s32 count = 0;
+        const TextRunPos pageEnd = findRunsPageEnd(rText, TextRunReader::begin());
+        for (u32 i = 0; i < pageEnd.mRun; i++) {
+            const MessageRun& rRun = rText.mRuns[i];
+            if (rRun.mKind == MessageRunKind_Text) {
+                for (u32 c = 0; c < rRun.mCount; c++) {
+                    count += rText.getText(rRun)[c] > 0xFFFF ? 2 : 1;
+                }
+                continue;
+            }
+            const MessageTagRecord& rTag = rText.getTag(rRun);
+            const MessageTagView tag(rTag, rText);
+            if (rTag.mGroup == MessageTagGroup_Picture) {
+                count++;
+            } else if (rTag.mGroup == MessageTagGroup_Number) {
+                count += countMessageFigure(tag.getNumber());
+            } else if (rTag.mGroup == MessageTagGroup_Localize) {
+                count += 3;
+            } else if (rTag.mGroup == MessageTagGroup_String && tag.hasArgument()) {
+                count += countMessageChar(tag.getArgument());
+            }
+        }
         return count;
     }
 
@@ -187,46 +133,44 @@ namespace MR {
         return count;
     }
 
-    const char16_t* getNextMessagePage(const char16_t* pMessage) {
-        // No message (an id the text lacks) has no next page.
-        if (pMessage == nullptr) {
-            return nullptr;
-        }
-
-        while (*pMessage != 0) {
-            if (*pMessage == cMessageTagEscape) {
-                pMessage++;
-                MessageEditorMessageTag tag(pMessage);
-                pMessage += tag.getSkipLength();
-
-                if (tag.isGroupTagId(MessageTagGroup_Display, cMessageTagNextPage)) {
-                    if (*pMessage == u'\n') {
-                        pMessage++;
-                    }
-
-                    return pMessage;
-                }
-            } else {
-                pMessage++;
+    TextRunPos findRunsPageEnd(const TextRuns& rText, const TextRunPos& rFrom) {
+        for (TextRunPos pos = TextRunReader::normal(rText, rFrom); pos.mRun < rText.mRunNum; pos = TextRunReader::normal(rText, TextRunPos{pos.mRun + 1, 0})) {
+            const MessageRun& rRun = rText.mRuns[pos.mRun];
+            if (rRun.mKind == MessageRunKind_Tag && rText.getTag(rRun).mGroup == MessageTagGroup_Display &&
+                rText.getTag(rRun).mTag == cMessageTagNextPage) {
+                return pos;
             }
         }
-
-        return nullptr;
+        return TextRunReader::end(rText);
     }
 
-    const char16_t* getGalaxyNameOnCurrentLanguage(const char* pGalaxyName) {
+    bool findRunsNextPage(const TextRuns& rText, const TextRunPos& rFrom, TextRunPos* pNext) {
+        const TextRunPos pageEnd = findRunsPageEnd(rText, rFrom);
+        if (pageEnd.mRun >= rText.mRunNum) {
+            return false;
+        }
+        TextRunReader reader(rText, TextRunReader::end(rText));
+        reader.Set(TextRunPos{pageEnd.mRun + 1, 0});
+        const TextRunPos after = reader.GetPos();
+        u32 code = 0;
+        const MessageTagRecord* pTag = nullptr;
+        *pNext = reader.Next(&code, &pTag) == TextRunReader::Item_Char && code == u'\n' ? reader.GetPos() : after;
+        return true;
+    }
+
+    TextRuns getGalaxyNameOnCurrentLanguage(const char* pGalaxyName) {
         MR::FormattedName messageId("GalaxyName_%s", pGalaxyName);
 
         return getGameMessageDirect(messageId.c_str());
     }
 
-    const char16_t* getGalaxyNameShortOnCurrentLanguage(const char* pGalaxyName) {
+    TextRuns getGalaxyNameShortOnCurrentLanguage(const char* pGalaxyName) {
         MR::FormattedName messageId("GalaxyNameShort_%s", pGalaxyName);
 
         return getGameMessageDirect(messageId.c_str());
     }
 
-    const char16_t* getScenarioNameOnCurrentLanguage(const char* pGalaxyName, s32 scenarioNo) {
+    TextRuns getScenarioNameOnCurrentLanguage(const char* pGalaxyName, s32 scenarioNo) {
         MR::FormattedName messageId("ScenarioName_%s%d", pGalaxyName, scenarioNo);
 
         return getGameMessageDirect(messageId.c_str());

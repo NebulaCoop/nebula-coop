@@ -9,6 +9,8 @@
 #include "Game/System/NebulaText.hpp"
 #include "Game/Util/LayoutUtil.hpp"
 #include "Game/Util/MessageUtil.hpp"
+#include "Game/Util/StringUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include "Game/Util/SoundUtil.hpp"
 #include <cstring>
 #include <nebula_game_api.h>
@@ -94,23 +96,32 @@ namespace {
     }
 
     // The galaxy's name in the played language (GalaxyName_<stage>), or none.
-    const char16_t* galaxyName(const char* pStage) {
+    // Its plain characters in rDst (MR::getPlainText); false when the game has none.
+    bool galaxyName(MR::Text16& rDst, const char* pStage) {
         if (pStage[0] == 0) {
-            return nullptr;
+            return false;
         }
         char id[96];
         nebula_snprintf(id, sizeof(id), "GalaxyName_%s", pStage);
-        return MR::isExistGameMessage(id) ? MR::getGalaxyNameOnCurrentLanguage(pStage) : nullptr;
+        if (!MR::isExistGameMessage(id)) {
+            return false;
+        }
+        MR::getPlainText(rDst, MR::getGalaxyNameOnCurrentLanguage(pStage));
+        return true;
     }
 
     // The star's name (ScenarioName_<stage><scenario>), or none.
-    const char16_t* starName(const char* pStage, s32 scenario) {
+    bool starName(MR::Text16& rDst, const char* pStage, s32 scenario) {
         if (pStage[0] == 0 || scenario <= 0) {
-            return nullptr;
+            return false;
         }
         char id[96];
         nebula_snprintf(id, sizeof(id), "ScenarioName_%s%d", pStage, static_cast< int >(scenario));
-        return MR::isExistGameMessage(id) ? MR::getScenarioNameOnCurrentLanguage(pStage, scenario) : nullptr;
+        if (!MR::isExistGameMessage(id)) {
+            return false;
+        }
+        MR::getPlainText(rDst, MR::getScenarioNameOnCurrentLanguage(pStage, scenario));
+        return true;
     }
 };  // namespace
 
@@ -225,8 +236,8 @@ void NebulaCoopPopups::control() {
     p->mCount = kept;
 
     // What came: each into a free box (or the oldest's), on top.
-    f32 scaleX, width, height;
-    readScreen(&scaleX, &width, &height);
+    f32 width, height;
+    readScreen(&width, &height);
     NebulaCoopPopup popup;
     bool sounded = false;
     while (NebulaHost::coopPopupTake(&popup) != 0) {
@@ -257,7 +268,7 @@ void NebulaCoopPopups::control() {
         case NEBULA_COOP_POPUP_LEFT: pWhat = "CoopChatLeft"; break;
         case NEBULA_COOP_POPUP_OBSERVATORY:
             // The Observatory in the game's own words where it names it (as a galaxy), else in Nebula's.
-            if (galaxyName("AstroGalaxy") != nullptr) {
+            if (MR::isExistGameMessage("GalaxyName_AstroGalaxy")) {
                 pWhat = "CoopPopupEntered";
                 nebula_snprintf(popup.stage, sizeof(popup.stage), "%s", "AstroGalaxy");
                 where = true;
@@ -279,8 +290,11 @@ void NebulaCoopPopups::control() {
             break;
         default: break;
         }
-        const char16_t* pLines[LineNum] = {nullptr, where ? galaxyName(popup.stage) : nullptr,
-                                           star ? starName(popup.stage, popup.scenario) : nullptr};
+        MR::Text16 galaxyText;
+        MR::Text16 starText;
+        const bool hasGalaxy = where && galaxyName(galaxyText, popup.stage);
+        const bool hasStar = star && starName(starText, popup.stage, popup.scenario);
+        const char16_t* pLines[LineNum] = {nullptr, hasGalaxy ? galaxyText.c_str() : nullptr, hasStar ? starText.c_str() : nullptr};
         char16_t what[cTextLength];
         fillName(what, cTextLength, pWhat, player);
         pLines[LineWhat] = what;
@@ -329,7 +343,6 @@ void NebulaCoopPopups::control() {
     }
 
     // The boxes from the top right down, the newest first, sliding to their places.
-    p->mRoot->mScale = Vec2f(scaleX, 1.0f);
     const f32 right = width * 0.5f - cMargin;
     f32 top = height * 0.5f - cMargin + p->mSlide;
     p->mSlide *= cSlideKeep;
@@ -357,7 +370,7 @@ void NebulaCoopPopups::control() {
             alpha = static_cast< f32 >(leftFrames) / static_cast< f32 >(cFadeFrames);
             alpha *= alpha;
         }
-        rBox.mGroup->mAlpha = toAlpha(alpha);
+        rBox.mGroup->SetAlpha(alpha);
         top -= h + cGap;
     }
 }

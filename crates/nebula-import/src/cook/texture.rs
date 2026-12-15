@@ -5,6 +5,7 @@
 //! 5- and 6-bit channels, CMPR's 5/8 + 3/8 colours and its averaged three-colour mode, RGBA8's AR/GB tile halves. The
 //! texels are stored in the smallest layout that holds them exactly; the renderer widens them to RGBA8 as it uploads.
 
+use super::block_forms::{self, BlockForm, Source};
 use anyhow::{bail, Result};
 
 /// The disc's texel formats.
@@ -102,13 +103,19 @@ pub struct Image<'a> {
 }
 
 const MAGIC: &[u8; 8] = b"NbTextur";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 pub const HEADER: usize = 64;
 const MAX_LEVELS: u32 = 32;
 const LAYOUT_RGBA8: u8 = 0;
 const LAYOUT_L8: u8 = 1;
 const LAYOUT_LA8: u8 = 2;
-const LAYOUT_BLOCK4: u8 = 3;
+/// The disc's CMPR blocks in the form the cooking device samples (nebula_cooked_texture.h, block_forms.rs).
+const LAYOUT_BC1: u8 = 3;
+const LAYOUT_ASTC4: u8 = 4;
+
+fn is_block_layout(layout: u8) -> bool {
+    layout == LAYOUT_BC1 || layout == LAYOUT_ASTC4
+}
 /// The source format of a record that has no source image (nebula_cooked_texture.h NEBULA_TEXTURE_MADE).
 const MADE: u8 = 0xFF;
 /// Levels below the first were made here (nebula_cooked_texture.h NEBULA_TEXTURE_GENERATED_LEVELS).
@@ -242,7 +249,7 @@ fn cmpr_block(block: &[u8], ox: usize, oy: usize, w: usize, h: usize, out: &mut 
     }
 }
 
-/// xxh64 with seed 0 (texture packs' hash of a texture's level 0; rt_materials.cpp).
+/// xxh64 with seed 0 (texture packs' hash of a texture's level 0).
 pub fn xxh64(data: &[u8]) -> u64 {
     const K1: u64 = 0x9E37_79B1_85EB_CA87;
     const K2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -358,6 +365,33 @@ pub fn cook(image: &Image) -> Result<Vec<u8>> {
     cook_with(image, LAYOUT_L8, true)
 }
 
+/// A texture the game's normal-mapped objects (NormalMapBase) read as a normal map whose channels they swap: named with
+/// "Zormal" (a model's texture, or a separate file).
+pub fn is_swapped_normal_map(name: &str) -> bool {
+    name.contains("Zormal")
+}
+
+/// The normal map final (P-190): each RGBA8 texel's normal, x in alpha, y in blue and z in green (each 128 less, in
+/// 128ths), written as 0, y, z, x in 127ths about 128, every level; the game read the old copy's texels this way at each
+/// actor's start (NormalMapBase::swapColorGB). A record in another layout is left as it is, as the game left it.
+pub fn swap_normal_map(record: &mut [u8]) {
+    if record.len() < HEADER || record[28] != LAYOUT_RGBA8 {
+        return;
+    }
+    let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+    let (width, height, levels) = (word(16), word(20), word(24));
+    let unit = |v: u8| ((128.0f32 + 127.0f32 * (((i32::from(v) - 128) as i8) as f32 / 128.0f32)) as i32) as u8;
+    let mut at = HEADER;
+    for level in 0..levels {
+        let texels = ((width >> level).max(1) * (height >> level).max(1)) as usize;
+        for t in record.get_mut(at..at + texels * 4).into_iter().flat_map(|l| l.chunks_exact_mut(4)) {
+            let (x, y, z) = (t[3], t[2], t[1]);
+            t.copy_from_slice(&[0, unit(y), unit(z), unit(x)]);
+        }
+        at += texels * 4;
+    }
+}
+
 /// The record of one sheet of a font in at least layout `wider`: glyphs read it at its own size, so one level.
 pub fn cook_sheet(image: &Image, wider: u8) -> Result<Vec<u8>> {
     cook_with(image, wider, false)
@@ -432,13 +466,13 @@ fn cook_with(image: &Image, wider: u8, minified: bool) -> Result<Vec<u8>> {
         add_generated_levels(&mut texels, image.width, image.height);
     }
     let fits = fitting_layout(&texels);
-    // CMPR stays 4 bits a texel when the GPU can sample its blocks as they are: opaque, whole blocks.
+    // CMPR stays in blocks (4 or 8 bits a texel) in the form the device's GPU samples: opaque, whole blocks.
     let mut blocks = Vec::new();
     if image.format == Format::Cmpr && !filtered && image.width % 4 == 0 && image.height % 4 == 0 {
         let mut at = 0usize;
         for l in 0..levels {
             let (w, h) = ((image.width >> l).max(1), (image.height >> l).max(1));
-            block4_level(&image.data[at..], w, h, &mut blocks);
+            cmpr_blocks(&image.data[at..], w, h, &mut blocks);
             at += image.format.level_bytes(w, h);
         }
         if !blocks_opaque(&blocks) {
@@ -446,10 +480,13 @@ fn cook_with(image: &Image, wider: u8, minified: bool) -> Result<Vec<u8>> {
         }
     }
     let layout = if !blocks.is_empty() {
+        let mut made = Vec::new();
         for l in levels..texels.len() as u32 {
-            encode_blocks(&texels[l as usize], (image.width >> l).max(1) as usize, (image.height >> l).max(1) as usize, &mut blocks);
+            encode_blocks(&texels[l as usize], (image.width >> l).max(1) as usize, (image.height >> l).max(1) as usize, &mut made);
         }
-        LAYOUT_BLOCK4
+        let (layout, formed) = formed_blocks(block_forms::device_form(), &blocks, &made);
+        blocks = formed;
+        layout
     } else if rank(wider) > rank(fits) {
         wider
     } else {
@@ -460,6 +497,31 @@ fn cook_with(image: &Image, wider: u8, minified: bool) -> Result<Vec<u8>> {
     // it (name_record).
     let image_id = xxh64(&image.data[..image.format.level_bytes(image.width, image.height)]);
     record_of(image.width, image.height, image.format as u8, flags, layout, [image_id, 0], &blocks, &texels)
+}
+
+/// The disc's CMPR blocks and the cook's own BC1 blocks (of levels it made, after them) in a block form: the record's
+/// layout and its blocks.
+fn formed_blocks(form: BlockForm, cmpr: &[u8], made: &[u8]) -> (u8, Vec<u8>) {
+    match form {
+        BlockForm::Bc1 => {
+            let mut out = Vec::with_capacity(cmpr.len() + made.len());
+            for b in cmpr.chunks_exact(block_forms::BC1_BLOCK) {
+                out.extend_from_slice(&block_forms::to_bc1(b));
+            }
+            out.extend_from_slice(made);
+            (LAYOUT_BC1, out)
+        }
+        BlockForm::Astc => {
+            let mut out = Vec::with_capacity((cmpr.len() + made.len()) * 2);
+            for b in cmpr.chunks_exact(block_forms::BC1_BLOCK) {
+                out.extend_from_slice(&block_forms::to_astc(b, Source::Cmpr));
+            }
+            for b in made.chunks_exact(block_forms::BC1_BLOCK) {
+                out.extend_from_slice(&block_forms::to_astc(b, Source::Bc1));
+            }
+            (LAYOUT_ASTC4, out)
+        }
+    }
 }
 
 /// Where a record keeps its image id and its name's hash (nebula_cooked_texture.h).
@@ -606,7 +668,7 @@ fn record_of(width: u32, height: u32, format: u8, flags: u8, layout: u8, hashes:
     record.extend_from_slice(&hashes[1].to_le_bytes());
     record.resize(HEADER, 0);
     record.extend_from_slice(blocks);
-    for level in texels.iter().filter(|_| layout != LAYOUT_BLOCK4) {
+    for level in texels.iter().filter(|_| !is_block_layout(layout)) {
         for t in level {
             match layout {
                 LAYOUT_L8 => record.push(t[0]),
@@ -617,7 +679,201 @@ fn record_of(width: u32, height: u32, format: u8, flags: u8, layout: u8, hashes:
     }
     let size = u32::try_from(record.len()).map_err(|_| anyhow::anyhow!("native texture block exceeds u32 byte offsets"))?;
     record[12..16].copy_from_slice(&size.to_le_bytes());
+    // Decided once here: the run time reads the bit and judges no cooked record (P-059).
+    if flags & GENERATED_LEVELS == 0 && authored_levels(&record) {
+        record[30] |= AUTHORED_LEVELS;
+    }
     Ok(record)
+}
+
+/// A record's own levels were drawn by hand (nebula_cooked_texture.h NEBULA_TEXTURE_AUTHORED_LEVELS).
+const AUTHORED_LEVELS: u8 = 2;
+/// 255ths between a level and every box-filtered copy of the first that mark it drawn by hand (texture_store.h
+/// kAuthoredLevelsChange).
+const AUTHORED_LEVELS_CHANGE: f64 = 8.0;
+
+/// sRGB both ways as the runtime reads it (texture_store.cpp SrgbCurve): an 8-bit value to linear light, and linear light
+/// to an sRGB value in 255ths from 4096 steps.
+struct SrgbCurve {
+    to_linear: [f32; 256],
+    to_srgb: [f32; 4097],
+}
+
+fn srgb_curve() -> &'static SrgbCurve {
+    static CURVE: std::sync::OnceLock<SrgbCurve> = std::sync::OnceLock::new();
+    CURVE.get_or_init(|| {
+        let mut curve = SrgbCurve { to_linear: [0.0; 256], to_srgb: [0.0; 4097] };
+        for (c, out) in curve.to_linear.iter_mut().enumerate() {
+            let v = c as f64 / 255.0;
+            *out = (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }) as f32;
+        }
+        for (i, out) in curve.to_srgb.iter_mut().enumerate() {
+            let v = i as f64 / 4096.0;
+            *out = (255.0 * (if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 })) as f32;
+        }
+        curve
+    })
+}
+
+impl SrgbCurve {
+    fn srgb(&self, linear: f32) -> f32 {
+        let at = linear.clamp(0.0, 1.0) * 4096.0;
+        let i = (at as i32).min(4095) as usize;
+        self.to_srgb[i] + (self.to_srgb[i + 1] - self.to_srgb[i]) * (at - i as f32)
+    }
+}
+
+/// The bytes of one level of a record (nebula_cooked_texture.h nebula_texture_level_bytes).
+fn record_level_bytes(width: u32, height: u32, layout: u8) -> usize {
+    let (w, h) = (width as usize, height as usize);
+    match layout {
+        LAYOUT_BC1 => w.div_ceil(4) * h.div_ceil(4) * block_forms::BC1_BLOCK,
+        LAYOUT_ASTC4 => w.div_ceil(4) * h.div_ceil(4) * block_forms::ASTC_BLOCK,
+        LAYOUT_L8 => w * h,
+        LAYOUT_LA8 => w * h * 2,
+        _ => w * h * 4,
+    }
+}
+
+/// One level of a record as RGBA8, as the runtime reads it (texture_store.cpp detail::expand_record_level).
+fn expand_record_level(layout: u8, src: &[u8], width: u32, height: u32) -> Vec<[u8; 4]> {
+    let count = width as usize * height as usize;
+    match layout {
+        LAYOUT_L8 => src[..count].iter().map(|&l| [l, l, l, l]).collect(),
+        LAYOUT_LA8 => src[..count * 2].chunks_exact(2).map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        LAYOUT_BC1 | LAYOUT_ASTC4 => block_texels(layout, src, width, height).expect("a record's blocks"),
+        _ => src[..count * 4].chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect(),
+    }
+}
+
+/// Whether a record's levels were drawn by hand rather than made smaller from the first: the runtime's
+/// detail::authored_levels (texture_store.cpp, where the reasons are written), step for step in the same float and double
+/// arithmetic, so the two give the same answer for every record (galaxy_authored_levels_check runs both over a store).
+/// Each level (while it holds 4 texels or more a side) is compared with the first made smaller by a box filter in sRGB
+/// values or in linear light, straight or premultiplied, one-bit alpha kept or cut at half again; a level more than
+/// AUTHORED_LEVELS_CHANGE 255ths from every copy in its mean colour (weighted by alpha) or mean alpha marks the record.
+pub fn authored_levels(record: &[u8]) -> bool {
+    let u32_at = |at: usize| u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]]);
+    let (width, height, levels, layout) = (u32_at(16), u32_at(20), u32_at(24), record[28]);
+    if levels < 2 || width == 0 || height == 0 {
+        return false;
+    }
+    let (mut w, mut h) = ((width >> 1).max(1), (height >> 1).max(1));
+    if w.min(h) < 4 || width != w * 2 || height != h * 2 {
+        return false;
+    }
+    let texels = &record[HEADER..];
+    let first = expand_record_level(layout, texels, width, height);
+    let one_bit = first.iter().all(|t| t[3] == 0 || t[3] == 255);
+    let curve = srgb_curve();
+    // The ways: sRGB values, sRGB premultiplied, linear light, linear premultiplied.
+    let mut count = (w * h) as usize;
+    let mut colour: [Vec<f32>; 4] = std::array::from_fn(|_| vec![0f32; count * 3]);
+    let mut alpha = vec![0f32; count];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            let mut a_sum = 0f32;
+            let mut sums = [[0f32; 3]; 4];
+            for q in 0..4u32 {
+                let t = first[((y * 2 + q / 2) * width + x * 2 + q % 2) as usize];
+                let a = t[3] as f32 / 255.0;
+                a_sum += a;
+                for k in 0..3 {
+                    let value = t[k] as f32;
+                    let linear = curve.to_linear[t[k] as usize];
+                    sums[0][k] += value;
+                    sums[1][k] += value * a;
+                    sums[2][k] += linear;
+                    sums[3][k] += linear * a;
+                }
+            }
+            alpha[i] = a_sum * 0.25;
+            for way in 0..4 {
+                for k in 0..3 {
+                    colour[way][i * 3 + k] = sums[way][k] * 0.25;
+                }
+            }
+        }
+    }
+
+    let mut level_at = record_level_bytes(width, height, layout);
+    for l in 1..levels {
+        if l > 1 {
+            let (lw, lh) = ((width >> l).max(1), (height >> l).max(1));
+            if lw.min(lh) < 4 || w != lw * 2 || h != lh * 2 {
+                break;
+            }
+            // Halve in place: texel i is written after every texel it reads, and every later read is past it.
+            let wu = w as usize;
+            for y in 0..lh {
+                for x in 0..lw {
+                    let i = (y * lw + x) as usize;
+                    let s = (y * 2 * w + x * 2) as usize;
+                    alpha[i] = (alpha[s] + alpha[s + 1] + alpha[s + wu] + alpha[s + wu + 1]) * 0.25;
+                    for c in colour.iter_mut() {
+                        for k in 0..3 {
+                            c[i * 3 + k] = (c[s * 3 + k] + c[(s + 1) * 3 + k] + c[(s + wu) * 3 + k] + c[(s + wu + 1) * 3 + k]) * 0.25;
+                        }
+                    }
+                }
+            }
+            w = lw;
+            h = lh;
+            count = (w * h) as usize;
+        }
+
+        let level = expand_record_level(layout, &texels[level_at..], w, h);
+        let mut drawn = [0f64; 4];
+        for t in &level[..count] {
+            drawn[0] += t[0] as f64 * t[3] as f64;
+            drawn[1] += t[1] as f64 * t[3] as f64;
+            drawn[2] += t[2] as f64 * t[3] as f64;
+            drawn[3] += t[3] as f64;
+        }
+        for c in 0..3 {
+            drawn[c] = if drawn[3] > 0.0 { drawn[c] / drawn[3] } else { 0.0 };
+        }
+        drawn[3] /= count as f64;
+
+        let mut closest = f64::INFINITY;
+        for (way, values) in colour.iter().enumerate() {
+            let premultiplied = way == 1 || way == 3;
+            let linear = way >= 2;
+            for cut in 0..(if one_bit { 2 } else { 1 }) {
+                let mut copy = [0f64; 4];
+                for i in 0..count {
+                    let a = alpha[i];
+                    let weight = if cut != 0 { if a >= 0.5 { 255.0 } else { 0.0 } } else { a as f64 * 255.0 };
+                    if weight == 0.0 {
+                        continue;
+                    }
+                    for k in 0..3 {
+                        let mut value = values[i * 3 + k];
+                        if premultiplied {
+                            value /= a;
+                        }
+                        copy[k] += weight * (if linear { curve.srgb(value) } else { value }) as f64;
+                    }
+                    copy[3] += weight;
+                }
+                for k in 0..3 {
+                    copy[k] = if copy[3] > 0.0 { copy[k] / copy[3] } else { 0.0 };
+                }
+                copy[3] /= count as f64;
+                let mut apart = 0f64;
+                for k in 0..4 {
+                    apart = apart.max((drawn[k] - copy[k]).abs());
+                }
+                closest = closest.min(apart);
+            }
+        }
+        if closest > AUTHORED_LEVELS_CHANGE {
+            return true;
+        }
+        level_at += record_level_bytes(w, h, layout);
+    }
+    false
 }
 
 /// One level below `source`: a premultiplied-alpha 2x2 box filter with fixed rounding.
@@ -830,11 +1086,11 @@ fn remove_texel_checker(p: &mut [[u8; 4]], w: usize, h: usize) -> bool {
     true
 }
 
-/// One CMPR level as the record's BLOCK4 layout: its 4x4 blocks in row order, ceil(w / 4) across, each 8 bytes:
-/// the two RGB565 colours (little-endian) and sixteen 2-bit indices (little-endian, texel (x, y) at bit 2 * (4y + x)),
-/// BC1's block. The colours between them: 5/8 + 3/8 in four-colour blocks (c0 > c1), the average and
-/// transparent black in three-colour ones (nebula_cooked_texture.h).
-fn block4_level(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
+/// One CMPR level's blocks in row order, ceil(w / 4) across, each 8 bytes: the two RGB565 colours (little-endian) and
+/// sixteen 2-bit indices (little-endian, texel (x, y) at bit 2 * (4y + x)), BC1's layout with the console's colours
+/// between them: 5/8 + 3/8 in four-colour blocks (c0 > c1), the average and transparent black in three-colour ones.
+/// block_forms.rs makes the device's form of them.
+fn cmpr_blocks(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
     let tiles_x = width.div_ceil(8) as usize;
     for by in 0..height.div_ceil(4) as usize {
         for bx in 0..width.div_ceil(4) as usize {
@@ -855,9 +1111,51 @@ fn block4_level(src: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
     }
 }
 
+/// A level of a block layout as a GPU that samples it shows it (block_forms.rs bc1_texels, astc_texels; the run time's
+/// expand_record_level decodes alike), or None when the bytes are short of it or hold a block the cook does not write.
+fn block_texels(layout: u8, src: &[u8], width: u32, height: u32) -> Option<Vec<[u8; 4]>> {
+    let bytes = if layout == LAYOUT_ASTC4 { block_forms::ASTC_BLOCK } else { block_forms::BC1_BLOCK };
+    let (w, h) = (width as usize, height as usize);
+    let across = w.div_ceil(4);
+    let mut out = vec![[0u8; 4]; w * h];
+    for by in 0..h.div_ceil(4) {
+        for bx in 0..across {
+            let block = src.get((by * across + bx) * bytes..(by * across + bx + 1) * bytes)?;
+            let texels = if layout == LAYOUT_ASTC4 { block_forms::astc_texels(block)? } else { block_forms::bc1_texels(block) };
+            for row in 0..4 {
+                for column in 0..4 {
+                    let (x, y) = (bx * 4 + column, by * 4 + row);
+                    if x < w && y < h {
+                        out[y * w + x] = texels[row * 4 + column];
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Whether `bytes` start with a texture record (an already cooked file).
 pub fn is_record(bytes: &[u8]) -> bool {
     bytes.len() >= HEADER && &bytes[..8] == MAGIC && u32::from_le_bytes(bytes[8..12].try_into().unwrap()) == VERSION
+}
+
+/// A record a mod gives (M-168): what the game reads in place lies in it. A known layout, 1 to 32 levels of a size
+/// within the cook's, and the record's size the header plus its levels, within the bytes.
+pub fn verify_record(record: &[u8]) -> Result<()> {
+    if !is_record(record) {
+        bail!("not a texture record of this version");
+    }
+    let word = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+    let (size, width, height, levels, layout) = (word(12) as usize, word(16), word(20), word(24), record[28]);
+    if layout > LAYOUT_ASTC4 || !(1..=MAX_LEVELS).contains(&levels) || !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+        bail!("a texture record of {width} by {height}, {levels} levels, layout {layout}");
+    }
+    let texels: usize = (0..levels).map(|l| record_level_bytes((width >> l).max(1), (height >> l).max(1), layout)).sum();
+    if size != HEADER + texels || size > record.len() {
+        bail!("a texture record of {size} bytes; its levels take {}, and {} are there", HEADER + texels, record.len());
+    }
+    Ok(())
 }
 
 /// The RGBA texels of a record's level 0 (tests and the cook check).
@@ -871,36 +1169,7 @@ pub fn record_level0(record: &[u8]) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let texels = &record[HEADER..];
     let n = (w * h) as usize;
     let out = match layout {
-        LAYOUT_BLOCK4 => {
-            let mut out = vec![[0u8; 4]; n];
-            for by in 0..h.div_ceil(4) as usize {
-                for bx in 0..w.div_ceil(4) as usize {
-                    let b = texels.get((by * w.div_ceil(4) as usize + bx) * 8..)?;
-                    let c0 = u16::from_le_bytes([b[0], b[1]]);
-                    let c1 = u16::from_le_bytes([b[2], b[3]]);
-                    let a = colour(c0, PaletteFormat::Rgb565);
-                    let z = colour(c1, PaletteFormat::Rgb565);
-                    let mix = |p: u8, q: u8| ((5 * p as u32 + 3 * q as u32) >> 3) as u8;
-                    let half = |p: u8, q: u8| ((p as u32 + q as u32) / 2) as u8;
-                    let entries = if c0 > c1 {
-                        [a, z, [mix(a[0], z[0]), mix(a[1], z[1]), mix(a[2], z[2]), 255], [mix(z[0], a[0]), mix(z[1], a[1]), mix(z[2], a[2]), 255]]
-                    } else {
-                        let m = [half(a[0], z[0]), half(a[1], z[1]), half(a[2], z[2])];
-                        [a, z, [m[0], m[1], m[2], 255], [m[0], m[1], m[2], 0]]
-                    };
-                    let indices = u32::from_le_bytes(b[4..8].try_into().unwrap());
-                    for row in 0..4 {
-                        for column in 0..4 {
-                            let (x, y) = (bx * 4 + column, by * 4 + row);
-                            if x < w as usize && y < h as usize {
-                                out[y * w as usize + x] = entries[((indices >> (2 * (row * 4 + column))) & 3) as usize];
-                            }
-                        }
-                    }
-                }
-            }
-            out
-        }
+        LAYOUT_BC1 | LAYOUT_ASTC4 => block_texels(layout, texels, w, h)?,
         LAYOUT_L8 => texels.get(..n)?.iter().map(|&v| [v, v, v, v]).collect(),
         LAYOUT_LA8 => texels.get(..n * 2)?.chunks_exact(2).map(|p| [p[0], p[0], p[0], p[1]]).collect(),
         _ => texels.get(..n * 4)?.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect(),
@@ -910,6 +1179,44 @@ pub fn record_level0(record: &[u8]) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
 #[cfg(test)]
 mod tests {
+    /// M-166 (withdrawn, closed by this test): record_level0 multiplies a record's sides in 32 bits, and that is safe because
+    /// every record a mod gives meets verify_record first (the cook's bti path, M-168), whose sides are at most 16384: 2^28
+    /// texels. A record of 65536 by 65536, whose texels would wrap to 0 in 32 bits, is refused before any level is read.
+    #[test]
+    fn a_records_sides_are_bounded_before_any_level_is_read() {
+        let mut record = super::record_of(1, 1, 1, 0, super::LAYOUT_L8, [0, 0], &[], &[vec![[7, 7, 7, 255]]]).unwrap();
+        super::verify_record(&record).unwrap();
+        record[16..20].copy_from_slice(&65536u32.to_le_bytes());
+        record[20..24].copy_from_slice(&65536u32.to_le_bytes());
+        assert!(super::verify_record(&record).is_err());
+        let mut file = vec![0u8; 0x20];
+        file.extend_from_slice(&record);
+        let error = super::super::cook_file("ObjectData/Big.bti", file, &mut super::super::Stats::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("65536 by 65536"), "{error:#}");
+        assert!(16384u64 * 16384 <= u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn a_normal_map_is_swapped_once_at_the_cook_as_the_game_swapped_it() {
+        // Two levels of RGBA8: 2 x 1 and 1 x 1. Each texel's x (alpha), y (blue), z (green) about 128.
+        let texels: Vec<Vec<[u8; 4]>> = vec![vec![[9, 200, 0, 255], [1, 128, 127, 0]], vec![[0, 64, 192, 129]]];
+        let mut record = super::record_of(2, 1, 6, 0, super::LAYOUT_RGBA8, [0, 0], &[], &texels).unwrap();
+        assert!(super::is_swapped_normal_map("SubmarineColumnZormal") && !super::is_swapped_normal_map("SubmarineColumnNormal"));
+        super::swap_normal_map(&mut record);
+        let at = super::HEADER;
+        // The game's arithmetic (NormalMapBase::swapColorGB): (s32)(128 + 127 * (s8)(v - 128) / 128.0f).
+        let game = |v: u8| ((128.0f32 + 127.0f32 * (((v as i32 - 128) as i8) as f32 / 128.0f32)) as i32) as u8;
+        assert_eq!(&record[at..at + 4], &[0, game(0), game(200), game(255)]);
+        assert_eq!(&record[at..at + 4], &[0, 1, 199, 254]);
+        assert_eq!(&record[at + 4..at + 8], &[0, game(127), game(128), game(0)]);
+        assert_eq!(&record[at + 8..at + 12], &[0, game(192), game(64), game(129)]);
+        // Another layout is left as it is.
+        let mut grey = super::record_of(1, 1, 1, 0, super::LAYOUT_L8, [0, 0], &[], &[vec![[7, 7, 7, 255]]]).unwrap();
+        let before = grey.clone();
+        super::swap_normal_map(&mut grey);
+        assert_eq!(grey, before);
+    }
+
     use super::*;
 
     #[test]
@@ -966,6 +1273,45 @@ mod tests {
         );
     }
 
+    /// A 16x16 RGBA8 record of three levels (16, 8, 4): a checker first level whose smaller copies are its mean, then the
+    /// given fill per level (texture_pack_tests.cpp test_authored_levels, the runtime's judge on the same chains).
+    fn checker_chain(fills: [[u8; 4]; 3]) -> Vec<u8> {
+        let mut texels = vec![Vec::new(), Vec::new(), Vec::new()];
+        for (l, level) in texels.iter_mut().enumerate() {
+            let side = 16usize >> l;
+            for i in 0..side * side {
+                let c = fills[l];
+                level.push(if l != 0 {
+                    c
+                } else if ((i % side) + i / side) % 2 == 1 {
+                    [c[0] + 20, c[1] + 20, c[2] + 20, c[3]]
+                } else {
+                    [c[0] - 20, c[1] - 20, c[2] - 20, c[3]]
+                });
+            }
+        }
+        record_of(16, 16, Format::Rgba8 as u8, 0, LAYOUT_RGBA8, [0, 0], &[], &texels).unwrap()
+    }
+
+    #[test]
+    fn the_cook_marks_levels_drawn_by_hand() {
+        let sand = [200, 180, 120, 255];
+        let copies = checker_chain([sand, sand, sand]);
+        assert!(!authored_levels(&copies) && copies[30] & AUTHORED_LEVELS == 0, "smaller copies of the first level are not drawn by hand");
+        let tinted = checker_chain([sand, sand, [60, 140, 200, 255]]);
+        assert!(authored_levels(&tinted) && tinted[30] & AUTHORED_LEVELS != 0, "a level tinted for the distance is drawn by hand");
+        let faded = checker_chain([sand, [200, 180, 120, 120], [200, 180, 120, 40]]);
+        assert!(authored_levels(&faded) && faded[30] & AUTHORED_LEVELS != 0, "levels fading out for the distance are drawn by hand");
+        // Levels the cook made are never marked.
+        let mut generated = Vec::new();
+        for l in 0..3 {
+            generated.push(vec![[60u8, 140, 200, 255]; (16usize >> l) * (16usize >> l)]);
+        }
+        generated[2] = vec![[200, 20, 20, 255]; 16];
+        let record = record_of(16, 16, Format::Rgba8 as u8, GENERATED_LEVELS, LAYOUT_RGBA8, [0, 0], &[], &generated).unwrap();
+        assert_eq!(record[30], GENERATED_LEVELS, "generated levels are not judged");
+    }
+
     #[test]
     fn xxh64_matches_the_reference_values() {
         // python-xxhash 3.x, xxh64(data, seed=0) (texture_pack_tests.cpp).
@@ -986,13 +1332,23 @@ mod tests {
 
     #[test]
     fn cmpr_uses_five_eighths_and_three_colour_alpha() {
-        // c0 white > c1 black: entry 2 = 5/8 white.
+        // c0 white > c1 black: entry 2 = 5/8 white (159), as near as the device's form shows it: ASTC exactly (a block of
+        // two colours), BC1 within the nearest 565 colour (its thirds would give 170).
         let mut data = vec![0u8; 32];
         data[0..2].copy_from_slice(&0xFFFFu16.to_be_bytes());
         data[4] = 0b1000_0000;
         let image = Image { format: Format::Cmpr, width: 8, height: 8, levels: 1, data: &data, palette: None };
-        let (_, _, t) = record_level0(&cook(&image).unwrap()).unwrap();
-        assert_eq!(t[0], [159, 159, 159, 255]);
+        let record = cook(&image).unwrap();
+        let (_, _, t) = record_level0(&record).unwrap();
+        let bound = if record[28] == LAYOUT_ASTC4 { 0 } else { 4 };
+        assert!(t[0][..3].iter().all(|&c| c.abs_diff(159) <= bound) && t[0][3] == 255, "{:?}", t[0]);
+        for form in [BlockForm::Bc1, BlockForm::Astc] {
+            let blocks: Vec<u8> = (0..4).flat_map(|_| [0xFF, 0xFF, 0, 0, 0x02, 0, 0, 0]).collect();
+            let (layout, formed) = formed_blocks(form, &blocks, &[]);
+            let shown = block_texels(layout, &formed, 8, 8).unwrap();
+            let bound = if form == BlockForm::Astc { 0 } else { 4 };
+            assert!(shown[0][..3].iter().all(|&c| c.abs_diff(159) <= bound), "{form:?}: {:?}", shown[0]);
+        }
         // c0 == c1: three-colour mode, index 3 transparent.
         let mut data = vec![0u8; 32];
         data[4] = 0b1100_0000;

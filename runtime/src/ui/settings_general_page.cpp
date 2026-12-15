@@ -108,9 +108,51 @@ void save_import_step(SaveImportTargets& targets, unsigned file, int delta) {
     }
     targets[file - 1u] = static_cast<std::uint8_t>(at);
 }
+namespace {
+// The SAVES rows' import row, or the per-file import's rows, by the import's step.
+void add_saves_import_rows(std::vector<SettingsRow>& rows, const GeneralPageState& state, const GeneralPageHost& host) {
+    switch (state.saves_step) {
+    case SavesStep::Confirm:
+        if (state.saves_by_file) {
+            add_import_rows(rows, state, host);
+            break;
+        }
+        rows.push_back(button_row("IMPORT SAVES", {state.saves_replace ? "REPLACE" : "IMPORT", "CANCEL"},
+                                  [&host](RenderConfig&, unsigned index) {
+                                      host.act(index == 0u ? GeneralPageAction::ConfirmImport : GeneralPageAction::CancelImport);
+                                  },
+                                  state.saves_replace ? "REPLACES YOUR SAVE AND RESTARTS THE GAME. THE CURRENT SAVE IS BACKED UP"
+                                                      : "ADDS THE SAVE AND RESTARTS THE GAME"));
+        break;
+    case SavesStep::Reading:
+        rows.push_back(button_row("IMPORT SAVES", {"CANCEL"}, [&host](RenderConfig&, unsigned) { host.act(GeneralPageAction::CancelImport); },
+                                  "READING THE SAVE"));
+        break;
+    case SavesStep::Importing: rows.push_back({"IMPORT SAVES", "IMPORTING", nullptr, {}}); break;
+    default:
+        rows.push_back(button_row("IMPORT SAVES", {"IMPORT"}, [&host](RenderConfig&, unsigned) { host.act(GeneralPageAction::ImportSaves); },
+                                  state.saves_step == SavesStep::Choosing ? std::string("CHOOSING A FILE")
+                                  : state.saves_import_status.empty()
+                                      ? std::string("A WII, DOLPHIN OR SWITCH SAVE, OR A NEBULA BACKUP")
+                                      : state.saves_import_status));
+        break;
+    }
+}
+}  // namespace
+
 std::vector<SettingsRow> general_page(const RuntimeSettings& runtime, RuntimeSettings& draft_runtime, const GeneralPageHost& host) {
     const GeneralPageState state = host.query(runtime);
     std::vector<SettingsRow> rows;
+    // A save import that asks (the save being read, the choice) or is written: a screen of its own, which holds only
+    // its rows (MODQA-068). The page's other rows (an export, a folder to open) come back when it ends.
+    const bool import_screen = state.saves_offered && (state.saves_step == SavesStep::Reading ||
+                                                       state.saves_step == SavesStep::Confirm ||
+                                                       state.saves_step == SavesStep::Importing);
+    if (import_screen) {
+        rows.push_back({"SAVES", {}, nullptr, {}, true});
+        add_saves_import_rows(rows, state, host);
+        return rows;
+    }
     char text[32]{};
     std::snprintf(text, sizeof(text), "%uX", std::clamp(runtime.text_speed, 1u, 4u));
     rows.push_back({"TEXT SPEED", runtime.text_speed >= 4u ? std::string("INSTANT") : std::string(text),
@@ -177,7 +219,7 @@ std::vector<SettingsRow> general_page(const RuntimeSettings& runtime, RuntimeSet
                         // Back on the language Auto plays in: Auto again, so nothing is left to apply.
                         const GameLanguage saved = live.saved_language;
                         settings.language =
-                            saved == GameLanguage::Auto && chosen == live.resolved_saved_language ? saved
+                            saved.empty() && chosen == live.resolved_saved_language ? saved
                                                                                                          : chosen;
                     },
                     "THE GAME'S TEXT AND MENUS"});
@@ -190,6 +232,15 @@ std::vector<SettingsRow> general_page(const RuntimeSettings& runtime, RuntimeSet
                         },
                         "WHEN ANOTHER PROGRAM COMES IN FRONT. PAUSE USES THE GAME'S OWN PAUSE MENU. MINIMISING ALWAYS HOLDS THE GAME"});
     }
+    {
+        static constexpr const char* kShown[] = {"OFF", "FPS", "FPS + FRAME TIME"};
+        rows.push_back({"SHOW FPS", kShown[std::min<std::size_t>(static_cast<std::size_t>(runtime.show_fps), 2u)],
+                        [&draft_runtime](RenderConfig&, int delta) {
+                            draft_runtime.show_fps = static_cast<ShowFps>(
+                                settings_step(static_cast<unsigned>(draft_runtime.show_fps), 3u, delta));
+                        },
+                        "THE FRAME RATE IN THE PICTURE'S TOP RIGHT CORNER. FRAME TIME ADDS HOW LONG EACH PICTURE TOOK"});
+    }
     if (state.discord_offered) {
         rows.push_back({"DISCORD STATUS", runtime.discord_status ? std::string("ON") : std::string("OFF"),
                         [&draft_runtime, &host](RenderConfig&, int delta) {
@@ -201,32 +252,7 @@ std::vector<SettingsRow> general_page(const RuntimeSettings& runtime, RuntimeSet
     // No Mii rows: co-op has no file select, so nothing shows Miis.
     if (state.saves_offered) {
         rows.push_back({"SAVES", {}, nullptr, {}, true});
-        switch (state.saves_step) {
-        case SavesStep::Confirm:
-            if (state.saves_by_file) {
-                add_import_rows(rows, state, host);
-                break;
-            }
-            rows.push_back(button_row("IMPORT SAVES", {state.saves_replace ? "REPLACE" : "IMPORT", "CANCEL"},
-                                      [&host](RenderConfig&, unsigned index) {
-                                          host.act(index == 0u ? GeneralPageAction::ConfirmImport : GeneralPageAction::CancelImport);
-                                      },
-                                      state.saves_replace ? "REPLACES YOUR SAVE AND RESTARTS THE GAME. THE CURRENT SAVE IS BACKED UP"
-                                                          : "ADDS THE SAVE AND RESTARTS THE GAME"));
-            break;
-        case SavesStep::Reading:
-            rows.push_back(button_row("IMPORT SAVES", {"CANCEL"}, [&host](RenderConfig&, unsigned) { host.act(GeneralPageAction::CancelImport); },
-                                      "READING THE SAVE"));
-            break;
-        case SavesStep::Importing: rows.push_back({"IMPORT SAVES", "IMPORTING", nullptr, {}}); break;
-        default:
-            rows.push_back(button_row("IMPORT SAVES", {"IMPORT"}, [&host](RenderConfig&, unsigned) { host.act(GeneralPageAction::ImportSaves); },
-                                      state.saves_step == SavesStep::Choosing ? std::string("CHOOSING A FILE")
-                                      : state.saves_import_status.empty()
-                                          ? std::string("A WII, DOLPHIN OR SWITCH SAVE, OR A NEBULA BACKUP")
-                                          : state.saves_import_status));
-            break;
-        }
+        add_saves_import_rows(rows, state, host);
         if (state.saves_step == SavesStep::Exporting) {
             rows.push_back({"EXPORT SAVES", "EXPORTING", nullptr, {}});
         } else {

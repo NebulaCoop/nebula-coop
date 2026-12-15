@@ -4,6 +4,8 @@
 #include "Game/Render/Transform.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Render/GameTexture.hpp"
+#include "Game/System/NebulaArena.hpp"
+#include "Game/System/NebulaHost.hpp"
 #include <nebula_cooked_texture.h>
 #include <nebula_geometry.hpp>
 #include <string.h>
@@ -11,29 +13,23 @@
 extern "C" const NebulaHostServices* nebula_host(void);
 
 namespace Skeleton {
-    Mtx mCurrentMtx;
-    Vec mCurrentS;
-    Vec mParentS;
-    Joint* mJoint;
-    Model* mModel;
-    MtxCalc* mCurrentMtxCalc;
 
-    void initBasic(const Vec& rScale, const Mtx& rMtx) {
+    void initBasic(State& rS, const Vec& rScale, const Mtx& rMtx) {
         Vec unitScale = {1.0f, 1.0f, 1.0f};
-        mCurrentS = rScale;
-        mParentS = unitScale;
-        NebulaMtxApplyScale(rMtx, mCurrentMtx, rScale.x, rScale.y, rScale.z);
+        rS.mCurrentS = rScale;
+        rS.mParentS = unitScale;
+        NebulaMtxApplyScale(rMtx, rS.mCurrentMtx, rScale.x, rScale.y, rScale.z);
     }
 
-    void initSoftimage(const Vec& rScale, const Mtx& rMtx) {
-        mCurrentS = rScale;
-        NebulaMtxCopy(rMtx, mCurrentMtx);
+    void initSoftimage(State& rS, const Vec& rScale, const Mtx& rMtx) {
+        rS.mCurrentS = rScale;
+        NebulaMtxCopy(rMtx, rS.mCurrentMtx);
     }
 
-    void initMaya(const Vec& rScale, const Mtx& rMtx) {
-        mParentS = (Vec){1.0f, 1.0f, 1.0f};
-        mCurrentS = rScale;
-        NebulaMtxApplyScale(rMtx, mCurrentMtx, rScale.x, rScale.y, rScale.z);
+    void initMaya(State& rS, const Vec& rScale, const Mtx& rMtx) {
+        rS.mParentS = (Vec){1.0f, 1.0f, 1.0f};
+        rS.mCurrentS = rScale;
+        NebulaMtxApplyScale(rMtx, rS.mCurrentMtx, rScale.x, rScale.y, rScale.z);
     }
 
     namespace {
@@ -42,69 +38,69 @@ namespace Skeleton {
         }
     }  // namespace
 
-    void calcBasic(const TransformInfo& rInfo) {
-        const u32 joint = mJoint->getJntNo();
-        MtxPtr anmMtx = mModel->getAnmMtx(joint);
+    void calcBasic(State& rS, const TransformInfo& rInfo) {
+        const u32 joint = rS.mJoint->getJntNo();
+        MtxPtr anmMtx = rS.mModel->poseMtx(joint);
 
-        mCurrentS.x *= rInfo.mScale.x;
-        mCurrentS.y *= rInfo.mScale.y;
-        mCurrentS.z *= rInfo.mScale.z;
+        rS.mCurrentS.x *= rInfo.mScale.x;
+        rS.mCurrentS.y *= rInfo.mScale.y;
+        rS.mCurrentS.z *= rInfo.mScale.z;
         translateRotateMtx(rInfo, anmMtx);
 
-        if (!isScaleOne(mCurrentS)) {
-            mModel->setScaleFlag(joint, 0);
+        if (!isScaleOne(rS.mCurrentS)) {
+            rS.mModel->setScaleFlag(joint, 0);
             NebulaMtxApplyScale(anmMtx, anmMtx, rInfo.mScale.x, rInfo.mScale.y, rInfo.mScale.z);
         } else {
-            mModel->setScaleFlag(joint, 1);
+            rS.mModel->setScaleFlag(joint, 1);
         }
 
-        NebulaMtxConcat(mCurrentMtx, anmMtx, mCurrentMtx);
-        NebulaMtxCopy(mCurrentMtx, anmMtx);
+        NebulaMtxConcat(rS.mCurrentMtx, anmMtx, rS.mCurrentMtx);
+        NebulaMtxCopy(rS.mCurrentMtx, anmMtx);
     }
 
-    void calcSoftimage(const TransformInfo& rInfo) {
-        const u32 joint = mJoint->getJntNo();
-        MtxPtr anmMtx = mModel->getAnmMtx(joint);
+    void calcSoftimage(State& rS, const TransformInfo& rInfo) {
+        const u32 joint = rS.mJoint->getJntNo();
+        MtxPtr anmMtx = rS.mModel->poseMtx(joint);
 
-        translateRotateMtx(rInfo.mRotation.x, rInfo.mRotation.y, rInfo.mRotation.z, rInfo.mTranslate.x * mCurrentS.x,
-                           rInfo.mTranslate.y * mCurrentS.y, rInfo.mTranslate.z * mCurrentS.z, anmMtx);
-        NebulaMtxConcat(mCurrentMtx, anmMtx, mCurrentMtx);
+        translateRotateMtx(rInfo.mRotation.x, rInfo.mRotation.y, rInfo.mRotation.z, rInfo.mTranslate.x * rS.mCurrentS.x,
+                           rInfo.mTranslate.y * rS.mCurrentS.y, rInfo.mTranslate.z * rS.mCurrentS.z, anmMtx);
+        NebulaMtxConcat(rS.mCurrentMtx, anmMtx, rS.mCurrentMtx);
 
-        mCurrentS.x *= rInfo.mScale.x;
-        mCurrentS.y *= rInfo.mScale.y;
-        mCurrentS.z *= rInfo.mScale.z;
+        rS.mCurrentS.x *= rInfo.mScale.x;
+        rS.mCurrentS.y *= rInfo.mScale.y;
+        rS.mCurrentS.z *= rInfo.mScale.z;
 
-        if (!isScaleOne(mCurrentS)) {
-            mModel->setScaleFlag(joint, 0);
-            NebulaMtxApplyScale(mCurrentMtx, anmMtx, mCurrentS.x, mCurrentS.y, mCurrentS.z);
-            anmMtx[0][3] = mCurrentMtx[0][3];
-            anmMtx[1][3] = mCurrentMtx[1][3];
-            anmMtx[2][3] = mCurrentMtx[2][3];
+        if (!isScaleOne(rS.mCurrentS)) {
+            rS.mModel->setScaleFlag(joint, 0);
+            NebulaMtxApplyScale(rS.mCurrentMtx, anmMtx, rS.mCurrentS.x, rS.mCurrentS.y, rS.mCurrentS.z);
+            anmMtx[0][3] = rS.mCurrentMtx[0][3];
+            anmMtx[1][3] = rS.mCurrentMtx[1][3];
+            anmMtx[2][3] = rS.mCurrentMtx[2][3];
         } else {
-            mModel->setScaleFlag(joint, 1);
-            NebulaMtxCopy(mCurrentMtx, anmMtx);
+            rS.mModel->setScaleFlag(joint, 1);
+            NebulaMtxCopy(rS.mCurrentMtx, anmMtx);
         }
     }
 
-    void calcMaya(const TransformInfo& rInfo) {
-        Joint* pJoint = mJoint;
+    void calcMaya(State& rS, const TransformInfo& rInfo) {
+        Joint* pJoint = rS.mJoint;
         const u32 joint = pJoint->getJntNo();
-        MtxPtr anmMtx = mModel->getAnmMtx(joint);
+        MtxPtr anmMtx = rS.mModel->poseMtx(joint);
 
         translateRotateMtx(rInfo, anmMtx);
 
         if (isScaleOne(rInfo.mScale)) {
-            mModel->setScaleFlag(joint, 1);
+            rS.mModel->setScaleFlag(joint, 1);
         } else {
-            mModel->setScaleFlag(joint, 0);
+            rS.mModel->setScaleFlag(joint, 0);
             NebulaMtxApplyScale(anmMtx, anmMtx, rInfo.mScale.x, rInfo.mScale.y, rInfo.mScale.z);
         }
 
         if (pJoint->getScaleCompensate() == 1) {
             Vec inverseScale;
-            inverseScale.x = fastReciprocal(mParentS.x);
-            inverseScale.y = fastReciprocal(mParentS.y);
-            inverseScale.z = fastReciprocal(mParentS.z);
+            inverseScale.x = fastReciprocal(rS.mParentS.x);
+            inverseScale.y = fastReciprocal(rS.mParentS.y);
+            inverseScale.z = fastReciprocal(rS.mParentS.z);
 
             anmMtx[0][0] *= inverseScale.x;
             anmMtx[0][1] *= inverseScale.x;
@@ -117,60 +113,66 @@ namespace Skeleton {
             anmMtx[2][2] *= inverseScale.z;
         }
 
-        NebulaMtxConcat(mCurrentMtx, anmMtx, mCurrentMtx);
-        NebulaMtxCopy(mCurrentMtx, anmMtx);
+        NebulaMtxConcat(rS.mCurrentMtx, anmMtx, rS.mCurrentMtx);
+        NebulaMtxCopy(rS.mCurrentMtx, anmMtx);
 
-        mParentS.x = rInfo.mScale.x;
-        mParentS.y = rInfo.mScale.y;
-        mParentS.z = rInfo.mScale.z;
+        rS.mParentS.x = rInfo.mScale.x;
+        rS.mParentS.y = rInfo.mScale.y;
+        rS.mParentS.z = rInfo.mScale.z;
     }
 
-    namespace {
-        struct Saved {
-            Mtx mMtx;
-            Vec mS;
-            Vec mParentS;
-            MtxCalc* mPreviousCalc;
-            JointCallBack mCallBack;
-        };
-        Saved* sStack;
-        u32 sStackRoom;
-    }  // namespace
+    struct Saved {
+        Mtx mMtx;
+        Vec mS;
+        Vec mParentS;
+        MtxCalc* mPreviousCalc;
+        JointCallBack mCallBack;
+    };
 
-    void evaluate(Model* pModel, const Vec& rScale, const Mtx& rMtx) {
+    void reserve(State& rS, u32 joints) {
+        if (rS.mStackRoom < joints) {
+            // The room is raised only once the larger block is had: a failed realloc keeps the old block (P-255).
+            const NebulaHostServices* pHost = nebula_host();
+            const u32 room = joints * 2u;
+            Saved* pGrown = static_cast< Saved* >(pHost->heap_realloc(pHost->user, rS.mStack, room * sizeof(Saved)));
+            if (pGrown == nullptr) {
+                NEBULA_PANIC("out of memory: the skeleton's stack of %u joints", room);
+            }
+            rS.mStack = pGrown;
+            rS.mStackRoom = room;
+        }
+    }
+
+    void evaluate(State& rS, Model* pModel, const Vec& rScale, const Mtx& rMtx, bool waited, MtxCalc* pRoot) {
         ModelData* pData = pModel->getModelData();
         if (pData->getJointCount() == 0) {
             return;
         }
-        if (sStackRoom < pData->getJointCount()) {
-            const NebulaHostServices* pHost = nebula_host();
-            sStackRoom = pData->getJointCount() * 2u;
-            sStack = static_cast< Saved* >(pHost->heap_realloc(pHost->user, sStack, sStackRoom * sizeof(Saved)));
-        }
-        mModel = pModel;
+        reserve(rS, pData->getJointCount());
+        rS.mModel = pModel;
         MtxCalc* pBasic = pData->getBasicMtxCalc();
-        pBasic->init(rScale, rMtx);
-        mCurrentMtxCalc = pBasic;
+        pBasic->init(rS, rScale, rMtx);
+        rS.mCurrentMtxCalc = pBasic;
 
         const u32 count = pData->mView.step_count;
-        Saved* pTop = sStack;
+        Saved* pTop = rS.mStack;
         for (u32 i = 0; i < count; i++) {
             const NebulaModelStep& rStep = pData->entry< NebulaModelStep >(pData->mView.steps_at, pData->mView.step_stride, i);
             Joint* pJoint = pData->getJointAt(rStep.joint);
             if (rStep.op == NEBULA_STEP_ENTER) {
-                NebulaMtxCopy(mCurrentMtx, pTop->mMtx);
-                pTop->mS = mCurrentS;
-                pTop->mParentS = mParentS;
+                NebulaMtxCopy(rS.mCurrentMtx, pTop->mMtx);
+                pTop->mS = rS.mCurrentS;
+                pTop->mParentS = rS.mParentS;
                 pTop->mPreviousCalc = nullptr;
-                MtxCalc* pCalc = pJoint->getMtxCalc();
+                MtxCalc* pCalc = waited ? (rStep.joint == 0 ? pRoot : nullptr) : pJoint->getMtxCalc();
                 if (pCalc != nullptr) {
-                    pTop->mPreviousCalc = mCurrentMtxCalc;
-                    mJoint = pJoint;
-                    mCurrentMtxCalc = pCalc;
-                    pCalc->calc();
-                } else if (mCurrentMtxCalc != nullptr) {
-                    mJoint = pJoint;
-                    mCurrentMtxCalc->calc();
+                    pTop->mPreviousCalc = rS.mCurrentMtxCalc;
+                    rS.mJoint = pJoint;
+                    rS.mCurrentMtxCalc = pCalc;
+                    pCalc->calc(rS);
+                } else if (rS.mCurrentMtxCalc != nullptr) {
+                    rS.mJoint = pJoint;
+                    rS.mCurrentMtxCalc->calc(rS);
                 }
                 JointCallBack callBack = pJoint->getCallBack();
                 pTop->mCallBack = callBack;
@@ -180,11 +182,11 @@ namespace Skeleton {
                 pTop++;
             } else {
                 pTop--;
-                NebulaMtxCopy(pTop->mMtx, mCurrentMtx);
-                mCurrentS = pTop->mS;
-                mParentS = pTop->mParentS;
+                NebulaMtxCopy(pTop->mMtx, rS.mCurrentMtx);
+                rS.mCurrentS = pTop->mS;
+                rS.mParentS = pTop->mParentS;
                 if (pTop->mPreviousCalc != nullptr) {
-                    mCurrentMtxCalc = pTop->mPreviousCalc;
+                    rS.mCurrentMtxCalc = pTop->mPreviousCalc;
                 }
                 if (pTop->mCallBack != nullptr) {
                     pTop->mCallBack(pJoint, 1);
@@ -230,8 +232,6 @@ bool MaterialEntry::isSame(const MaterialEntry* pOther) const {
 
 int MaterialEntry::entry(ItemBuffer* pBuffer) {
     switch (pBuffer->mSortMode) {
-    case ItemBuffer::SortMode_Z:
-        return pBuffer->entryZSort(this);
     case ItemBuffer::SortMode_Non:
         return pBuffer->entryNonSort(this);
     case ItemBuffer::SortMode_Mat:
@@ -255,33 +255,89 @@ void MaterialEntry::draw() {
 ItemBuffer::ItemBuffer() {
     mDrawMode = DrawMode_Head;
     mSortMode = SortMode_Mat;
-    mZMtx = nullptr;
     mEntries = nullptr;
     mScratch = nullptr;
     mEntryCount = 0;
     mEntryRoom = 0;
+    mSame = nullptr;
+    mSameMask = 0;
+    mSameCount = 0;
+    mStamp = 1;
 }
 
 ItemBuffer::~ItemBuffer() {
     delete[] mEntries;
     delete[] mScratch;
+    delete[] mSame;
 }
 
 void ItemBuffer::frameInit() {
     mEntryCount = 0;
+    mSameCount = 0;
+    if (++mStamp == 0) {
+        for (u32 i = 0; mSame != nullptr && i <= mSameMask; i++) {
+            mSame[i].mStamp = 0;
+        }
+        mStamp = 1;
+    }
+}
+
+static u32 sameSlot(u64 key, u32 mask) {
+    return static_cast< u32 >((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+}
+
+MaterialEntry* ItemBuffer::findSame(u64 key) const {
+    if (mSame == nullptr) {
+        return nullptr;
+    }
+    for (u32 i = sameSlot(key, mSameMask); mSame[i].mStamp == mStamp; i = (i + 1) & mSameMask) {
+        if (mSame[i].mKey == key) {
+            return mSame[i].mEntry;
+        }
+    }
+    return nullptr;
+}
+
+void ItemBuffer::keepSame(u64 key, MaterialEntry* pEntry) {
+    // At most half full, so a probe ends at a free slot.
+    if ((mSameCount + 1) * 2 > mSameMask + 1 || mSame == nullptr) {
+        const u32 room = mSame != nullptr ? (mSameMask + 1) * 2 : 128;
+        Same* pSame = new (NebulaArena::findFromRoot(this), 0) Same[room]();
+        for (u32 i = 0; mSame != nullptr && i <= mSameMask; i++) {
+            if (mSame[i].mStamp == mStamp) {
+                u32 at = sameSlot(mSame[i].mKey, room - 1);
+                while (pSame[at].mStamp == mStamp) {
+                    at = (at + 1) & (room - 1);
+                }
+                pSame[at] = mSame[i];
+            }
+        }
+        delete[] mSame;
+        mSame = pSame;
+        mSameMask = room - 1;
+    }
+    u32 at = sameSlot(key, mSameMask);
+    while (mSame[at].mStamp == mStamp) {
+        at = (at + 1) & mSameMask;
+    }
+    mSame[at].mKey = key;
+    mSame[at].mEntry = pEntry;
+    mSame[at].mStamp = mStamp;
+    mSameCount++;
 }
 
 void ItemBuffer::add(u64 key, MaterialEntry* pEntry) {
     if (mEntryCount == mEntryRoom) {
         const u32 room = mEntryRoom != 0 ? mEntryRoom * 2 : 64;
-        Entry* pEntries = new Entry[room];
+        // The buffer's arena, not the current one: it grows at draws (P-343).
+        Entry* pEntries = new (NebulaArena::findFromRoot(this), 0) Entry[room];
         if (mEntryCount != 0) {
             memcpy(pEntries, mEntries, mEntryCount * sizeof(Entry));
         }
         delete[] mEntries;
         delete[] mScratch;
         mEntries = pEntries;
-        mScratch = new Entry[room];
+        mScratch = new (NebulaArena::findFromRoot(this), 0) Entry[room];
         mEntryRoom = room;
     }
     mEntries[mEntryCount].mKey = key;
@@ -302,30 +358,18 @@ int ItemBuffer::entryMatSort(MaterialEntry* pEntry) {
             const NebulaTexture* pRecord = nebula_texture_record(pMaterial->getModelData()->getTexture(texNo)->mImage);
             image = pRecord != nullptr ? static_cast< u32 >(pRecord->image_id) : 0;
         }
-        for (u32 i = 0; i < mEntryCount; i++) {
-            if (static_cast< u32 >(mEntries[i].mKey >> 32) == image && mEntries[i].mEntry->isSame(pEntry)) {
-                mEntries[i].mEntry->addMeshEntry(pEntry->getFirstMeshEntry());
-                return 0;
-            }
+        // The entry of the same image and material this frame, through the map (P-145): a material not alone has an id
+        // below its top bit, so the key is the pair.
+        const u64 key = (static_cast< u64 >(image) << 32) | pEntry->mMaterialID;
+        if (MaterialEntry* pSame = findSame(key)) {
+            pSame->addMeshEntry(pEntry->getFirstMeshEntry());
+            return 0;
         }
+        add(static_cast< u64 >(image) << 32, pEntry);
+        keepSame(key, pEntry);
+        return 1;
     }
     add(static_cast< u64 >(image) << 32, pEntry);
-    return 1;
-}
-
-int ItemBuffer::entryZSort(MaterialEntry* pEntry) {
-    pEntry->drawClear();
-    pEntry->getFirstMeshEntry()->drawClear();
-
-    const f32 x = mZMtx[0][3];
-    const f32 y = mZMtx[1][3];
-    const f32 z = mZMtx[2][3];
-
-    // Far first: the key is the distance's bits turned round, in front of the place in the list.
-    const f32 (*pView)[4] = ModelSys::mViewMtx;
-    const f32 distance = -((z * pView[2][2] + x * pView[2][0]) + (pView[2][3] + y * pView[2][1]));
-    const f32 far = distance > 0.0f ? distance : 0.0f;
-    add(static_cast< u64 >(0xFFFFFFFFu - __builtin_bit_cast(u32, far)) << 32, pEntry);
     return 1;
 }
 
@@ -454,8 +498,9 @@ void Model::initPose(ModelPose* pPose) {
 Material* Model::ownMaterial(u32 index) {
     Material* pShared = mModelData->getMaterialAt(index);
     if (mMaterials[index] == pShared) {
-        Material* pOwn = new Material(*pShared);
-        pOwn->mForms = nullptr;
+        // In the model's arena, as the model: asked for while the arena that lasts the game is the current one (P-343).
+        Material* pOwn = new (NebulaArena::findFromRoot(this), 0) Material(*pShared);
+        pOwn->startCopy();
         mMaterials[index] = pOwn;
         mMeshEntries[pShared->getMesh()->getIndex()].mMaterial = pOwn;
     }
@@ -472,13 +517,188 @@ void Model::calcMaterial() {
     }
 }
 
-void Model::calcAnmMtx() {
-    if (checkFlag(ModelFlag_UseDefaultBase)) {
-        Skeleton::evaluate(this, cOneScale, cIdentity);
-    } else {
-        Skeleton::evaluate(this, mBaseScale, mBaseTransformMtx);
+namespace {
+    // G3.4: the game thread's walk state.
+    Skeleton::State sGameWalk;
+
+    // A pose waiting for the calcAnim pass's end: its model, joint 0's calculator and its base as the walk takes them.
+    struct WaitingPose {
+        Model* mModel;
+        MtxCalc* mRoot;
+        Vec mScale;
+        Mtx mBase;
+    };
+    WaitingPose* sWaiting;
+    u32 sWaitingCount;
+    u32 sWaitingRoom;
+    bool sPosesWait;
+#if defined(NEBULA_PLAIN_MODULE)
+    // A walk state for each range of poses the workers make (a range starts at a multiple of the grain).
+    Skeleton::State* sWorkerWalks;
+    u32 sWorkerWalkRoom;
+    const u32 cPoseGrain = 4;
+    // Fewer waiting poses than this are made on the game thread: a pass of the workers costs more than they do.
+    const u32 cWorkerPoses = 8;
+
+    struct PosePass {
+        WaitingPose* mPoses;
+        Skeleton::State* mWalks;
+    };
+
+    void makePoses(void* pContext, u32 first, u32 last) {
+        const PosePass* pPass = static_cast< const PosePass* >(pContext);
+        Skeleton::State& rWalk = pPass->mWalks[first / cPoseGrain];
+        for (u32 i = first; i < last; i++) {
+            const WaitingPose& rPose = pPass->mPoses[i];
+            Skeleton::evaluate(rWalk, rPose.mModel, rPose.mScale, rPose.mBase, true, rPose.mRoot);
+        }
     }
+#endif
+
+    template < typename T >
+    T* growTo(T* pOld, u32 room) {
+        const NebulaHostServices* pHost = nebula_host();
+        T* pGrown = static_cast< T* >(pHost->heap_realloc(pHost->user, pOld, room * sizeof(T)));
+        if (pGrown == nullptr) {
+            NEBULA_PANIC("out of memory: %u waiting poses", room);
+        }
+        return pGrown;
+    }
+}  // namespace
+
+Skeleton::State& Skeleton::gameWalk() {
+    return sGameWalk;
 }
+
+void Model::calcAnmMtx() {
+    const bool unit = checkFlag(ModelFlag_UseDefaultBase);
+    const Vec& rScale = unit ? cOneScale : mBaseScale;
+    const Mtx& rBase = unit ? cIdentity : mBaseTransformMtx;
+    if (sPosesWait && waitPose(rScale, rBase)) {
+        return;
+    }
+    Skeleton::evaluate(sGameWalk, this, rScale, rBase, false, nullptr);
+}
+
+// G3.4: the pose waits for the pass's end when nothing outside the walk reads it: no one has asked for its matrices, it
+// has no calc callback, no joint has a callback, only joint 0 has a calculator of its own (the animation's, set for this
+// call) and that calculator reads and writes only itself. What the walk reads of the model is kept now.
+bool Model::waitPose(const Vec& rScale, const Mtx& rBase) {
+    if (mPoseWatched || mCalcCallBack != nullptr) {
+        return false;
+    }
+    settlePose();  // posed twice in a pass: the first as the game thread would have made it
+    ModelData* pData = mModelData;
+    const u32 joints = pData->getJointCount();
+    if (joints == 0) {
+        return false;
+    }
+    MtxCalc* pRoot = nullptr;
+    for (u32 i = 0; i < joints; i++) {
+        Joint* pJoint = pData->getJointAt(i);
+        if (pJoint->getCallBack() != nullptr) {
+            return false;
+        }
+        MtxCalc* pCalc = pJoint->getMtxCalc();
+        if (i == 0) {
+            pRoot = pCalc;
+        } else if (pCalc != nullptr) {
+            return false;
+        }
+    }
+    if ((pRoot != nullptr && (!pRoot->posesAlone() || pRoot->mWaitingModel != nullptr)) ||
+        !pData->getBasicMtxCalc()->posesAlone()) {
+        return false;
+    }
+    if (sWaitingCount == sWaitingRoom) {
+        sWaitingRoom = sWaitingRoom != 0 ? sWaitingRoom * 2 : 256;
+        sWaiting = growTo(sWaiting, sWaitingRoom);
+    }
+    WaitingPose& rPose = sWaiting[sWaitingCount];
+    rPose.mModel = this;
+    rPose.mRoot = pRoot;
+    rPose.mScale = rScale;
+    NebulaMtxCopy(rBase, rPose.mBase);
+    if (pRoot != nullptr) {
+        pRoot->mWaitingModel = this;
+    }
+    mPoseWaiting = true;
+    mPoseSlot = sWaitingCount++;
+    return true;
+}
+
+void Model::settlePose() {
+    if (!mPoseWaiting) {
+        return;
+    }
+    WaitingPose& rPose = sWaiting[mPoseSlot];
+    mPoseWaiting = false;
+    rPose.mModel = nullptr;
+    if (rPose.mRoot != nullptr) {
+        rPose.mRoot->mWaitingModel = nullptr;
+    }
+    Skeleton::evaluate(sGameWalk, this, rPose.mScale, rPose.mBase, true, rPose.mRoot);
+}
+
+void Model::watchPose() {
+    settlePose();
+    mPoseWatched = true;
+}
+
+namespace ModelSys {
+    void beginPoses() {
+#if defined(NEBULA_PLAIN_MODULE)
+        sPosesWait = true;
+        sWaitingCount = 0;
+#endif
+    }
+
+    void endPoses() {
+#if defined(NEBULA_PLAIN_MODULE)
+        sPosesWait = false;
+        // The poses still waiting, in the order they waited (a settled one left its slot empty).
+        u32 count = 0;
+        u32 joints = 0;
+        for (u32 i = 0; i < sWaitingCount; i++) {
+            if (sWaiting[i].mModel != nullptr) {
+                const u32 n = sWaiting[i].mModel->getModelData()->getJointCount();
+                joints = n > joints ? n : joints;
+                if (count != i) {
+                    sWaiting[count] = sWaiting[i];
+                }
+                count++;
+            }
+        }
+        sWaitingCount = 0;
+        if (count < cWorkerPoses) {
+            for (u32 i = 0; i < count; i++) {
+                const WaitingPose& rPose = sWaiting[i];
+                Skeleton::evaluate(sGameWalk, rPose.mModel, rPose.mScale, rPose.mBase, true, rPose.mRoot);
+            }
+        } else {
+            // Each range's walk state and its stack room made here: the workers take nothing from the heap.
+            const u32 ranges = (count + cPoseGrain - 1) / cPoseGrain;
+            if (sWorkerWalkRoom < ranges) {
+                sWorkerWalks = growTo(sWorkerWalks, ranges);
+                memset(static_cast< void* >(sWorkerWalks + sWorkerWalkRoom), 0, (ranges - sWorkerWalkRoom) * sizeof(Skeleton::State));
+                sWorkerWalkRoom = ranges;
+            }
+            for (u32 r = 0; r < ranges; r++) {
+                Skeleton::reserve(sWorkerWalks[r], joints);
+            }
+            const PosePass pass = {sWaiting, sWorkerWalks};
+            NebulaHost::parallelFor(count, cPoseGrain, &makePoses, const_cast< PosePass* >(&pass));
+        }
+        for (u32 i = 0; i < count; i++) {
+            WaitingPose& rPose = sWaiting[i];
+            rPose.mModel->mPoseWaiting = false;
+            if (rPose.mRoot != nullptr) {
+                rPose.mRoot->mWaitingModel = nullptr;
+            }
+        }
+#endif
+    }
+}  // namespace ModelSys
 
 void Model::update() {
     calc();
@@ -498,9 +718,6 @@ void Model::entry() {
         if (pJoint->getMesh() == nullptr) {
             continue;
         }
-        MtxPtr anmMtx = mAnmMtx[i];
-        ModelSys::mDrawBuffer[0]->setZMtx(anmMtx);
-        ModelSys::mDrawBuffer[1]->setZMtx(anmMtx);
         for (Material* pMaterial = pJoint->getMesh(); pMaterial != nullptr; pMaterial = pMaterial->getNext()) {
             if (pMaterial->getMesh()->isHidden()) {
                 continue;
@@ -520,8 +737,10 @@ namespace {
         if (pPose->mJointRoom < jointCount) {
             delete[] pPose->mJoints;
             delete[] pPose->mFlags;
-            pPose->mJoints = new Mtx[jointCount];
-            pPose->mFlags = new u32[jointCount / 32u + 1u];
+            // The pose's arena (its model's), not the current one: poses grow at view calculations (P-343).
+            NebulaArena* const pArena = NebulaArena::findFromRoot(pPose);
+            pPose->mJoints = new (pArena, 0) Mtx[jointCount];
+            pPose->mFlags = new (pArena, 0) u32[jointCount / 32u + 1u];
             pPose->mJointRoom = jointCount;
         }
         pPose->mJointCount = jointCount;
@@ -580,19 +799,19 @@ void Model::viewCalc() {
 u32 Model::poseBlock(ModelPose* pPose) {
     if (ModelSys::mViewOverride != nullptr && pPose->mRole != NEBULA_CAMERA_MIRROR && pPose->mRole != NEBULA_CAMERA_SHADOW) {
         // draw.view: a block under the view's camera, never kept (the scene's own is made when the scene draws); the
-        // joints copied into this frame's list once a frame and stamp, as the scene's.
-        if (pPose->mBlockFrame != Frame::number() || pPose->mBlockStamp != pPose->mStamp) {
+        // joints copied into the list being written once a list and stamp, as the scene's.
+        if (pPose->mBlockList != Frame::listId() || pPose->mBlockStamp != pPose->mStamp) {
             pPose->mListJoints = nullptr;
             pPose->mListFlags = nullptr;
         }
         return addPoseBlock(pPose, nullptr);
     }
-    if (pPose->mBlockFrame != Frame::number() || pPose->mBlockStamp != pPose->mStamp || pPose->mBlock == NEBULA_NONE32) {
+    if (pPose->mBlockList != Frame::listId() || pPose->mBlockStamp != pPose->mStamp || pPose->mBlock == NEBULA_NONE32) {
         pPose->mListJoints = nullptr;
         pPose->mListFlags = nullptr;
         pPose->mBlock = addPoseBlock(pPose, nullptr);
         pPose->mScaledBlock = NEBULA_NONE32;
-        pPose->mBlockFrame = Frame::number();
+        pPose->mBlockList = Frame::listId();
         pPose->mBlockStamp = pPose->mStamp;
     }
     return pPose->mBlock;
@@ -620,13 +839,15 @@ u32 Model::addPoseBlock(ModelPose* pPose, const f32* pNormalScale) {
     const u32 flagWords = jointNum / 32u + 1u;
     NebulaFrameBlock block;
     memset(&block, 0, sizeof(block));
-    if (pPose->mListJoints == nullptr) {
+    // The joints copied into the list being written, once a list (a copy in another list's memory is not this list's).
+    if (pPose->mListJoints == nullptr || pPose->mJointsList != Frame::listId()) {
         f32 (*pJoints)[4] = static_cast< f32 (*)[4] >(Frame::arena(jointNum * sizeof(Mtx), 16));
         memcpy(pJoints, pPose->mJoints, jointNum * sizeof(Mtx));
         u32* pFlags = Frame::alloc< u32 >(flagWords);
         memcpy(pFlags, pPose->mFlags, flagWords * sizeof(u32));
         pPose->mListJoints = pJoints;
         pPose->mListFlags = pFlags;
+        pPose->mJointsList = Frame::listId();
     }
     const Model* pWriter = pPose->mWriter;
     block.joints = pPose->mListJoints;
@@ -642,6 +863,14 @@ u32 Model::addPoseBlock(ModelPose* pPose, const f32* pNormalScale) {
                        : Frame::camera(pPose->mView, pPose->mRole);
     block.calc_mode = pPose->mCalcMode;
     block.normals_from = pPose->mNormalFrom != nullptr ? poseBlock(pPose->mNormalFrom) : NEBULA_NONE32;
+    if (pWriter->checkFlag(ModelFlag_AtCamera) && pPose->mCalcMode == 0) {
+        // A sky: centred on the camera of the step; each picture centres it on its own camera, a mirror's included.
+        block.flags |= NEBULA_BLOCK_AT_CAMERA;
+        for (u32 r = 0; r < 3; r++) {
+            block.base[r][0] = block.base[r][1] = block.base[r][2] = 0.0f;
+            block.base[r][3] = pPose->mBase[r][3];
+        }
+    }
     if (pPose->mCalcMode == 2) {
         // The camera's matrix takes the base with its scale in its columns; the translation stays.
         for (u32 r = 0; r < 3; r++) {

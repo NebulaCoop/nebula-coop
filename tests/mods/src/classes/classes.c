@@ -18,6 +18,23 @@
                          LumaClassDef without it): defined, made, and its `gone` never called.
    lc-slots  (-DCASE=6): class LcSlots from Kuribo in place of every Kuribo, overrides by slot of LiveActor's inline
                          virtuals (f/1.3-slots): control, receiveMsgPlayerAttack, receiveMsgTake, seen to run.
+   lc-late   (-DCASE=7): class LcLate from Kuribo in place of every Kuribo, no hook of its own (so nothing but its class
+                         keeps its library through the grace): its override by slot of LiveActor::receiveMsgTake, given
+                         the mark 0x1409 as its first sensor, waits until the mod's stop has run, then proceeds (M-008).
+   lc-late-drive (-DCASE=8): with lc-late: keeps an LcLate it saw; MR::getRandom(0, 1409) starts a thread (harness 1.2
+                         thread_start) that makes that marked call; (0, 1410) after lc-late is out: own_class of it.
+   lc-offmake (-DCASE=9): class LcOff from Kuribo (no stage places it); MR::getRandom(0, 1410) asks the factory for
+                         its creator on the game thread (creator_found), then calls that creator on another thread
+                         (harness 1.2 thread_start): it makes nothing there (off_made_null).
+   lc-many   (-DCASE=10): 400 classes LcMany000 to LcMany399 from Kuribo at every start (defined: how many were);
+                         MR::getRandom(0, 1411) makes one LcMany000 (made_own: own_class gives its number).
+   lc-wide   (-DCASE=11): 1100 classes LcWide0000 to LcWide1099 from Kuribo, then LcWideKuribo from Kuribo in place of
+                         every Kuribo: past the 1024 rows with a creator of their own (N-3008). defined: how many were;
+                         stage_made: LcWideKuribo's `made` ran for the stage's Kuribos (its creator is given their
+                         Japanese name). 4100 aliases LcWideAl0000 to LcWideAl4099 of LcWide1099 (aliased: how many
+                         stand; the session held 4096). MR::getRandom(0, 1412) makes one LcWide1099 (wide_own), one
+                         Kuribo (kuribo_own: an LcWideKuribo), one LcWideAl4099 (alias_own: an LcWide1099), each known
+                         by its number, and one LcWide0000 (first_own).
    Cases 4 and 5 need a luma.h with LumaClassDef.gone (build.sh builds them only then). */
 #include "../loader/lt.h"
 
@@ -489,6 +506,278 @@ static const LumaImport imports[] = {
 LT_START({
     slot_class = core->define_class(mod, &slots_def);
     lt_fact("defined", slot_class >= 0);
+})
+LUMA_MOD(imports, start, 0);
+
+#elif CASE == 7
+#define LATE_MARK ((void*)(uintptr_t)0x1409u)
+static int32_t late_class = -1;
+static volatile int32_t made_count, stopped;
+
+static void made(void* object, void* data, void* user) {
+    (void)object;
+    (void)data;
+    (void)user;
+    lt_fact("made", __atomic_add_fetch(&made_count, 1, __ATOMIC_RELAXED));
+}
+
+static int32_t on_take(LumaCall* call, void* user) {
+    (void)user;
+    const int32_t marked = LUMA_ARG(call, 1, void*) == LATE_MARK;
+    if (marked) {
+        lt_fact("entered", 1);
+        lt_fact("entered_game_thread", lt_core->game_thread());
+        /* Until the stop has run on the game thread (its class has ended by then); bounded so a take-out that never
+           comes ends the wait (the test then fails on stopped_seen). */
+        for (uint64_t i = 0; !__atomic_load_n(&stopped, __ATOMIC_ACQUIRE) && i < (1ull << 30); i++) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+            __asm__ volatile("yield");
+#endif
+        }
+        lt_fact("stopped_seen", __atomic_load_n(&stopped, __ATOMIC_ACQUIRE));
+    }
+    lt_core->proceed(call);
+    if (marked) {
+        lt_fact("proceeded", 1);
+        lt_fact("result", LUMA_RESULT(call, _Bool));
+    }
+    return 0;
+}
+
+static void stop(void) { __atomic_store_n(&stopped, 1, __ATOMIC_RELEASE); }
+
+static const LumaOverride overrides[] = {
+    {"LiveActor::receiveMsgTake", "bool(HitSensor *, HitSensor *)", on_take, 0},
+};
+
+static const LumaClassDef late_def = {
+    .size = sizeof(LumaClassDef), .name = "LcLate", .base = "Kuribo", .replaces = "Kuribo",
+    .data_size = 0, .made = made, .overrides = overrides,
+    .override_count = sizeof(overrides) / sizeof(overrides[0]),
+};
+
+LT_START({
+    late_class = core->define_class(mod, &late_def);
+    lt_fact("defined", late_class >= 0);
+})
+LUMA_MOD_NO_IMPORTS(start, stop);
+
+#elif CASE == 8
+#include <luma_harness.h>
+static const void* harness_table;
+static const LumaFunction* m_take; /* LiveActor::receiveMsgTake, the virtual call */
+static int32_t c_base;
+static void* volatile seen;
+
+static int32_t look(LumaCall* call, void* user) {
+    (void)user;
+    if (seen == 0 && lt_core->class_of("LcLate") >= 0 && lt_core->own_class(lt_mod, call->args[0]) == lt_core->class_of("LcLate")) {
+        seen = call->args[0];
+        lt_fact("seen", 1);
+    }
+    return 0;
+}
+
+static void late_call(void* user) {
+    (void)user;
+    void* sensor = (void*)(uintptr_t)0x1409u;
+    void* none = 0;
+    void* args[3] = {seen, &sensor, &none};
+    _Bool took = 1;
+    m_take->invoke(args, &took);
+    lt_fact("late_result", took);
+    lt_fact("late_done", 1);
+}
+
+static int32_t trigger(LumaCall* call, void* user) {
+    (void)user;
+    const int32_t which = LUMA_ARG(call, 2, int32_t);
+    if (which == 1409) {
+        const LumaHarness* const harness = (const LumaHarness*)harness_table;
+        int32_t started = 0;
+        if (seen != 0 && harness != 0 && harness->size >= sizeof(LumaHarness)) started = harness->thread_start(late_call, 0);
+        lt_fact("started", started);
+    } else if (which == 1410) {
+        lt_fact("own_is_base_after", seen != 0 && lt_core->own_class(lt_mod, seen) == c_base);
+        lt_fact("after_done", 1);
+    }
+    return 0;
+}
+
+static const LumaImport imports[] = {
+    LT_HARNESS(harness_table, "1.2"),
+    LUMA_HOOK_ON("MR::getRandom", "s32(s32, s32)", LUMA_AFTER, trigger),
+    LUMA_HOOK_ON("LiveActor::calcAnim", "void()", LUMA_AFTER, look),
+    LUMA_METHOD(m_take, "LiveActor::receiveMsgTake", "bool(HitSensor *, HitSensor *)"),
+    LUMA_CLASS(c_base, "Kuribo"),
+};
+
+LT_START({})
+LUMA_MOD(imports, start, 0);
+
+#elif CASE == 9
+#include <luma_harness.h>
+typedef void* (*Creator)(const char* name);
+static const void* harness_table;
+static const LumaFunction* f_get_creator; /* NameObjFactory::getCreator */
+static int32_t off_class = -1;
+static Creator creator;
+
+static const LumaClassDef off_def = {
+    .size = sizeof(LumaClassDef), .name = "LcOff", .base = "Kuribo", .data_size = 0,
+};
+
+static void off_make(void* user) {
+    (void)user;
+    void* const made = creator != 0 ? creator("LcOff") : (void*)1;
+    lt_fact("off_made_null", made == 0);
+    lt_fact("off_done", 1);
+}
+
+static int32_t trigger(LumaCall* call, void* user) {
+    (void)user;
+    if (LUMA_ARG(call, 1, int32_t) != 0 || LUMA_ARG(call, 2, int32_t) != 1410) return 0;
+    const char* name = "LcOff";
+    void* args[2] = {0, &name};
+    creator = 0;
+    f_get_creator->invoke(args, &creator);
+    lt_fact("creator_found", creator != 0);
+    const LumaHarness* const harness = (const LumaHarness*)harness_table;
+    int32_t started = 0;
+    if (creator != 0 && harness != 0 && harness->size >= sizeof(LumaHarness)) started = harness->thread_start(off_make, 0);
+    lt_fact("started", started);
+    return 0;
+}
+
+static const LumaImport imports[] = {
+    LT_HARNESS(harness_table, "1.2"),
+    LUMA_FUNCTION(f_get_creator, "NameObjFactory::getCreator", "CreatorFuncPtr(const char *)"),
+    LUMA_HOOK_ON("MR::getRandom", "s32(s32, s32)", LUMA_AFTER, trigger),
+};
+
+LT_START({
+    off_class = core->define_class(mod, &off_def);
+    lt_fact("defined", off_class >= 0);
+})
+LUMA_MOD(imports, start, 0);
+
+#elif CASE == 10
+#define MANY 400
+static char names[MANY][12];
+static LumaClassDef defs[MANY];
+static int32_t first_class = -1;
+
+static int32_t trigger(LumaCall* call, void* user) {
+    (void)user;
+    if (LUMA_ARG(call, 1, int32_t) != 0 || LUMA_ARG(call, 2, int32_t) != 1411) return 0;
+    void* object = 0;
+    const int32_t made = lt_core->make(lt_mod, "LcMany000", 1, 0, 0, &object);
+    lt_fact("made", made);
+    lt_fact("made_own", made == 1 && object != 0 && lt_core->own_class(lt_mod, object) == first_class);
+    return 0;
+}
+
+static const LumaImport imports[] = {
+    LUMA_HOOK_ON("MR::getRandom", "s32(s32, s32)", LUMA_AFTER, trigger),
+};
+
+LT_START({
+    int32_t defined = 0;
+    for (int i = 0; i < MANY; i++) {
+        char* const n = names[i];
+        n[0] = 'L'; n[1] = 'c'; n[2] = 'M'; n[3] = 'a'; n[4] = 'n'; n[5] = 'y';
+        n[6] = (char)('0' + i / 100); n[7] = (char)('0' + i / 10 % 10); n[8] = (char)('0' + i % 10); n[9] = 0;
+        defs[i].size = sizeof(LumaClassDef);
+        defs[i].name = n;
+        defs[i].base = "Kuribo";
+        const int32_t number = core->define_class(mod, &defs[i]);
+        if (number >= 0) {
+            defined++;
+            if (i == 0) first_class = number;
+        }
+    }
+    lt_fact("defined", defined);
+    lt_fact("first_found", first_class >= 0 && core->class_of("LcMany000") == first_class);
+})
+LUMA_MOD(imports, start, 0);
+
+#elif CASE == 11
+#define WIDE 1100
+#define ALIASES 4100
+static char names[WIDE][12];
+static char alias_names[ALIASES][14];
+static LumaClassDef defs[WIDE];
+static LumaClassDef kuribo_def;
+static int32_t first_class = -1, last_class = -1, kuribo_class = -1;
+static volatile int32_t kuribo_made;
+
+static void made(void* object, void* data, void* user) {
+    (void)object;
+    (void)data;
+    (void)user;
+    kuribo_made++;
+}
+
+static int32_t own(const char* name, int32_t number) {
+    void* object = 0;
+    const int32_t n = lt_core->make(lt_mod, name, 1, 0, 0, &object);
+    return n == 1 && object != 0 && number >= 0 && lt_core->own_class(lt_mod, object) == number;
+}
+
+static int32_t trigger(LumaCall* call, void* user) {
+    (void)user;
+    if (LUMA_ARG(call, 1, int32_t) != 0 || LUMA_ARG(call, 2, int32_t) != 1412) return 0;
+    lt_fact("stage_made", kuribo_made);
+    lt_fact("wide_own", own("LcWide1099", last_class));
+    lt_fact("kuribo_own", own("Kuribo", kuribo_class));
+    lt_fact("alias_own", own("LcWideAl4099", last_class));
+    lt_fact("first_own", own("LcWide0000", first_class));
+    return 0;
+}
+
+static const LumaImport imports[] = {
+    LUMA_HOOK_ON("MR::getRandom", "s32(s32, s32)", LUMA_AFTER, trigger),
+};
+
+/* Out of LT_START: its commas would split the macro's argument. */
+static const int32_t alias_args[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+
+LT_START({
+    int32_t defined = 0;
+    for (int i = 0; i < WIDE; i++) {
+        char* const n = names[i];
+        n[0] = 'L'; n[1] = 'c'; n[2] = 'W'; n[3] = 'i'; n[4] = 'd'; n[5] = 'e';
+        n[6] = (char)('0' + i / 1000); n[7] = (char)('0' + i / 100 % 10); n[8] = (char)('0' + i / 10 % 10);
+        n[9] = (char)('0' + i % 10); n[10] = 0;
+        defs[i].size = sizeof(LumaClassDef);
+        defs[i].name = n;
+        defs[i].base = "Kuribo";
+        const int32_t number = core->define_class(mod, &defs[i]);
+        if (number >= 0) {
+            defined++;
+            if (i == 0) first_class = number;
+            if (i == WIDE - 1) last_class = number;
+        }
+    }
+    kuribo_def.size = sizeof(LumaClassDef);
+    kuribo_def.name = "LcWideKuribo";
+    kuribo_def.base = "Kuribo";
+    kuribo_def.replaces = "Kuribo";
+    kuribo_def.made = made;
+    kuribo_class = core->define_class(mod, &kuribo_def);
+    lt_fact("defined", defined + (kuribo_class >= 0));
+    lt_fact("last_found", last_class >= 0 && core->class_of("LcWide1099") == last_class);
+    int32_t aliased = 0;
+    for (int i = 0; i < ALIASES; i++) {
+        char* const n = alias_names[i];
+        n[0] = 'L'; n[1] = 'c'; n[2] = 'W'; n[3] = 'i'; n[4] = 'd'; n[5] = 'e'; n[6] = 'A'; n[7] = 'l';
+        n[8] = (char)('0' + i / 1000); n[9] = (char)('0' + i / 100 % 10); n[10] = (char)('0' + i / 10 % 10);
+        n[11] = (char)('0' + i % 10); n[12] = 0;
+        aliased += core->alias_class(mod, n, "LcWide1099", alias_args) == 0;
+    }
+    lt_fact("aliased", aliased);
 })
 LUMA_MOD(imports, start, 0);
 #endif

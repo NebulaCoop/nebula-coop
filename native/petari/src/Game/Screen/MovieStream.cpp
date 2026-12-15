@@ -21,14 +21,14 @@ namespace {
         host->movie_frame(host->user, pName, frame, frameRate, pData, size, width, height);
     }
 
-    void movieAudioControl(u32 what, s32 value, s32 milliseconds) {
+    void movieAudioControl(u32 what) {
         const NebulaHostServices* const host = nebula_host();
-        host->movie_audio_control(host->user, what, value, milliseconds);
+        host->movie_audio_control(host->user, what);
     }
 }  // namespace
 
 MovieStream::MovieStream()
-    : mOpen(false), mPlaying(false), mLoop(false), mData(nullptr), mFrame(0), mSoundOffset(0), mSoundFrameSize(0), mSoundFrame(0),
+    : mOpen(false), mPlaying(false), mLoop(false), mData(nullptr), mFrame(0), mSoundFrame(0),
       mSoundFed(0), mPicturesTaken(0), mSilentPosition(0.0), mShownFrame(-1) {
     mFile.mEntry = -1;
     mFile.mLength = 0;
@@ -37,7 +37,7 @@ MovieStream::MovieStream()
 }
 
 void MovieStream::quit() {
-    movieAudioControl(NEBULA_MOVIE_AUDIO_CLOSE, 0, 0);
+    movieAudioControl(NEBULA_MOVIE_AUDIO_CLOSE);
 }
 
 bool MovieStream::open(const char* pName) {
@@ -61,6 +61,18 @@ bool MovieStream::open(const char* pName) {
     if (!(mHeader.mDisplayAspect > 0.0f) || mHeader.mWidth == 0 || mHeader.mHeight == 0) {
         NEBULA_PANIC("%s: a movie with no picture shape", pMovieName);
     }
+    // Every frame's entry inside the file, naming a frame inside it that holds its video and sound.
+    for (u32 i = 0; i < mHeader.mFrames; i++) {
+        NebulaMovieFrame frame;
+        if (nebula_movie_frame(mData, mFile.mLength, mHeader.mFrameTable, mHeader.mFrames, mHeader.mAudioTracks, i, &frame) == 0) {
+            NEBULA_PANIC("%s: frame %u of %u not inside the movie (its frame table)", pMovieName, i, mHeader.mFrames);
+        }
+    }
+    if (mHeader.mAudioTracks != 0 &&
+        (mHeader.mAudioRate < NEBULA_MOVIE_AUDIO_LOWEST_RATE || mHeader.mAudioRate > NEBULA_MOVIE_AUDIO_HIGHEST_RATE)) {
+        NEBULA_PANIC("%s: sound at %u Hz (a movie's sound is %u to %u Hz)", pMovieName, mHeader.mAudioRate,
+                     NEBULA_MOVIE_AUDIO_LOWEST_RATE, NEBULA_MOVIE_AUDIO_HIGHEST_RATE);
+    }
 
     mVideoInfo.mWidth = mHeader.mWidth;
     mVideoInfo.mHeight = mHeader.mHeight;
@@ -76,19 +88,19 @@ bool MovieStream::open(const char* pName) {
     mLoop = false;
     mOpen = true;
 
-    // The movie's sound plays from the host while the movie with it is open.
+    // The movie's sound plays from the host, at its own rate, while the movie with it is open.
     if (mHeader.mAudioTracks != 0) {
-        movieAudioControl(NEBULA_MOVIE_AUDIO_OPEN, NebulaSystemSettings::soundMode() == NebulaSystemSettings::SoundModeMono ? 1 : 0, 0);
+        const NebulaHostServices* const host = nebula_host();
+        host->movie_audio_open(host->user, mHeader.mAudioRate,
+                               NebulaSystemSettings::soundMode() == NebulaSystemSettings::SoundModeMono ? 1u : 0u);
     } else {
-        movieAudioControl(NEBULA_MOVIE_AUDIO_CLOSE, 0, 0);
+        movieAudioControl(NEBULA_MOVIE_AUDIO_CLOSE);
     }
 
     return true;
 }
 
 void MovieStream::rewindSound() {
-    mSoundOffset = sizeof(MovieFileHeader);
-    mSoundFrameSize = mHeader.mFirstFrameSize;
     mSoundFrame = 0;
 }
 
@@ -98,7 +110,7 @@ bool MovieStream::close() {
     }
 
     mOpen = false;
-    movieAudioControl(NEBULA_MOVIE_AUDIO_CLOSE, 0, 0);
+    movieAudioControl(NEBULA_MOVIE_AUDIO_CLOSE);
     movieFrame(nullptr, NEBULA_MOVIE_NONE, 0.0f, nullptr, 0, 0, 0);
     return true;
 }
@@ -122,7 +134,7 @@ void MovieStream::stop() {
     mSoundFed = 0;
     mPicturesTaken = 0;
     mSilentPosition = 0.0;
-    movieAudioControl(NEBULA_MOVIE_AUDIO_RESET, 0, 0);
+    movieAudioControl(NEBULA_MOVIE_AUDIO_RESET);
 }
 
 bool MovieStream::hasSound() const {
@@ -149,16 +161,13 @@ void MovieStream::feedSound(s32 track) {
             rewindSound();
         }
 
-        MovieFrameHeader frame[1];
-        memcpy(frame, mData + mSoundOffset, sizeof(frame));
-        const u8* const video = mData + mSoundOffset + sizeof(MovieFrameHeader);
-
-        if (host->movie_audio(host->user, video + frame->mVideoSize + frame->mAudioSize * track, frame->mAudioSize) == 0) {
+        // Checked when the movie opened.
+        NebulaMovieFrame frame;
+        memcpy(&frame, mData + mHeader.mFrameTable + static_cast< u32 >(mSoundFrame) * sizeof(frame), sizeof(frame));
+        if (host->movie_audio(host->user, mData + frame.at + frame.video + frame.audio * track, frame.audio) == 0) {
             return;
         }
 
-        mSoundOffset += mSoundFrameSize;
-        mSoundFrameSize = frame->mNextFrameSize;
         mSoundFrame++;
         mSoundFed++;
     }
@@ -232,16 +241,17 @@ s32 MovieStream::getTotalFrame() const {
     return mOpen ? mHeader.mFrames : 0;
 }
 
-void MovieStream::setVolume(s32 volume, s32 time) {
+void MovieStream::setGain(f32 gain, s32 milliseconds) {
     if (!mOpen || mHeader.mAudioTracks == 0) {
         return;
     }
 
-    volume = volume > 127 ? 127 : (volume < 0 ? 0 : volume);
-    time = time > 60000 ? 60000 : (time < 0 ? 0 : time);
-    movieAudioControl(NEBULA_MOVIE_AUDIO_VOLUME, volume, time);
+    gain = gain > 1.0f ? 1.0f : (gain > 0.0f ? gain : 0.0f);
+    milliseconds = milliseconds > 60000 ? 60000 : (milliseconds < 0 ? 0 : milliseconds);
+    const NebulaHostServices* const host = nebula_host();
+    host->movie_audio_gain(host->user, gain, static_cast< u32 >(milliseconds));
 }
 
 void MovieStream::setUnpauseFrameFlag() {
-    movieAudioControl(NEBULA_MOVIE_AUDIO_RESUME, 0, 0);
+    movieAudioControl(NEBULA_MOVIE_AUDIO_RESUME);
 }

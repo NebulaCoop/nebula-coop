@@ -141,11 +141,10 @@ void MarioActor::writeBackScreenBox() const {
     material.setDepth(true, NEBULA_COMPARE_ALWAYS, true);
     material.setTexture(0, texture);
     TypedDraw site = TDDraw::site(material, 2);
-    VertexPT* vtx = site.vertices< VertexPT >(NEBULA_PRIMITIVE_QUADS, 4);
-    *vtx++ = {minimum.x, minimum.y, 0.9999f, u0, v0};
-    *vtx++ = {maximum.x, minimum.y, 0.9999f, u1, v0};
-    *vtx++ = {maximum.x, maximum.y, 0.9999f, u1, v1};
-    *vtx++ = {minimum.x, maximum.y, 0.9999f, u0, v1};
+    // The box as the shape program's quad (R4.6, kind 2): its corners and coordinates in numbers.
+    const Vec3f corners[4] = {Vec3f(minimum.x, minimum.y, 0.9999f), Vec3f(maximum.x, minimum.y, 0.9999f),
+                              Vec3f(maximum.x, maximum.y, 0.9999f), Vec3f(minimum.x, maximum.y, 0.9999f)};
+    TDDraw::drawQuad(site, corners, u0, v0, u1, v1, 0xFFFFFFFFu);
     TDDraw::close();
 }
 
@@ -175,18 +174,49 @@ void MarioActor::calc1stPersonView() {
 }
 
 void MarioActor::hideBeeFur() {
+    hideMorphParts();
+    if (getCarrySensor() != nullptr) {
+        MR::hideModel(getCarrySensor()->mHost);
+    }
+}
+
+// The Bee's wings and fur, the Rainbow's glow.
+void MarioActor::hideMorphParts() {
     if (mMario->isPlayerModeBee()) {
         mBeeWing->kill();
         mBeeFur->offDraw(-1);
     }
 
-    if (getCarrySensor() != nullptr) {
-        MR::hideModel(getCarrySensor()->mHost);
-    }
-
     if (mMario->isPlayerModeInvincible()) {
         mBlurState = 0;
         stopEffect("無敵中");
+    }
+}
+
+// A mod's hidden body (player.set_drawn, M-064), each frame: what he carries is hidden while he carries it, and what
+// left his hand (thrown, dropped, put down, swapped) is shown again at once; the morph's parts as hideBeeFur.
+void MarioActor::hideModAttached(LiveActor* pCarried) {
+    if (pCarried != mModHiddenCarry) {
+        if (mModHiddenCarry != nullptr) {
+            MR::showModel(mModHiddenCarry);
+        }
+        mModHiddenCarry = pCarried;
+    }
+    if (pCarried != nullptr) {
+        MR::hideModel(pCarried);
+    }
+    hideMorphParts();
+}
+
+// The body drawn again: what he carries shown; the morph's parts too, unless the game's own close-camera fade hides
+// them now (mFpViewHidden), which shows them itself.
+void MarioActor::showModAttached() {
+    if (mModHiddenCarry != nullptr) {
+        MR::showModel(mModHiddenCarry);
+        mModHiddenCarry = nullptr;
+    }
+    if (!mFpViewHidden) {
+        showMorphParts();
     }
 }
 
@@ -256,6 +286,10 @@ void MarioActor::updateLightList(const Color8& rAmbient, const Color8& rMaterial
         mLightTint.fogFar = MR::getFarZ();
         mLightTint.fogColor = rFog.mRGBA;
         MR::calcFogStartEnd(mPosition, strength, &mLightTint.fogStart, &mLightTint.fogEnd);
+        mLightTint.fogAnchor[0] = mPosition.x;
+        mLightTint.fogAnchor[1] = mPosition.y;
+        mLightTint.fogAnchor[2] = mPosition.z;
+        mLightTint.fogStrength = strength;
     }
 }
 
@@ -380,6 +414,23 @@ void MarioActor::updateRandomTexture(f32 distance) {
     }
 
     RenderTexture::linear(image, NEBULA_TEXTURE_LINEAR_LA8, 8, 8, 1);
+
+    // The wall shade is drawn at the mask's mean opacity, one level over the whole disc: the console tiled the 8 x 8
+    // random mask over it point-sampled, a stipple whose coverage was this mean. Its modern form (the owner, 12-08: no
+    // dots): the same shade and the same fade with the distance, smooth. The mask stays for the dark mask's stencil.
+    if (mWallShadeTexture != nullptr) {
+        u32 sum = 0;
+        for (u32 i = 0; i < 8 * 8; i++) {
+            sum += image[i * 2 + 1];
+        }
+        const u8 level = static_cast< u8 >((sum + 32) / 64);
+        u8* shade = mWallShadeTexture->image();
+        for (u32 i = 0; i < 8 * 8; i++) {
+            shade[i * 2] = 0;
+            shade[i * 2 + 1] = level;
+        }
+        RenderTexture::linear(shade, NEBULA_TEXTURE_LINEAR_LA8, 8, 8, 1);
+    }
 }
 
 namespace {
@@ -397,8 +448,7 @@ void MarioActor::drawWallShade(const Vec3f& rPosition, const Vec3f& rNormal, f32
     material.constants[0] = 0.0f;
     material.constants[1] = 1.0f;
     material.setDepth(true, NEBULA_COMPARE_GREATER, false);
-    material.setTexture(0, mMaskTextures[mMaskIndex]);
-    Mtx rotation;
+    material.setTexture(0, mWallShadeTexture != nullptr ? mWallShadeTexture : mMaskTextures[mMaskIndex]);
     Vec3f tangent(0.0f, rNormal.z, -rNormal.y);
 
     if (MR::isNearZero(tangent)) {
@@ -406,17 +456,11 @@ void MarioActor::drawWallShade(const Vec3f& rPosition, const Vec3f& rNormal, f32
     }
 
     MR::normalizeOrZero(&tangent);
-    NebulaMtxRotAxisRad(rotation, &rNormal, 0.3926991f);
     TypedDraw site = TDDraw::site(material, 0);
-    VertexPCT* vtx = site.vertices< VertexPCT >(NEBULA_PRIMITIVE_TRIANGLE_FAN, 18);
-    *vtx++ = {rPosition.x - 5.0f * rNormal.x, rPosition.y - 5.0f * rNormal.y, rPosition.z - 5.0f * rNormal.z, Rgba8(128), 0.0f, 0.0f};
-
-    for (u32 i = 0; i <= 16; i++) {
-        f32 angle = 2.0f * ((i / 16.0f) * FloatUtil::PI());
-        Vec3f point = subtractOffset(rPosition, rNormal * 5.0f) + tangent * radius;
-        *vtx++ = {point.x, point.y, point.z, Rgba8(1), 10.0f * Angle::cosRadian(angle), 10.0f * MR::sin(angle)};
-        NebulaMtxMultVecSR(rotation, &tangent, &tangent);
-    }
+    // 16 segments of pi / 8 about the normal, 5 behind the wall's point; the mask's coordinates 10 (cos, sin) at the
+    // rim (R4.1: the shape program).
+    TDDraw::drawFan(site, subtractOffset(rPosition, rNormal * 5.0f), rNormal, tangent * radius, 0.0f, 0.3926991f, 16, 128,
+                    1, 10.0f);
 }
 
 void MarioActor::drawSpinInhibit() const {
@@ -443,11 +487,10 @@ namespace {
         material.constants[4] = phase;
         material.constants[5] = perRow;
         TypedDraw site = TDDraw::site(material, 2);
-    VertexPT* vtx = site.vertices< VertexPT >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, 4);
-        *vtx++ = {0.0f, height, 0.0f, 0.0f, 1.0f};
-        *vtx++ = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        *vtx++ = {MR::getScreenWidth(), height, 0.0f, 1.0f, 1.0f};
-        *vtx++ = {MR::getScreenWidth(), 0.0f, 0.0f, 1.0f, 0.0f};
+        // The kept square over the screen (R4.6, kind 1), its size in the matrix.
+        Mtx place;
+        ScreenQuads::place(place, nullptr, 0.0f, 0.0f, MR::getScreenWidth(), MR::getScreenHeight());
+        ScreenQuads::drawPT(site, place);
     }
 }  // namespace
 
@@ -605,14 +648,17 @@ void MarioActor::drawSphereMask() const {
 
     SiteMaterial material;
     TDDraw::setupNative(&material, 0, 2, 0);
-    Frame::setZScaleOffset(1.0f, 0.00001f);
+    const u32 plain = Frame::viewId();
+    Frame::View farther = Frame::view();
+    farther.depth(1.0f, 0.00001f);
+    Frame::useView(farther);
     material.mState.cull = NEBULA_CULL_FRONT;
     material.setDepth(true, NEBULA_COMPARE_GREATER, true);
     Vec3f position;
     getRealPos("Spine1", &position);
     TypedDraw site4 = TDDraw::site(material, 0);
     TDDraw::drawSphere3D(site4, position, 180.0f, 0xFFFFFF30, 16);
-    Frame::setZScaleOffset(1.0f, 0.0f);
+    Frame::useViewId(plain);
 }
 
 void MarioActor::initDarkMask() {
@@ -686,23 +732,25 @@ bool MarioActor::drawDarkMask() const {
     minimum = origin;
     maximum = origin + Vec2f(width, height);
     TypedDraw site = TDDraw::site(material, 2);
-    VertexPT* vtx = site.vertices< VertexPT >(NEBULA_PRIMITIVE_QUADS, 4);
-    *vtx++ = {minimum.x, minimum.y, 0.0f, 0.0f, 0.0f};
-    *vtx++ = {maximum.x, minimum.y, 0.0f, 4.0f, 0.0f};
-    *vtx++ = {maximum.x, maximum.y, 0.0f, 4.0f, 4.0f};
-    *vtx++ = {minimum.x, maximum.y, 0.0f, 0.0f, 4.0f};
+    // The mask's box as the shape program's quad (R4.6, kind 2), its texture four times across.
+    const Vec3f corners[4] = {Vec3f(minimum.x, minimum.y, 0.0f), Vec3f(maximum.x, minimum.y, 0.0f),
+                              Vec3f(maximum.x, maximum.y, 0.0f), Vec3f(minimum.x, maximum.y, 0.0f)};
+    TDDraw::drawQuad(site, corners, 0.0f, 0.0f, 4.0f, 4.0f, 0xFFFFFFFFu);
     TDDraw::close();
     return true;
 }
 
 void MarioActor::showBeeFur() {
+    if (getCarrySensor() != nullptr) {
+        MR::showModel(getCarrySensor()->mHost);
+    }
+    showMorphParts();
+}
+
+void MarioActor::showMorphParts() {
     if (mMario->isPlayerModeBee()) {
         mBeeWing->appear();
         mBeeFur->onDraw(-1);
-    }
-
-    if (getCarrySensor() != nullptr) {
-        MR::showModel(getCarrySensor()->mHost);
     }
 
     if (mMario->isPlayerModeInvincible()) {

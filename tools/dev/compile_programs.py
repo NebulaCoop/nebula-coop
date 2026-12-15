@@ -3,7 +3,9 @@ compile_programs.py record: records the program set at the store version (store_
 
 The generated programs are runtime/src/render/programs/ (build_programs.py); table.tsv maps every text's hash to the program
 that compiled the same. The written shaders are `WRITTEN` in NebulaShaderId order, from 1. Compiled stages are kept by
-content in OUT's folder, so a rebuild compiles what changed. Format: core/program_table.cpp."""
+content in OUT's folder, so a rebuild compiles what changed; NEBULA_PROGRAM_STAGES names another folder for them (one
+folder of stages per backend in it), which GitHub's jobs keep between runs with the compiler cache (N-1045). Format:
+core/program_table.cpp."""
 import hashlib
 import os
 import re
@@ -19,16 +21,21 @@ STORE = os.path.join(ROOT, "runtime", "include", "galaxy")
 DXC = os.environ.get("GALAXY_DXC", "dxc")
 FXC = os.environ.get("GALAXY_FXC", "fxc")  # dxbc: Direct3D 11, shader model 5.0
 JOBS = int(os.environ.get("JOBS", "24"))
+# spirv for the Metal renderer (the Apple build: its programs are this file turned to MSL, platform/apple/tools/programs_msl):
+# the bound-table form also adds each map's own level bias where Metal's sampler adds none (program.hlsli TABLE_BIAS).
+METAL = os.environ.get("GALAXY_PROGRAMS_METAL") == "1"
 SITE = 1 << 63
 
-WRITTEN = """whirlpool ocean_bowl screen_blur flat_color clip_fill big_bubble whirlpool_accelerator spin_driver_path spider_thread
+WRITTEN = """whirlpool ocean_bowl screen_blur flat_color - big_bubble whirlpool_accelerator spin_driver_path spider_thread
 tex_modulate water_plant ocean_ring_pipe_inside ocean_sphere ocean_sphere_env ocean_ring ocean_ring_bloom water_road
 ocean_ring_pipe_outside color_tex_alpha vertex_color dd_texture dd_texture_color tex_vertex_alpha tex_alpha_lerp trample_star
 tex_const_alpha font_text j2d_picture fur particle ocean_bowl_bloom mii_face mii_texture image_effect gaussian_blur dof_final
-normal_map movie water_camera frame_ripple frame_depth particle_instances glyph_instances flare_sight flare_blend""".split()
-# Vertex stages of another's pixel stage, never widened: particle_instances (particle.hlsl's pixel stage), glyph_instances
-# (font_text.hlsl's).
-VERTEX_ONLY = {"particle_instances", "glyph_instances"}
+normal_map movie water_camera frame_ripple - - glyph_instances flare_sight flare_blend
+shape_instances warp_tube shadow_oval particle_shapes field_mask fade_pattern""".split()
+# `-`: a retired id (NEBULA_SHADER_RETIRED_*), no program.
+# Vertex stages of another's pixel stage, never widened: particle_shapes (particle.hlsl's pixel stage), glyph_instances
+# (font_text.hlsl's), shape_instances (the TDDraw site's own: vertex_color.hlsl, dd_texture.hlsl and the like).
+VERTEX_ONLY = {"glyph_instances", "shape_instances", "particle_shapes"}
 
 VARIANTS = {
     "base": (0, []),
@@ -42,7 +49,7 @@ VERTEX_FORMS = ("base", "motion")
 # these are compiled; and its pixel programs are the bound-table form only (shader model 5.0 has no
 # unbounded arrays), stored at the variant + BOUND_OFFSET with 16 maps to a table (d3d11::kBoundTableSlots).
 DXBC_FORMS = ("base", "sample")
-DXBC_TABLE = ["NEBULA_BOUND_TABLES", "NEBULA_TABLE_SLOTS=16"]
+DXBC_TABLE = ["NEBULA_BOUND_TABLES", "NEBULA_TABLE_SLOTS=16", "NEBULA_VIEW_FORMS"]
 # A Vulkan device without descriptor indexing reads each pixel program's bound-table form (program.hlsli
 # NEBULA_BOUND_TABLES): stored at the variant + BOUND_OFFSET, STORED variants to a row (core/program_table.h).
 BOUND_OFFSET = 5
@@ -185,13 +192,19 @@ def main():
     backend, out = sys.argv[1], sys.argv[2]
     args = sys.argv[3:]
     spirv_tool = args[0] if args else None
-    cache = out + ".stages"
+    stages = os.environ.get("NEBULA_PROGRAM_STAGES", "")
+    cache = os.path.join(stages, backend) if stages else out + ".stages"
     os.makedirs(cache, exist_ok=True)
     headers = "".join(read(os.path.join(MATERIALS, n)) for n in sorted(os.listdir(MATERIALS)) if n.endswith(".hlsli"))
     # A stage's key: the compiler, every .hlsli of the materials folder, the source with the .hlsl it includes, the stage,
-    # entry and defines; the compiler's options are fixed here (compile_job) or in its sources (spirv_tool_id).
-    tool_id = backend + (DXC if backend == "dxil" else FXC if backend == "dxbc" else
-                         hashlib.sha256(spirv_tool_id().encode()).hexdigest())
+    # entry and defines; the compiler's options are fixed here (compile_job) or in its sources (spirv_tool_id). DXC by its
+    # path and its own version line (a stage folder kept between builds, NEBULA_PROGRAM_STAGES, outlives a compiler); fxc
+    # by its path, which names the Windows SDK's version.
+    if backend == "dxil":
+        version = subprocess.run([DXC, "--version"], capture_output=True, text=True)
+        tool_id = backend + DXC + version.stdout.strip()
+    else:
+        tool_id = backend + (FXC if backend == "dxbc" else hashlib.sha256(spirv_tool_id().encode()).hexdigest())
 
     # (stage, id) -> {variant index: job}
     jobs = {}
@@ -211,7 +224,7 @@ def main():
         jobs[key] = (source, stage, entry, defines)
         rows.setdefault((stage, row), {})[variant] = key
         if backend == "spirv" and stage == "ps" and bound_form:
-            bound = defines + ["NEBULA_BOUND_TABLES"]
+            bound = defines + ["NEBULA_BOUND_TABLES"] + (["NEBULA_METAL_TABLE_BIAS"] if METAL else [])
             bound_key = hashlib.sha1(("\0".join([tool_id, headers, text, stage, entry] + bound)).encode()).hexdigest()
             jobs[bound_key] = (source, stage, entry, bound)
             rows[(stage, row)][variant + BOUND_OFFSET] = bound_key
@@ -234,6 +247,8 @@ def main():
         flags[(stage, row)] = LIT if "program_lit.hlsli" in text else 0
 
     for number, name in enumerate(WRITTEN, 1):
+        if name == "-":
+            continue
         source = os.path.join(MATERIALS, name + ".hlsl")
         row = SITE | number << 1
         count = native_coords(source)

@@ -331,7 +331,7 @@ private:
         for (Ui::Pane* pChild : pRoot->GetChildList()) {
             pChild->SetVisible(false);
         }
-        mRoot = makeGroup(pRoot, "MlRoot");
+        mRoot = makeScreenRoot(pRoot, "MlRoot");
         if (mRoot == nullptr) {
             return false;
         }
@@ -407,11 +407,9 @@ private:
     }
 
     void place() {
-        f32 scaleX;
         f32 screenWidth;
         f32 screenHeight;
-        readScreen(&scaleX, &screenWidth, &screenHeight);
-        mRoot->mScale = Vec2f(scaleX, 1.0f);
+        readScreen(&screenWidth, &screenHeight);
         const f32 limit = screenWidth * cMaxShare - cPadX * 2.0f;
         const f32 lineHeight = cSize * cCapHeight + cPadY * 2.0f + cSize * 0.4f;
         const f32 left = -screenWidth * 0.5f + cLeft;
@@ -453,7 +451,7 @@ private:
             if (out > 0.0f) {
                 alpha *= 1.0f - clamp01(out / cOutMs);
             }
-            mLine[i]->mAlpha = toAlpha(alpha);
+            mLine[i]->SetAlpha(alpha);
             mLine[i]->SetVisible(true);
         }
     }

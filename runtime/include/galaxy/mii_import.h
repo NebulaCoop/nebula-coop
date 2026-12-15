@@ -43,9 +43,9 @@ struct MiiFields {
     bool operator==(const MiiFields&) const = default;
 };
 
-// The game's checks of a Mii for the library, run on the imported record after fixing what the console would refuse
-// (a birthday it does not take, a special Mii not kept local, no name). Empty: only a stored, non-temporary create ID
-// is required.
+// The game's checks of a Mii for the library (its parts), run once on the imported record after fixing what the
+// console would refuse (a birthday it does not take, no name). Empty: none. Who a Mii is is the library's: one with no
+// create ID a console keeps gets one of its own.
 using MiiPreparer = std::function<bool(MiiRecord&)>;
 
 // The library's Miis in the order they were added. The game names one by its place while it runs; a save names it
@@ -84,6 +84,9 @@ MiiMergeResult merge_miis(MiiCollection& library, std::span<const MiiRecord> mii
 void set_mii_library(const std::filesystem::path& file, const std::filesystem::path& console_database,
                      const std::filesystem::path& import_folder, MiiPreparer prepare);
 [[nodiscard]] std::filesystem::path mii_import_folder();
+// Reads the library's file (or seeds it from the console database) now, if not read since set_mii_library: the host
+// calls it at start, so the game's counts and reads find the Miis in memory (P-283).
+void load_mii_library();
 // Imports files into the library (its file written atomically); the Miis written go to the running game too
 // (take_mii_installs). `message`: what happened, for the settings.
 MiiMergeResult import_mii_files(std::span<const std::filesystem::path> files, std::string* message);
@@ -109,5 +112,10 @@ struct MiiFolderAdd {
 [[nodiscard]] std::optional<MiiFields> mii_library_mii(unsigned place);
 // The game thread: the Miis written since the last call, by place.
 [[nodiscard]] std::vector<std::pair<unsigned, MiiFields>> take_mii_installs();
+
+namespace detail {
+// Tests: whether the library file is there cannot be told (as an error from the file system would).
+void set_mii_library_check_fails(bool fails) noexcept;
+}  // namespace detail
 
 }  // namespace galaxy::host

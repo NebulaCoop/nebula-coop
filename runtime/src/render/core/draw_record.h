@@ -41,7 +41,7 @@ struct DrawOp {
         Pipeline,    // a[0] the pipeline
         View,        // a[0] the view rows
         Material,    // a[0] vertex rows, a[1] pixel rows
-        Root,        // w: a DrawRoot
+        Root,        // w: a DrawRoot; a[0] (Direct3D 11) its texture table's channel forms
         Arrays,      // a[0] textures, a[1] samplers, a[2] lists, a[3] heap
         Tables,      // a[0] textures, a[1] samplers (Vulkan without descriptor indexing)
         Rows,        // a[0] rows, a[1] instances
@@ -51,6 +51,7 @@ struct DrawOp {
         Indices,     // a[0] address, w[0] bytes, w[1] bytes per index
         DrawIndexed, // w[0] count, w[1] instances, w[2] first, w[3] base vertex
         Draw,        // w[0] count, w[1] instances, w[2] first
+        StencilReference,  // w[0] the reference (gpu::Encoder::set_stencil_reference)
     };
     Kind kind = Kind::Draw;
     std::uint8_t slot = 0u;
@@ -90,6 +91,8 @@ public:
         }
     }
     [[nodiscard]] const std::vector<DrawOp>& ops() const noexcept { return ops_; }
+    // The ops to be written again in place (core/pass_replay.h: a replay's addresses); their kinds and chunks stay.
+    [[nodiscard]] std::vector<DrawOp>& patchable_ops() noexcept { return ops_; }
     [[nodiscard]] const std::vector<Chunk>& chunks() const noexcept { return chunks_; }
     [[nodiscard]] std::uint32_t draws() const noexcept { return draws_; }
 
@@ -114,6 +117,7 @@ public:
         op.a[1] = pixel_rows;
     }
     void set_root(const DrawRoot& root) { std::memcpy(next(DrawOp::Kind::Root).w, &root, sizeof(root)); }
+    void set_stencil_reference(std::uint32_t reference) { next(DrawOp::Kind::StencilReference).w[0] = reference; }
     void set_texture_arrays(const TextureArrays& arrays) {
         DrawOp& op = next(DrawOp::Kind::Arrays);
         op.a[0] = textures_ptr(arrays.textures);
@@ -237,6 +241,9 @@ void replay_ops(E& encoder, const DrawOp* ops, std::size_t count, OnArrays&& on_
             break;
         case DrawOp::Kind::Rows:
             encoder.set_rows(op.a[0], op.a[1]);
+            break;
+        case DrawOp::Kind::StencilReference:
+            encoder.set_stencil_reference(op.w[0]);
             break;
         case DrawOp::Kind::Scissor: {
             Rect rect;

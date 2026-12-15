@@ -1,12 +1,14 @@
 #include "Game/NameObj/NameObj.hpp"
 #include "Game/NameObj/NameObjHolder.hpp"
 #include "Game/NameObj/NameObjRegister.hpp"
+#include "Game/Render/FrameList.hpp"
 #include "Game/Scene/SceneNameObjMovementController.hpp"
+#include "Game/System/LumaWeak.hpp"
 #include "Game/Util/SingletonHolder.hpp"
 
 NameObj::NameObj(const char* pName) : mName(pName), mMovementFlag(), mLumaClass(0), mExecutorIdx(-1) {
     mMotionEpoch = 0;
-    mDrawSlot = 0;
+    mDrawSlot = Frame::newSlot();
     mListPlace[0] = -1;
     mListPlace[1] = -1;
     mListPlace[2] = -1;
@@ -17,6 +19,8 @@ NameObj::NameObj(const char* pName) : mName(pName), mMovementFlag(), mLumaClass(
 }
 
 NameObj::~NameObj() {
+    // The mods' weak references to it read null from here (LumaCore.weak).
+    luma::weak::gone(this);
 }
 
 void NameObj::init(const TableIter& /*rIter*/) {

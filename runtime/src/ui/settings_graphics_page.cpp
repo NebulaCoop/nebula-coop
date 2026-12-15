@@ -34,6 +34,9 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
         if (offered && render.upscaler == 4u && !state.xess_supported) {
             value += state.xess_installed ? " (AFTER RESTART)" : " (DOWNLOAD)";
         }
+        if (offered && render.upscaler < state.upscaler_needs.size() && state.upscaler_needs[render.upscaler] != nullptr) {
+            value += std::string(" (") + state.upscaler_needs[render.upscaler] + ")";
+        }
         rows.push_back({"UPSCALING", value,
                         [&host](RenderConfig& draft, int delta) {
                             const std::vector<unsigned> options = host.query(draft).upscalers;
@@ -45,7 +48,10 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
                                                                    static_cast<unsigned>(options.size()), delta)];
                             normalize_interpolation(draft, host.query(draft).frame_rates);
                         },
-                        "SGSR 2, DLSS, FSR 3 AND XESS RENDER FEWER PIXELS AND REBUILD A SHARP IMAGE"});
+                        // The height row shows only with upscaling off (the mode row takes its place): the line says
+                        // so, for a player whose first start chose an upscaler (P-364).
+                        "SGSR 2, DLSS, FSR 3 AND XESS RENDER FEWER PIXELS AND REBUILD A SHARP IMAGE. TURN UPSCALING OFF TO "
+                        "CHOOSE THE INTERNAL RESOLUTION"});
     }
     // Under the upscaler row, in the place its mode row takes: a change of upscaler moves no row above the one changed.
     if (!upscaling) {
@@ -120,20 +126,24 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
                         },
                         "HIGHER FINDS MORE EDGES"});
     }
-    if (!temporal) {
-        const unsigned samples = std::bit_floor(std::clamp(render.msaa_samples, 1u, 8u));
+    // MSAA up to the samples the renderer's scene target takes (P-087): the row shows the count that runs. None: no row.
+    const unsigned most_samples = std::bit_floor(std::clamp(state.msaa_max_samples, 1u, 8u));
+    if (!temporal && most_samples > 1u) {
+        const unsigned samples = std::bit_floor(std::clamp(render.msaa_samples, 1u, most_samples));
         const std::string value = samples <= 1u ? "OFF" : std::to_string(samples) + "X";
         rows.push_back({"MSAA", value,
-                        [&host](RenderConfig& draft, int delta) {
+                        [most_samples](RenderConfig& draft, int delta) {
                             const unsigned index = static_cast<unsigned>(
-                                std::countr_zero(std::bit_floor(std::clamp(draft.msaa_samples, 1u, 8u))));
-                            draft.msaa_samples = 1u << settings_step(index, 4u, delta);
+                                std::countr_zero(std::bit_floor(std::clamp(draft.msaa_samples, 1u, most_samples))));
+                            const unsigned steps = static_cast<unsigned>(std::countr_zero(most_samples)) + 1u;
+                            draft.msaa_samples = 1u << settings_step(index, steps, delta);
                         },
                         "SAMPLES EACH EDGE OF THE 3D SCENE SEVERAL TIMES. COSTS GPU TIME"});
     }
 
     rows.push_back({"FRAME RATE", {}, nullptr, {}, true});
-    const Interpolation mode = interpolation_of(render);
+    // What runs, not what was saved: a frame generation saved on another renderer shows as what this one does (P-009).
+    const Interpolation mode = interpolation_acting(render, state.frame_rates);
     // A display no faster than the game's step rate offers nothing between: no row with one choice.
     if (interpolation_modes(state.frame_rates).size() > 1u || mode != Interpolation::kOff) {
         std::string value = mode == Interpolation::kOff      ? "OFF"
@@ -149,10 +159,15 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
             if (!state.frame_rates.generated_supported) value += " (AFTER RESTART)";
             else if (render.upscaler != 3u) value += " (NEEDS DLSS)";
         }
+        // Nebula's own frames with no display clock to time them by (Linux before its clock runs, I-005).
+        if (mode == Interpolation::kNative && state.frame_rates.display_clock_missing) {
+            value += " (NOT SYNCHRONIZED)";
+        }
         rows.push_back({"INTERPOLATION", value,
                         [&host, fsr_generation_upscaler](RenderConfig& draft, int delta) {
-                            const auto modes = interpolation_modes(host.query(draft).frame_rates);
-                            const Interpolation current = interpolation_of(draft);
+                            const FrameRateCaps caps = host.query(draft).frame_rates;
+                            const auto modes = interpolation_modes(caps);
+                            const Interpolation current = interpolation_acting(draft, caps);
                             std::size_t index = 0u;
                             for (std::size_t i = 0; i < modes.size(); ++i) {
                                 if (modes[i] == current) index = i;
@@ -189,8 +204,9 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
     char now[48]{};
     std::snprintf(now, sizeof(now), "SHOWING %.1f FPS", measured);
     if (mode == Interpolation::kOff) {
+        // 0 is the display's rate, which no faster than the step is the step's.
         const unsigned rate = frame_rate_target(render.max_fps);
-        rows.push_back({"FRAME RATE LIMIT", std::to_string(rate <= kHalfStepRate ? kHalfStepRate : kStepRate) + " FPS",
+        rows.push_back({"FRAME RATE LIMIT", std::to_string(rate != 0u && rate <= kHalfStepRate ? kHalfStepRate : kStepRate) + " FPS",
                         [&host](RenderConfig& draft, int delta) {
                             draft.max_fps = static_cast<float>(delta < 0 ? kHalfStepRate : kStepRate);
                         },
@@ -208,7 +224,8 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
         }
         rows.push_back({"TARGET FRAME RATE", text,
                         [&host](RenderConfig& draft, int delta) {
-                            const auto targets = interpolation_targets(interpolation_of(draft), host.query(draft).frame_rates);
+                            const FrameRateCaps caps = host.query(draft).frame_rates;
+                            const auto targets = interpolation_targets(interpolation_acting(draft, caps), caps);
                             if (targets.empty()) return;
                             const unsigned current = frame_rate_target(draft.max_fps);
                             std::size_t index = targets.size() - 1u;
@@ -218,7 +235,12 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
                             draft.max_fps = frame_rate_of_target(targets[settings_step(
                                 static_cast<unsigned>(index), static_cast<unsigned>(targets.size()), delta)]);
                         },
-                        now});
+                        // A target missed for a sustained time is said here with what to change; nothing switches
+                        // by itself (FRAME-MODEL 2.16 target 5).
+                        !state.target_missed ? std::string(now)
+                        : state.dynamic_resolution_offered && !render.dynamic_resolution
+                            ? std::string("FRAMES ARE LATE. LOWER THE TARGET FRAME RATE OR TURN ON DYNAMIC RESOLUTION")
+                            : std::string("FRAMES ARE LATE. LOWER THE TARGET FRAME RATE")});
     }
 
     rows.push_back({"DETAIL", {}, nullptr, {}, true});

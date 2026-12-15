@@ -3,6 +3,8 @@
 #include "Game/Screen/LayoutActor.hpp"
 
 struct NebulaAchievementIcon;
+class TextRunBuffer;
+struct TextRuns;
 
 namespace Ui {
     class Pane;
@@ -24,6 +26,8 @@ public:
     // GameScene: one frame of play, and the drawing at the end of its 2D.
     void update();
     void drawOnTop() const;
+    // The toast's text in runs: the heading, a line break and the name, each after its size and colour tags.
+    static void makeText(TextRunBuffer* pText, const TextRuns& rHeading, const TextRuns& rName);
 
 private:
     void loadTextures();

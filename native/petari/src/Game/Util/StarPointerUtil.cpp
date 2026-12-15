@@ -27,6 +27,7 @@
 #include "Game/Util/ScenePointRay.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/SingletonHolder.hpp"
+#include "Game/Util/StarPointerTouchIds.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/System/NebulaHost.hpp"
 #include "Game/System/NebulaInput.hpp"
@@ -69,10 +70,22 @@ namespace {
         return true;
     }
 
-    void onReaction(u64 touchID, s32 channel, bool enableTouch, bool disableShoot, bool singleTouch) {
+    StarPointerTouchIds sTouchIds;
+
+    // The pointer touches the target (pA, pB): an actor and none, a layout and its pane's name, a position and none.
+    void onReaction(const void* pA, const void* pB, s32 channel, bool enableTouch, bool disableShoot, bool singleTouch) {
         StarPointerLayout* layout = StarPointerFunction::getStarPointerDirector()->getStarPointerLayout(channel);
         if (layout != nullptr) {
-            layout->mNewTouchedID = touchID;
+            // The ids every layout holds keep their targets.
+            const s32 pointerNum = StarPointerFunction::getNumStarPointer();
+            u64 held[StarPointerTouchIds::cKeyNum / 2];
+            s32 heldNum = 0;
+            for (s32 i = 0; i < pointerNum && heldNum + 2 <= static_cast< s32 >(ARRAY_SIZE(held)); i++) {
+                const StarPointerLayout* pHolder = getStarPointerDirector()->getStarPointerLayout(i);
+                held[heldNum++] = pHolder->mTouchedID;
+                held[heldNum++] = pHolder->mNewTouchedID;
+            }
+            layout->mNewTouchedID = sTouchIds.idOf(pA, pB, held, heldNum);
             layout->mStartTouch = enableTouch;
             layout->mStartDisableShoot = disableShoot;
             layout->mStartSingleTouch = singleTouch;
@@ -128,7 +141,7 @@ namespace {
             return false;
         }
 
-        onReaction(reinterpret_cast< u64 >(pActor), channel, enableTouch, disableShoot, singleTouch);
+        onReaction(pActor, nullptr, channel, enableTouch, disableShoot, singleTouch);
 
         if (!checkUpdateChannelFunc(channel)) {
             return false;
@@ -255,7 +268,7 @@ bool isPointingPaneOf(const LayoutActor* pActor, const Ui::Pane* pPane, const ch
         pPane = pManager->findPaneByName(pLayoutName);
     }
     if (pPane != nullptr && pManager->isPointing(pPane, pos)) {
-        ::onReaction(reinterpret_cast< u64 >(pActor) + reinterpret_cast< u64 >(pLayoutName), channel, enableTouch, false, false);
+        ::onReaction(pActor, pLayoutName, channel, enableTouch, false, false);
 
         if (pStrength != nullptr) {
             if (::getStarPointerLayout(channel)->isChanceToRumble()) {
@@ -295,7 +308,7 @@ namespace MR {
         StarPointerLayoutTarget* target = pActor->mPointingTarget->getTarget(pLayoutName);
         Vec2f pos = getStarPointerScreenPositionOrEdge(channel);
         if (target->isPointing(pos)) {
-            ::onReaction(reinterpret_cast< u64 >(pActor) + reinterpret_cast< u64 >(pLayoutName), channel, enableTouch, false, false);
+            ::onReaction(pActor, pLayoutName, channel, enableTouch, false, false);
 
             if (pStrength != nullptr) {
                 if (::getStarPointerLayout(channel)->isChanceToRumble()) {
@@ -484,6 +497,10 @@ namespace MR {
         pActor->mStarPointerTarget->mRadius3d = radius;
     }
 
+    void setStarPointerTargetArea(LiveActor* pActor) {
+        pActor->mStarPointerTarget->mGivesDepth = false;
+    }
+
     bool isStarPointerPointing(const Vec3f& rPos, f32 radius, s32 channel, bool enableTouch) {
         StarPointerTarget target(radius, &rPos, nullptr, Vec3f(0.0f, 0.0f, 0.0f));
 
@@ -503,7 +520,7 @@ namespace MR {
         }
 
         if (target.isPointing(controller->mPastInfo.mPos, controller->getViewDistZ(), layout->getRadius())) {
-            ::onReaction(reinterpret_cast< u64 >(&rPos), channel, enableTouch, false, false);
+            ::onReaction(&rPos, nullptr, channel, enableTouch, false, false);
             return true;
         }
 
@@ -560,6 +577,10 @@ namespace MR {
         return &::getStarPointerController(channel)->mScreenVel;
     }
 
+    const Vec2f* getStarPointerScreenDelta(s32 channel) {
+        return &::getStarPointerController(channel)->mScreenDelta;
+    }
+
     void getStarPointerWorldVelocityDirection(Vec3f* pVel, s32 channel) {
         pVel->set(::getStarPointerController(channel)->mWorldVel);
     }
@@ -576,7 +597,7 @@ namespace MR {
         const Vec3f viewDir = ScenePointRay::calcViewDir(rScreenPos.x, rScreenPos.y, MR::getScreenWidth(), MR::getScreenHeight(),
                                                          proj.mMtx[0][0], proj.mMtx[0][2], proj.mMtx[1][1], proj.mMtx[1][2]);
 
-        // The nearest drawn target's sphere along the ray.
+        // The nearest drawn target's sphere along the ray; an area's sphere (a flower bed) is not a surface.
         f32 nearest = MR::getFarZ();
         const AllLiveActorGroup* pGroup = MR::getAllLiveActorGroup();
         for (s32 i = 0; i < pGroup->getPointerTargetNum(); i++) {
@@ -589,10 +610,7 @@ namespace MR {
             Vec3f worldPos, viewPos;
             pTarget->calcPosition(&worldPos);
             NebulaMtxMultVec(pViewMtx, &worldPos, &viewPos);
-            f32 depth;
-            if (ScenePointRay::calcDepthToSphere(viewDir, viewPos, pTarget->mRadius3d, &depth) && depth < nearest) {
-                nearest = depth;
-            }
+            ScenePointRay::takeNearerSphere(viewDir, viewPos, pTarget->mRadius3d, pTarget->mGivesDepth, &nearest);
         }
 
         // The map's collision, up to that depth.
@@ -660,7 +678,7 @@ namespace MR {
         StarPointerController* controller = ::getStarPointerController(channel);
         Vec3f camPos = MR::getCamPos();
         const Vec2f& posA = controller->mPastInfo.mPos;
-        const Vec2f& posB = posA.subInline(controller->mScreenVel);
+        const Vec2f& posB = posA.subInline(controller->mScreenDelta);
         Vec3f toPointA, toPointB;
         MR::calcWorldPositionFromScreen(&toPointA, posA, -1.0f);
         MR::calcWorldPositionFromScreen(&toPointB, posB, -1.0f);
@@ -901,6 +919,10 @@ namespace MR {
 
     void requestStarPointerModePauseMenu(void* pRequester) {
         ::getStarPointerOnOffController()->requestMode(pRequester, StarPointerMode_PauseMenu);
+    }
+
+    void requestStarPointerModeOverlay(void* pRequester) {
+        ::getStarPointerOnOffController()->requestOverlayMode(pRequester, StarPointerMode_PauseMenu);
     }
 
     void requestStarPointerModeBlueStarReady(void* pRequester) {

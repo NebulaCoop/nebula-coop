@@ -34,7 +34,7 @@ TAB = "\t"
 COLUMNS = ("commit", "time", "device", "renderer", "rate", "refresh_hz", "gap_max_ms", "gap_p99_ms", "late_per_min",
            "step_max_ms", "steps_over_18", "render_ms", "gpu_ms", "memory_mb", "run",
            "computer", "gpu", "scene", "size", "marks", "step_ms", "step_p99_ms", "anchor", "cpu_ms", "cpu_work_ms", "cpu_game_ms",
-           "cpu_render_ms")
+           "cpu_render_ms", "video_mb")
 OLD_COLUMNS = 15  # the lines written before the key's parts and the marks were kept
 # What makes two runs comparable (with the figure's own name): the history line's columns.
 KEY_COLUMNS = ("computer", "gpu", "device", "renderer", "scene", "size", "rate")
@@ -43,17 +43,30 @@ KEY_COLUMNS = ("computer", "gpu", "device", "renderer", "scene", "size", "rate")
 FIGURES = {"gap_max_ms": "higher", "gap_p99_ms": "higher", "late_per_min": "higher", "step_ms": "higher",
            "step_p99_ms": "higher", "step_max_ms": "higher", "steps_over_18": "higher", "render_ms": "higher",
            "gpu_ms": "higher", "memory_mb": "higher", "cpu_ms": "higher", "cpu_work_ms": "higher", "cpu_game_ms": "higher",
-           "cpu_render_ms": "higher"}
+           "cpu_render_ms": "higher", "video_mb": "higher"}
 # The figures that get a verdict. The others are shown only: largest single values, a count of slow steps, the step's time on
 # the clock (it holds waits as well as work) and cpu_ms, the processor time of the whole process per step, which holds waiting
 # too (a timer's spin, a present that blocks). The cost of a step is the processor time of the frame threads' work only: all
 # together (cpu_work_ms), the game thread's (cpu_game_ms) and the render thread's (cpu_render_ms). Any other frame thread's
-# cpu_<name>_ms is shown.
-JUDGED = ("cpu_work_ms", "cpu_game_ms", "cpu_render_ms", "gap_p99_ms", "late_per_min", "render_ms", "gpu_ms", "memory_mb")
+# cpu_<name>_ms is shown. The memory is two figures: the process's private bytes (memory_mb) and the video memory the
+# display driver charges to it (video_mb, Windows only: Vulkan's device memory and Direct3D's resources, which private bytes
+# do not see, P-376).
+JUDGED = ("cpu_work_ms", "cpu_game_ms", "cpu_render_ms", "gap_p99_ms", "late_per_min", "render_ms", "gpu_ms", "memory_mb",
+          "video_mb")
 # The least a band is wide, by figure (a time in ms, late frames a minute, memory in MB); a figure not named has none.
 FLOORS = {"gap_max_ms": 0.25, "gap_p99_ms": 0.25, "step_ms": 0.02, "step_p99_ms": 0.02, "render_ms": 0.02,
           "gpu_ms": 0.02, "late_per_min": 2.0, "memory_mb": 32.0, "cpu_ms": 0.02, "cpu_work_ms": 0.02, "cpu_game_ms": 0.02,
-          "cpu_render_ms": 0.02}
+          "cpu_render_ms": 0.02, "video_mb": 32.0}
+# The tablet's render thread (mend M-026): the game draws more in-between pictures per game step on purpose, so its processor
+# time per STEP (STEP_FIGURE) rises while a picture costs the same. Once a key has LEAST_RUNS trusted runs of the time per
+# PICTURE (PICTURE_FIGURE), measure.py judges that instead; until then, and for a run that counts no picture, per step.
+# Both values stand beside the history, not in it (pictures_path): a reader from before them keeps reading every line. Their
+# marks are in the history line's `marks` like every figure's.
+STEP_FIGURE = "cpu_render_ms"
+PICTURE_FIGURE = "cpu_render_picture_ms"
+PICTURES_PER_STEP = "pictures_per_step"       # shown, never judged
+PICTURE_VALUES = (PICTURES_PER_STEP, PICTURE_FIGURE)
+PICTURE_ID = ("commit", "time", "run")        # the history line a line beside it belongs to
 ANCHOR_LEAST_LINES = 5
 BASELINE_RUNS = 10
 LEAST_RUNS = 5
@@ -115,15 +128,49 @@ def row_of(cells):
     return dict(zip(COLUMNS, cells))
 
 
+def pictures_path(history):
+    """The file beside a history (or a pending) file that holds its lines' picture values: <name>-pictures.<suffix>."""
+    history = pathlib.Path(history)
+    return history.with_name(history.stem + "-pictures" + history.suffix)
+
+
+def read_pictures(history):
+    """{(commit, time, run): {pictures_per_step, cpu_render_picture_ms}} of the file beside `history`."""
+    path = pictures_path(history)
+    if not path.is_file():
+        return {}
+    out = {}
+    for line in path.read_text(encoding="utf-8").splitlines()[1:]:
+        cells = line.split(TAB)
+        if len(cells) == len(PICTURE_ID) + len(PICTURE_VALUES):
+            out[tuple(cells[:len(PICTURE_ID)])] = dict(zip(PICTURE_VALUES, cells[len(PICTURE_ID):]))
+    return out
+
+
+def add_pictures(history, row):
+    """The picture values of a line, added beside `history`; a line that has none (a PC's, an old one) adds nothing."""
+    if not any(row.get(name, "") not in ("", "-") for name in PICTURE_VALUES):
+        return
+    path = pictures_path(history)
+    new = not path.is_file()
+    with open(path, "a", encoding="utf-8", newline="\n") as out:
+        if new:
+            out.write(TAB.join(PICTURE_ID + PICTURE_VALUES) + "\n")
+        out.write(TAB.join([row[c] for c in PICTURE_ID] + [row.get(c) or "-" for c in PICTURE_VALUES]) + "\n")
+
+
 def read_history(path):
     path = pathlib.Path(path)
     if not path.is_file():
         return []
     rows = []
+    pictures = read_pictures(path)
     for line in path.read_text(encoding="utf-8").splitlines()[1:]:
         cells = line.split(TAB)
         if OLD_COLUMNS <= len(cells) <= len(COLUMNS):
-            rows.append(row_of(cells))
+            row = row_of(cells)
+            row.update(pictures.get(tuple(row[c] for c in PICTURE_ID), {}))
+            rows.append(row)
     return rows
 
 
@@ -150,6 +197,7 @@ def add_row(path, row):
             write_all(path, read_history(path))
     else:
         path.write_text(header + "\n", encoding="utf-8", newline="\n")
+    add_pictures(path, row)  # before the line itself: a line is never there without what stands beside it
     with open(path, "a", encoding="utf-8", newline="\n") as out:
         out.write(TAB.join(row[c] for c in COLUMNS) + "\n")
 
@@ -161,7 +209,7 @@ def trusted_values(rows, key, figure):
         if key_of(row) != key or parse_marks(row["marks"]).get(figure) != "trusted":
             continue
         try:
-            out.append(float(row[figure]))
+            out.append(float(row.get(figure, "")))
         except ValueError:
             pass
     return out
@@ -240,7 +288,7 @@ def anchor_values(rows, key, figure):
         if parse_marks(row["marks"]).get(figure) not in ("trusted", "retired"):
             continue
         try:
-            out.append(float(row[figure]))
+            out.append(float(row.get(figure, "")))
         except ValueError:
             pass
     return out
@@ -281,7 +329,7 @@ def keep(pending, history):
 
 # ---- The pair ----
 # The least a pair's band is wide, as a share of the ratio (0.05: the ratio may be 5 % off 1), by figure.
-PAIR_LEAST = {"cpu_work_ms": 0.03, "cpu_game_ms": 0.03, "cpu_render_ms": 0.03, "render_ms": 0.05, "gpu_ms": 0.05, "memory_mb": 0.02, "gap_p99_ms": 0.25, "late_per_min": 0.50}
+PAIR_LEAST = {"cpu_work_ms": 0.03, "cpu_game_ms": 0.03, "cpu_render_ms": 0.03, "render_ms": 0.05, "gpu_ms": 0.05, "memory_mb": 0.02, "gap_p99_ms": 0.25, "late_per_min": 0.50, "video_mb": 0.02}
 PAIR_ROUNDS = 3  # rounds before "worse"
 BANDS_COLUMNS = ("computer", "gpu", "renderer", "scene", "size", "rate", "figure", "band", "ratios", "commit", "time")
 BANDS_KEY = BANDS_COLUMNS[:6]

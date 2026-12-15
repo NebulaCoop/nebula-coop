@@ -21,16 +21,17 @@ namespace {
 
 GameDataHolder::GameDataHolder(const UserFile* pUserFile)
     : mEventFlagChecker(), mEventValueChecker(), mPlayerStatus(), mAllGalaxyStorage(), mSpinDriverPathStorage(), mStarPieceAlmsStorage(),
-      mMapInfo(), mChunkHolder(), mUserFile(pUserFile), mLumaChunk() {
+      mMapInfo(), mStoryEvents(), mChunkHolder(), mUserFile(pUserFile), mLumaChunk() {
+    mMapInfo = new Table();
+    mMapInfo->attach(NebulaDataTables::getStoryProgressTable());
+    mStoryEvents = new StoryEventTable(*mMapInfo);
+
     mAllGalaxyStorage = new GameDataAllGalaxyStorage();
     mEventFlagChecker = new GameEventFlagChecker(this);
     mEventValueChecker = new GameEventValueChecker();
     mPlayerStatus = new GameDataPlayerStatus();
     mSpinDriverPathStorage = new SpinDriverPathStorage();
     mStarPieceAlmsStorage = new StarPieceAlmsStorage();
-
-    mMapInfo = new Table();
-    mMapInfo->attach(NebulaDataTables::getStoryProgressTable());
 
     mChunkHolder = new BinaryDataChunkHolder();
     mChunkHolder->addChunk(mPlayerStatus);
@@ -39,7 +40,7 @@ GameDataHolder::GameDataHolder(const UserFile* pUserFile)
     mChunkHolder->addChunk(mSpinDriverPathStorage);
     mChunkHolder->addChunk(mEventValueChecker);
     mChunkHolder->addChunk(mAllGalaxyStorage);
-    // Last: a file of a build without it reads as before, and its signature is skipped there.
+    // Last: an old file of a build without it reads as before.
     mLumaChunk = new LumaSaveChunk(this);
     mChunkHolder->addChunk(mLumaChunk);
 
@@ -193,7 +194,12 @@ bool GameDataHolder::hasPowerStar(const char* pGalaxyName, s32 scenarioNum) cons
     return makeGalaxyScenarioAccessor(pGalaxyName, scenarioNum).hasPowerStar();
 }
 
+s32 GameDataHolder::sShownGrandStars = -1;
+
 bool GameDataHolder::hasGrandStar(int index) const {
+    if (sShownGrandStars >= 0 && index >= 1 && index <= 6) {
+        return index <= sShownGrandStars;
+    }
     return isOnGameEventFlag(MR::FormattedName("SpecialStarGrand%1d", index).c_str());
 }
 
@@ -298,20 +304,16 @@ bool GameDataHolder::isCompleteMarioAndLuigi() const {
     return mUserFile->isOnCompleteEndingMarioAndLuigi();
 }
 
-bool GameDataHolder::isPassedStoryEvent(const char* pEventName) const {
-    TableIter iter = mMapInfo->findElement("name", pEventName, 0);
-
-    u32 progress = 0;
-    iter.getValue("progress", &progress);
-    return progress <= mPlayerStatus->mStoryProgress;
+bool GameDataHolder::isPassedStoryEvent(StoryEvent event) const {
+    return isPassedStoryProgress(mStoryEvents->getProgress(event));
 }
 
-void GameDataHolder::followStoryEventByName(const char* pEventName) {
-    TableIter iter = mMapInfo->findElement("name", pEventName, 0);
+void GameDataHolder::followStoryEvent(StoryEvent event) {
+    mPlayerStatus->mStoryProgress = mStoryEvents->getProgress(event);
+}
 
-    u32 progress = 0;
-    iter.getValue("progress", &progress);
-    mPlayerStatus->mStoryProgress = progress;
+bool GameDataHolder::isPassedStoryProgress(u32 progress) const {
+    return progress <= mPlayerStatus->mStoryProgress;
 }
 
 void GameDataHolder::resetAllData() {
@@ -331,11 +333,19 @@ u32 GameDataHolder::makeFileBinary(u8* pData, u32 capacity) {
 bool GameDataHolder::loadFromFileBinary(SaveFileId file, const u8* pData, u32 dataSize) {
     mIsMario = file.mKind == SaveFileId::Kind_Mario;
     mUser = file.mUser;
-    // A file without the chunk (saved before mods had values) must not keep the last file's.
-    mLumaChunk->initializeData();
     return mChunkHolder->loadFromFileBinary(pData, dataSize);
 }
 
+bool GameDataHolder::loadFromChunkBinary(SaveFileId file, const u8* pData, u32 dataSize) {
+    mIsMario = file.mKind == SaveFileId::Kind_Mario;
+    mUser = file.mUser;
+    // A file without the chunk (saved before mods had values) must not keep the last file's.
+    mLumaChunk->initializeData();
+    return mChunkHolder->loadFromChunkBinary(pData, dataSize);
+}
+
 u32 GameDataHolder::getLumaChunkRoom() const {
-    return BinaryDataChunk::cDataOffset + mLumaChunk->getDataSize();
+    // The record's head: its name's length, the name and its zero, its version and its size.
+    const u32 cHead = 4 + sizeof("luma") + 4 + 4;
+    return cHead + mLumaChunk->getDataSize();
 }

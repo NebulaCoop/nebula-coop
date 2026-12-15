@@ -2,6 +2,8 @@
 // gpu::Encoder on Direct3D 11 (core/gpu_encoder.h): the changes it lets through, as DrawOps in the open pass's stream.
 #include "render/core/draw_record.h"
 
+#include "galaxy/render/d3d11/d3d11_context.h"
+
 #include <cstring>
 
 namespace galaxy::render::gpu {
@@ -20,6 +22,10 @@ void Encoder::emit_pipeline(Pipeline* pipeline) noexcept {
     next(ops_, DrawOp::Kind::Pipeline).a[0] = reinterpret_cast<std::uintptr_t>(pipeline);
 }
 
+void Encoder::emit_stencil_reference(std::uint32_t reference) noexcept {
+    next(ops_, DrawOp::Kind::StencilReference).w[0] = reference;
+}
+
 void Encoder::emit_view(Address view) noexcept {
     next(ops_, DrawOp::Kind::View).a[0] = view;
 }
@@ -31,7 +37,10 @@ void Encoder::emit_material(Address vertex_rows, Address pixel_rows) noexcept {
 }
 
 void Encoder::emit_root(const DrawRoot& root) noexcept {
-    std::memcpy(next(ops_, DrawOp::Kind::Root).w, &root, sizeof(root));
+    DrawOp& op = next(ops_, DrawOp::Kind::Root);
+    std::memcpy(op.w, &root, sizeof(root));
+    const auto* table = reinterpret_cast<const d3d11::BoundTable*>(static_cast<std::uintptr_t>(textures_));
+    op.a[0] = table != nullptr ? table->forms : 0u;
 }
 
 void Encoder::emit_tables(Table textures, Table samplers) noexcept {

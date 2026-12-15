@@ -112,7 +112,7 @@ Bytes make_game_data(bool big, std::uint32_t version, std::uint8_t seed = 1) {
 }
 
 // A Nebula.sav: "NBSV", version, the CRC-32 of what follows the header, rows of a 16-byte name and a size, the data.
-Bytes make_native_save(std::uint32_t version = 4, std::uint8_t seed = 7) {
+Bytes make_native_save(std::uint32_t version = 5, std::uint8_t seed = 7) {
     const std::vector<std::pair<std::string, std::size_t>> rows = {{"mario1", 24}, {"config1", 8}};
     Bytes out(16 + rows.size() * 20);
     put_le32(out, 0, 0x5653424Eu);
@@ -446,7 +446,13 @@ void test_single_files() {
     Bytes bad_crc = native;
     bad_crc.back() ^= std::byte{1};
     CHECK(st::plan_import(bad_crc, "RMGE").error == Error::kDamaged);
-    CHECK(st::plan_import(make_native_save(5), "RMGE").error == Error::kNewerVersion);
+    CHECK(st::plan_import(make_native_save(6), "RMGE").error == Error::kNewerVersion);
+    // Version 4 (the files in the console's chunk layout, G8.1b): still read, the game converts it at its load.
+    const Bytes version4 = make_native_save(4, 8);
+    plan = st::plan_import(version4, "RMGE");
+    CHECK(plan.error == Error::kNone && plan.kind == st::Kind::kNebulaSave && plan.files.size() == 1 &&
+          plan.files[0].bytes == version4);
+    CHECK(st::plan_import(make_native_save(3), "RMGE").error == Error::kUnsupported);
     Bytes bad_rows = native;
     put_le32(bad_rows, 16 + 16, 4096);  // a row past the end
     put_le32(bad_rows, 8, crc32_of(bad_rows.data() + 16, bad_rows.size() - 16));
@@ -559,8 +565,8 @@ void test_zip_sources() {
 
 void test_commit(const fs::path& base) {
     const fs::path root = base / "commit" / "saves";
-    const Bytes old_native = make_native_save(4, 1);
-    const Bytes old_copy = make_native_save(4, 2);
+    const Bytes old_native = make_native_save(5, 1);
+    const Bytes old_copy = make_native_save(5, 2);
     const Bytes old_game_data = make_game_data(true, 2, 3);
     const Bytes keep = bytes_of("another release's save");
     write_all(root / "RMGE" / "Nebula.sav", old_native);
@@ -606,6 +612,18 @@ void test_commit(const fs::path& base) {
     CHECK(listing(root) == before);
     fs::remove(root.parent_path() / "saves.import-journal");
 
+    // A journal that cannot be removed (P-285): the import is undone and fails, never told as done; the next start finds
+    // every file in its place and leaves it so.
+    st::detail::set_journal_stays(true);
+    const st::ImportResult held = st::commit_import(plan, root);
+    st::detail::set_journal_stays(false);
+    CHECK(held.error == Error::kIo);
+    CHECK(listing(root) == before);
+    CHECK(fs::exists(root.parent_path() / "saves.import-journal"));
+    CHECK(st::recover_import(root).starts_with("a save import that stopped half way was undone: 0 files put back, 0 removed"));
+    CHECK(listing(root) == before);
+    CHECK(siblings(root).empty());
+
     const st::ImportResult result = st::commit_import(plan, root);
     CHECK(result.error == Error::kNone && result.written == 1 && !result.backup.empty());
     const auto after = listing(root);
@@ -640,7 +658,7 @@ void test_export(const fs::path& base) {
     write_all(root / "RMGE" / "Nebula.sav", damaged);
     CHECK(st::make_export(root, "2.0.0", &zip) == Error::kDamaged);
 
-    const Bytes native = make_native_save(4, 11);
+    const Bytes native = make_native_save(5, 11);
     const Bytes game_data = make_game_data(true, 2, 12);
     const Bytes banner = make_banner(5);
     const Bytes database = make_mii_database();
@@ -790,10 +808,11 @@ void test_folders(const fs::path& base) {
 // ---- the per-file import ----
 
 // A Nebula.sav with these rows, in this order (a row's data: `seed`, its index and its place).
-Bytes make_rows(const std::vector<std::pair<std::string, std::size_t>>& rows, std::uint8_t seed) {
+Bytes make_rows(const std::vector<std::pair<std::string, std::size_t>>& rows, std::uint8_t seed,
+                std::uint32_t version = 5) {
     Bytes out(16 + rows.size() * 20);
     put_le32(out, 0, 0x5653424Eu);
-    put_le32(out, 4, 4);
+    put_le32(out, 4, version);
     put_le32(out, 12, static_cast<std::uint32_t>(rows.size()));
     for (std::size_t i = 0; i < rows.size(); ++i) {
         put_text(out, 16 + i * 20, rows[i].first);
@@ -879,6 +898,11 @@ void test_by_file(const fs::path& base) {
     CHECK(st::merge_saves(damaged, imported, targets, &merged) == Error::kDamaged);
     CHECK(st::merge_saves(current, make_game_data(true, 2), targets, &merged) == Error::kDamaged);
     CHECK(st::merge_saves(current, Bytes{}, targets, &merged) == Error::kDamaged);
+    // Rows of version 4 (the console's chunk layout) are never put beside version 5's: the game gives both saves made
+    // again by it (convertSave, makeSave).
+    const Bytes chunk_rows = make_rows({{"mario1", 24}, {"config1", 8}}, 9, 4);
+    CHECK(st::merge_saves(current, chunk_rows, targets, &merged) == Error::kDamaged);
+    CHECK(st::merge_saves(chunk_rows, imported, targets, &merged) == Error::kDamaged);
 
     // The plan that writes it: the release's save whole, its copies and an old GameData.bin to the backup.
     CHECK(st::plan_native_save(bytes_of("not a save"), "RMGE").error == Error::kDamaged);
@@ -890,7 +914,7 @@ void test_by_file(const fs::path& base) {
     const fs::path root = base / "by-file" / "saves";
     const Bytes keep = bytes_of("another release's save");
     write_all(root / "RMGE" / "Nebula.sav", current);
-    write_all(root / "RMGE" / "Nebula.sav.2", make_native_save(4, 5));
+    write_all(root / "RMGE" / "Nebula.sav.2", make_native_save(5, 5));
     write_all(root / fs::path(kGameDataE), make_game_data(true, 2, 3));
     write_all(root / "RMGP" / "Nebula.sav", keep);
     const auto before = listing(root);
@@ -957,6 +981,40 @@ void test_save_source(const fs::path& base) {
     CHECK(!st::is_save_source(mod, st::plan_import(mod, "RMGE")));
 }
 
+// G8.1c: the console save the host gives the game at its start (left_console_save): found while the release's folder
+// holds no Nebula.sav (nor a copy), the first copy that passes the game's check, never moved or changed; none once a
+// Nebula.sav is there (converted once). A mod's clone copies it (copy_left_console_save).
+void test_left_console_save(const fs::path& base) {
+    const fs::path root = base / "left";
+    const Bytes wii = make_game_data(true, 2, 21);
+    CHECK(st::left_console_save(root, "RMGE").empty());  // no save at all
+    write_all(root / fs::path(kGameDataE), wii);
+    CHECK(st::left_console_save(root, "RMGE") == wii);
+    CHECK(st::left_console_save(root, "SB4E").empty());  // not a release of this game
+    CHECK(read_all(root / fs::path(kGameDataE)) == wii);  // left where it was, as it was
+
+    // A damaged GameData.bin: its copy is given instead.
+    Bytes damaged = wii;
+    damaged[20] ^= std::byte{0xFF};
+    const Bytes copy = make_game_data(false, 2, 22);
+    write_all(root / fs::path(kGameDataE), damaged);
+    write_all(root / fs::path(kGameDataE + ".1"), copy);
+    CHECK(st::left_console_save(root, "RMGE") == copy);
+
+    // Converted once: a Nebula.sav, or one of its copies, beside it and nothing is given.
+    write_all(root / "RMGE" / "Nebula.sav.2", bytes_of("NBSV"));
+    CHECK(st::left_console_save(root, "RMGE").empty());
+    CHECK(read_all(root / fs::path(kGameDataE + ".1")) == copy);
+
+    // A mod's clone: the console folder copied, a file already in the clone kept.
+    const fs::path clone = base / "left-clone";
+    write_all(clone / fs::path(kGameDataE + ".1"), wii);
+    st::copy_left_console_save(root, clone, "RMGE");
+    CHECK(read_all(clone / fs::path(kGameDataE)) == damaged && read_all(clone / fs::path(kGameDataE + ".1")) == wii);
+    st::copy_left_console_save(base / "nothing-here", base / "left-none", "RMGE");
+    CHECK(!fs::exists(base / "left-none"));
+}
+
 int main() {
     const fs::path base = galaxy::test_temp_path("galaxy_save_transfer_tests");
     std::error_code error;
@@ -973,6 +1031,7 @@ int main() {
     test_folders(base);
     test_by_file(base);
     test_save_source(base);
+    test_left_console_save(base);
     fs::remove_all(base, error);
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";

@@ -134,8 +134,9 @@ pub fn service_version(text: &str) -> Option<(u16, u16)> {
 
 /// The permissions a mod may ask for (luma.md revision 3, services/registry.md 5.1): a closed list, the kernel's
 /// cPermissions (LumaServices.cpp). Most are the name of the one service that needs them; `native` is asked by extra
-/// libraries and by draw.native (docs/modding/reference/services/draw.md), `input.devices` by input.dev (services/input.md).
-pub const PERMISSIONS: [&str; 11] = [
+/// libraries and by draw.native (docs/modding/reference/services/draw.md), `input.devices` by input.dev (services/input.md),
+/// `inspect.progress` by inspect's set_grand_stars outside Dev Mode (luma_inspect.h).
+pub const PERMISSIONS: [&str; 12] = [
     "native",
     "fs.exchange",
     "net.local",
@@ -147,14 +148,57 @@ pub const PERMISSIONS: [&str; 11] = [
     "system.clipboard",
     "system.links",
     "save.game",
+    "inspect.progress",
 ];
 
-/// The permission an import of the service `name` shows in use (for L218, with or without a catalog): the two
-/// services whose permission is not their name, else the name itself.
+/// What a library's interface file (`code/<id>.lumi`, LumaLink's compiled-form) says each of its functions needs of the
+/// mod that calls it: each `pub fn` or `pub task` under a `module <path>` line whose comment (the `//` lines right over
+/// it) says "the permission <name>", as the export's name (the module's path with dots, the function's name:
+/// `player.state.play`) and the permission, each pair once, in the file's order. LumaLink's check reads the same words
+/// (S0164); here they show the permission in use (L218, MODQA-049).
+pub fn interface_permissions(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut module: Option<String> = None;
+    let mut comment = String::new();
+    for line in text.split('\n') {
+        let l = line.trim_end_matches('\r');
+        if let Some(path) = l.strip_prefix("module ").filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/')) {
+            module = Some(path.replace('/', "."));
+            comment.clear();
+            continue;
+        }
+        let Some(module) = module.as_deref() else { continue };
+        let l = l.trim();
+        if let Some(c) = l.strip_prefix("//") {
+            comment.push_str(c.trim());
+            comment.push(' ');
+            continue;
+        }
+        let decl = l.strip_prefix("pub fn ").or_else(|| l.strip_prefix("pub task "));
+        if let Some(name) = decl.map(|d| d.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("")).filter(|n| !n.is_empty()) {
+            let mut rest = comment.as_str();
+            while let Some(at) = rest.find("the permission ") {
+                rest = &rest[at + "the permission ".len()..];
+                let word: String = rest.trim_start_matches('"').chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.').collect();
+                let row = (format!("{module}.{name}"), word.trim_end_matches('.').to_string());
+                if !row.1.is_empty() && !out.contains(&row) {
+                    out.push(row);
+                }
+            }
+        }
+        comment.clear();
+    }
+    out
+}
+
+/// The permission an import of the service `name` shows in use (for L218, with or without a catalog): the three
+/// services whose permission is not their name (the SDK headers' LUMA_<X>_PERMISSION beside or under LUMA_<X>_NAME;
+/// inspect's is for one function, set_grand_stars, MODQA-024), else the name itself.
 pub fn service_permission(name: &str) -> &str {
     match name {
         "draw.native" => "native",
         "input.dev" => "input.devices",
+        "inspect" => "inspect.progress",
         other => other,
     }
 }
@@ -401,6 +445,9 @@ pub struct Field {
     pub extents: Vec<u64>,
     pub bits: Option<Bits>,
     pub access: Access,
+    /// A pointer field the game reads only after testing it (LUMA_NULLABLE in its header, N-4004): a mod may store
+    /// null there. The types file writes `"nullable": true` only on such a field.
+    pub nullable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -443,6 +490,23 @@ pub struct Facts {
     /// Marks: one entry per declared parameter (a method's `this` not counted): what the function does through a
     /// pointer parameter its header marks; None for no mark.
     pub marks: Vec<Option<Mark>>,
+    /// What must be there for a call of it not to fault (docs/plan/M2-NEEDS-PROOF.md): scene objects by their
+    /// SceneObj_ names without the prefix, `scene`, `UserFile`, `CometScheduler`, `MarioActor`; sorted. A mod's call
+    /// while one is missing is not made (LumaCore.can_call says so beforehand).
+    pub needs: Vec<String>,
+    /// What its pointer result is null without: a test that it is not null proves these; sorted.
+    pub null_when: Vec<String>,
+    /// What it makes when it is not there (MR::declareCoin: CoinHolder): there after a call of it; sorted.
+    pub makes: Vec<String>,
+}
+
+/// A set of needs that handlers prove (luma_functions.json "guarantees"; LumaCore.holds): its name, when it holds,
+/// and its needs, sorted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guarantee {
+    pub name: String,
+    pub holds: String,
+    pub needs: Vec<String>,
 }
 
 /// What a function does through a pointer parameter (Game/LumaMarks.hpp).
@@ -526,10 +590,18 @@ pub fn signature_variadic(signature: &str) -> bool {
     signature[..close].trim_end().ends_with("...")
 }
 
+/// A need's name: a letter, then letters, digits and `_`, at most 63 bytes (gen_types.py NEED_NAME).
+fn is_need(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty() && b.len() <= 63 && b[0].is_ascii_alphabetic() && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+}
+
 /// luma_functions.json (docs/modding/reference/lumascript/the-game-by-name.md): each row's facts by its name and signature.
 #[derive(Clone, Debug, Default)]
 pub struct FunctionFacts {
     pub rows: HashMap<(String, String), Facts>,
+    /// The sets in the file's order; none in a file made before them.
+    pub guarantees: Vec<Guarantee>,
 }
 
 impl FunctionFacts {
@@ -579,11 +651,51 @@ impl FunctionFacts {
                 return Err(bad(format!("{at}.overrides"), "only a virtual overrides"));
             }
             let marks = Self::marks(row, &at, &signature)?;
-            if facts.rows.insert((name, signature), Facts { kind, owner, is_virtual, pure, is_const, overrides, marks }).is_some() {
+            let needs = Self::names(row, "needs", &at)?;
+            let null_when = Self::names(row, "null_when", &at)?;
+            let makes = Self::names(row, "makes", &at)?;
+            if facts.rows.insert((name, signature), Facts { kind, owner, is_virtual, pure, is_const, overrides, marks, needs, null_when, makes }).is_some() {
                 return Err(bad(at, "a row given twice"));
             }
         }
+        if let Some(sets) = root.get("guarantees") {
+            if !sets.is_array() {
+                return Err(bad("guarantees".into(), "not a list"));
+            }
+            for (i, g) in sets.items().iter().enumerate() {
+                let at = format!("guarantees[{i}]");
+                let name = text(g, "name", &at)?;
+                if facts.guarantees.iter().any(|h| h.name == name) {
+                    return Err(bad(at, "a set given twice"));
+                }
+                let need_list = g.get("needs").filter(|v| v.is_object()).ok_or_else(|| bad(format!("{at}.needs"), "missing, or not an object"))?;
+                let mut needs: Vec<String> = need_list.members().iter().map(|m| m.key.clone()).collect();
+                if needs.is_empty() || needs.iter().any(|n| !is_need(n)) {
+                    return Err(bad(format!("{at}.needs"), "empty, or a name that is no need's"));
+                }
+                needs.sort();
+                facts.guarantees.push(Guarantee { name, holds: text(g, "holds", &at)?, needs });
+            }
+        }
         Ok(facts)
+    }
+
+    /// A row's list of needs' names (`needs`, `null_when`, `makes`), sorted; missing in a file made before them: none.
+    fn names(row: &crate::json::Value, key: &str, at: &str) -> Result<Vec<String>, TypesError> {
+        let bad = |why: &str| TypesError::Row { at: format!("{at}.{key}"), why: why.to_string() };
+        let Some(list) = row.get(key) else { return Ok(Vec::new()) };
+        if !list.is_array() {
+            return Err(bad("not a list"));
+        }
+        let mut names = Vec::with_capacity(list.items().len());
+        for v in list.items() {
+            match v.as_str() {
+                Some(n) if is_need(n) && !names.iter().any(|m: &String| m == n) => names.push(n.to_string()),
+                _ => return Err(bad("an entry that is not a need's name, or one given twice")),
+            }
+        }
+        names.sort();
+        Ok(names)
     }
 
     /// A row's "marks": a list with one entry per parameter of its signature, each null or an
@@ -821,7 +933,11 @@ impl Types {
                             "private" => Access::Private,
                             other => return Err(bad(format!("{at}.access"), &format!("\"{other}\" is no access"))),
                         };
-                        let field = Field { name: text(f, "name", &at)?, ty: text(f, "type", &at)?, offset: number(f, "offset", &at)?, extents, bits, access };
+                        let nullable = match f.get("nullable") {
+                            None => false,
+                            Some(v) => v.as_bool().ok_or_else(|| bad(format!("{at}.nullable"), "not true or false"))?,
+                        };
+                        let field = Field { name: text(f, "name", &at)?, ty: text(f, "type", &at)?, offset: number(f, "offset", &at)?, extents, bits, access, nullable };
                         record.fields.insert(field.name.clone(), field.ty.clone());
                         record.own.push(field);
                     }

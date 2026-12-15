@@ -54,12 +54,22 @@ public:
     /// @brief Calculates and sets the base matrix of the actor.
     virtual void calcAndSetBaseMtx();
     void prepareDrawClipped();
+    // The model's far flag (ModelFlag_Far): its draws are marked NEBULA_ITEM_FAR, which the renderer leaves out where the
+    // GPU's time runs short (G10.15), and its near share moves one step a call toward none (far) or whole (not far), so it
+    // fades over NEBULA_ITEM_FAR_NEAR_STEPS steps. Once a step; `again` a second call in the same step (a part far with its
+    // host), which moves it from where the step began. Never changes what the game does.
+    void setModelFar(bool shownFar, bool again = false);
 
     // What a startClipped or endClipped in progress changes, its actor's overrides and parts included: everything (the
     // actor left or entered both its running distance and the camera's view), its running alone (still seen past its
     // distance) or its being seen alone (past its distance, entering or leaving the view).
     enum ClipScope { ClipScope_All, ClipScope_Run, ClipScope_Seen };
     static ClipScope sClipScope;
+#if defined(NEBULA_PLAIN_MODULE)
+    // The actors made dead so far (makeActorDead, the one place an actor dies): a group's search for a dead member starts
+    // where the last one stopped while this has not moved (P-137).
+    static u64 sDeathCount;
+#endif
 
     virtual void updateHitSensor(HitSensor* /*pSensor*/) {
     }

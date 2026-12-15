@@ -47,6 +47,7 @@
 #include "Game/Render/Model.hpp"
 #include "Game/Render/ModelData.hpp"
 #include "Game/Util/PlacementUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include "Game/Util/EventUtil.hpp"
 #include "Game/Util/EffectUtil.hpp"
 #include "Game/Util/DemoUtil.hpp"
@@ -120,6 +121,23 @@ namespace {
     List< Subscriber > sSubscribers[NEBULA_MOD_EVENT_COUNT];
     // The events service's (setWatched): some mod watches the event.
     bool sWatched[NEBULA_MOD_EVENT_COUNT];
+    // The runs of each event in progress, and whether a callback was ended during one: its row is emptied then, and the
+    // list closed up when the outermost run ends (the run walks the list by index).
+    u32 sRunning[NEBULA_MOD_EVENT_COUNT];
+    bool sEnded[NEBULA_MOD_EVENT_COUNT];
+
+    void closeUp(u32 event) {
+        List< Subscriber >& rList = sSubscribers[event];
+        int kept = 0;
+        for (int i = 0; i < rList.mCount; i++) {
+            if (rList.mItems[i].mCallback != nullptr) {
+                rList.mItems[kept++] = rList.mItems[i];
+            }
+        }
+        rList.mCount = kept;
+        sEnded[event] = false;
+        NebulaMods::sWanted[event] = sWatched[event] || kept != 0;
+    }
     struct HungryLuma {
         s32 mSlot;
         s32 mPrice;
@@ -141,12 +159,12 @@ namespace {
         const char* mStage;
         s32 mScenario;  // -1: this row is for an area
         s32 mArea;
-        u32 mId;
+        SoundID mId;
     };
     List< StageTrack > sStageTracks;
     struct ModText {
         const char* mId;
-        const char16_t* mWords;
+        const TextRunBuffer* mWords;
         // A game message whose talk (camera, sound, talk and balloon type) a new line takes; nullptr: its own, or none.
         const char* mLike;
     };
@@ -172,6 +190,24 @@ namespace {
         sSubscribers[event].add(subscriber);
         NebulaMods::sWanted[event] = true;
         return 0;
+    }
+
+    int32_t apiUnsubscribe(NebulaModEvent event, NebulaModCallback callback, void* user) {
+        if (static_cast< u32 >(event) >= NEBULA_MOD_EVENT_COUNT || callback == nullptr) {
+            return -1;
+        }
+        List< Subscriber >& rList = sSubscribers[event];
+        for (int i = 0; i < rList.mCount; i++) {
+            if (rList.mItems[i].mCallback == callback && rList.mItems[i].mUser == user) {
+                rList.mItems[i].mCallback = nullptr;
+                sEnded[event] = true;
+                if (sRunning[event] == 0) {
+                    closeUp(event);
+                }
+                return 0;
+            }
+        }
+        return -1;
     }
 
     int32_t apiAddGalaxy(const NebulaGalaxy* pGalaxy) {
@@ -257,7 +293,7 @@ namespace {
                 return 0;
             }
         }
-        if (sTracks.mCount >= 0x10000 - static_cast< int >(NebulaMods::cFirstTrackWave)) {
+        if (sTracks.mCount >= 0x7FFFFFFF) {
             return -1;
         }
         Track track = {copyText(pName), pPath};
@@ -269,8 +305,8 @@ namespace {
         if (pStage == nullptr || pName == nullptr) {
             return -1;
         }
-        const u32 id = NebulaMods::trackId(pName);
-        if (id == static_cast< u32 >(-1)) {
+        const SoundID id = NebulaMods::trackId(pName);
+        if (id.isAnonymous()) {
             return -1;
         }
         StageTrack row = {copyText(pStage), scenario, area, id};
@@ -341,13 +377,24 @@ namespace {
         return 0;
     }
 
-    // UTF-8 as the game's UTF-16 with the game's message tags written in brackets (nebula_text_tags.h), kept as copyText
-    // keeps text.
-    const char16_t* wordsOf(const char* pUtf8, NebulaArena* pArena = NebulaArena::root()) {
-        const u32 units = nebula_text::encode(pUtf8, nullptr, 0);
-        char16_t* pWords = new (pArena, 0) char16_t[units + 1];
-        nebula_text::encode(pUtf8, pWords, units + 1);
-        return pWords;
+    // A mod's text read into runs (nebula_text::parse into the game's one builder, TextRunBuffer).
+    struct TextRunSink {
+        TextRunBuffer* mRuns;
+        void code(uint32_t c) {
+            mRuns->addCode(static_cast< char32_t >(c));
+        }
+        void tag(uint32_t group, uint32_t number, const uint16_t* pParams, uint32_t num) {
+            mRuns->addTag(static_cast< u8 >(group), static_cast< u16 >(number), pParams, num);
+        }
+    };
+
+    // UTF-8 with the game's message tags written in brackets (nebula_text_tags.h) built in runs, kept for the run (the
+    // message API serves them, MessageHolder).
+    const TextRunBuffer* wordsOf(const char* pUtf8, NebulaArena* pArena = NebulaArena::root()) {
+        TextRunBuffer* const pRuns = new (pArena, 0) TextRunBuffer();
+        TextRunSink sink = {pRuns};
+        nebula_text::parse(pUtf8, sink);
+        return pRuns;
     }
 
     int32_t apiAddText(const char* pId, const char* pUtf8) {
@@ -421,13 +468,11 @@ namespace {
         return index >= 0 && index < sPowerUps.mCount ? &sPowerUps.mItems[index] : nullptr;
     }
 
-    // A game sound's number not looked up yet (the sound names are read after the mods' rows).
-    const u32 cSoundNotLooked = 0xFFFFFFFEu;
-
     struct SoundEffect {
         const char* mName;  // without "@luigi"
-        u32 mId;            // its track
-        u32 mGameId;        // the game's sound of that name: MR::NameIndex::cNoValue for a new name
+        SoundID mId;        // its track
+        SoundID mGameId;    // the game's sound of that name, once looked up (anonymous for a new name)
+        bool mGameIdLooked; // the sound names are read after the mods' rows
         bool mLuigi;        // only while Luigi plays
     };
     List< SoundEffect > sSoundEffects;
@@ -446,7 +491,7 @@ namespace {
         const u32 suffix = sizeof(cLuigi) - 1;
         const bool luigi = length > suffix && MR::isEqualString(pName + length - suffix, cLuigi);
         MR::FormattedName name("%.*s", static_cast< int >(luigi ? length - suffix : length), pName);
-        const SoundEffect effect = {copyText(name.c_str()), NebulaMods::trackId(trackName.c_str()), cSoundNotLooked, luigi};
+        const SoundEffect effect = {copyText(name.c_str()), NebulaMods::trackId(trackName.c_str()), SoundID(), false, luigi};
         sSoundEffects.add(effect);
         NebulaMods::sHasSoundEffects = true;
         return 0;
@@ -639,6 +684,7 @@ namespace {
         apiAddSoundEffect,
         apiAddPlayerAnimation,
         apiSetStory,
+        apiUnsubscribe,
         NebulaCoopMods::inRoom,
         NebulaCoopMods::isHost,
         NebulaCoopMods::me,
@@ -693,8 +739,15 @@ namespace NebulaMods {
     void dispatch(NebulaModEvent event, s32 value, void* pActor, const char* pName) {
         const List< Subscriber >& rSubscribers = sSubscribers[event];
         const NebulaModEventData data = {value, static_cast< NebulaActor* >(pActor), pName};
+        sRunning[event]++;
         for (int i = 0; i < rSubscribers.mCount; i++) {
-            rSubscribers.mItems[i].mCallback(&data, rSubscribers.mItems[i].mUser);
+            const NebulaModCallback callback = rSubscribers.mItems[i].mCallback;
+            if (callback != nullptr) {
+                callback(&data, rSubscribers.mItems[i].mUser);
+            }
+        }
+        if (--sRunning[event] == 0 && sEnded[event]) {
+            closeUp(event);
         }
         if (sWatched[event]) {
             luma::events::raise(static_cast< u32 >(event), value, pActor, pName);
@@ -734,6 +787,30 @@ namespace NebulaMods {
             }
         }
         return pName;
+    }
+
+    int32_t setCometSchedule(int32_t dome, const char* const* ppGalaxies, const int32_t* pCoins, int32_t count) {
+        return apiSetCometSchedule(dome, ppGalaxies, pCoins, count);
+    }
+
+    int32_t setCometTimeLimit(const char* pGalaxy, int32_t mission, int32_t seconds) {
+        return apiSetCometTimeLimit(pGalaxy, mission, seconds);
+    }
+
+    int32_t addGalaxy(const NebulaGalaxy* pGalaxy) {
+        return apiAddGalaxy(pGalaxy);
+    }
+
+    int32_t addHungryLuma(const char* pGalaxy, int32_t slot, int32_t starBits) {
+        return apiAddHungryLuma(pGalaxy, slot, starBits);
+    }
+
+    int32_t setEventFlag(const char* pName, int32_t kind, int32_t a, int32_t b, const char* pFirst, const char* pSecond) {
+        return apiSetEventFlag(pName, kind, a, b, pFirst, pSecond);
+    }
+
+    int32_t setObjectChange(int32_t where, const char* pObject, const char* pBecomes) {
+        return apiSetObjectChange(where, pObject, pBecomes);
     }
 
     u32 cometTimeLimit(const char* pGalaxy, s32 mission) {
@@ -811,25 +888,25 @@ namespace NebulaMods {
         }
     }
 
-    const char16_t* text(const char* pId, const char** ppLike) {
+    TextRuns text(const char* pId, const char** ppLike) {
         for (int i = sTexts.mCount - 1; i >= 0; i--) {
             if (MR::isEqualString(sTexts.mItems[i].mId, pId)) {
                 if (ppLike != nullptr) {
                     *ppLike = sTexts.mItems[i].mLike;
                 }
-                return sTexts.mItems[i].mWords;
+                return sTexts.mItems[i].mWords->view();
             }
         }
-        return nullptr;
+        return TextRuns::none();
     }
 
-    u32 trackId(const char* pName) {
+    SoundID trackId(const char* pName) {
         for (int i = 0; i < sTracks.mCount; i++) {
             if (MR::isEqualString(sTracks.mItems[i].mName, pName)) {
-                return 0x02000000u | (cFirstTrackWave + static_cast< u32 >(i));
+                return SoundID(SoundID::SOUND_STREAM, 0, cFirstTrackWave + static_cast< u32 >(i));
             }
         }
-        return static_cast< u32 >(-1);
+        return SoundID();
     }
 
     s32 trackFile(u32 wave) {
@@ -837,8 +914,8 @@ namespace NebulaMods {
         return index < static_cast< u32 >(sTracks.mCount) ? GameAssets::find(sTracks.mItems[index].mFile) : -1;
     }
 
-    u32 stageTrack(const char* pStage, s32 scenario) {
-        u32 forAll = static_cast< u32 >(-1);
+    SoundID stageTrack(const char* pStage, s32 scenario) {
+        SoundID forAll;
         for (int i = sStageTracks.mCount - 1; i >= 0; i--) {
             const StageTrack& rRow = sStageTracks.mItems[i];
             if (rRow.mScenario < 0 || !MR::isEqualString(rRow.mStage, pStage)) {
@@ -847,21 +924,21 @@ namespace NebulaMods {
             if (rRow.mScenario == scenario) {
                 return rRow.mId;
             }
-            if (rRow.mScenario == 0 && forAll == static_cast< u32 >(-1)) {
+            if (rRow.mScenario == 0 && forAll.isAnonymous()) {
                 forAll = rRow.mId;
             }
         }
         return forAll;
     }
 
-    u32 areaTrack(const char* pStage, s32 area) {
+    SoundID areaTrack(const char* pStage, s32 area) {
         for (int i = sStageTracks.mCount - 1; i >= 0; i--) {
             const StageTrack& rRow = sStageTracks.mItems[i];
             if (rRow.mArea == area && MR::isEqualString(rRow.mStage, pStage)) {
                 return rRow.mId;
             }
         }
-        return static_cast< u32 >(-1);
+        return SoundID();
     }
 
     bool mapSpot(const char* pGalaxy, f32* pX, f32* pY, s32* pDome) {
@@ -918,21 +995,24 @@ namespace NebulaMods {
     }
 
     // By name: the last mod's for all players (Luigi's own goes in by soundFor).
-    u32 soundEffectSlow(const char* pName) {
+    SoundID soundEffectSlow(const char* pName) {
         for (int i = sSoundEffects.mCount - 1; i >= 0; i--) {
             if (!sSoundEffects.mItems[i].mLuigi && MR::isEqualString(sSoundEffects.mItems[i].mName, pName)) {
                 return sSoundEffects.mItems[i].mId;
             }
         }
-        return static_cast< u32 >(-1);
+        return SoundID();
     }
 
-    u32 soundFor(u32 id, bool luigi) {
+    SoundID soundFor(SoundID id, bool luigi) {
         const AudSoundNameConverter* pNames = AudSingletonHolder< AudSoundNameConverter >::get();
         for (int i = 0; i < sSoundEffects.mCount; i++) {
             SoundEffect& rEffect = sSoundEffects.mItems[i];
-            if (rEffect.mGameId == cSoundNotLooked && pNames != nullptr) {
-                rEffect.mGameId = pNames->mIndex.find(rEffect.mName);
+            if (!rEffect.mGameIdLooked && pNames != nullptr) {
+                if (!pNames->findGameSound(rEffect.mName, &rEffect.mGameId)) {
+                    rEffect.mGameId.setAnonymous();
+                }
+                rEffect.mGameIdLooked = true;
             }
         }
         // Luigi's own first while he plays: in place of the game's sound, or of the mod's for every player.
@@ -943,7 +1023,7 @@ namespace NebulaMods {
                 if (rEffect.mLuigi != luigiPass) {
                     continue;
                 }
-                if (rEffect.mGameId == id || (luigiPass && soundEffectSlow(rEffect.mName) == id)) {
+                if ((!rEffect.mGameId.isAnonymous() && rEffect.mGameId == id) || (luigiPass && soundEffectSlow(rEffect.mName) == id)) {
                     return rEffect.mId;
                 }
             }
@@ -951,9 +1031,8 @@ namespace NebulaMods {
         return id;
     }
 
-    const char* soundName(u32 id) {
-        const AudSoundNameConverter* pNames = AudSingletonHolder< AudSoundNameConverter >::get();
-        return pNames != nullptr ? pNames->mIndex.nameOf(id) : nullptr;
+    const char* soundName(SoundID id) {
+        return AudSoundNameConverter::nameOf(id);
     }
 
     s32 stageRuleSlow(const char* pStage, const char* pAskedName) {

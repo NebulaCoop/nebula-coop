@@ -8,10 +8,13 @@
 // and whether a motor is driven. With no mod nothing here runs but one atomic load per read.
 
 #include "galaxy/luma_input_service.h"
+#include "galaxy/luma_mod_memory.h"
 
 #include "galaxy/input/mod_actions.h"
+#include "galaxy/input/mouse_look_hold.h"
 #include "galaxy/input_bindings.h"
 #include "galaxy/pointer_control.h"
+#include "galaxy/mod_log.h"
 #include "galaxy/mods.h"
 
 #include <luma_input.h>
@@ -44,12 +47,17 @@
 namespace galaxy::luma_input {
 namespace {
 
+constexpr std::size_t kActionIdMost = 64u;  // an action's id: a key option's key (the manifest's key rule)
+constexpr std::size_t kInitialBytesMost = LUMA_INPUT_TEXT_MOST * 4u + 4u;  // a text request's initial text's bytes read
+constexpr std::size_t kDevicePathMost = 4096u;  // a device's path (dev.list's paths are far shorter)
 constexpr std::uint32_t kStateLeast = static_cast<std::uint32_t>(sizeof(LumaInputState));  // 1.0's whole struct
 static_assert(sizeof(LumaInputState) == 24u, "LumaInputState 1.0 is 24 bytes (luma_input.h)");
 constexpr std::uint32_t kGameLeast = static_cast<std::uint32_t>(sizeof(LumaInputGame));
 static_assert(sizeof(LumaInputGame) == 28u, "LumaInputGame 1.1 is 28 bytes (luma_input.h)");
 constexpr std::uint32_t kLookLeast = static_cast<std::uint32_t>(sizeof(LumaInputLook));
 static_assert(sizeof(LumaInputLook) == 20u, "LumaInputLook 1.4 is 20 bytes (luma_input.h)");
+constexpr std::uint32_t kMouseLeast = static_cast<std::uint32_t>(sizeof(LumaInputMouse));
+static_assert(sizeof(LumaInputMouse) == 28u, "LumaInputMouse 1.5 is 28 bytes (luma_input.h)");
 constexpr std::uint32_t kTextRequestLeast = static_cast<std::uint32_t>(sizeof(LumaInputTextRequest));
 static_assert(sizeof(LumaInputTextRequest) == 24u, "LumaInputTextRequest 1.1 is 24 bytes (luma_input.h)");
 constexpr std::uint32_t kDeviceInfoLeast = static_cast<std::uint32_t>(sizeof(LumaInputDeviceInfo));
@@ -61,13 +69,18 @@ static_assert(bit(LUMA_INPUT_BUTTON_A) == bit(NEBULA_BUTTON_A) && bit(LUMA_INPUT
                   bit(LUMA_INPUT_BUTTON_HOME) == bit(NEBULA_BUTTON_HOME) && bit(LUMA_INPUT_BUTTON_C) == bit(NEBULA_BUTTON_C),
               "the input service's buttons are the game's (nebula_game_api.h)");
 
-constexpr float kReadsPerSecond = 60.0f;  // the game reads its controllers once a frame
 constexpr float kRumbleMostSeconds = 10.0f;
+std::atomic<std::uint64_t> g_frames{0u};  // game frames begun (frame_begun): the rumbles' clock
 constexpr std::size_t kReportsKept = 64u;
 
 std::atomic<const LumaServiceKernel*> g_kernel{nullptr};
+
+// The kernel a call reads and writes the mod's memory through (M-029). Set while a call runs: enter checks it.
+const LumaServiceKernel* mod_kernel() noexcept {
+    return g_kernel.load(std::memory_order_acquire);
+}
 void (*g_log)(const char*) = nullptr;  // set by providers() before the first mod
-bool g_declared = false;              // game thread: the session's actions are declared (at the first mod's begin)
+bool g_declared = false;              // game thread: the session's actions are declared (at the mods' start)
 // Game thread, from declare: (mod, a mod it needs) for each started mod, so a library reads the actions of the mods that
 // need it (a kit's move started by its user's action).
 std::vector<std::pair<std::string, std::string>> g_needs;
@@ -247,14 +260,11 @@ LumaInputGame game_of(const NebulaInputSample& sample, std::uint32_t device, boo
     return game;
 }
 
-// A controller at rest: no button, stick centred, not pointing, held level.
+// A controller at rest: no button, stick centred, not pointing, held at the neutral.
 void rest(NebulaInputSample& sample) {
-    const float distance = sample.distance;
     sample = NebulaInputSample{};
-    sample.roll[0] = 1.0f;
-    sample.tilt[2] = 1.0f;
-    sample.sub_tilt[2] = 1.0f;
-    sample.distance = distance;
+    sample.lean[2] = 1.0f;
+    sample.sub_lean[2] = 1.0f;
 }
 
 // ---- Mods' records ---------------------------------------------------------------------------------------------------
@@ -266,7 +276,7 @@ struct ModRecord {
     void* watch_user = nullptr;
     std::uint32_t changed = 0;  // players whose device changed since the last delivery (bits)
     float rumble[LUMA_INPUT_PLAYERS] = {};
-    std::uint64_t rumble_until[LUMA_INPUT_PLAYERS] = {};  // the player's read count it stops at
+    std::uint64_t rumble_until[LUMA_INPUT_PLAYERS] = {};  // the game frame it stops at (g_frames)
     bool orphan = false;  // ended while its node was queued: freed by drop
 };
 std::vector<ModRecord*> g_records;  // game thread
@@ -708,8 +718,8 @@ void read_reports(OpenDevice* device, std::size_t report_bytes) {
 
 // ---- The actions (input 1.0) ----------------------------------------------------------------------------------------
 
-// Game thread, once: every action of the mods this session started with (their key options), in the Mods list's order.
-// A mod that is off has none: its bindings stay in the settings, unread.
+// Game thread, once: every action of the mods this session started with (their key options), in the Mods list's order,
+// a mod with code or not. A mod that is off has none: its bindings stay in the settings, unread.
 void declare() {
     if (g_declared) {
         return;
@@ -726,17 +736,24 @@ void declare() {
             }
         }
         for (const galaxy::mods::ModInfo::Action& action : mod.actions) {
-            const std::optional<galaxy::input::GameInput> follows = galaxy::input::parse_game_input(action.follows);
-            if (!follows) {
-                // The validator refuses a key option whose default is no game control; a mod past it is said here.
+            galaxy::input::mod_actions::Declared declared{mod.id, action.id, action.name};
+            declared.follows = galaxy::input::GameInput::A;
+            const std::optional<galaxy::input::InputSource> key =
+                action.keyboard.empty() ? std::nullopt : galaxy::input::mod_actions::parse_key_default(action.keyboard);
+            if (key) declared.key = *key;
+            if (!action.pad.empty()) declared.chord = galaxy::input::mod_actions::parse_chord(action.pad, &declared.follows, &declared.chord_order);
+            if ((!action.keyboard.empty() && !key) || (!action.pad.empty() && declared.chord == 0u) ||
+                (declared.key.empty() && declared.chord == 0u)) {
+                // The validator refuses a key option whose default names no key, button or game control; a mod past
+                // it is said here.
                 if (g_log != nullptr) {
                     const std::string line = "input: " + mod.id + "'s action " + action.id + " is left out (its default " +
-                                             action.follows + " is no game control)";
+                                             action.follows + " names no key, mouse button or game control)";
                     g_log(line.c_str());
                 }
                 continue;
             }
-            actions.push_back({mod.id, action.id, action.name, *follows});
+            actions.push_back(std::move(declared));
         }
     }
     galaxy::input::mod_actions::declare(std::move(actions), g_log);
@@ -768,41 +785,55 @@ std::int32_t index_of(const LumaMod* mod, LumaInputAction handle) {
     return -1;
 }
 
-std::int32_t input_action(const LumaMod* mod, const char* id, LumaInputAction* out) {
+std::int32_t input_action(const LumaMod* mod, const char* id_given, LumaInputAction* out) {
     const char* const where = "input.action";
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (id == nullptr) {
+    // The mod's id and out through the kernel (M-029): an id longer than any key option's is none.
+    std::string id_text;
+    const std::int32_t id_read = galaxy::mod_memory::text(mod_kernel(), mod, id_given, kActionIdMost, &id_text);
+    if (id_read != LUMA_OK && id_read != LUMA_E_TOO_LARGE) {
         return argument(mod, where, "id");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    *out = 0u;
+    (void)luma_value_out(mod_kernel(), mod, out, LumaInputAction{0});
+    if (id_read == LUMA_E_TOO_LARGE) {
+        return LUMA_E_NOT_FOUND;
+    }
+    const char* const id = id_text.c_str();
     const char* const mod_id = kernel()->mod_id(mod);
     const std::int32_t index = galaxy::input::mod_actions::find(mod_id, id);
     if (index < 0) {
         return LUMA_E_NOT_FOUND;  // an answer: the mod's luma.json has no key option `id`
     }
-    *out = static_cast<LumaInputAction>(index) + 1u;
+    (void)luma_value_out(mod_kernel(), mod, out, static_cast<LumaInputAction>(index) + 1u);
     return LUMA_OK;
 }
 
 // input 1.3: the action `id` of `of`, a running mod that is `mod` or needs it (a library starting its user's moves by
 // the user's own keys).
-std::int32_t input_user_action(const LumaMod* mod, std::uint64_t of, const char* id, LumaInputAction* out) {
+std::int32_t input_user_action(const LumaMod* mod, std::uint64_t of, const char* id_given, LumaInputAction* out) {
     const char* const where = "input.user_action";
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (id == nullptr) {
+    // The mod's id and out through the kernel (M-029): an id longer than any key option's is none.
+    std::string id_text;
+    const std::int32_t id_read = galaxy::mod_memory::text(mod_kernel(), mod, id_given, kActionIdMost, &id_text);
+    if (id_read != LUMA_OK && id_read != LUMA_E_TOO_LARGE) {
         return argument(mod, where, "id");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    *out = 0u;
+    (void)luma_value_out(mod_kernel(), mod, out, LumaInputAction{0});
+    if (id_read == LUMA_E_TOO_LARGE) {
+        return LUMA_E_NOT_FOUND;
+    }
+    const char* const id = id_text.c_str();
     const LumaServiceKernel* const k = kernel();
     const auto* const other = reinterpret_cast<const LumaMod*>(static_cast<std::uintptr_t>(of));
     const char* const own_id = k->mod_id(mod);
@@ -825,7 +856,7 @@ std::int32_t input_user_action(const LumaMod* mod, std::uint64_t of, const char*
     if (index < 0) {
         return LUMA_E_NOT_FOUND;  // an answer: `of`'s luma.json has no key option `id`
     }
-    *out = static_cast<LumaInputAction>(index) + 1u;
+    (void)luma_value_out(mod_kernel(), mod, out, static_cast<LumaInputAction>(index) + 1u);
     return LUMA_OK;
 }
 
@@ -834,26 +865,28 @@ std::int32_t input_read(const LumaMod* mod, LumaInputAction action, LumaInputSta
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (out == nullptr) {
+    std::uint32_t size = 0;
+    if (luma_struct_size(mod_kernel(), mod, out, &size) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    if (out->size < kStateLeast) {
-        return struct_size(mod, where, "LumaInputState", out->size, kStateLeast);
+    if (size < kStateLeast) {
+        return struct_size(mod, where, "LumaInputState", size, kStateLeast);
     }
     const std::int32_t index = index_of(mod, action);
     if (index < 0) {
         return bad_handle(mod, where);
     }
     const galaxy::input::mod_actions::State state = galaxy::input::mod_actions::read(index);
-    const std::uint32_t size = out->size;
-    std::memset(out, 0, kStateLeast);
-    out->size = size;
-    out->down = state.down ? 1u : 0u;
-    out->pressed = state.pressed ? 1u : 0u;
-    out->released = state.released ? 1u : 0u;
-    out->bound = state.bound ? 1u : 0u;
-    out->value = state.value;
-    out->frames = state.frames;
+    LumaInputState answer{};
+    answer.down = state.down ? 1u : 0u;
+    answer.pressed = state.pressed ? 1u : 0u;
+    answer.released = state.released ? 1u : 0u;
+    answer.bound = state.bound ? 1u : 0u;
+    answer.value = state.value;
+    answer.frames = state.frames;
+    if (luma_struct_out(mod_kernel(), mod, out, size, answer) != LUMA_OK) {
+        return argument(mod, where, "out");
+    }
     return LUMA_OK;
 }
 
@@ -866,22 +899,19 @@ std::int32_t game_common(const LumaMod* mod, const char* where, std::uint32_t pl
     if (player >= LUMA_INPUT_PLAYERS) {
         return argument(mod, where, "player");
     }
-    if (out == nullptr) {
+    std::uint32_t size = 0;
+    if (luma_struct_size(mod_kernel(), mod, out, &size) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    if (out->size < kGameLeast) {
-        return struct_size(mod, where, "LumaInputGame", out->size, kGameLeast);
+    if (size < kGameLeast) {
+        return struct_size(mod, where, "LumaInputGame", size, kGameLeast);
     }
-    const std::uint32_t size = out->size;
     const PlayerRead& read = g_players[player];
-    if (!read.read) {
-        std::memset(out, 0, kGameLeast);
-        out->size = size;
-        return LUMA_E_ABSENT;
+    const LumaInputGame answer = !read.read ? LumaInputGame{} : raw ? read.raw : read.game;
+    if (luma_struct_out(mod_kernel(), mod, out, size, answer) != LUMA_OK) {
+        return argument(mod, where, "out");
     }
-    std::memcpy(out, raw ? &read.raw : &read.game, kGameLeast);
-    out->size = size;
-    return LUMA_OK;
+    return read.read ? LUMA_OK : LUMA_E_ABSENT;
 }
 
 std::int32_t input_game(const LumaMod* mod, std::uint32_t player, LumaInputGame* out) {
@@ -900,10 +930,9 @@ std::int32_t input_device(const LumaMod* mod, std::uint32_t player, std::uint32_
     if (player >= LUMA_INPUT_PLAYERS) {
         return argument(mod, where, "player");
     }
-    if (out == nullptr) {
+    if (luma_value_out(mod_kernel(), mod, out, g_players[player].device) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    *out = g_players[player].device;
     return LUMA_OK;
 }
 
@@ -911,6 +940,9 @@ std::int32_t input_watch_device(const LumaMod* mod, LumaEventFn fn, void* user) 
     const char* const where = "input.watch_device";
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
+    }
+    if (fn != nullptr && !galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
+        return argument(mod, where, "fn");
     }
     ModRecord* record = record_of(mod, fn != nullptr);
     if (record != nullptr) {
@@ -924,22 +956,25 @@ std::int32_t input_watch_device(const LumaMod* mod, LumaEventFn fn, void* user) 
     return LUMA_OK;
 }
 
-std::int32_t input_text_request(const LumaMod* mod, const LumaInputTextRequest* request, LumaEventFn fn, void* user,
-                                LumaHandle* out) {
+std::int32_t input_text_request(const LumaMod* mod, const LumaInputTextRequest* request_given, LumaEventFn fn,
+                                void* user, LumaHandle* out) {
     const char* const where = "input.text_request";
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (request == nullptr) {
+    // The mod's request, function and out through the kernel (M-029).
+    LumaInputTextRequest request_copy{};
+    const LumaInputTextRequest* const request = &request_copy;
+    if (galaxy::mod_memory::sized(mod_kernel(), mod, request_given, &request_copy) != LUMA_OK) {
         return argument(mod, where, "request");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    *out = 0u;
+    (void)luma_value_out(mod_kernel(), mod, out, LumaHandle{0});
     if (request->size < kTextRequestLeast) {
         return struct_size(mod, where, "LumaInputTextRequest", request->size, kTextRequestLeast);
     }
@@ -951,7 +986,21 @@ std::int32_t input_text_request(const LumaMod* mod, const LumaInputTextRequest* 
     }
     std::u32string initial;
     if (request->initial != nullptr) {
-        std::optional<std::u32string> points = decode_utf8(request->initial);
+        // The initial text through the kernel: its first bytes, more than the most it can hold, cut at a whole
+        // character (only the first max_length characters are used).
+        std::string initial_text;
+        const std::int32_t read = galaxy::mod_memory::text(mod_kernel(), mod, request->initial, kInitialBytesMost, &initial_text);
+        if (read != LUMA_OK && read != LUMA_E_TOO_LARGE) {
+            return argument(mod, where, "request.initial");
+        }
+        if (read == LUMA_E_TOO_LARGE) {
+            std::size_t keep = initial_text.size();
+            while (keep > 0u && (static_cast<unsigned char>(initial_text[keep - 1u]) & 0xC0u) == 0x80u) {
+                keep--;
+            }
+            initial_text.resize(keep > 0u ? keep - 1u : 0u);  // the cut character's lead byte goes too
+        }
+        std::optional<std::u32string> points = decode_utf8(initial_text);
         if (!points) {
             return argument(mod, where, "request.initial");
         }
@@ -988,7 +1037,7 @@ std::int32_t input_text_request(const LumaMod* mod, const LumaInputTextRequest* 
         g_text_is_open.store(true, std::memory_order_release);
     }
     g_active.store(true, std::memory_order_release);
-    *out = made->handle;
+    (void)luma_value_out(mod_kernel(), mod, out, made->handle);
     return LUMA_PENDING;
 }
 
@@ -1001,6 +1050,12 @@ std::int32_t input_text_peek(const LumaMod* mod, LumaHandle request, char* buffe
     if (buffer == nullptr && size > 0u) {
         return argument(mod, where, "buffer");
     }
+    if (length != nullptr && luma_out_ready(mod_kernel(), mod, length) != LUMA_OK) {
+        return argument(mod, where, "length");
+    }
+    if (caret != nullptr && luma_out_ready(mod_kernel(), mod, caret) != LUMA_OK) {
+        return argument(mod, where, "caret");
+    }
     std::string text;
     std::size_t caret_at = 0;
     {
@@ -1011,19 +1066,22 @@ std::int32_t input_text_peek(const LumaMod* mod, LumaHandle request, char* buffe
         text = encode_utf8(g_text_open->text);
         caret_at = g_text_open->caret;
     }
+    const std::size_t text_size = text.size();
     if (size > 0u) {
         std::size_t take = std::min<std::size_t>(text.size(), size - 1u);
         while (take > 0 && take < text.size() && (static_cast<unsigned char>(text[take]) & 0xC0u) == 0x80u) {
             take--;
         }
-        std::memcpy(buffer, text.data(), take);
-        buffer[take] = '\0';
+        text.resize(take);
+        if (mod_kernel()->copy_out(mod, buffer, text.c_str(), take + 1u) != LUMA_OK) {
+            return argument(mod, where, "buffer");
+        }
     }
     if (length != nullptr) {
-        *length = static_cast<std::uint32_t>(text.size());
+        (void)luma_value_out(mod_kernel(), mod, length, static_cast<std::uint32_t>(text_size));
     }
     if (caret != nullptr) {
-        *caret = static_cast<std::uint32_t>(caret_at);
+        (void)luma_value_out(mod_kernel(), mod, caret, static_cast<std::uint32_t>(caret_at));
     }
     return LUMA_OK;
 }
@@ -1060,7 +1118,7 @@ std::int32_t input_rumble(const LumaMod* mod, std::uint32_t player, float streng
     }
     ModRecord* record = record_of(mod, true);
     record->rumble[player] = strength;
-    record->rumble_until[player] = g_players[player].reads + static_cast<std::uint64_t>(std::ceil(seconds * kReadsPerSecond));
+    record->rumble_until[player] = galaxy::input::rumble_end(g_frames.load(std::memory_order_relaxed), seconds);
     g_active.store(true, std::memory_order_release);
     return LUMA_OK;
 }
@@ -1113,17 +1171,27 @@ std::int32_t input_pointer_source(const LumaMod* mod, LumaInputPad pad, LumaInpu
 
 // ---- input 1.4: a first-person look ---------------------------------------------------------------------------------
 
-// The mod whose look holds (game thread), whether one is on and its scale (the live controls read them at each sample),
-// the turn the live controls gathered since the game's last read of the main player, and the frame's (the game's read).
+// Every mod's look that is on, oldest first (game thread; M-059): the newest holds, and its off or its mod's end gives
+// the look to the one on before it, not to no one. Each mod reads the turn at its own scale. g_look_mod is the holder,
+// g_look_on whether any is on (the live controls read it at each sample); the turn the live controls gathered since
+// the game's last read of the main player, and the frame's (the game's read), are as the controls gave them.
+struct LookClaim {
+    const LumaMod* mod;
+    float scale;
+};
+std::vector<LookClaim> g_look_claims;
 const LumaMod* g_look_mod = nullptr;
 std::atomic<bool> g_look_on{false};
-std::atomic<float> g_look_scale{1.0f};
 std::mutex g_look_mutex;
 float g_look_yaw = 0.0f;    // g_look_mutex
 float g_look_pitch = 0.0f;  // g_look_mutex
 std::uint32_t g_look_device = 0u;  // g_look_mutex
 bool g_look_holding = false;       // g_look_mutex
-LumaInputLook g_look_frame{};      // game thread
+galaxy::input::LookFrame g_look_frame;  // game thread: the turn of this game frame's reads
+// An extension's turn (script_look): 1 + its game frame (0: none) and the turn.
+std::uint64_t g_script_look = 0u;  // g_look_mutex
+float g_script_yaw = 0.0f;         // g_look_mutex
+float g_script_pitch = 0.0f;       // g_look_mutex
 
 void look_off() {
     g_look_on.store(false, std::memory_order_release);
@@ -1131,7 +1199,45 @@ void look_off() {
     const std::lock_guard<std::mutex> lock(g_look_mutex);
     g_look_yaw = g_look_pitch = 0.0f;
     g_look_holding = false;
-    g_look_frame = LumaInputLook{};
+    g_look_frame = galaxy::input::LookFrame{};
+    g_script_look = 0u;
+}
+
+// In a harness run, who holds the look now: {"mod", "scale", "claims"} ("" and 0 for none).
+void look_fact() {
+    if (!modlog::facts_wanted()) {
+        return;
+    }
+    std::string json = "{\"mod\": ";
+    modlog::append_json_text(json, g_look_claims.empty() ? std::string() : std::string(kernel()->mod_id(g_look_claims.back().mod)));
+    json += ", \"scale\": " + std::to_string(g_look_claims.empty() ? 0.0f : g_look_claims.back().scale);
+    json += ", \"claims\": " + std::to_string(g_look_claims.size()) + "}";
+    modlog::fact("input.look", json);
+}
+
+// The mod's look given up (its off, or its end): the one on before it holds, or the look ends with the last.
+void look_give_up(const LumaMod* mod) {
+    const auto it = std::find_if(g_look_claims.begin(), g_look_claims.end(), [mod](const LookClaim& c) { return c.mod == mod; });
+    if (it == g_look_claims.end()) {
+        return;
+    }
+    g_look_claims.erase(it);
+    if (g_look_claims.empty()) {
+        look_off();
+    } else {
+        g_look_mod = g_look_claims.back().mod;
+    }
+    look_fact();
+}
+
+// The asking mod's scale: its own look's, 1 when it has none on.
+float look_scale_of(const LumaMod* mod) {
+    for (const LookClaim& claim : g_look_claims) {
+        if (claim.mod == mod) {
+            return claim.scale;
+        }
+    }
+    return 1.0f;
 }
 
 std::int32_t input_look_mode(const LumaMod* mod, LumaInputPad pad, std::int32_t on, float scale) {
@@ -1143,9 +1249,7 @@ std::int32_t input_look_mode(const LumaMod* mod, LumaInputPad pad, std::int32_t 
         return argument(mod, where, "pad");
     }
     if (on == 0) {
-        if (g_look_mod == mod) {
-            look_off();
-        }
+        look_give_up(mod);
         return LUMA_OK;
     }
     if (!(scale > 0.0f && scale <= 8.0f)) {
@@ -1155,9 +1259,20 @@ std::int32_t input_look_mode(const LumaMod* mod, LumaInputPad pad, std::int32_t 
         const std::lock_guard<std::mutex> lock(g_look_mutex);
         g_look_yaw = g_look_pitch = 0.0f;  // a look starts from still
     }
-    g_look_scale.store(scale, std::memory_order_relaxed);
+    // On again: its scale now, and it is the newest. The room first, so a refusal changes nothing.
+    try {
+        g_look_claims.reserve(g_look_claims.size() + 1u);
+    } catch (...) {
+        return LUMA_E_MEMORY;
+    }
+    const auto it = std::find_if(g_look_claims.begin(), g_look_claims.end(), [mod](const LookClaim& c) { return c.mod == mod; });
+    if (it != g_look_claims.end()) {
+        g_look_claims.erase(it);
+    }
+    g_look_claims.push_back(LookClaim{mod, scale});
     g_look_mod = mod;
     g_look_on.store(true, std::memory_order_release);
+    look_fact();
     return LUMA_OK;
 }
 
@@ -1169,15 +1284,119 @@ std::int32_t input_look(const LumaMod* mod, LumaInputPad pad, LumaInputLook* out
     if (pad != LUMA_INPUT_PAD_MAIN) {
         return argument(mod, where, "pad");
     }
-    if (out == nullptr) {
+    std::uint32_t size = 0;
+    if (luma_struct_size(mod_kernel(), mod, out, &size) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    if (out->size < kLookLeast) {
-        return struct_size(mod, where, "LumaInputLook", out->size, kLookLeast);
+    if (size < kLookLeast) {
+        return struct_size(mod, where, "LumaInputLook", size, kLookLeast);
     }
-    const std::uint32_t size = out->size;
-    std::memcpy(out, &g_look_frame, kLookLeast);
-    out->size = size;
+    LumaInputLook look{};
+    const float scale = look_scale_of(mod);
+    look.yaw = g_look_frame.yaw * scale;
+    look.pitch = g_look_frame.pitch * scale;
+    look.on = g_look_frame.on ? 1u : 0u;
+    look.device = g_look_frame.device;
+    if (luma_struct_out(mod_kernel(), mod, out, size, look) != LUMA_OK) {
+        return argument(mod, where, "out");
+    }
+    return LUMA_OK;
+}
+
+// ---- input 1.5: the mouse, and the game's controls held at rest ------------------------------------------------------
+
+// The mouse as the host gave it at this frame's start (mouse_frame; game thread).
+struct MouseNow {
+    bool present = false;    // the device has a mouse (one has been used this session)
+    bool menu_open = false;  // Settings or the HOME menu is open
+    bool seen = false;       // a position was given before (dx, dy are from it)
+    float px = 0.0f;         // the cursor in the picture's pixels
+    float py = 0.0f;
+    float dx = 0.0f;
+    float dy = 0.0f;
+    float x = 0.0f;  // in layout units
+    float y = 0.0f;
+    std::uint32_t buttons = 0u;
+    bool over = false;
+    float wheel = 0.0f;
+};
+MouseNow g_mouse;
+
+// Every mod's capture that is on, oldest first (game thread): the newest holds; its off or its end gives it to the one
+// on before it. g_capture_on: whether any is on (game_read reads it at each of the game's reads).
+std::vector<const LumaMod*> g_capture_claims;
+std::atomic<bool> g_capture_on{false};
+
+void capture_give_up(const LumaMod* mod) {
+    const auto it = std::find(g_capture_claims.begin(), g_capture_claims.end(), mod);
+    if (it == g_capture_claims.end()) {
+        return;
+    }
+    g_capture_claims.erase(it);
+    g_capture_on.store(!g_capture_claims.empty(), std::memory_order_release);
+}
+
+std::int32_t input_mouse_wheel(const LumaMod* mod, float* out) {
+    const char* const where = "input.mouse_wheel";
+    if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
+        return status;
+    }
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
+        return argument(mod, where, "out");
+    }
+    const float notches = g_mouse.present && !g_mouse.menu_open ? g_mouse.wheel : 0.0f;
+    (void)luma_value_out(mod_kernel(), mod, out, notches);
+    return LUMA_OK;
+}
+
+std::int32_t input_mouse_state(const LumaMod* mod, LumaInputMouse* out) {
+    const char* const where = "input.mouse_state";
+    if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
+        return status;
+    }
+    std::uint32_t size = 0;
+    if (luma_struct_size(mod_kernel(), mod, out, &size) != LUMA_OK) {
+        return argument(mod, where, "out");
+    }
+    if (size < kMouseLeast) {
+        return struct_size(mod, where, "LumaInputMouse", size, kMouseLeast);
+    }
+    if (!g_mouse.present) {
+        return LUMA_E_ABSENT;  // an answer: no mouse on this device
+    }
+    LumaInputMouse mouse{};
+    mouse.x = g_mouse.x;
+    mouse.y = g_mouse.y;
+    mouse.dx = g_mouse.dx;
+    mouse.dy = g_mouse.dy;
+    mouse.buttons = g_mouse.menu_open ? 0u : g_mouse.buttons;
+    mouse.over_window = g_mouse.over ? 1u : 0u;
+    if (luma_struct_out(mod_kernel(), mod, out, size, mouse) != LUMA_OK) {
+        return argument(mod, where, "out");
+    }
+    return LUMA_OK;
+}
+
+std::int32_t input_capture_game_input(const LumaMod* mod, std::int32_t on) {
+    const char* const where = "input.capture_game_input";
+    if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
+        return status;
+    }
+    if (on != 0 && on != 1) {
+        return argument(mod, where, "on");
+    }
+    if (on == 0) {
+        capture_give_up(mod);
+        return LUMA_OK;
+    }
+    try {
+        g_capture_claims.reserve(g_capture_claims.size() + 1u);
+    } catch (...) {
+        return LUMA_E_MEMORY;
+    }
+    capture_give_up(mod);
+    g_capture_claims.push_back(mod);
+    g_capture_on.store(true, std::memory_order_release);
     return LUMA_OK;
 }
 
@@ -1200,10 +1419,10 @@ std::int32_t inject_begin(const LumaMod* mod, std::uint32_t player, LumaHandle* 
     if (player >= LUMA_INPUT_PLAYERS) {
         return argument(mod, where, "player");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    *out = 0u;
+    (void)luma_value_out(mod_kernel(), mod, out, LumaHandle{0});
     Injection& injection = g_injections[player];
     if (injection.mod != nullptr) {
         return LUMA_E_BUSY;  // an answer: a mod injects that player already
@@ -1212,7 +1431,7 @@ std::int32_t inject_begin(const LumaMod* mod, std::uint32_t player, LumaHandle* 
     injection.handle = new_handle();
     injection.set = false;
     injection.state = LumaInputGame{};
-    *out = injection.handle;
+    (void)luma_value_out(mod_kernel(), mod, out, injection.handle);
     g_active.store(true, std::memory_order_release);
     return LUMA_OK;
 }
@@ -1239,13 +1458,14 @@ std::int32_t inject_set(const LumaMod* mod, LumaHandle handle, const LumaInputGa
     if (injection == nullptr) {
         return bad_handle(mod, where);
     }
-    if (state == nullptr) {
+    // The mod's state through the kernel (M-029).
+    LumaInputGame taken{};
+    if (galaxy::mod_memory::sized(mod_kernel(), mod, state, &taken) != LUMA_OK) {
         return argument(mod, where, "state");
     }
-    if (state->size < kGameLeast) {
-        return struct_size(mod, where, "LumaInputGame", state->size, kGameLeast);
+    if (taken.size < kGameLeast) {
+        return struct_size(mod, where, "LumaInputGame", taken.size, kGameLeast);
     }
-    LumaInputGame taken = *state;
     taken.size = kGameLeast;
     taken.buttons &= LUMA_INPUT_BUTTONS_ALL;
     taken.pointer_on = taken.pointer_on != 0u ? 1u : 0u;
@@ -1283,34 +1503,46 @@ std::int32_t dev_list(const LumaMod* mod, LumaInputDeviceInfo* out, std::uint32_
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (found == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, found) != LUMA_OK) {
         return argument(mod, where, "found");
     }
-    *found = 0;
+    (void)luma_value_out(mod_kernel(), mod, found, std::uint32_t{0});
     if (out == nullptr && capacity > 0u) {
         return argument(mod, where, "out");
     }
+    // Each of the mod's structs' sizes through the kernel (M-029); only the first LUMA_INPUT_DEVICES_MOST are written.
+    std::vector<std::uint32_t> sizes;
     for (std::uint32_t i = 0; i < capacity; ++i) {
-        if (out[i].size < kDeviceInfoLeast) {
-            return struct_size(mod, where, "LumaInputDeviceInfo", out[i].size, kDeviceInfoLeast);
+        std::uint32_t size = 0;
+        if (luma_struct_size(mod_kernel(), mod, &out[i], &size) != LUMA_OK) {
+            return argument(mod, where, "out");
+        }
+        if (size < kDeviceInfoLeast) {
+            return struct_size(mod, where, "LumaInputDeviceInfo", size, kDeviceInfoLeast);
+        }
+        if (i < LUMA_INPUT_DEVICES_MOST) {
+            sizes.push_back(size);
         }
     }
 #if defined(_WIN32)
     std::uint32_t count = 0;
+    bool wrong = false;
     each_hid([&](const std::wstring& path) {
         const std::optional<HidFacts> facts = hid_facts(path);
         if (!facts || facts->keyboard_or_mouse) {
             return true;
         }
-        if (count < capacity) {
-            const std::uint32_t size = out[count].size;
-            std::memcpy(&out[count], &facts->info, kDeviceInfoLeast);
-            out[count].size = size;
+        if (count < capacity && !wrong &&
+            luma_struct_out(mod_kernel(), mod, &out[count], sizes[count], facts->info) != LUMA_OK) {
+            wrong = true;
         }
         count++;
         return count < LUMA_INPUT_DEVICES_MOST;
     });
-    *found = count;
+    if (wrong) {
+        return argument(mod, where, "out");
+    }
+    (void)luma_value_out(mod_kernel(), mod, found, count);
     return LUMA_OK;
 #else
     return LUMA_E_ABSENT;  // an answer: raw devices on this platform are a later layer (the contract)
@@ -1326,21 +1558,25 @@ OpenDevice* device_of(const LumaMod* mod, LumaHandle handle) {
     return nullptr;
 }
 
-std::int32_t dev_open(const LumaMod* mod, const char* path, LumaEventFn fn, void* user, LumaHandle* out) {
+std::int32_t dev_open(const LumaMod* mod, const char* path_given, LumaEventFn fn, void* user, LumaHandle* out) {
     const char* const where = "input.dev.open";
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (path == nullptr || path[0] == '\0') {
+    // The mod's path, function and out through the kernel (M-029).
+    std::string path_text;
+    if (galaxy::mod_memory::text(mod_kernel(), mod, path_given, kDevicePathMost, &path_text) != LUMA_OK ||
+        path_text.empty()) {
         return argument(mod, where, "path");
     }
-    if (fn == nullptr) {
+    const char* const path = path_text.c_str();
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
-    *out = 0u;
+    (void)luma_value_out(mod_kernel(), mod, out, LumaHandle{0});
 #if defined(_WIN32)
     std::uint32_t open_count = 0;
     for (const OpenDevice* device : g_devices) {
@@ -1396,7 +1632,7 @@ std::int32_t dev_open(const LumaMod* mod, const char* path, LumaEventFn fn, void
     }
     device->reader = std::thread(read_reports, device, report_bytes);
     g_devices.push_back(device);
-    *out = device->handle;
+    (void)luma_value_out(mod_kernel(), mod, out, device->handle);
     return LUMA_OK;
 #else
     (void)user;
@@ -1413,7 +1649,9 @@ std::int32_t dev_write(const LumaMod* mod, LumaHandle handle, const void* data, 
     if (device == nullptr) {
         return bad_handle(mod, where);
     }
-    if (data == nullptr || size == 0u || size > LUMA_INPUT_REPORT_MOST) {
+    std::uint8_t report_bytes[LUMA_INPUT_REPORT_MOST];
+    if (data == nullptr || size == 0u || size > LUMA_INPUT_REPORT_MOST ||
+        mod_kernel()->copy_in(mod, report_bytes, data, size) != LUMA_OK) {
         return argument(mod, where, "data");
     }
 #if defined(_WIN32)
@@ -1424,7 +1662,7 @@ std::int32_t dev_write(const LumaMod* mod, LumaHandle handle, const void* data, 
         return LUMA_E_MEMORY;
     }
     DWORD wrote = 0;
-    BOOL done = WriteFile(device->file, data, size, &wrote, &overlapped);
+    BOOL done = WriteFile(device->file, report_bytes, size, &wrote, &overlapped);
     if (!done && GetLastError() == ERROR_IO_PENDING) {
         if (WaitForSingleObject(overlapped.hEvent, 50) != WAIT_OBJECT_0) {
             CancelIoEx(device->file, &overlapped);
@@ -1457,7 +1695,8 @@ void registered(void*, const LumaServiceKernel* k) {
     g_kernel.store(k, std::memory_order_release);
 }
 
-// Game thread, before each mod's begin: the first declares the session's actions (the start has recorded its mods).
+// Game thread, before each mod's begin: the session's actions are declared (at the mods' start; here too, for a host
+// that starts mods without it).
 void mod_begin(void*, const LumaMod*) {
     declare();
     g_mods.store(true, std::memory_order_release);
@@ -1466,9 +1705,8 @@ void mod_begin(void*, const LumaMod*) {
 // Game thread, after the mod's stop: its watch, rumble, injections, text request and devices end (the inject and dev
 // providers have no hooks of their own: this one, which every mod with either also has, ends them all).
 void mod_gone(void*, const LumaMod* mod) {
-    if (g_look_mod == mod) {
-        look_off();  // the mouse goes back to the window's pointer at the next sample
-    }
+    look_give_up(mod);  // the look before it holds again; with none, the mouse goes back to the window's pointer
+    capture_give_up(mod);  // the capture before it holds again; with none, the game reads the player
     if (g_pointer_mod == mod) {
         // Its choice of the pointer's source ends with it: the player's controls choose again.
         g_pointer_source.store(0u, std::memory_order_release);
@@ -1535,6 +1773,9 @@ const LumaInputService kInput = {
     input_user_action,
     input_look_mode,
     input_look,
+    input_mouse_wheel,
+    input_mouse_state,
+    input_capture_game_input,
 };
 
 const LumaInputInjectService kInject = {
@@ -1574,19 +1815,50 @@ std::span<const LumaServiceProvider* const> providers(void (*log)(const char*)) 
     return kProviders;
 }
 
+void declare_actions(void (*log)(const char*)) noexcept {
+    if (g_log == nullptr) g_log = log;
+    declare();
+}
+
+void frame_begun() noexcept {
+    g_frames.fetch_add(1u, std::memory_order_relaxed);
+    g_look_frame.begin();
+}
+
+void mouse_frame(const MouseFrame& frame) noexcept {
+    g_mouse.present = g_mouse.present || frame.present;
+    g_mouse.menu_open = frame.menu_open;
+    g_mouse.wheel = frame.wheel;
+    g_mouse.buttons = frame.buttons & 0x1Fu;
+    g_mouse.over = frame.over;
+    if (frame.width > 0.0f && frame.height > 0.0f) {
+        g_mouse.dx = g_mouse.seen ? frame.x - g_mouse.px : 0.0f;
+        g_mouse.dy = g_mouse.seen ? frame.y - g_mouse.py : 0.0f;
+        g_mouse.px = frame.x;
+        g_mouse.py = frame.y;
+        g_mouse.seen = true;
+        // Layout units: 684 down, as far across as the picture's shape makes it (1216 at 16:9).
+        const float scale = 684.0f / frame.height;
+        g_mouse.x = frame.x * scale;
+        g_mouse.y = frame.y * scale;
+    } else {
+        g_mouse.dx = g_mouse.dy = 0.0f;
+    }
+}
+
 void game_read(std::uint32_t player, NebulaInputSample* sample, std::uint32_t device, bool motor) noexcept {
     if (!g_mods.load(std::memory_order_acquire) || player >= LUMA_INPUT_PLAYERS || sample == nullptr) {
         return;  // no mod: nothing asks
     }
     if (player == 0u && g_look_on.load(std::memory_order_acquire)) {
-        // The look this read carries: what the live controls gathered since the last, times the mod's scale.
-        const float scale = g_look_scale.load(std::memory_order_relaxed);
+        // The look this read carries: what the live controls gathered since the last, added to the frame's (M-060: a
+        // world rate above real time reads once a world step). Each mod's scale is applied when it reads (look).
         const std::lock_guard<std::mutex> lock(g_look_mutex);
-        g_look_frame.yaw = g_look_holding ? g_look_yaw * scale : 0.0f;
-        g_look_frame.pitch = g_look_holding ? g_look_pitch * scale : 0.0f;
-        g_look_frame.on = g_look_holding ? 1u : 0u;
-        g_look_frame.device = g_look_device;
+        g_look_frame.read(g_look_yaw, g_look_pitch, g_look_holding, g_look_device);
         g_look_yaw = g_look_pitch = 0.0f;
+        if (g_script_look != 0u) {
+            g_look_frame.script(g_script_look - 1u, g_script_yaw, g_script_pitch, LUMA_INPUT_DEVICE_PAD);
+        }
     }
     PlayerRead& read = g_players[player];
     const std::uint32_t before = read.device;
@@ -1594,8 +1866,15 @@ void game_read(std::uint32_t player, NebulaInputSample* sample, std::uint32_t de
     read.device = device;
     read.motor = motor;
     read.reads++;
+    // A mod's capture (1.5): the game reads a controller at rest, the mod reads the player (game_raw); let go while a
+    // host menu is open. An injection still drives the player it injects.
+    const bool captured = g_capture_on.load(std::memory_order_acquire) && !g_mouse.menu_open;
     if (!g_active.load(std::memory_order_acquire)) {
-        read.raw = read.game = game_of(*sample, device, false);
+        read.raw = game_of(*sample, device, false);
+        if (captured) {
+            rest(*sample);
+        }
+        read.game = game_of(*sample, device, false);
         return;
     }
     read.raw = game_of(*sample, device, false);
@@ -1615,6 +1894,8 @@ void game_read(std::uint32_t player, NebulaInputSample* sample, std::uint32_t de
             sample->spin_presses = state.shake;
         }
         injection.set = false;  // the next read is at rest unless the mod sets it again
+    } else if (captured) {
+        rest(*sample);
     }
     read.game = game_of(*sample, device, injection.mod != nullptr);
     // A change of device is one after an earlier read: the session's first read names the device, it changes nothing.
@@ -1656,12 +1937,22 @@ void look_sample(float yaw, float pitch, std::uint32_t device, bool holding) noe
     g_look_holding = holding;
 }
 
+void script_look(std::uint64_t frame, float yaw, float pitch) noexcept {
+    if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(g_look_mutex);
+    g_script_look = frame + 1u;
+    g_script_yaw = yaw;
+    g_script_pitch = pitch;
+}
+
 std::uint8_t mod_rumble(std::uint32_t player) noexcept {
     if (player >= LUMA_INPUT_PLAYERS || !g_active.load(std::memory_order_acquire)) {
         return 0u;
     }
     float strongest = 0.0f;
-    const std::uint64_t now = g_players[player].reads;
+    const std::uint64_t now = g_frames.load(std::memory_order_relaxed);
     for (ModRecord* record : g_records) {
         if (record->rumble[player] <= 0.0f) {
             continue;

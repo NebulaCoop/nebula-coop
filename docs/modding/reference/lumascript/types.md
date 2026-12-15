@@ -25,15 +25,17 @@ This page lists the types of LumaScript values.
 | `struct S { ... }` | named fields, values | C struct |
 | `enum E { A, B(int), C { x: f32 } }` | a choice, each case with or without data | tagged union |
 | `fn(A, B) -> R` | a function, or a closure | function pointer + owned environment |
+| `task` | a running task, as `start f()` gives it: `t.stop()` stops it | runtime handle |
+| `pending<T>`, `pending<>` | a result a task or a service gives later, as `f()` gives a task's; `wait p` takes it, `p.stop()` cancels it | runtime handle |
 | `ref<C>` | a handle to a game object of class `C` (or a mod's own derived class): empty once the object is gone | generation-checked handle |
 | game classes `C` | a view of a live game object, valid during the statement or hook that has it | pointer, not storable |
 | game enums, game structs by value | as the self-description gives them | the game's own layout |
 
-- Inference. `let x = 3` is `int`; `let v = vec3`; a function's parameter and result types are always
+- Inference. `let x = 3` is `int`; `let v = vec3()`; a function's parameter and result types are always
   written, its locals never need to be. An integer literal takes the type its place needs if it fits, else is an
   error naming the type and the value.
-- Conversions are written. `x as f32`, `n as u8` (an integer that does not fit is a script error; `wrap(n as
-  u8)` keeps the low bits on purpose). No implicit conversion between integer and float, or between sizes, except
+- Conversions are written. `x as f32`, `n as u8` (an integer that does not fit is a script error;
+  `low_bits<u8>(n)` keeps the low bits on purpose). No implicit conversion between integer and float, or between sizes, except
   that a literal adapts as above.
 - Equality and order. `==` on every type but functions, views and service handles (for those, `same(a, b)`:
   the same object or the same stream); `<` on numbers and `text`.

@@ -3,6 +3,7 @@
 // the index stays in memory; any thread may read at once.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -30,6 +31,13 @@ class AssetStore {
 public:
     // Mods' cooked files over this store (cook/overlay.rs): found first, by the same paths. False when it cannot be read.
     bool attach_overlay(const std::filesystem::path& path);
+    // Dev Mode's tables and messages reloads (CONTRACT-M1-M2 8.3): the mods' store at `path`, cooked again, stands for the
+    // newest one attached. A find gives its files from now on, and no longer the old one's; an entry, index or position
+    // given out before still reads the old one's bytes, as the old store stays open until this one closes. Any thread
+    // may read meanwhile. False, and nothing changed, when none is attached or `path` cannot be read.
+    bool replace_overlay(const std::filesystem::path& path);
+    // A mods' store is attached (attach_overlay).
+    [[nodiscard]] bool has_overlay() const noexcept { return over() != nullptr; }
     AssetStore() = default;
     AssetStore(const AssetStore&) = delete;
     AssetStore& operator=(const AssetStore&) = delete;
@@ -48,6 +56,18 @@ public:
     // had. Ended by unmap_private, or kept while the store is open.
     [[nodiscard]] std::uint8_t* map_private(std::uint64_t position, std::size_t size) const;
     void unmap_private(void* data, std::size_t size) const;
+    // `size` bytes at `position` are read into the system's file cache (G10.13): a later map, map_private or read of
+    // them does not wait for the drive. It waits for nothing itself beyond asking the system, and changes no byte any
+    // view or read gives. Out of range: nothing.
+    void read_ahead(std::uint64_t position, std::size_t size) const;
+    // How many of the pages under `size` bytes at `position` are not in memory now (a read of them goes to the drive), and
+    // how many pages that is in all: Linux and Android (mincore); 0 of 0 elsewhere, and for a store loaded whole. A look
+    // only (--diagnostics file-reads, N-1083): it reads nothing.
+    struct Residency {
+        std::size_t cold = 0;
+        std::size_t pages = 0;
+    };
+    [[nodiscard]] Residency residency(std::uint64_t position, std::size_t size) const;
     // A start-again's hand-over (host_main.cpp finish_and_exit), with every other thread of the process stopped: the
     // store's files are let go (its view, mapping and file, the overlays' too) without freeing anything, so the new
     // process can replace them. Views given out by map_private are the caller's to unmap. Nothing may read the store
@@ -94,7 +114,14 @@ private:
 
     // Positions past this are the overlay's; indices past count_ are its nodes.
     static constexpr std::uint64_t kOverlayPosition = std::uint64_t{1} << 50u;
-    std::unique_ptr<AssetStore> overlay_;
+    // The mods' store over this one (attach_overlay, replace_overlay), owned by overlay_owned_. Read by any thread: set
+    // before it is published, and never taken away while this store is open.
+    std::atomic<AssetStore*> overlay_{nullptr};
+    std::unique_ptr<AssetStore> overlay_owned_;
+    // Replaced by a newer mods' store (replace_overlay): a find no longer gives this store's own entries, though one
+    // given out before still reads them.
+    std::atomic<bool> retired_{false};
+    [[nodiscard]] AssetStore* over() const noexcept { return overlay_.load(std::memory_order_acquire); }
     // With mods: the game's own language folder (its English, else its first) that a language a mod adds falls back to.
     std::string language_fallback_;
     std::vector<std::uint8_t> index_;

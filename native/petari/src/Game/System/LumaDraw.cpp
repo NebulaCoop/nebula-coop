@@ -1,4 +1,6 @@
 #include "Game/System/LumaDraw.hpp"
+#include "Game/System/LumaModEnum.hpp"
+#include "Game/System/LumaGrowTable.hpp"
 
 #include "Game/Render/FrameList.hpp"
 #include "Game/Map/LightFunction.hpp"
@@ -14,15 +16,17 @@
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Render/RenderTexture.hpp"
 #include "Game/Render/TypedDraw.hpp"
-#include "Game/Screen/MessageTagSkipTagProcessor.hpp"
 #include "Game/Util/StringUtil.hpp"
+#include "Game/Util/TextRuns.hpp"
 #include "Game/System/GameAssets.hpp"
 #include "Game/System/GameSystem.hpp"
 #include "Game/System/GameSystemSceneController.hpp"
 #include "Game/System/LumaFont.hpp"
 #include "Game/System/LumaDrawNative.hpp"
 #include "Game/System/LumaModLog.hpp"
+#include "Game/System/LumaTextPoints.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
+#include <nebula_game_api.h>
 #include "Game/Ui/Font.hpp"
 #include "Game/Ui/Rect.hpp"
 #include "Game/Ui/UiCommon.hpp"
@@ -62,9 +66,6 @@ namespace luma {
     namespace draw {
         namespace {
             const u32 kPoints = LUMA_DRAW_POINTS;
-            const u32 kMostMods = LUMA_MAX_MODS;
-            const u32 kMostTextures = LUMA_DRAW_TEXTURES_MOST * 4u;  // across mods
-            const u32 kMostFonts = LUMA_DRAW_FONTS_MOST * 4u;
             const u32 cOutsideCode = 470;
             const u32 cNotUtf8Code = 471;
             const u32 cNoGlyphCode = 472;
@@ -90,9 +91,11 @@ namespace luma {
             // A mod that set a function or holds a texture or font: its counts and its frame slots.
             struct ModDraw {
                 const LumaMod* mod;  // null: a free slot
-                u32 slots[LUMA_DRAW_POINTS];  // Frame slots, one a point (made the first time it draws there)
+                u32 slots[LUMA_DRAW_POINTS];  // Frame slots, one a point (given out when the mod's draw is made)
                 u32 frame;                    // the frame `primitives` counts
                 u32 primitives;
+                u32 lastFrame;                // the frame before `frame` that drew, and its primitives (mods 1.2's
+                u32 lastPrimitives;           // stats: luma_draw_primitives)
                 bool limitSaid;               // Service.Limit said this frame
                 u32 textures;
                 u64 textureBytes;
@@ -127,20 +130,26 @@ namespace luma {
             };
 
             const LumaServiceKernel* sKernel = nullptr;
-            Handler sHandlers[kPoints][kMostMods];
+            // As many mods, textures and fonts as memory holds (N-3008); game thread. The tables' entries never move
+            // (calls hold them); a point's handlers and the copy a point calls grow as arrays.
+            Handler* sHandlers[kPoints];
             u32 sHandlerCount[kPoints];
-            Handler sCalling[kMostMods];  // the point's copy, sorted (points never nest)
-            ModDraw sMods[kMostMods];
+            u32 sHandlerRoom[kPoints];
+            Handler* sCalling = nullptr;  // the point's copy, sorted (points never nest); grown as a point begins
+            u32 sCallingRoom = 0;
+            luma::GrowTable<ModDraw> sMods;
             u32 sModHigh = 0;
-            Texture sTextures[kMostTextures];
+            luma::GrowTable<Texture> sTextures;
             u32 sTextureHigh = 0;
-            FontEntry sFonts[kMostFonts];
+            luma::GrowTable<FontEntry> sFonts;
             u32 sFontHigh = 0;
             LumaHandle sNextHandle = 0;
-            // Freed from pixels: they leave the renderer at the next frame's update (drawn this frame still).
-            GameTexture* sFreed[kMostTextures];
-            bool sFreedTarget[kMostTextures];  // a view's target: its key is forgotten, not its pixels
+            // Freed from pixels: they leave the renderer at the next frame's update (drawn this frame still). Room for
+            // every texture slot (textureSlot grows it).
+            GameTexture** sFreed = nullptr;
+            bool* sFreedTarget = nullptr;  // a view's target: its key is forgotten, not its pixels
             u32 sFreedCount = 0;
+            u32 sFreedRoom = 0;
             GameTexture* sPlaceholder = nullptr;
 
             // The call being made: its point (kPoints: none), its mod, its stacks.
@@ -166,8 +175,9 @@ namespace luma {
             const f32 cSubtitleWidth = 0.86f;
             u32 sSubtitleSlot = 0;
 
-            // A text call's UTF-16 (the writer's form); static: 8 KiB is past the module's stack (no __chkstk).
-            char16_t sText[LUMA_DRAW_TEXT_BYTES_MOST + 1];
+            // A text call's code points (a text run the writer prints through a PlainRuns view); static: 16 KiB is past
+            // the module's stack (no __chkstk).
+            char32_t sText[LUMA_DRAW_TEXT_BYTES_MOST + 1];
 
             // ---- Reports ----
 
@@ -240,25 +250,29 @@ namespace luma {
             ModDraw* modDraw(const LumaMod* pMod, bool make) {
                 ModDraw* pFree = nullptr;
                 for (u32 i = 0; i < sModHigh; i++) {
-                    if (sMods[i].mod == pMod) {
-                        return &sMods[i];
+                    if (sMods.at(i).mod == pMod) {
+                        return &sMods.at(i);
                     }
-                    if (sMods[i].mod == nullptr && pFree == nullptr) {
-                        pFree = &sMods[i];
+                    if (sMods.at(i).mod == nullptr && pFree == nullptr) {
+                        pFree = &sMods.at(i);
                     }
                 }
                 if (!make) {
                     return nullptr;
                 }
                 if (pFree == nullptr) {
-                    if (sModHigh == kMostMods) {
-                        return nullptr;
+                    pFree = sMods.reserve(sModHigh);
+                    if (pFree == nullptr) {
+                        return nullptr;  // no memory
                     }
-                    pFree = &sMods[sModHigh++];
+                    sModHigh++;
                 }
                 memset(pFree, 0, sizeof(*pFree));
                 pFree->mod = pMod;
                 pFree->lastGlyphCode = 0xFFFFFFFFu;
+                for (u32& rSlot : pFree->slots) {
+                    rSlot = Frame::newSlot();
+                }
                 return pFree;
             }
 
@@ -298,8 +312,10 @@ namespace luma {
                 if (!clipOpen()) {
                     return;
                 }
-                Frame::setScissor(rClip.left / sScreenW, rClip.top / sScreenH, (rClip.right - rClip.left) / sScreenW,
-                                  (rClip.bottom - rClip.top) / sScreenH);
+                Frame::View clipped = Frame::view();
+                clipped.scissor(rClip.left / sScreenW, rClip.top / sScreenH, (rClip.right - rClip.left) / sScreenW,
+                                (rClip.bottom - rClip.top) / sScreenH);
+                Frame::useView(clipped);
             }
 
             // The mod's primitives this frame, `more` with this call; false past the most (said once a frame).
@@ -309,6 +325,8 @@ namespace luma {
                 }
                 const u32 frame = NebulaFrameClock::count();
                 if (pDraw->frame != frame) {
+                    pDraw->lastFrame = pDraw->frame;
+                    pDraw->lastPrimitives = pDraw->primitives;
                     pDraw->frame = frame;
                     pDraw->primitives = 0;
                     pDraw->limitSaid = false;
@@ -345,20 +363,56 @@ namespace luma {
                 rMaterial.setTexture(0, pTexture);
             }
 
+            // The service's shapes as the shape program makes them from their numbers (R4.7, FRAME-MODEL 2.12 kind 2):
+            // four corners with their coordinates and one colour, or three corners of three colours. A colour drawn
+            // through tex_modulate carries the call's alpha, as the material's constant does on the vertex path.
+            NebulaShapeInstance quadShape(const f32* pXs, const f32* pYs, const f32* pZs, u32 colour, f32 s0, f32 t0, f32 s1,
+                                          f32 t1) {
+                NebulaShapeInstance shape;
+                memset(&shape, 0, sizeof(shape));
+                shape.kind = NEBULA_SHAPE_QUAD;
+                f32* const pCorners[4] = {shape.origin, shape.a, shape.b, shape.c};
+                for (u32 i = 0; i < 4; i++) {
+                    pCorners[i][0] = pXs[i];
+                    pCorners[i][1] = pYs[i];
+                    pCorners[i][2] = pZs != nullptr ? pZs[i] : 0.0f;
+                }
+                shape.color0 = colour;
+                shape.e[0] = s0;
+                shape.e[1] = t0;
+                shape.e[2] = s1;
+                shape.e[3] = t1;
+                return shape;
+            }
+
+            NebulaShapeInstance triangleShape(const f32* pXs, const f32* pYs, const f32* pZs, const LumaColor* pColours) {
+                NebulaShapeInstance shape;
+                memset(&shape, 0, sizeof(shape));
+                shape.kind = NEBULA_SHAPE_TRIANGLE;
+                f32* const pCorners[3] = {shape.origin, shape.a, shape.b};
+                for (u32 i = 0; i < 3; i++) {
+                    pCorners[i][0] = pXs[i];
+                    pCorners[i][1] = pYs[i];
+                    pCorners[i][2] = pZs != nullptr ? pZs[i] : 0.0f;
+                }
+                shape.color0 = pColours[0];
+                shape.color1 = pColours[1];
+                shape.count = pColours[2];
+                return shape;
+            }
+
             // A quad of the transform's corners (x0, y0) .. (x1, y1) in the mod's units, one colour.
             void quad(f32 x0, f32 y0, f32 x1, f32 y1, LumaColor colour) {
                 SiteMaterial material;
                 shapeMaterial(material);
                 TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-                VertexPC* pVertex = site.vertices< VertexPC >(NEBULA_PRIMITIVE_QUADS, 4);
-                const f32 xs[4] = {x0, x1, x1, x0};
-                const f32 ys[4] = {y0, y0, y1, y1};
+                const f32 corners[4][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+                f32 xs[4];
+                f32 ys[4];
                 for (u32 i = 0; i < 4; i++) {
-                    f32 x;
-                    f32 y;
-                    place(xs[i], ys[i], &x, &y);
-                    pVertex[i] = {x, y, 0.0f, Rgba8(colour)};
+                    place(corners[i][0], corners[i][1], &xs[i], &ys[i]);
                 }
+                site.drawShape(quadShape(xs, ys, nullptr, colour, 0.0f, 0.0f, 1.0f, 1.0f), 6);
             }
 
             // The checker a missing or freed texture draws: magenta and black squares, 8 x 8 texels.
@@ -387,8 +441,8 @@ namespace luma {
                     return nullptr;
                 }
                 for (u32 i = 0; i < sTextureHigh; i++) {
-                    if (sTextures[i].handle == handle) {
-                        return sTextures[i].mod == pMod ? &sTextures[i] : nullptr;
+                    if (sTextures.at(i).handle == handle) {
+                        return sTextures.at(i).mod == pMod ? &sTextures.at(i) : nullptr;
                     }
                 }
                 return nullptr;
@@ -399,8 +453,8 @@ namespace luma {
                     return nullptr;
                 }
                 for (u32 i = 0; i < sFontHigh; i++) {
-                    if (sFonts[i].handle == handle) {
-                        return sFonts[i].mod == pMod ? &sFonts[i] : nullptr;
+                    if (sFonts.at(i).handle == handle) {
+                        return sFonts.at(i).mod == pMod ? &sFonts.at(i) : nullptr;
                     }
                 }
                 return nullptr;
@@ -423,14 +477,31 @@ namespace luma {
                 }
             }
 
+            // The freed list (sFreed, sFreedTarget) with room for `room`. False: no memory (both as they were).
+            bool growFreed(u32 room) {
+                GameTexture** const pFreed = static_cast<GameTexture**>(::realloc(sFreed, room * sizeof(GameTexture*)));
+                if (pFreed == nullptr) {
+                    return false;
+                }
+                sFreed = pFreed;
+                bool* const pTarget = static_cast<bool*>(::realloc(sFreedTarget, room * sizeof(bool)));
+                if (pTarget == nullptr) {
+                    return false;  // sFreed is larger; sFreedRoom stays the smaller of the two
+                }
+                sFreedTarget = pTarget;
+                sFreedRoom = room;
+                return true;
+            }
+
             void freeTexture(Texture& rTexture) {
                 if (rTexture.pixels || rTexture.target) {
-                    if (sFreedCount < kMostTextures) {
+                    // A slot freed, made again and freed in one frame is freed twice: the list grows past the slots then.
+                    if (sFreedCount == sFreedRoom && !growFreed(sFreedRoom == 0u ? 64u : sFreedRoom * 2u)) {
+                        // No memory: kept rather than freed under the frame (the renderer may still draw it).
+                        nebula_log("LumaDraw: a freed texture kept (no memory for the freed list)\n");
+                    } else {
                         sFreedTarget[sFreedCount] = rTexture.target;
                         sFreed[sFreedCount++] = rTexture.texture;
-                    } else {
-                        // Never: there are no more textures than slots. Kept rather than freed under the frame.
-                        nebula_log("LumaDraw: a freed texture kept (the freed list is full)\n");
                     }
                 } else {
                     delete rTexture.texture;  // the store's image stays mapped (the game's or the mod's file)
@@ -442,52 +513,12 @@ namespace luma {
                 memset(&rTexture, 0, sizeof(rTexture));
             }
 
-            // ---- UTF-8 to the writer's UTF-16 ----
+            // ---- UTF-8 to the writer's code points ----
 
             // sText from pText: false when not UTF-8. *pCut: longer than LUMA_DRAW_TEXT_BYTES_MOST (cut there, at a
-            // character's start). A character past U+FFFF (the fonts' codes are 16 bits) becomes U+FFFD.
+            // character's start). Every code point is itself, past U+FFFF too (the fonts take code points).
             bool decode(const char* pText, u32* pLength, bool* pCut) {
-                const u8* p = reinterpret_cast< const u8* >(pText);
-                u32 at = 0;
-                u32 bytes = 0;
-                *pCut = false;
-                while (*p != 0) {
-                    u32 point = *p;
-                    u32 extra = 0;
-                    if (point >= 0xF0u && point <= 0xF4u) {
-                        point &= 0x07u;
-                        extra = 3;
-                    } else if (point >= 0xE0u && point <= 0xEFu) {
-                        point &= 0x0Fu;
-                        extra = 2;
-                    } else if (point >= 0xC2u && point <= 0xDFu) {
-                        point &= 0x1Fu;
-                        extra = 1;
-                    } else if (point >= 0x80u) {
-                        return false;  // a continuation byte first, an overlong 2-byte lead, or past F4
-                    }
-                    if (bytes + 1 + extra > LUMA_DRAW_TEXT_BYTES_MOST) {
-                        *pCut = true;
-                        break;
-                    }
-                    for (u32 i = 1; i <= extra; i++) {
-                        if ((p[i] & 0xC0u) != 0x80u) {
-                            return false;
-                        }
-                        point = (point << 6) | (p[i] & 0x3Fu);
-                    }
-                    // Overlong forms, surrogates and past U+10FFFF are not UTF-8.
-                    if ((extra == 2 && point < 0x800u) || (extra == 3 && (point < 0x10000u || point > 0x10FFFFu)) ||
-                        (point >= 0xD800u && point <= 0xDFFFu)) {
-                        return false;
-                    }
-                    sText[at++] = static_cast< char16_t >(point > 0xFFFFu ? 0xFFFDu : point);
-                    p += 1 + extra;
-                    bytes += 1 + extra;
-                }
-                sText[at] = 0;
-                *pLength = at;
-                return true;
+                return luma::text::decodeUtf8(pText, sText, LUMA_DRAW_TEXT_BYTES_MOST, pLength, pCut);
             }
 
             // Draw.NoGlyph for the first character `pFont` cannot draw (spaces and line ends need none); once for a
@@ -507,16 +538,7 @@ namespace luma {
                         pDraw->lastGlyphCode = code;
                     }
                     char found[5] = {};
-                    if (code < 0x80u) {
-                        found[0] = static_cast< char >(code);
-                    } else if (code < 0x800u) {
-                        found[0] = static_cast< char >(0xC0u | (code >> 6));
-                        found[1] = static_cast< char >(0x80u | (code & 0x3Fu));
-                    } else {
-                        found[0] = static_cast< char >(0xE0u | (code >> 12));
-                        found[1] = static_cast< char >(0x80u | ((code >> 6) & 0x3Fu));
-                        found[2] = static_cast< char >(0x80u | (code & 0x3Fu));
-                    }
+                    luma::text::encodeUtf8(code, found);
                     char codeText[12];
                     nebula_snprintf(codeText, sizeof(codeText), "U+%04X", code);
                     char column[64];
@@ -544,9 +566,15 @@ namespace luma {
             }
 
             // The text arguments common to text and text_measure: LUMA_OK with the font and sText filled.
-            s32 textArguments(const LumaMod* pMod, const char* pWhere, LumaDrawFont font, const char* pText, f32 size,
+            // A text a mod gave draw.text or draw.text_measure, copied (textArguments). Game thread.
+            char sTextCopy[LUMA_DRAW_TEXT_BYTES_MOST + 2];
+
+            s32 textArguments(const LumaMod* pMod, const char* pWhere, LumaDrawFont font, const char* pTextGiven, f32 size,
                               f32 wrap, FontEntry** ppEntry, u32* pLength) {
-                if (pText == nullptr) {
+                // The mod's text through the kernel (M-029): its first LUMA_DRAW_TEXT_BYTES_MOST + 1 bytes, as many as
+                // decode reads before it cuts, into the game thread's one copy (enter: draw calls are the game thread's).
+                const char* const pText = sTextCopy;
+                if (const s32 copied = luma_text_in(sKernel, pMod, pTextGiven, sTextCopy); copied != LUMA_OK && copied != LUMA_E_TOO_LARGE) {
                     return badArgument(pMod, pWhere, "text");
                 }
                 if (!finite(size) || size <= 0.0f || size > 456.0f) {
@@ -581,11 +609,15 @@ namespace luma {
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                const u32 p = static_cast< u32 >(point);
+                const u32 p = modEnum(point);
                 if (p >= kPoints) {
                     return badArgument(pMod, pWhere, "point");
                 }
-                Handler* const pList = sHandlers[p];
+                // A function in the mod's code (M-029): anything else would be called where no guard can resume.
+                if (fn != nullptr && sKernel->mod_code(pMod, reinterpret_cast<const void*>(fn)) != 1) {
+                    return badArgument(pMod, pWhere, "fn");
+                }
+                Handler* pList = sHandlers[p];
                 u32& rCount = sHandlerCount[p];
                 for (u32 i = 0; i < rCount; i++) {
                     if (pList[i].mod == pMod) {
@@ -601,11 +633,17 @@ namespace luma {
                 if (fn == nullptr) {
                     return LUMA_OK;
                 }
-                if (rCount == kMostMods || modDraw(pMod, true) == nullptr) {
-                    char most[16];
-                    nebula_snprintf(most, sizeof(most), "%u", kMostMods);
-                    report(pMod, pWhere, 104u, most, nullptr);
-                    return LUMA_E_LIMIT;
+                if (rCount == sHandlerRoom[p]) {
+                    const u32 room = sHandlerRoom[p] == 0u ? 8u : sHandlerRoom[p] * 2u;
+                    Handler* const pGrown = static_cast<Handler*>(::realloc(pList, room * sizeof(Handler)));
+                    if (pGrown == nullptr) {
+                        return LUMA_E_MEMORY;
+                    }
+                    pList = sHandlers[p] = pGrown;
+                    sHandlerRoom[p] = room;
+                }
+                if (modDraw(pMod, true) == nullptr) {
+                    return LUMA_E_MEMORY;
                 }
                 pList[rCount++] = {pMod, fn, pUser, 0};
                 if (luma::modlog::facts()) {
@@ -625,12 +663,13 @@ namespace luma {
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                if (pOut == nullptr) {
+                u32 given = 0;
+                if (luma_struct_size(sKernel, pMod, pOut, &given) != LUMA_OK) {
                     return badArgument(pMod, pWhere, "out");
                 }
-                if (pOut->size < cScreenSize) {
+                if (given < cScreenSize) {
                     char found[16];
-                    nebula_snprintf(found, sizeof(found), "%u", pOut->size);
+                    nebula_snprintf(found, sizeof(found), "%u", given);
                     char expected[16];
                     nebula_snprintf(expected, sizeof(expected), "%u", cScreenSize);
                     const char* args[3] = {"LumaDrawScreen", found, expected};
@@ -639,16 +678,23 @@ namespace luma {
                 }
                 LumaDrawScreen screen;
                 screenNow(screen, sMod == pMod ? sPoint : kPoints);
-                const u32 size = pOut->size < sizeof(screen) ? pOut->size : static_cast< u32 >(sizeof(screen));
-                memcpy(pOut, &screen, size);
-                pOut->size = size;
+                const u32 size = given < sizeof(screen) ? given : static_cast< u32 >(sizeof(screen));
+                screen.size = size;
+                if (sKernel->copy_out(pMod, pOut, &screen, size) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "out");
+                }
                 return LUMA_OK;
             }
 
-            int32_t svcRect(const LumaMod* pMod, const LumaDrawRect* pRect, LumaColor colour) {
+            int32_t svcRect(const LumaMod* pMod, const LumaDrawRect* pRectGiven, LumaColor colour) {
                 const char* const pWhere = "draw.rect";
                 if (const s32 status = enter2D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawRect pRectCopy;
+                const LumaDrawRect* const pRect = pRectGiven != nullptr ? &pRectCopy : nullptr;
+                if (pRectGiven != nullptr && sKernel->copy_in(pMod, &pRectCopy, pRectGiven, sizeof(pRectCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "rect");
                 }
                 if (pRect == nullptr || !finite(pRect->x) || !finite(pRect->y) || !finite(pRect->w) || !finite(pRect->h) ||
                     pRect->w < 0.0f || pRect->h < 0.0f) {
@@ -663,10 +709,15 @@ namespace luma {
                 return LUMA_OK;
             }
 
-            int32_t svcRectOutline(const LumaMod* pMod, const LumaDrawRect* pRect, float thickness, LumaColor colour) {
+            int32_t svcRectOutline(const LumaMod* pMod, const LumaDrawRect* pRectGiven, float thickness, LumaColor colour) {
                 const char* const pWhere = "draw.rect_outline";
                 if (const s32 status = enter2D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawRect pRectCopy;
+                const LumaDrawRect* const pRect = pRectGiven != nullptr ? &pRectCopy : nullptr;
+                if (pRectGiven != nullptr && sKernel->copy_in(pMod, &pRectCopy, pRectGiven, sizeof(pRectCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "rect");
                 }
                 if (pRect == nullptr || !finite(pRect->x) || !finite(pRect->y) || !finite(pRect->w) || !finite(pRect->h) ||
                     pRect->w < 0.0f || pRect->h < 0.0f) {
@@ -742,20 +793,29 @@ namespace luma {
                 SiteMaterial material;
                 shapeMaterial(material);
                 TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-                VertexPC* pVertex = site.vertices< VertexPC >(NEBULA_PRIMITIVE_QUADS, 4);
+                f32 px[4];
+                f32 py[4];
                 for (u32 i = 0; i < 4; i++) {
-                    f32 x;
-                    f32 y;
-                    place(xs[i], ys[i], &x, &y);
-                    pVertex[i] = {x, y, 0.0f, Rgba8(colour)};
+                    place(xs[i], ys[i], &px[i], &py[i]);
                 }
+                site.drawShape(quadShape(px, py, nullptr, colour, 0.0f, 0.0f, 1.0f, 1.0f), 6);
                 return LUMA_OK;
             }
 
-            int32_t svcTri(const LumaMod* pMod, const LumaDrawVec2 points[3], const LumaColor colours[3]) {
+            int32_t svcTri(const LumaMod* pMod, const LumaDrawVec2 pointsGiven[3], const LumaColor coloursGiven[3]) {
                 const char* const pWhere = "draw.tri";
                 if (const s32 status = enter2D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawVec2 pointsCopy[3];
+                const LumaDrawVec2* const points = pointsGiven != nullptr ? pointsCopy : nullptr;
+                if (pointsGiven != nullptr && sKernel->copy_in(pMod, pointsCopy, pointsGiven, sizeof(pointsCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "points");
+                }
+                LumaColor coloursCopy[3];
+                const LumaColor* const colours = coloursGiven != nullptr ? coloursCopy : nullptr;
+                if (coloursGiven != nullptr && sKernel->copy_in(pMod, coloursCopy, coloursGiven, sizeof(coloursCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "colours");
                 }
                 if (points == nullptr) {
                     return badArgument(pMod, pWhere, "points");
@@ -777,21 +837,30 @@ namespace luma {
                 SiteMaterial material;
                 shapeMaterial(material);
                 TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-                VertexPC* pVertex = site.vertices< VertexPC >(NEBULA_PRIMITIVE_TRIANGLES, 3);
+                f32 xs[3];
+                f32 ys[3];
                 for (u32 i = 0; i < 3; i++) {
-                    f32 x;
-                    f32 y;
-                    place(points[i].x, points[i].y, &x, &y);
-                    pVertex[i] = {x, y, 0.0f, Rgba8(colours[i])};
+                    place(points[i].x, points[i].y, &xs[i], &ys[i]);
                 }
+                site.drawShape(triangleShape(xs, ys, nullptr, colours), 3);
                 return LUMA_OK;
             }
 
-            int32_t svcImage(const LumaMod* pMod, LumaDrawTexture texture, const LumaDrawRect* pDst, const LumaDrawRect* pSrc,
-                             LumaColor colour) {
+            int32_t svcImage(const LumaMod* pMod, LumaDrawTexture texture, const LumaDrawRect* pDstGiven,
+                             const LumaDrawRect* pSrcGiven, LumaColor colour) {
                 const char* const pWhere = "draw.image";
                 if (const s32 status = enter2D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawRect pDstCopy;
+                const LumaDrawRect* const pDst = pDstGiven != nullptr ? &pDstCopy : nullptr;
+                if (pDstGiven != nullptr && sKernel->copy_in(pMod, &pDstCopy, pDstGiven, sizeof(pDstCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "dst");
+                }
+                LumaDrawRect pSrcCopy;
+                const LumaDrawRect* const pSrc = pSrcGiven != nullptr ? &pSrcCopy : nullptr;
+                if (pSrcGiven != nullptr && sKernel->copy_in(pMod, &pSrcCopy, pSrcGiven, sizeof(pSrcCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "src");
                 }
                 if (pDst == nullptr || !finite(pDst->x) || !finite(pDst->y) || !finite(pDst->w) || !finite(pDst->h) ||
                     pDst->w < 0.0f || pDst->h < 0.0f) {
@@ -834,18 +903,14 @@ namespace luma {
                 SiteMaterial material;
                 imageMaterial(material, pDrawn, static_cast< u8 >(colour & 0xFFu));
                 TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-                VertexPCT* pVertex = site.vertices< VertexPCT >(NEBULA_PRIMITIVE_QUADS, 4);
                 const f32 xs[4] = {pDst->x, pDst->x + pDst->w, pDst->x + pDst->w, pDst->x};
                 const f32 ys[4] = {pDst->y, pDst->y, pDst->y + pDst->h, pDst->y + pDst->h};
-                const f32 ss[4] = {s0, s1, s1, s0};
-                const f32 ts[4] = {t0, t0, t1, t1};
-                const Rgba8 tint(static_cast< u8 >(colour >> 24), static_cast< u8 >(colour >> 16), static_cast< u8 >(colour >> 8), 255);
+                f32 px[4];
+                f32 py[4];
                 for (u32 i = 0; i < 4; i++) {
-                    f32 x;
-                    f32 y;
-                    place(xs[i], ys[i], &x, &y);
-                    pVertex[i] = {x, y, 0.0f, tint, ss[i], ts[i]};
+                    place(xs[i], ys[i], &px[i], &py[i]);
                 }
+                site.drawShape(quadShape(px, py, nullptr, colour, s0, t0, s1, t1), 6);
                 return status;
             }
 
@@ -858,8 +923,11 @@ namespace luma {
                 if (!finite(x) || !finite(y)) {
                     return badArgument(pMod, pWhere, "position");
                 }
-                if (static_cast< u32 >(align) > LUMA_DRAW_RIGHT) {
+                if (modEnum(align) > LUMA_DRAW_RIGHT) {
                     return badArgument(pMod, pWhere, "align");
+                }
+                if (pAdvance != nullptr && luma_out_ready(sKernel, pMod, pAdvance) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "advance");
                 }
                 FontEntry* pEntry = nullptr;
                 u32 length = 0;
@@ -868,7 +936,7 @@ namespace luma {
                 }
                 Ui::Font* const pFont = fontNow(*pEntry);
                 if (pAdvance != nullptr) {
-                    *pAdvance = 0.0f;
+                    (void)luma_value_out(sKernel, pMod, pAdvance, 0.0f);
                 }
                 if (length == 0) {
                     return LUMA_OK;
@@ -890,15 +958,17 @@ namespace luma {
                 const f32 mtx[3][4] = {{m[0], m[1], 0.0f, m[2]}, {m[3], m[4], 0.0f, m[5]}, {0.0f, 0.0f, 1.0f, 0.0f}};
                 Ui::detail::SetDrawMtx(mtx);
                 writer.SetCursor(x, y);
+                PlainRuns plain;
+                const TextRuns text = plain.view(sText, length);
                 if (clipOpen()) {
-                    (void)writer.Print(sText, static_cast< int >(length));
+                    (void)writer.PrintRuns(text, TextRunReader::begin(), TextRunReader::end(text));
                 } else {
                     Ui::Rect rect;
-                    writer.CalcStringRect(&rect, sText, static_cast< int >(length));
+                    writer.CalcRunsRect(&rect, text, TextRunReader::begin(), TextRunReader::end(text));
                     writer.SetCursorX(x + rect.GetWidth());
                 }
                 if (pAdvance != nullptr) {
-                    *pAdvance = writer.GetCursorX() - x;
+                    (void)luma_value_out(sKernel, pMod, pAdvance, f32(writer.GetCursorX() - x));
                 }
                 return LUMA_OK;
             }
@@ -909,7 +979,7 @@ namespace luma {
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                if (pOut == nullptr) {
+                if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                     return badArgument(pMod, pWhere, "out");
                 }
                 FontEntry* pEntry = nullptr;
@@ -917,24 +987,29 @@ namespace luma {
                 if (const s32 status = textArguments(pMod, pWhere, font, pText, size, wrap, &pEntry, &length); status != LUMA_OK) {
                     return status;
                 }
-                pOut->x = 0.0f;
-                pOut->y = 0.0f;
                 if (length == 0) {
+                    (void)luma_value_out(sKernel, pMod, pOut, LumaDrawVec2{0.0f, 0.0f});
                     return LUMA_OK;
                 }
                 Ui::WideTextWriter writer;
                 setupWriter(writer, fontNow(*pEntry), size, LUMA_DRAW_LEFT, wrap);
+                PlainRuns plain;
+                const TextRuns text = plain.view(sText, length);
                 Ui::Rect rect;
-                writer.CalcStringRect(&rect, sText, static_cast< int >(length));
-                pOut->x = rect.GetWidth();
-                pOut->y = rect.GetHeight();
+                writer.CalcRunsRect(&rect, text, TextRunReader::begin(), TextRunReader::end(text));
+                (void)luma_value_out(sKernel, pMod, pOut, LumaDrawVec2{rect.GetWidth(), rect.GetHeight()});
                 return LUMA_OK;
             }
 
-            int32_t svcClipPush(const LumaMod* pMod, const LumaDrawRect* pRect) {
+            int32_t svcClipPush(const LumaMod* pMod, const LumaDrawRect* pRectGiven) {
                 const char* const pWhere = "draw.clip_push";
                 if (const s32 status = enter2D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawRect pRectCopy;
+                const LumaDrawRect* const pRect = pRectGiven != nullptr ? &pRectCopy : nullptr;
+                if (pRectGiven != nullptr && sKernel->copy_in(pMod, &pRectCopy, pRectGiven, sizeof(pRectCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "rect");
                 }
                 if (pRect == nullptr || !finite(pRect->x) || !finite(pRect->y) || !finite(pRect->w) || !finite(pRect->h) ||
                     pRect->w < 0.0f || pRect->h < 0.0f) {
@@ -983,10 +1058,15 @@ namespace luma {
                 return LUMA_OK;
             }
 
-            int32_t svcTransformPush(const LumaMod* pMod, const float m[6]) {
+            int32_t svcTransformPush(const LumaMod* pMod, const float mGiven[6]) {
                 const char* const pWhere = "draw.transform_push";
                 if (const s32 status = enter2D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                float mCopy[6];
+                const float* const m = mGiven != nullptr ? mCopy : nullptr;
+                if (mGiven != nullptr && sKernel->copy_in(pMod, mCopy, mGiven, sizeof(mCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "m");
                 }
                 if (m == nullptr) {
                     return badArgument(pMod, pWhere, "m");
@@ -1027,22 +1107,25 @@ namespace luma {
                 return LUMA_OK;
             }
 
-            int32_t svcFont(const LumaMod* pMod, const char* pName, LumaDrawFont* pOut) {
+            int32_t svcFont(const LumaMod* pMod, const char* pNameGiven, LumaDrawFont* pOut) {
                 const char* const pWhere = "draw.font";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                if (pName == nullptr || pName[0] == 0 || strlen(pName) > 190) {
+                // The mod's name (1 to 190 bytes) and out through the kernel (M-029).
+                char name[191];
+                const char* const pName = name;
+                if (luma_text_in(sKernel, pMod, pNameGiven, name) != LUMA_OK || name[0] == 0) {
                     return badArgument(pMod, pWhere, "name");
                 }
-                if (pOut == nullptr) {
+                if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                     return badArgument(pMod, pWhere, "out");
                 }
                 const u32 hash = MR::getHashCode(pName);
                 FontEntry* pFree = nullptr;
                 u32 mine = 0;
                 for (u32 i = 0; i < sFontHigh; i++) {
-                    FontEntry& rEntry = sFonts[i];
+                    FontEntry& rEntry = sFonts.at(i);
                     if (rEntry.handle == 0) {
                         pFree = pFree == nullptr ? &rEntry : pFree;
                         continue;
@@ -1052,7 +1135,7 @@ namespace luma {
                     }
                     mine++;
                     if (rEntry.hash == hash && strcmp(rEntry.name, pName) == 0) {
-                        *pOut = rEntry.handle;
+                        (void)luma_value_out(sKernel, pMod, pOut, rEntry.handle);
                         return LUMA_OK;
                     }
                 }
@@ -1079,7 +1162,7 @@ namespace luma {
                         return LUMA_E_NOT_FOUND;
                     }
                 }
-                if (mine >= LUMA_DRAW_FONTS_MOST || (pFree == nullptr && sFontHigh == kMostFonts)) {
+                if (mine >= LUMA_DRAW_FONTS_MOST) {
                     char most[16];
                     nebula_snprintf(most, sizeof(most), "%u", LUMA_DRAW_FONTS_MOST);
                     report(pMod, pWhere, 104u, most, nullptr);
@@ -1090,7 +1173,15 @@ namespace luma {
                     return LUMA_E_MEMORY;
                 }
                 memcpy(pCopy, pName, strlen(pName) + 1);
-                FontEntry& rNew = pFree != nullptr ? *pFree : sFonts[sFontHigh++];
+                if (pFree == nullptr) {
+                    pFree = sFonts.reserve(sFontHigh);
+                    if (pFree == nullptr) {
+                        ::free(pCopy);
+                        return LUMA_E_MEMORY;
+                    }
+                    sFontHigh++;
+                }
+                FontEntry& rNew = *pFree;
                 rNew.handle = ++sNextHandle;
                 rNew.mod = pMod;
                 rNew.kind = kind;
@@ -1100,23 +1191,37 @@ namespace luma {
                 if (ModDraw* const pDraw = modDraw(pMod, true); pDraw != nullptr) {
                     pDraw->fonts++;
                 }
-                *pOut = rNew.handle;
+                (void)luma_value_out(sKernel, pMod, pOut, rNew.handle);
                 return LUMA_OK;
             }
 
             // A free texture slot, or null after the report (LUMA_E_LIMIT) when the mod or the service has no room.
-            Texture* textureSlot(const LumaMod* pMod, const char* pWhere, u64 bytes, ModDraw** ppDraw) {
+            Texture* textureSlot(const LumaMod* pMod, const char* pWhere, u64 bytes, ModDraw** ppDraw, s32* pStatus) {
+                *pStatus = LUMA_E_MEMORY;
                 ModDraw* const pDraw = modDraw(pMod, true);
                 Texture* pFree = nullptr;
                 for (u32 i = 0; i < sTextureHigh && pFree == nullptr; i++) {
-                    if (sTextures[i].handle == 0) {
-                        pFree = &sTextures[i];
+                    if (sTextures.at(i).handle == 0) {
+                        pFree = &sTextures.at(i);
                     }
                 }
-                if (pFree == nullptr && sTextureHigh < kMostTextures) {
-                    pFree = &sTextures[sTextureHigh++];
+                // The freed list keeps room for every slot, so freeing one needs no memory but in a frame that frees a
+                // slot twice.
+                if (pFree == nullptr && sFreedRoom <= sTextureHigh && !growFreed(sFreedRoom == 0u ? 64u : sFreedRoom * 2u)) {
+                    return nullptr;
                 }
-                if (pDraw == nullptr || pFree == nullptr || pDraw->textures >= LUMA_DRAW_TEXTURES_MOST) {
+                if (pFree == nullptr) {
+                    pFree = sTextures.reserve(sTextureHigh);
+                    if (pFree == nullptr) {
+                        return nullptr;
+                    }
+                    sTextureHigh++;
+                }
+                if (pDraw == nullptr) {
+                    return nullptr;
+                }
+                *pStatus = LUMA_E_LIMIT;
+                if (pDraw->textures >= LUMA_DRAW_TEXTURES_MOST) {
                     char most[16];
                     nebula_snprintf(most, sizeof(most), "%u", LUMA_DRAW_TEXTURES_MOST);
                     report(pMod, pWhere, 104u, most, nullptr);
@@ -1130,15 +1235,18 @@ namespace luma {
                 return pFree;
             }
 
-            int32_t svcTexture(const LumaMod* pMod, const char* pName, LumaDrawTexture* pOut) {
+            int32_t svcTexture(const LumaMod* pMod, const char* pNameGiven, LumaDrawTexture* pOut) {
                 const char* const pWhere = "draw.texture";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                if (pName == nullptr || pName[0] == 0 || strlen(pName) > 240) {
+                // The mod's name (1 to 240 bytes) and out through the kernel (M-029).
+                char name[241];
+                const char* const pName = name;
+                if (luma_text_in(sKernel, pMod, pNameGiven, name) != LUMA_OK || name[0] == 0) {
                     return badArgument(pMod, pWhere, "name");
                 }
-                if (pOut == nullptr) {
+                if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                     return badArgument(pMod, pWhere, "out");
                 }
                 // The store's file at the name: a texture the importer or the mod's cook wrote (NebulaTextureInfo).
@@ -1152,9 +1260,10 @@ namespace luma {
                     return LUMA_E_NOT_FOUND;
                 }
                 ModDraw* pDraw = nullptr;
-                Texture* const pSlot = textureSlot(pMod, pWhere, 0, &pDraw);
+                s32 status = LUMA_E_LIMIT;
+                Texture* const pSlot = textureSlot(pMod, pWhere, 0, &pDraw, &status);
                 if (pSlot == nullptr) {
-                    return LUMA_E_LIMIT;
+                    return status;
                 }
                 pSlot->info = ResTIMG::fromNative(*pInfo);
                 pSlot->texture = new GameTexture();
@@ -1166,7 +1275,7 @@ namespace luma {
                 pSlot->height = pSlot->info.mHeight;
                 pSlot->bytes = 0;
                 pDraw->textures++;
-                *pOut = pSlot->handle;
+                (void)luma_value_out(sKernel, pMod, pOut, pSlot->handle);
                 return LUMA_OK;
             }
 
@@ -1186,21 +1295,26 @@ namespace luma {
                 if ((flags & ~(LUMA_DRAW_TEXTURE_NEAREST | LUMA_DRAW_TEXTURE_REPEAT)) != 0) {
                     return badArgument(pMod, pWhere, "flags");
                 }
-                if (pOut == nullptr) {
+                if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                     return badArgument(pMod, pWhere, "out");
                 }
                 const u64 bytes = static_cast< u64 >(w) * h * 4u;
                 ModDraw* pDraw = nullptr;
-                Texture* const pSlot = textureSlot(pMod, pWhere, bytes, &pDraw);
+                s32 status = LUMA_E_LIMIT;
+                Texture* const pSlot = textureSlot(pMod, pWhere, bytes, &pDraw, &status);
                 if (pSlot == nullptr) {
-                    return LUMA_E_LIMIT;
+                    return status;
                 }
                 GameTexture* const pTexture = new GameTexture(w, h, NEBULA_TEXTURE_LINEAR_RGBA8);
                 if (pTexture->image() == nullptr) {
                     delete pTexture;
                     return LUMA_E_MEMORY;
                 }
-                memcpy(pTexture->image(), pRgba8, static_cast< size_t >(bytes));
+                // The mod's pixels through the kernel (M-029): w x h x 4 bytes it cannot all read are a wrong rgba8.
+                if (sKernel->copy_in(pMod, pTexture->image(), pRgba8, bytes) != LUMA_OK) {
+                    delete pTexture;
+                    return badArgument(pMod, pWhere, "rgba8");
+                }
                 RenderTexture::rewritten(pTexture->image(), static_cast< u32 >(bytes));
                 const u8 wrap = (flags & LUMA_DRAW_TEXTURE_REPEAT) != 0 ? NEBULA_WRAP_REPEAT : NEBULA_WRAP_CLAMP;
                 const u8 filter = (flags & LUMA_DRAW_TEXTURE_NEAREST) != 0 ? NEBULA_FILTER_NEAREST : NEBULA_FILTER_LINEAR;
@@ -1214,7 +1328,7 @@ namespace luma {
                 pSlot->bytes = bytes;
                 pDraw->textures++;
                 pDraw->textureBytes += bytes;
-                *pOut = pSlot->handle;
+                (void)luma_value_out(sKernel, pMod, pOut, pSlot->handle);
                 return LUMA_OK;
             }
 
@@ -1243,10 +1357,15 @@ namespace luma {
                     return badArgument(pMod, pWhere, "stride");
                 }
                 u8* const pImage = pTexture->texture->image();
+                // The mod's rows through the kernel (M-029): a row it cannot read stops the update there (the rows before
+                // it are in) and is a wrong rgba8.
                 const u8* const pFrom = static_cast< const u8* >(pRgba8);
                 for (u32 row = 0; row < h; row++) {
-                    memcpy(pImage + (static_cast< size_t >(y + row) * pTexture->width + x) * 4u,
-                           pFrom + static_cast< size_t >(row) * stride, static_cast< size_t >(w) * 4u);
+                    if (sKernel->copy_in(pMod, pImage + (static_cast< size_t >(y + row) * pTexture->width + x) * 4u,
+                                         pFrom + static_cast< size_t >(row) * stride, static_cast< u64 >(w) * 4u) != LUMA_OK) {
+                        RenderTexture::rewritten(pImage, static_cast< u32 >(pTexture->bytes));
+                        return badArgument(pMod, pWhere, "rgba8");
+                    }
                 }
                 RenderTexture::rewritten(pImage, static_cast< u32 >(pTexture->bytes));
                 return LUMA_OK;
@@ -1262,11 +1381,11 @@ namespace luma {
                     report(pMod, pWhere, 102u, nullptr, nullptr);
                     return LUMA_E_HANDLE;
                 }
-                if (pW != nullptr) {
-                    *pW = pTexture->width;
+                if (pW != nullptr && luma_value_out(sKernel, pMod, pW, uint32_t(pTexture->width)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "w");
                 }
-                if (pH != nullptr) {
-                    *pH = pTexture->height;
+                if (pH != nullptr && luma_value_out(sKernel, pMod, pH, uint32_t(pTexture->height)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "h");
                 }
                 return LUMA_OK;
             }
@@ -1322,11 +1441,21 @@ namespace luma {
                 rMaterial.setTexture(0, pTexture);
             }
 
-            int32_t svcLine3(const LumaMod* pMod, const LumaDrawVec3* pA, const LumaDrawVec3* pB, float thickness,
+            int32_t svcLine3(const LumaMod* pMod, const LumaDrawVec3* pAGiven, const LumaDrawVec3* pBGiven, float thickness,
                              LumaColor colour) {
                 const char* const pWhere = "draw.line3";
                 if (const s32 status = enter3D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawVec3 pACopy;
+                const LumaDrawVec3* const pA = pAGiven != nullptr ? &pACopy : nullptr;
+                if (pAGiven != nullptr && sKernel->copy_in(pMod, &pACopy, pAGiven, sizeof(pACopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "a");
+                }
+                LumaDrawVec3 pBCopy;
+                const LumaDrawVec3* const pB = pBGiven != nullptr ? &pBCopy : nullptr;
+                if (pBGiven != nullptr && sKernel->copy_in(pMod, &pBCopy, pBGiven, sizeof(pBCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "b");
                 }
                 if (!finite3(pA)) {
                     return badArgument(pMod, pWhere, "a");
@@ -1369,19 +1498,27 @@ namespace luma {
                 SiteMaterial material;
                 worldMaterial(material);
                 TypedDraw site(material, nullptr);
-                VertexPC* pVertex = site.vertices< VertexPC >(NEBULA_PRIMITIVE_QUADS, 4);
-                const Rgba8 tint(colour);
-                pVertex[0] = {pA->x - sx, pA->y - sy, pA->z - sz, tint};
-                pVertex[1] = {pB->x - sx, pB->y - sy, pB->z - sz, tint};
-                pVertex[2] = {pB->x + sx, pB->y + sy, pB->z + sz, tint};
-                pVertex[3] = {pA->x + sx, pA->y + sy, pA->z + sz, tint};
+                const f32 xs[4] = {pA->x - sx, pB->x - sx, pB->x + sx, pA->x + sx};
+                const f32 ys[4] = {pA->y - sy, pB->y - sy, pB->y + sy, pA->y + sy};
+                const f32 zs[4] = {pA->z - sz, pB->z - sz, pB->z + sz, pA->z + sz};
+                site.drawShape(quadShape(xs, ys, zs, colour, 0.0f, 0.0f, 1.0f, 1.0f), 6);
                 return LUMA_OK;
             }
 
-            int32_t svcTri3(const LumaMod* pMod, const LumaDrawVec3 points[3], const LumaColor colours[3]) {
+            int32_t svcTri3(const LumaMod* pMod, const LumaDrawVec3 pointsGiven[3], const LumaColor coloursGiven[3]) {
                 const char* const pWhere = "draw.tri3";
                 if (const s32 status = enter3D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawVec3 pointsCopy[3];
+                const LumaDrawVec3* const points = pointsGiven != nullptr ? pointsCopy : nullptr;
+                if (pointsGiven != nullptr && sKernel->copy_in(pMod, pointsCopy, pointsGiven, sizeof(pointsCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "points");
+                }
+                LumaColor coloursCopy[3];
+                const LumaColor* const colours = coloursGiven != nullptr ? coloursCopy : nullptr;
+                if (coloursGiven != nullptr && sKernel->copy_in(pMod, coloursCopy, coloursGiven, sizeof(coloursCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "colours");
                 }
                 if (points == nullptr || !finite3(&points[0]) || !finite3(&points[1]) || !finite3(&points[2])) {
                     return badArgument(pMod, pWhere, "points");
@@ -1395,10 +1532,10 @@ namespace luma {
                 SiteMaterial material;
                 worldMaterial(material);
                 TypedDraw site(material, nullptr);
-                VertexPC* pVertex = site.vertices< VertexPC >(NEBULA_PRIMITIVE_TRIANGLES, 3);
-                for (u32 i = 0; i < 3; i++) {
-                    pVertex[i] = {points[i].x, points[i].y, points[i].z, Rgba8(colours[i])};
-                }
+                const f32 xs[3] = {points[0].x, points[1].x, points[2].x};
+                const f32 ys[3] = {points[0].y, points[1].y, points[2].y};
+                const f32 zs[3] = {points[0].z, points[1].z, points[2].z};
+                site.drawShape(triangleShape(xs, ys, zs, colours), 3);
                 return LUMA_OK;
             }
 
@@ -1407,7 +1544,6 @@ namespace luma {
             // A model by name, made once a scene in the scene's arena (its memory goes with the scene) and drawn where a
             // mod asks at a world point: its base the matrix, its joints at rest, its own material copies with the
             // model's colours times the call's, in white light, through the service's own ItemBuffers right there.
-            const u32 kMeshesMost = 32;    // models made a scene, all mods together
             const u32 kMeshName = 248;
             const u32 kMeshColours = 8;    // a material's: material 0 1, ambient 0 1, constant 0 to 3
             const u32 cMissingModelCode = 621;  // content's block (references.md 4)
@@ -1420,19 +1556,58 @@ namespace luma {
                 u32 materials;
                 LumaColor applied;         // the colour its copies hold now
             };
-            MeshModel sMeshes[kMeshesMost];
+            // The scene's models, as many as mods draw (game thread): a table that grows, and an index of it by the
+            // name's hash (open addressing, entry + 1; 0 free) at most half full, made again when it grows or a scene
+            // ends (N-2061). A MeshModel* is used within one call only, so the table may move.
+            MeshModel* sMeshes = nullptr;
             u32 sMeshCount = 0;
+            u32 sMeshRoom = 0;
+            u32* sMeshIndex = nullptr;
+            u32 sMeshIndexSize = 0;  // a power of two, or 0
+
+            void indexMesh(u32 entry) {
+                u32 at = sMeshes[entry].hash & (sMeshIndexSize - 1u);
+                while (sMeshIndex[at] != 0) {
+                    at = (at + 1u) & (sMeshIndexSize - 1u);
+                }
+                sMeshIndex[at] = entry + 1u;
+            }
+
+            // The index made again for sMeshCount entries; false: no memory (the old index stays).
+            bool reindexMeshes(u32 size) {
+                u32* const pIndex = static_cast<u32*>(::calloc(size, sizeof(u32)));
+                if (pIndex == nullptr) {
+                    return false;
+                }
+                ::free(sMeshIndex);
+                sMeshIndex = pIndex;
+                sMeshIndexSize = size;
+                for (u32 i = 0; i < sMeshCount; i++) {
+                    indexMesh(i);
+                }
+                return true;
+            }
             ItemBuffer* sMeshOpa = nullptr;  // made once, in the permanent arena (file-scope pointers: no local statics)
             ItemBuffer* sMeshXlu = nullptr;
 
-            NebulaColor8* meshColour(Material* pMaterial, u32 which) {
+            // Colour `which` of a material: material 0 1, ambient 0 1, constant 0 to 3, in the console's bytes.
+            NebulaColor8 meshColour(const Material* pMaterial, u32 which) {
+                const MaterialSources& rSources = pMaterial->mSources;
+                return colorBytes(which < 2 ? rSources.getMaterialColor(which)
+                                  : which < 4 ? rSources.getAmbientColor(which - 2)
+                                              : rSources.getConstant(which - 4));
+            }
+
+            void setMeshColour(Material* pMaterial, u32 which, NebulaColor8 colour) {
+                f32 value[4];
+                colorFromBytes(colour, value);
                 if (which < 2) {
-                    return &pMaterial->mMaterialColor[which];
+                    pMaterial->mSources.setMaterialColor(which, value);
+                } else if (which < 4) {
+                    pMaterial->mSources.setAmbientColor(which - 2, value);
+                } else {
+                    pMaterial->mSources.setConstant(which - 4, value);
                 }
-                if (which < 4) {
-                    return &pMaterial->mAmbientColor[which - 2];
-                }
-                return &pMaterial->mConstants[which - 4];
             }
 
             // The scene's model of that name: made the first time (null: no room, no scene); its `model` null when the
@@ -1440,18 +1615,32 @@ namespace luma {
             MeshModel* meshOf(const char* pName, bool* pNew) {
                 *pNew = false;
                 const u32 hash = MR::getHashCode(pName) | 1u;
-                for (u32 i = 0; i < sMeshCount; i++) {
-                    if (sMeshes[i].hash == hash && strcmp(sMeshes[i].name, pName) == 0) {
-                        return &sMeshes[i];
+                for (u32 at = hash & (sMeshIndexSize - 1u); sMeshIndexSize != 0 && sMeshIndex[at] != 0; at = (at + 1u) & (sMeshIndexSize - 1u)) {
+                    MeshModel& rFound = sMeshes[sMeshIndex[at] - 1u];
+                    if (rFound.hash == hash && strcmp(rFound.name, pName) == 0) {
+                        return &rFound;
                     }
                 }
                 NebulaArena* const pScene = Arenas::scene();
-                if (sMeshCount == kMeshesMost || pScene == nullptr) {
+                if (pScene == nullptr) {
                     return nullptr;
                 }
-                MeshModel& rMesh = sMeshes[sMeshCount++];
+                if (sMeshCount == sMeshRoom) {
+                    const u32 room = sMeshRoom == 0 ? 32u : sMeshRoom * 2u;
+                    void* const pGrown = ::realloc(sMeshes, room * sizeof(MeshModel));
+                    if (pGrown == nullptr) {
+                        return nullptr;
+                    }
+                    sMeshes = static_cast<MeshModel*>(pGrown);
+                    sMeshRoom = room;
+                }
+                if ((sMeshCount + 1u) * 2u > sMeshIndexSize && !reindexMeshes(sMeshIndexSize == 0 ? 64u : sMeshIndexSize * 2u)) {
+                    return nullptr;
+                }
+                MeshModel& rMesh = sMeshes[sMeshCount];
                 memset(&rMesh, 0, sizeof(rMesh));
                 rMesh.hash = hash;
+                indexMesh(sMeshCount++);
                 memcpy(rMesh.name, pName, strlen(pName) + 1);
                 rMesh.applied = 0xFFFFFFFFu;
                 *pNew = true;
@@ -1477,7 +1666,7 @@ namespace luma {
                 for (u32 i = 0; i < count; i++) {
                     Material* const pMaterial = pModel->ownMaterial(i);
                     for (u32 k = 0; k < kMeshColours; k++) {
-                        rMesh.colours[i * kMeshColours + k] = *meshColour(pMaterial, k);
+                        rMesh.colours[i * kMeshColours + k] = meshColour(pMaterial, k);
                     }
                 }
                 rMesh.materials = count;
@@ -1495,11 +1684,12 @@ namespace luma {
                     Material* const pMaterial = rMesh.model->mMaterials[i];
                     for (u32 k = 0; k < kMeshColours; k++) {
                         const NebulaColor8& rWas = rMesh.colours[i * kMeshColours + k];
-                        NebulaColor8* const pNow = meshColour(pMaterial, k);
-                        pNow->r = static_cast< u8 >((rWas.r * m[0] + 127u) / 255u);
-                        pNow->g = static_cast< u8 >((rWas.g * m[1] + 127u) / 255u);
-                        pNow->b = static_cast< u8 >((rWas.b * m[2] + 127u) / 255u);
-                        pNow->a = static_cast< u8 >((rWas.a * m[3] + 127u) / 255u);
+                        NebulaColor8 now;
+                        now.r = static_cast< u8 >((rWas.r * m[0] + 127u) / 255u);
+                        now.g = static_cast< u8 >((rWas.g * m[1] + 127u) / 255u);
+                        now.b = static_cast< u8 >((rWas.b * m[2] + 127u) / 255u);
+                        now.a = static_cast< u8 >((rWas.a * m[3] + 127u) / 255u);
+                        setMeshColour(pMaterial, k, now);
                     }
                 }
                 rMesh.applied = colour;
@@ -1542,10 +1732,21 @@ namespace luma {
                 sMeshXlu->frameInit();
             }
 
-            int32_t svcMesh(const LumaMod* pMod, const char* pModel, const float matrix[12], LumaColor colour) {
+            int32_t svcMesh(const LumaMod* pMod, const char* pModelGiven, const float matrixGiven[12], LumaColor colour) {
                 const char* const pWhere = "draw.mesh";
                 if (const s32 status = enter3D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                // The mod's model name (shorter than kMeshName) and matrix through the kernel (M-029).
+                char model[kMeshName];
+                const char* const pModel = pModelGiven != nullptr ? model : nullptr;
+                if (pModelGiven != nullptr && luma_text_in(sKernel, pMod, pModelGiven, model) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "model");
+                }
+                float matrixCopy[12];
+                const float* const matrix = matrixGiven != nullptr ? matrixCopy : nullptr;
+                if (matrixGiven != nullptr && sKernel->copy_in(pMod, matrixCopy, matrixGiven, sizeof(matrixCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "matrix");
                 }
                 if (pModel == nullptr || pModel[0] == '\0' || strlen(pModel) >= kMeshName) {
                     return badArgument(pMod, pWhere, "model");
@@ -1558,13 +1759,15 @@ namespace luma {
                         return badArgument(pMod, pWhere, "matrix");
                     }
                 }
+                // No scene (between two, while one ends): no model can be made, said as outside a world point (M-072).
+                if (Arenas::scene() == nullptr) {
+                    report(pMod, pWhere, cOutsideCode, nullptr, nullptr);
+                    return LUMA_E_STATE;
+                }
                 bool made = false;
                 MeshModel* const pMesh = meshOf(pModel, &made);
                 if (pMesh == nullptr) {
-                    char most[16];
-                    nebula_snprintf(most, sizeof(most), "%u", kMeshesMost);
-                    report(pMod, pWhere, 104u, most, nullptr);
-                    return LUMA_E_LIMIT;
+                    return LUMA_E_MEMORY;  // no memory for one more model
                 }
                 if (pMesh->model == nullptr) {
                     if (made) {
@@ -1581,11 +1784,16 @@ namespace luma {
                 return LUMA_OK;
             }
 
-            int32_t svcBillboard(const LumaMod* pMod, LumaDrawTexture texture, const LumaDrawVec3* pPos, float w, float h,
+            int32_t svcBillboard(const LumaMod* pMod, LumaDrawTexture texture, const LumaDrawVec3* pPosGiven, float w, float h,
                                  LumaColor colour) {
                 const char* const pWhere = "draw.billboard";
                 if (const s32 status = enter3D(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                LumaDrawVec3 pPosCopy;
+                const LumaDrawVec3* const pPos = pPosGiven != nullptr ? &pPosCopy : nullptr;
+                if (pPosGiven != nullptr && sKernel->copy_in(pMod, &pPosCopy, pPosGiven, sizeof(pPosCopy)) != LUMA_OK) {
+                    return badArgument(pMod, pWhere, "pos");
                 }
                 if (!finite3(pPos)) {
                     return badArgument(pMod, pWhere, "pos");
@@ -1618,12 +1826,10 @@ namespace luma {
                 SiteMaterial material;
                 worldImageMaterial(material, pDrawn, static_cast< u8 >(colour & 0xFFu));
                 TypedDraw site(material, nullptr);
-                VertexPCT* pVertex = site.vertices< VertexPCT >(NEBULA_PRIMITIVE_QUADS, 4);
-                const Rgba8 tint(static_cast< u8 >(colour >> 24), static_cast< u8 >(colour >> 16), static_cast< u8 >(colour >> 8), 255);
-                pVertex[0] = {pPos->x - rx + ux, pPos->y - ry + uy, pPos->z - rz + uz, tint, 0.0f, 0.0f};
-                pVertex[1] = {pPos->x + rx + ux, pPos->y + ry + uy, pPos->z + rz + uz, tint, 1.0f, 0.0f};
-                pVertex[2] = {pPos->x + rx - ux, pPos->y + ry - uy, pPos->z + rz - uz, tint, 1.0f, 1.0f};
-                pVertex[3] = {pPos->x - rx - ux, pPos->y - ry - uy, pPos->z - rz - uz, tint, 0.0f, 1.0f};
+                const f32 xs[4] = {pPos->x - rx + ux, pPos->x + rx + ux, pPos->x + rx - ux, pPos->x - rx - ux};
+                const f32 ys[4] = {pPos->y - ry + uy, pPos->y + ry + uy, pPos->y + ry - uy, pPos->y - ry - uy};
+                const f32 zs[4] = {pPos->z - rz + uz, pPos->z + rz + uz, pPos->z + rz - uz, pPos->z - rz - uz};
+                site.drawShape(quadShape(xs, ys, zs, colour, 0.0f, 0.0f, 1.0f, 1.0f), 6);
                 return status;
             }
 
@@ -1661,19 +1867,6 @@ namespace luma {
                 {cNothingPushedCode, "Draw.NothingPushed", {"where", nullptr, nullptr, nullptr}},
             };
 
-            // ---- A point's call through the kernel (the guard names "draw event <point>") ----
-
-            struct PointCall {
-                LumaDrawFn fn;
-                void* user;
-                const LumaDrawScreen* screen;
-            };
-
-            void pointTrampoline(void* pUser, const LumaEvent* pEvent) {
-                (void)pEvent;
-                const PointCall* const pCall = static_cast< const PointCall* >(pUser);
-                pCall->fn(pCall->user, pCall->screen);
-            }
 
             // ---- The provider ----
 
@@ -1689,14 +1882,14 @@ namespace luma {
                     }
                 }
                 for (u32 i = 0; i < sTextureHigh; i++) {
-                    if (sTextures[i].handle != 0 && sTextures[i].mod == pMod) {
-                        freeTexture(sTextures[i]);
+                    if (sTextures.at(i).handle != 0 && sTextures.at(i).mod == pMod) {
+                        freeTexture(sTextures.at(i));
                     }
                 }
                 for (u32 i = 0; i < sFontHigh; i++) {
-                    if (sFonts[i].handle != 0 && sFonts[i].mod == pMod) {
-                        ::free(sFonts[i].name);
-                        memset(&sFonts[i], 0, sizeof(sFonts[i]));
+                    if (sFonts.at(i).handle != 0 && sFonts.at(i).mod == pMod) {
+                        ::free(sFonts.at(i).name);
+                        memset(&sFonts.at(i), 0, sizeof(sFonts.at(i)));
                     }
                 }
                 if (ModDraw* const pDraw = modDraw(pMod, false); pDraw != nullptr) {
@@ -1707,6 +1900,7 @@ namespace luma {
             void registered(void* pUser, const LumaServiceKernel* pKernel) {
                 (void)pUser;
                 sKernel = pKernel;
+                sSubtitleSlot = Frame::newSlot();
             }
 
             const LumaServiceProvider cProvider = {
@@ -1724,34 +1918,27 @@ namespace luma {
             };
         }  // namespace
 
-        void subtitle(const char16_t* pText) {
-            if (pText == nullptr || pText[0] == 0) {
+        void subtitle(const TextRuns& rText) {
+            // The message's first page, as the game shows a message.
+            const TextRunPos begin = TextRunReader::normal(rText, TextRunReader::begin());
+            const TextRunPos end = MR::findRunsPageEnd(rText, begin);
+            if (end == begin) {
                 return;
             }
             Ui::Font* const pFont = MR::getCinemaFont();
             if (pFont == nullptr) {
                 return;
             }
-            // The length as the game measures a message: a tag's data may hold a zero unit, so the words end where the
-            // tags say, not at the first zero.
-            u32 length = static_cast< u32 >(MR::getStringLengthWithMessageTag(pText));
-            if (length > LUMA_DRAW_TEXT_BYTES_MOST) {
-                length = LUMA_DRAW_TEXT_BYTES_MOST;
-            }
             LumaDrawScreen screen;
             screenNow(screen, LUMA_DRAW_HUD_AFTER);
             MR::setupScreen2D();
-            if (sSubtitleSlot == 0) {
-                sSubtitleSlot = Frame::newSlot();
-            }
             Frame::setObject(sSubtitleSlot, 0);
             Ui::WideTextWriter writer;
             setupWriter(writer, pFont, cSubtitleSize, LUMA_DRAW_CENTRE, screen.safe_w * cSubtitleWidth);
-            // The game's message tags (a colour, a wait, a sound) in the words take no room and draw nothing.
-            MessageTagSkipTagProcessor tags;
-            writer.SetTagProcessor(&tags);
+            // The game's message tags (a colour, a wait, a sound) in the words take no room and draw nothing: the
+            // writer's own processor meets a tag so.
             Ui::Rect rect;
-            writer.CalcStringRect(&rect, pText, static_cast< int >(length));
+            writer.CalcRunsRect(&rect, rText, begin, end);
             const f32 x = screen.w * 0.5f;
             const f32 y = screen.h - cSubtitleBottom - rect.GetHeight();
             const f32 mtx[3][4] = {{1.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 0.0f}};
@@ -1768,7 +1955,7 @@ namespace luma {
                 writer.SetTextColor(tint);
                 writer.Setup();
                 writer.SetCursor(x + offset, y + offset);
-                (void)writer.Print(pText, static_cast< int >(length));
+                (void)writer.PrintRuns(rText, begin, end);
             }
         }
 
@@ -1777,8 +1964,19 @@ namespace luma {
             if (point >= kPoints || sHandlerCount[point] == 0 || sKernel == nullptr) {
                 return;
             }
-            // Bottom of the Mods list first: the top one draws over.
-            const u32 count = sHandlerCount[point];
+            // Bottom of the Mods list first: the top one draws over. The copy grows here only: a handler that adds one
+            // (at any point) grows its point's list, never the copy being called.
+            u32 count = sHandlerCount[point];
+            if (count > sCallingRoom) {
+                Handler* const pGrown = static_cast<Handler*>(::realloc(sCalling, count * sizeof(Handler)));
+                if (pGrown != nullptr) {
+                    sCalling = pGrown;
+                    sCallingRoom = count;
+                } else {
+                    nebula_log("LumaDraw: no memory to call all %u mods drawing at point %u; the first %u draw\n", count, point, sCallingRoom);
+                    count = sCallingRoom;
+                }
+            }
             for (u32 i = 0; i < count; i++) {
                 sCalling[i] = sHandlers[point][i];
                 sCalling[i].order = sKernel->mod_order(sCalling[i].mod);
@@ -1792,8 +1990,7 @@ namespace luma {
                 }
                 sCalling[j] = moving;
             }
-            f32 projection[7];
-            Frame::getProjectionv(projection);
+            const u32 before = Frame::viewId();
             const bool flat = is2D(point);
             LumaDrawScreen screen;
             screenNow(screen, point);
@@ -1810,9 +2007,6 @@ namespace luma {
                 }
                 ModDraw* const pDraw = modDraw(rHandler.mod, true);
                 if (pDraw != nullptr) {
-                    if (pDraw->slots[point] == 0) {
-                        pDraw->slots[point] = Frame::newSlot();
-                    }
                     Frame::setObject(pDraw->slots[point], 0);
                 }
                 sMod = rHandler.mod;
@@ -1822,12 +2016,9 @@ namespace luma {
                 sTransformDepth = 0;
                 const f32 identity[6] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
                 memcpy(sTransforms[0], identity, sizeof(identity));
-                PointCall call = {rHandler.fn, rHandler.user, &screen};
-                LumaEvent event = {};
-                event.size = sizeof(LumaEvent);
-                event.kind = point;
-                event.status = LUMA_OK;
-                (void)sKernel->call(rHandler.mod, LUMA_DRAW_NAME, pointTrampoline, &call, &event);
+                // Called by the guard itself, which names "draw event <point>".
+                (void)sKernel->call_words(rHandler.mod, LUMA_DRAW_NAME, point, reinterpret_cast<const void*>(rHandler.fn),
+                                          reinterpret_cast<uintptr_t>(rHandler.user), reinterpret_cast<uintptr_t>(&screen));
                 // What it left pushed is let go: the next mod starts from the screen.
                 if (sClipDepth != 0 && flat) {
                     MR::setDefaultViewportAndScissor();
@@ -1838,7 +2029,7 @@ namespace luma {
             sModDraw = nullptr;
             sClipDepth = 0;
             sTransformDepth = 0;
-            Frame::setProjectionv(projection);
+            Frame::useViewId(before);
             if (flat) {
                 MR::setDefaultViewportAndScissor();
             }
@@ -1883,6 +2074,12 @@ namespace luma {
                 kept++;
             }
             sMeshCount = kept;
+            if (sMeshIndexSize != 0) {
+                memset(sMeshIndex, 0, sMeshIndexSize * sizeof(u32));
+                for (u32 i = 0; i < sMeshCount; i++) {
+                    indexMesh(i);
+                }
+            }
         }
 
         const LumaMod* inWorld() {
@@ -1896,10 +2093,11 @@ namespace luma {
         s32 adoptTarget(const LumaMod* pMod, const char* pWhere, GameTexture* pTexture, u32 w, u32 h, LumaHandle* pOut) {
             const u64 bytes = static_cast< u64 >(w) * h * 4u;
             ModDraw* pDraw = nullptr;
-            Texture* const pSlot = textureSlot(pMod, pWhere, bytes, &pDraw);
+            s32 status = LUMA_E_LIMIT;
+            Texture* const pSlot = textureSlot(pMod, pWhere, bytes, &pDraw, &status);
             if (pSlot == nullptr) {
                 delete pTexture;
-                return LUMA_E_LIMIT;
+                return status;
             }
             pSlot->texture = pTexture;
             pSlot->handle = ++sNextHandle;
@@ -1920,6 +2118,74 @@ namespace luma {
             return pTexture != nullptr && pTexture->target ? pTexture->texture : nullptr;
         }
 
+        s32 stageModel(const LumaMod* pMod, const char* pWhere, const char* pName) {
+            if (Arenas::scene() == nullptr) {
+                report(pMod, pWhere, cOutsideCode, nullptr, nullptr);
+                return LUMA_E_STATE;
+            }
+            bool made = false;
+            MeshModel* const pMesh = meshOf(pName, &made);
+            if (pMesh == nullptr) {
+                return LUMA_E_MEMORY;
+            }
+            if (pMesh->model == nullptr) {
+                if (made) {
+                    say(pMod, cMissingModelCode, "Content.MissingModel", pName, "found", pName, nullptr, nullptr);
+                }
+                return LUMA_E_NOT_FOUND;
+            }
+            return LUMA_OK;
+        }
+
+        bool stageBound(const char* pName, Vec* pMiddle, f32* pRadius) {
+            if (Arenas::scene() == nullptr) {
+                return false;
+            }
+            bool made = false;
+            MeshModel* const pMesh = meshOf(pName, &made);
+            if (pMesh == nullptr || pMesh->model == nullptr) {
+                return false;
+            }
+            const ModelData* const pData = pMesh->model->getModelData();
+            if (pData->getJointCount() == 0) {
+                return false;
+            }
+            const Joint* const pRoot = pData->getJointAt(0);
+            const Vec* const pMin = pRoot->getMin();
+            const Vec* const pMax = pRoot->getMax();
+            const f32 dx = pMax->x - pMin->x, dy = pMax->y - pMin->y, dz = pMax->z - pMin->z;
+            pMiddle->x = (pMin->x + pMax->x) * 0.5f;
+            pMiddle->y = (pMin->y + pMax->y) * 0.5f;
+            pMiddle->z = (pMin->z + pMax->z) * 0.5f;
+            *pRadius = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz);
+            // A box with no size (a file that kept none): the joint's own radius, else a unit.
+            if (!(*pRadius > 0.0f) || *pRadius != *pRadius) {
+                const f32 radius = pRoot->getRadius();
+                *pRadius = radius > 0.0f && radius == radius ? radius : 1.0f;
+            }
+            return true;
+        }
+
+        bool stageDraw(const char* pName, const Mtx base, LumaColor colour) {
+            if (Arenas::scene() == nullptr) {
+                return false;
+            }
+            bool made = false;
+            MeshModel* const pMesh = meshOf(pName, &made);
+            if (pMesh == nullptr || pMesh->model == nullptr) {
+                return false;
+            }
+            float matrix[12];
+            for (u32 r = 0; r < 3; r++) {
+                for (u32 c = 0; c < 4; c++) {
+                    matrix[r * 4 + c] = base[r][c];
+                }
+            }
+            meshColours(*pMesh, colour);
+            meshDraw(*pMesh, matrix);
+            return true;
+        }
+
         void dropTarget(const LumaMod* pMod, LumaHandle handle) {
             Texture* const pTexture = textureOf(pMod, handle);
             if (pTexture != nullptr && pTexture->target) {
@@ -1930,5 +2196,23 @@ namespace luma {
         const LumaServiceProvider* provider() {
             return &cProvider;
         }
+
+        u32 primitivesLastFrame(const LumaMod* pMod) {
+            const ModDraw* const pDraw = modDraw(pMod, false);
+            if (pDraw == nullptr) {
+                return 0;
+            }
+            // The last whole frame: this one is still drawing.
+            const u32 last = NebulaFrameClock::count() - 1u;
+            return pDraw->frame == last ? pDraw->primitives : pDraw->lastFrame == last ? pDraw->lastPrimitives : 0u;
+        }
     }  // namespace draw
 }  // namespace luma
+
+extern "C" {
+// The primitives `mod` drew in the last whole frame: a figure of mods 1.2's stats, found by the host by name. Game
+// thread.
+NEBULA_GAME_API uint32_t luma_draw_primitives(const LumaMod* pMod) {
+    return luma::draw::primitivesLastFrame(pMod);
+}
+}

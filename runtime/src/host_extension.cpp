@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/host_extension.h"
+#include "galaxy/path_text.h"
 
 #include <algorithm>
 #include <array>
@@ -37,8 +38,11 @@ bool g_motor = false;              // an extension takes the motor (NEBULA_EXT_C
 std::uint8_t g_motor_given = 0u;   // the strength it was last given
 std::uint32_t g_vram_budget_mb = 0u;
 std::uint32_t g_disc_read_delay_us = 0u;
+std::uint32_t g_read_ahead_delay_steps = 0u;
 std::uint32_t g_save_write_delay_us = 0u;
+std::uint32_t g_worker_threads = 0u;
 std::uint32_t g_device_rebuild_delay_ms = 0u;
+std::uint32_t g_run_all = 0u;
 
 void* load_library(const std::filesystem::path& file, std::string& error) {
 #if defined(_WIN32)
@@ -71,7 +75,7 @@ NebulaExtensionAttach find_attach(void* library) {
 
 bool attach(std::span<const std::filesystem::path> files, const NebulaHostForExtension& host, std::string& error) {
     for (const std::filesystem::path& file : files) {
-        const std::string name = file.filename().string();
+        const std::string name = galaxy::path_text(file.filename());
         if (g_count == kMostExtensions) {
             error = name + ": more than " + std::to_string(kMostExtensions) + " extensions";
             return false;
@@ -123,8 +127,13 @@ bool attach(std::span<const std::filesystem::path> files, const NebulaHostForExt
             g_vram_budget_mb = kept.vram_budget_mb;
         }
         g_disc_read_delay_us = std::max(g_disc_read_delay_us, kept.disc_read_delay_us);
+        g_read_ahead_delay_steps = std::max(g_read_ahead_delay_steps, kept.read_ahead_delay_steps);
         g_save_write_delay_us = std::max(g_save_write_delay_us, kept.save_write_delay_us);
+        if (kept.worker_threads != 0u && (g_worker_threads == 0u || kept.worker_threads < g_worker_threads)) {
+            g_worker_threads = kept.worker_threads;
+        }
         g_device_rebuild_delay_ms = std::max(g_device_rebuild_delay_ms, kept.device_rebuild_delay_ms);
+        g_run_all = g_run_all != 0u || kept.run_all != 0u ? 1u : 0u;
     }
     return true;
 }
@@ -145,8 +154,20 @@ std::uint32_t disc_read_delay_us() noexcept {
     return g_disc_read_delay_us;
 }
 
+std::uint32_t read_ahead_delay_steps() noexcept {
+    return g_read_ahead_delay_steps;
+}
+
 std::uint32_t save_write_delay_us() noexcept {
     return g_save_write_delay_us;
+}
+
+std::uint32_t worker_threads() noexcept {
+    return g_worker_threads;
+}
+
+std::uint32_t run_all() noexcept {
+    return g_run_all;
 }
 
 std::uint32_t device_rebuild_delay_ms() noexcept {
@@ -185,6 +206,35 @@ const void* service(const char* name, std::uint32_t major, std::uint32_t minor) 
 
 std::uint32_t flags() noexcept {
     return g_flags;
+}
+
+bool attached() noexcept {
+    return g_count != 0u;
+}
+
+bool takes_achievements() noexcept {
+    for (std::size_t i = 0; i < g_count; ++i) {
+        if (g_extensions[i].on_achievement_unlocked != nullptr || g_extensions[i].on_achievements_catalog != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void achievement_unlocked(const char* event_json) noexcept {
+    for (std::size_t i = 0; i < g_count; ++i) {
+        if (g_extensions[i].on_achievement_unlocked != nullptr) {
+            g_extensions[i].on_achievement_unlocked(g_extensions[i].user, event_json);
+        }
+    }
+}
+
+void achievements_catalog(const char* catalog_json) noexcept {
+    for (std::size_t i = 0; i < g_count; ++i) {
+        if (g_extensions[i].on_achievements_catalog != nullptr) {
+            g_extensions[i].on_achievements_catalog(g_extensions[i].user, catalog_json);
+        }
+    }
 }
 
 void frame(const NebulaExtensionFrame& frame) noexcept {
@@ -230,6 +280,11 @@ bool controls(const NebulaExtensionFrame& frame, NebulaExtensionControls& contro
             controls.pointer_x = one.pointer_x;
             controls.pointer_y = one.pointer_y;
         }
+        if (one.has_look != 0u) {
+            controls.has_look = 1u;
+            controls.look_x = one.look_x;
+            controls.look_y = one.look_y;
+        }
     }
     return true;
 }
@@ -251,6 +306,22 @@ const char* picture_path(std::uint64_t game_frame, std::uint32_t kind) noexcept 
         }
     }
     return path;
+}
+
+std::uint32_t render_paths(std::uint64_t game_frame, std::uint32_t& new_groups) noexcept {
+    new_groups = 0u;
+    for (std::size_t i = 0; i < g_count; ++i) {
+        if (g_extensions[i].render_paths == nullptr) {
+            continue;
+        }
+        std::uint32_t groups = 0u;
+        const std::uint32_t mode = g_extensions[i].render_paths(g_extensions[i].user, game_frame, &groups);
+        if (mode != NEBULA_EXT_PATHS_DEFAULT && mode <= NEBULA_EXT_PATHS_NEW) {
+            new_groups = mode == NEBULA_EXT_PATHS_OLD ? 0u : groups;
+            return mode;
+        }
+    }
+    return NEBULA_EXT_PATHS_DEFAULT;
 }
 
 bool hears_sound() noexcept {

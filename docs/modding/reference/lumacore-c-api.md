@@ -20,10 +20,9 @@ Header: `native/include/luma.h`.
 | Name | Value | Description |
 |---|---|---|
 | `LUMA_API` | `1` | The layout version. A struct with a `size` field grows only at its end, and each side reads only what both sizes cover. A struct without one (`LumaFunction`, `LumaCall`, `LumaImport`, `LumaExport`, `LumaOverride`, `LumaTable`) keeps its layout for every mod whose `LumaModInfo`.api is 1; a game that changes one reads and writes the old layout for such a mod. Enum values and LumaCore's order never change. |
-| `LUMA_MAX_MODS` | `256` | The most mods with code that may be on at once. |
 | `LUMA_OPTIONAL` | `1` |  |
 | `LUMA_MAKE_DEAD` | `1` | Made, then dead (makeActorDead) until something makes it appear; actors only. |
-| `LUMA_REPORT_OUT_OF_MEMORY` | `1` | `Hook.OutOfMemory`: args[0] the size; luma.h's `new` then stops the game. |
+| `LUMA_REPORT_OUT_OF_MEMORY` | `1` | `Hook.OutOfMemory`: args[0] the size; luma.h's `new` then traps, a fault the guard turns the mod off for (the game goes on). |
 | `LUMA_EXPORT` | `__declspec(dllexport)` |  |
 | `LUMA_EXPORT` | `__attribute__((visibility("default")))` |  |
 | `LUMA_C_EXTERN` | `extern "C"` |  |
@@ -96,7 +95,7 @@ One call of a hooked function.
 | Name | Description |
 |---|---|
 | `const LumaFunction* function` |  |
-| `void** args` | As `LumaFunction`.invoke takes them; a hook may change what they point at. |
+| `void** args` | As `LumaFunction`.invoke takes them; a hook may change what they point at. A `const char *` the functions file marks `in` may be a caller's text that lives only during the call: a hook that keeps it keeps a copy. |
 | `void* result` | Where the result is, or goes; null for a constructor or destructor. Zero (a class: as its default constructor makes it; a reference: a null pointer) until a hook or the function writes it. |
 | `uint32_t next` | The kernel's. |
 | `uint32_t ran` | The kernel's: whether the function's own code ran, and the deepest wrap entered. |
@@ -209,7 +208,7 @@ The kernel's own, said for a mod by LumaCore (not passed to report): 2 `Hook.NoR
 | `const LumaImport* imports` |  |
 | `uint32_t import_count` |  |
 | `int32_t (*start)(const LumaCore* core, const LumaMod* mod)` | After every slot is filled. Non-zero: the mod could not start and is left off. May be null. |
-| `void (*stop)(void)` | When the mod is taken out, after its hooks are: other threads may still be inside one until the game's grace ends, so it frees nothing they read (memory from `alloc` and its globals go after the grace). From stop and finish (and after a start that refused), hook, define_class, alias_class, set_number, set_table and make_gravity refuse (-1, or null), said in the log: what the mod added then would outlive it. May be null. |
+| `void (*stop)(void)` | When the mod is taken out, after its hooks are: other threads may still be inside its code (a hook, an override of its class, a library's `call_mod` of a function it gave) until the game's grace ends, so it frees nothing they read (memory from `alloc`, its globals and its library go after the grace). From stop and finish (and after a start that refused), hook, define_class, alias_class, set_number, set_table and make_gravity refuse (-1, or null), said in the log: what the mod added then would outlive it. May be null. |
 | `void (*begin)(const LumaCore* core, const LumaMod* mod)` | Luma.h's, filled by `LUMA_MOD`: before `start`, it keeps the core for `new` and runs the C++ globals' constructors (the system's loader runs none). |
 | `void (*finish)(void)` | Luma.h's: after the grace, the destructors `atexit` took, the last first; then the game frees the mod's memory and closes its library. |
 | `const LumaExport* exports` | A library mod's functions for the mods that need it (kind 6 imports); none for most mods. |
@@ -338,7 +337,7 @@ Takes out a hook this mod added (in its imports or with `hook`): the same functi
 void* alloc(const LumaMod* mod, uint64_t size, uint64_t align);
 ```
 
-Memory for the mod, `size` bytes aligned to `align` (a power of two up to 65536), counted on the **Mods** page and freed when the mod is taken out. Null: none left (the mod says so). From any thread.
+Memory for the mod, `size` bytes aligned to `align` (a power of two up to 65536), counted on the **Mods** page and freed when the mod is taken out. Null: none left (the mod says so). From any thread. A write in front of a block or past its end is found when the block is freed or the mod taken out: the mod is turned off (MEMORY, the mod log's Memory.WrittenBefore or Memory.WrittenAfter) and the game goes on.
 
 ### `free`
 
@@ -354,7 +353,7 @@ Gives back what `alloc` gave this mod; null does nothing.
 void report(const LumaMod* mod, const char* file, uint32_t line, uint32_t code, const char* const* args, uint32_t arg_count);
 ```
 
-Something went wrong in the mod's code at `file`:`line`. `code` picks the words: 900 to 9999 lumart's (Script.S0901...), args {0}, {1}... in order; 1 to 99 the kernel's and luma.h's own (`LUMA_REPORT_`*). Said once in the game's log and kept for the **Mods** page in the player's language; repeats are counted. Args are UTF-8 and copied; at most 8 are kept. From any thread.
+Something went wrong in the mod's code at `file`:`line`. `code` picks the words: 900 to 9999 are LumaScript's run-time errors (`Script.S0901` and on), with the args as {0}, {1}... in order; 1 to 99 are LumaCore's own (`LUMA_REPORT_`*). Said once in the game's log and kept for the **Mods** page in the player's language; repeats are counted. Args are UTF-8 and copied; at most 8 are kept. From any thread.
 
 ### `own_class`
 
@@ -362,7 +361,7 @@ Something went wrong in the mod's code at `file`:`line`. `code` picks the words:
 int32_t own_class(const LumaMod* mod, const void* object);
 ```
 
-Objects (objects contract). The object's own class (the most derived), from the object or any of its polymorphic subobjects: its number (class_of's). -1: object is null. -2: its class has no row (no name a mod can write). -3: not a game object the kernel can read (the object or its vtable pointer not aligned as a pointer; on Windows, a locator that is not one). -2 and -3 are reported for `mod`, once each. Any thread.
+Objects (objects contract). The object's own class (the most derived), from the object or any of its polymorphic subobjects: its number (class_of's). -1: object is null. -2: its class has no row (no name a mod can write). -3: not a game object the kernel can read (the object or its vtable pointer not aligned as a pointer, memory that is not there, as for an object kept past its scene; on Windows, a locator that is not one). -2 and -3 are reported for `mod`, once each. Any thread.
 
 ### `as_class`
 
@@ -394,7 +393,7 @@ The function row the object's own class runs for that virtual, or null: no row (
 int32_t call_method(const LumaMod* mod, const void* object, const char* name, const char* signature, void** args, void* result);
 ```
 
-Method() with the adjustment done: sets args[0] to `object` as the declaring class, then invokes (args may be null for a virtual with no parameters). 0: called; -1: no such virtual, or args null for one with parameters; -2: the object is not of that class (or ambiguous (reported)); -3: not readable (reported). The thread the call may run on is the called function's.
+Method() with the adjustment done: sets args[0] to `object` as the declaring class, then invokes (args may be null for a virtual with no parameters, result null for one that returns void). 0: called; -1: no such virtual, args null for one with parameters, or result null for one with a result; -2: the object is not of that class (or ambiguous (reported)); -3: not readable (reported). The thread the call may run on is the called function's.
 
 ### `keep`
 
@@ -466,7 +465,7 @@ Writes `size` bytes at `offset` in the table for the mod. When the mod goes, the
 int32_t make(const LumaMod* mod, const char* name, uint32_t count, const LumaMakePlace* place, uint32_t flags, void** objects);
 ```
 
-Objects (classes contract, "make"): `count` objects by a name the factory makes (a game object's, a mod class's, a mod's object: as a stage places it, its changes and replacements applied), each made and initialized as a placed one, at `place[i]` (null: the origin, unturned, scale 1, every argument -1). While the scene makes its objects (from a hook that runs then: after StageDataHolder::initPlacementMario, a class's init) or once it is made (during play: each object then takes its after-placement step in this call); they stand in the main stage and live as long as the scene; made inside another object's init, they join that placement's view group. Flags: `LUMA_MAKE_DEAD`. Each object's address in objects[i] (objects may be null). Returns the count made (fewer when a creator makes nothing, said), or -1 the factory makes nothing by that name, -2 its files are not in this game, -3 not on the game thread, no scene, or the scene is starting, -4 a bad argument (count not 1 to 1024, a place smaller than `LumaMakePlace` or not finite, an unknown flag) or no memory. Every refusal is said in the log with the name.
+Objects (classes contract, "make"): `count` objects by a name the factory makes (a game object's, a mod class's, a mod's object: as a stage places it, its changes and replacements applied), each made and initialized as a placed one, at `place[i]` (null: the origin, unturned, scale 1, every argument -1). While the scene makes its objects (from a hook that runs then: after StageDataHolder::initPlacementMario, a class's init) or once it is made (during play: each object then takes its after-placement step in this call); they stand in the main stage and live as long as the scene; made inside another object's init, they join that placement's view group. Flags: `LUMA_MAKE_DEAD`. Each object's address in objects[i] (objects may be null). Returns the count made (fewer when a creator makes nothing, said), or -1 the factory makes nothing by that name, -2 its files are not in this game, -3 not on the game thread, no scene, or the scene is starting, -4 a bad argument (count not 1 to 29826104, a place smaller than `LumaMakePlace` or not finite, an unknown flag) or no memory. Every refusal is said in the log with the name.
 
 ### `alias_class`
 
@@ -516,6 +515,38 @@ A library's call of code another mod gave it (a callback it keeps). `fn(a0, a1, 
 | `-4` | `fn` is in no running mod's code, or `mod` is null (said in the log; not called). |
 
 Any thread. A call costs a guarded call's boundary more than a plain call; the measured cost is in `docs/plan/PROGRESS-AGENT-2.md`.
+
+### `can_call`
+
+```c
+int32_t can_call(const LumaFunction* function);
+```
+
+Whether everything a game function needs is there now: its scene objects, the player, the save files (the game's self-description, `luma_functions.json` "needs"). `1`: all there, so a call of it made now on the game thread is made. `0`: one is missing (the call would give its type's empty value and say `Call.NotNow`), or not on the game thread, or `function` is not one of the game's function rows (null, or not from `function` or `function_at`). Nothing is said. LumaScript's `if can(F) { }` is this test.
+
+### `holds`
+
+```c
+int32_t holds(const char* set);
+```
+
+Whether a set of needs that handlers prove holds now (`luma_functions.json` "guarantees"): `"system"` (the save files and the comet scheduler), `"stage"` (a game scene whose making is finished, and its scene objects that every stage makes), `"player"` (a stage, and the player's actor). `1`: it holds; `0`: it does not, or not on the game thread; `-1`: no set has that name, or a null name. The handlers that run only while a set holds are in [Lifecycle](lumascript/lifecycle.md).
+
+### `weak`
+
+```c
+uint64_t weak(const LumaMod* mod, const void* object);
+```
+
+A weak reference to a game object: a handle that reads the object while it lives and null once it is gone. `object` may be any part of a game object; the handle is for its `NameObj`. Every mod gets the same handle for the same object while it lives. `0`: `object` is null or no `NameObj`, or no memory (said in the log). The kernel keeps one table for every mod and empties it as objects go (the object's destructor, `NebulaArena::free` of its block, or the end of its arena), so referring to objects adds no hook. LumaScript's `ref<C>` is made with it. Any thread.
+
+### `weak_get`
+
+```c
+const void* weak_get(uint64_t handle);
+```
+
+The object a `weak` handle refers to, as its `NameObj`, while it lives; null once it is gone, for `0`, or for a handle `weak` never gave. Any thread.
 
 ## Further reading
 

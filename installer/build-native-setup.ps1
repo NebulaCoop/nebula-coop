@@ -34,6 +34,11 @@ saves and the settings and installs this version (installer\native\setup_engine.
   -ShippedMods  a folder of the .luma files that come with the game (LumaKit, from LumaLink's `lumalink build` and
           `lumalink pack` of its lumakit folder): installed as luma\mods, where the game installs them into the
           player's mods folder at start
+  -AuthenticodeCert  the SHA-1 thumbprint of a code-signing certificate in this PC's store (installer\authenticode.ps1):
+          every program and library in the payload that has no valid signature yet, the install root's Nebula.exe and
+          Setup itself are signed with it, before the payload is packed and before the release-key signature, so
+          Windows Smart App Control runs them (it refuses unsigned ones it does not know: error 4551)
+  -TimestampServer  the RFC 3161 time-stamp server the Authenticode signatures use (the certificate authority's)
 
 Requires Git, Python, Rust (stable, MSVC target) and Visual Studio 2022 with the C++ tools. Cargo builds into
 CARGO_TARGET_DIR when it is set, else target\ in this tree.
@@ -53,7 +58,9 @@ param(
     [switch]$UiSnapshots,
     # The release key's private half (RSA XML). Updates run only a Setup it signed; the default is the release key's
     # usual place. -SigningKey '' builds an unsigned Setup.
-    [string]$SigningKey = (Join-Path $env:USERPROFILE '.nebula-release-key\nebula-release-private.xml')
+    [string]$SigningKey = (Join-Path $env:USERPROFILE '.nebula-release-key\nebula-release-private.xml'),
+    [string]$AuthenticodeCert = '',
+    [string]$TimestampServer = ''
 )
 $ErrorActionPreference = 'Stop'
 if ($env:NEBULA_MODS -eq 'OFF') { $NoMods = $true }
@@ -61,6 +68,8 @@ if (-not $NoMods -and (-not $Names -or -not $ShippedMods)) { throw '-Names and -
 $installer = Split-Path -Parent $PSCommandPath
 $repo = Split-Path -Parent $installer
 $native = Join-Path $installer 'native'
+. (Join-Path $installer 'authenticode.ps1')
+if ($AuthenticodeCert) { [void](Get-AuthenticodeCertificate $AuthenticodeCert); [void](Find-SignTool) }
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $repo 'dist' }
 if (-not $SetupName) { $SetupName = if ($Version -match '-beta\.') { 'Nebula-Beta-Setup.exe' } else { 'Nebula-Setup.exe' } }
 if ($Version -notmatch '^\d+\.\d+\.\d+(-beta\.\d+)?$') { throw "The version must be MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-beta.N: $Version" }
@@ -162,7 +171,15 @@ try {
     foreach ($name in 'luma', 'luma_types\luma_types.json', 'luma_types\luma_functions.json', 'luma_types\luma_numbers.json', 'smg_game.luma-placement.json', 'smg_game.luma-self.json') {
         if (-not (Test-Path -LiteralPath (Join-Path $Names $name))) { throw "The names folder has no $name" }
     }
-    Copy-Item -Recurse -Path (Join-Path $Names 'luma\*') -Destination $luma
+    # Of the build's luma\ tree only the function rows and the JSON descriptions ship, each in its folder: beside each
+    # .rows the build keeps the unit's instrumented copy and nine side files it was made from (MODQA-013), which
+    # neither the game nor LumaLink reads and which no package may carry.
+    $lumaBuilt = (Resolve-Path -LiteralPath (Join-Path $Names 'luma')).Path
+    foreach ($file in Get-ChildItem -LiteralPath $lumaBuilt -Recurse -File | Where-Object { $_.Extension -in '.rows', '.json' }) {
+        $to = Join-Path $luma $file.FullName.Substring($lumaBuilt.Length).TrimStart('\')
+        New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $to
+    }
     foreach ($name in 'luma_types\luma_types.json', 'luma_types\luma_functions.json', 'luma_types\luma_numbers.json', 'smg_game.luma-placement.json', 'smg_game.luma-self.json') {
         Copy-Item -LiteralPath (Join-Path $Names $name) -Destination $luma
     }
@@ -191,6 +208,12 @@ try {
     if (-not $shipped.Count) { throw "The shipped mods folder has no .luma file: $ShippedMods" }
     New-Item -ItemType Directory -Force (Join-Path $luma 'mods') | Out-Null
     foreach ($file in $shipped) { Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $luma 'mods') }
+    # luma\ holds rows, JSON, the SDK and the shipped mods, nothing else (no source, no build inputs).
+    $stray = @(Get-ChildItem -LiteralPath $luma -Recurse -File | Where-Object {
+        $_.Extension -notin '.rows', '.json' -and -not $_.FullName.StartsWith((Join-Path $luma 'sdk\')) -and
+        -not $_.FullName.StartsWith((Join-Path $luma 'mods\'))
+    })
+    if ($stray.Count) { throw "luma\ would ship $($stray.Count) files that are no rows, description, SDK or mod, first $($stray[0].FullName)" }
     }
 
     # build_info.h: what Setup and the install root's Nebula.exe know of this release.
@@ -216,6 +239,22 @@ inline constexpr unsigned kStoreVersion = $storeVersion;
     [IO.File]::WriteAllText($textTable, ((@($rows[0]) + @($rows | Where-Object { $_.StartsWith('L.') })) -join "`n"), $utf8)
 
     . (Join-Path $repo 'tools\enter_msvc_environment.ps1')
+
+    # The Visual C++ runtime the programs link to (vcruntime140, msvcp140 and their parts), installed beside them:
+    # Microsoft's app-local deployment, so no PC needs the redistributable installed first and the install for one
+    # account asks for no administrator. vccorlib140 (C++/CX) is left out: nothing uses it and it imports WinRT, which
+    # Windows 7 lacks. The Universal C Runtime is Windows' own (on Windows 7 and 8.1 an update, KB2999226, which Setup's
+    # requirement check asks for).
+    $crtRoot = if ($env:VCToolsRedistDir) { Join-Path $env:VCToolsRedistDir 'x64' } else { '' }
+    $crtFolder = if ($crtRoot -and (Test-Path -LiteralPath $crtRoot)) {
+        Get-ChildItem -LiteralPath $crtRoot -Directory -Filter 'Microsoft.VC*.CRT' | Sort-Object Name | Select-Object -Last 1
+    } else { $null }
+    if (-not $crtFolder) { throw "The Visual C++ runtime's redistributable folder was not found (VCToolsRedistDir: '$env:VCToolsRedistDir')." }
+    $crtFiles = @(Get-ChildItem -LiteralPath $crtFolder.FullName -Filter '*.dll' | Where-Object { $_.Name -notlike 'vccorlib*' })
+    foreach ($name in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll') {
+        if (-not ($crtFiles | Where-Object { $_.Name -eq $name })) { throw "$($crtFolder.FullName) has no $name." }
+    }
+    foreach ($file in $crtFiles) { Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $app $file.Name) }
 
     # nebula-import with the C runtime linked in (Setup runs it on PCs without the Visual C++ runtime) and its file
     # details: the program (Setup's import and cook) and the library (the game cooks mods' files with it).
@@ -245,6 +284,11 @@ inline constexpr unsigned kStoreVersion = $storeVersion;
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
     Copy-Item -LiteralPath (Join-Path $targetDir 'dist\nebula-import.exe') -Destination (Join-Path $app 'nebula-import.exe')
     Copy-Item -LiteralPath (Join-Path $targetDir 'dist\nebula_import.dll') -Destination (Join-Path $app 'nebula_import.dll')
+    # What LumaLink matches this Nebula by (luma\target.json) and what it serves (luma\capabilities.json), read from the
+    # luma folder's own self-description and services list by the importer just built.
+    if (-not $NoMods) {
+        Invoke-Checked (Join-Path $app 'nebula-import.exe') @('luma-target', $luma, $Version)
+    }
 
     # The native programs. miniz (third_party/miniz) reads and writes Setup's zip files.
     $miniz = Join-Path $repo 'third_party\miniz'
@@ -269,9 +313,21 @@ inline constexpr unsigned kStoreVersion = $storeVersion;
     New-Item -ItemType Directory -Force (Split-Path -Parent $start) | Out-Null
     Invoke-Checked link.exe ($linkFlags + @("/OUT:$start", $startRes, $objects['start'], $objects['text'], $objects['common']))
 
+    if ($AuthenticodeCert) {
+        $binaries = @(Get-ChildItem -LiteralPath (Join-Path $work 'payload') -Recurse -File |
+            Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object { $_.FullName })
+        Invoke-Authenticode $binaries $AuthenticodeCert $TimestampServer
+    }
+
+    # Every program and library Setup installs loads on Windows 7 SP1 x64 as it ships (tools/check_win7_imports.py), but
+    # D3D12\D3D12Core.dll: the Agility SDK's runtime, which only Windows 10's own d3d12.dll loads.
+    $payloadRoot = Join-Path $work 'payload'
+    $programFiles = @(Get-ChildItem -LiteralPath $payloadRoot -Recurse -File |
+        Where-Object { $_.Extension -in '.exe', '.dll' -and $_.Directory.Name -ne 'D3D12' } | ForEach-Object { $_.FullName })
+    Invoke-Checked python (@('-X', 'utf8', '-I', (Join-Path $repo 'tools\check_win7_imports.py')) + $programFiles)
+
     # The payload: one zip, entries named with '/', stored as they are where packing gains nothing.
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-    $payloadRoot = Join-Path $work 'payload'
     $payload = Join-Path $work 'payload.zip'
     $stream = [IO.File]::Open($payload, [IO.FileMode]::CreateNew)
     $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create)
@@ -290,7 +346,10 @@ inline constexpr unsigned kStoreVersion = $storeVersion;
     $setupRes = Write-Resources 'Nebula-Setup' 'NebulaCoop Setup' $SetupName $true @($payloadLine, $textLine)
     $setup = Join-Path $OutputDirectory $SetupName
     Invoke-Checked link.exe ($linkFlags + @("/OUT:$setup", $setupRes, $objects['setup'], $objects['setup_engine'], $objects['text'], $objects['common'], $objects['archive'], $objects['ui'], $objects['miniz']))
+    Invoke-Checked python @('-X', 'utf8', '-I', (Join-Path $repo 'tools\check_win7_imports.py'), $setup)
 
+    # Setup's Authenticode signature comes before its hash and the release-key signature, which cover the signed file.
+    if ($AuthenticodeCert) { Invoke-Authenticode @($setup) $AuthenticodeCert $TimestampServer }
     $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "$SetupName $Version ($commit) $hash"
     if ($SigningKey -and (Test-Path -LiteralPath $SigningKey)) {

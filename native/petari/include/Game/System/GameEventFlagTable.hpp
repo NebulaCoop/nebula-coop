@@ -44,14 +44,18 @@ namespace GameEventFlagTable {
     s32 calcExclamationGalaxyNum();
     // Rows a mod adds: only before the table is first read. false: its name can't be told from a row already there.
     bool addGalaxy(const char* pGalaxyName);
+    // Whether no row has this name (the game's or one added).
+    bool isNameFree(const char* pName);
     void setFlag(const char*, u8, u16, u16, const char*, const char*);
     bool addHungryLuma(const char* pGalaxyName, s32 slot, s32 starBits);
     const char* getExclamationGalaxyNameFromIndex(int);
     bool isExist(const char*);
     int getIndex(const GameEventFlag*);
     bool isDependedAnother(const char*, const char*);
+    // The first saved flag of a save hash, as an old file's flag chunk keeps it; -1 for none.
     int getIndexFromHashCode(u16);
-    // The 15-bit hash a save keeps for a flag of this name: of its Shift-JIS bytes, as saves have always held it.
+    // The 15-bit hash the console's flag chunk (a version 4 Nebula.sav, a GameData.bin) keeps for a flag of this name: of
+    // its Shift-JIS bytes. Read only to convert such a file.
     u16 getSaveHash(const char* pName);
     s32 calcSpecialPowerStarNum(const char*);
     s32 getStarPieceNumToOpenExclamationGalaxy(const char*);

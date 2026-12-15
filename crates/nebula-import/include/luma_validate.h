@@ -113,7 +113,8 @@ LumaReport* luma_validate(const LumaValidateInput* input);
    form, cut short, changed), luma_report_invalid saying why. Never null; give it back to luma_report_free. */
 LumaReport* luma_report_read_kept(const uint8_t* kept, uint64_t kept_size);
 /* 0: every rule ran; 1: a start's check; 2: read by luma_report_read_kept; -1: the input was not valid
-   (luma_report_invalid says why, in English). */
+   (luma_report_invalid says why, in English); -2: the check could not finish (a fault of its own, or the game's
+   self-description did not read): its one finding, an L807 Error, refuses the mod; nothing is kept. */
 int32_t luma_report_state(const LumaReport* report);
 const char* luma_report_invalid(const LumaReport* report);
 uint32_t luma_report_count(const LumaReport* report);
@@ -129,7 +130,49 @@ const char* luma_report_not_checked_at(const LumaReport* report, uint32_t index,
 const uint8_t* luma_report_kept(const LumaReport* report, uint64_t* size);
 /* The mod's id and version from its luma.json; null when not given well formed. */
 const char* luma_report_id(const LumaReport* report);
+
+/* A post program's text (draw.post_register) checked as the cook checks a screen pass's HLSL: the words it may not
+   write, #include and the other directives, the loops' turns. 0: it passes; 1: refused, the reason (English) in `why`,
+   cut to `capacity` bytes with its NUL. */
+int32_t luma_post_check(const uint8_t* text, uint64_t size, char* why, uint32_t capacity);
 const char* luma_report_version(const LumaReport* report);
+/* How far the mod reaches: 0 assets only, 1 data and stages, 2 code importing only services and other mods' functions,
+   3 code importing the game's own functions, hooks, records or fields. -1 with no report (luma_report_state below 0, or
+   a kept report read alone). A tier-0 mod runs on any later Nebula; 1 to 3 run there once the player turns on its
+   compatibility, and only when this check passed against the running game. */
+int32_t luma_report_tier(const LumaReport* report);
+
+/* A .lumas modpack (pack.json 1.0) checked against the running game as luma_validate checks a mod: the pack's rules
+   (L900 to L912) and each bundled member's own check, every finding in one report (a member's `file` is
+   "mods/<name>.luma!<entry>"). `input->path` is the .lumas or an installed pack's folder; kept, options and position are
+   not read. Never null: read it with the luma_report_* functions (luma_report_id and _version are the pack's; nothing is
+   kept) and the luma_pack_* below; give it back to luma_report_free. */
+LumaReport* luma_validate_pack(const LumaValidateInput* input);
+
+typedef struct LumaPackMember {
+    uint32_t size;               /* sizeof(LumaPackMember), set by the caller */
+    const char* id;
+    const char* version;
+    const char* file;            /* "mods/<name>.luma"; null for an external member */
+    const char* url;             /* an external member's https address; null for a bundled one */
+    const char* sha256;          /* 64 lower-case hex digits, as pack.json gives it */
+    const char* role;            /* null: none */
+    const char* note;            /* null: none */
+    uint32_t required;
+    uint32_t enabled_by_default;
+    int32_t checked;             /* 1 its own check passed, 0 it failed, -1 not checked (external, or its bytes unread) */
+} LumaPackMember;
+
+/* The members in pack order (0 for a report not of luma_validate_pack); member `index` into *out: 0, or -1 for a null
+   out, a size below the struct's or an index past the count. Texts live as long as the report. */
+uint32_t luma_pack_member_count(const LumaReport* report);
+int32_t luma_pack_member_at(const LumaReport* report, uint32_t index, LumaPackMember* out);
+/* The pack's name (null: none read); 1 when it plays from its own saves ("saves": "own"). */
+const char* luma_pack_name(const LumaReport* report);
+uint32_t luma_pack_saves_own(const LumaReport* report);
+/* The option values pack.json sets: how many, and each as the member's id, the option's key and the value as text. */
+uint32_t luma_pack_option_count(const LumaReport* report);
+int32_t luma_pack_option_at(const LumaReport* report, uint32_t index, const char** member, const char** key, const char** value);
 /* The service number `index` (0 first) that the mod's entry library for `platform` imports without LUMA_OPTIONAL, in
    import order, each once: its name; null past the last. The same after a start's check that took the kept report. A
    permissioned service's permission is its name (services-registry 9). */
@@ -139,6 +182,19 @@ const char* luma_report_required_service(const LumaReport* report, const char* p
 uint32_t luma_report_after_start(const LumaReport* report, uint32_t index, const char** class_name, const char** file,
                                  uint32_t* line);
 void luma_report_free(LumaReport* report);
+
+/* Which installed mods each mod's check against the others reads (M-103): those of its id, of the ids it conflicts
+   with or takes over, those declaring a conflict with it, its chain of needs, those changing what it changes, and every
+   mod giving scenario cells. Checked against those alone, in their order with `position` counting those above it, a mod
+   gets the findings it gets against the whole list. */
+typedef struct LumaCross LumaCross;
+/* The plan for installed[0..count] in list order (`on` is not read), each kept report read once. Null when it could
+   not be made: check each mod against every other. Give it back to luma_cross_free. */
+LumaCross* luma_cross_plan(const LumaInstalledMod* installed, uint32_t count);
+/* Mod `index`'s: the indexes into the plan's list, lowest first, their number in *count; null with 0 past the last. Valid
+   until luma_cross_free. */
+const uint32_t* luma_cross_of(const LumaCross* cross, uint32_t index, uint32_t* count);
+void luma_cross_free(LumaCross* cross);
 
 /* A refusal said as the validator says its findings (the cook's `failed` facts): rule `code`'s
    message with its parameters, names[i] = values[i]. A value "T:<text>" (or one with neither prefix) is a literal,
@@ -151,6 +207,26 @@ const char* luma_validate_message(uint16_t code, const char* const* names, const
    else the whole message. As luma_validate_message otherwise. */
 const char* luma_validate_reason(uint16_t code, const char* const* names, const char* const* values, uint32_t count,
                                  const char* language);
+
+/* A .lumas made from installed mods (the Mods page's EXPORT .LUMAS; CONTRACT-M1-M2 6). One member: its luma.json id
+   and version, its installed folder (folder != 0; its .luma is made from the files a .luma may hold, in a fixed order
+   and time, so the same files give the same bytes) or its .luma file as it is, and how the pack lists it. */
+typedef struct LumaExportMember {
+    uint32_t size; /* sizeof(LumaExportMember) */
+    const char* id;
+    const char* version;
+    const char* source;
+    uint32_t folder;
+    uint32_t required;
+    uint32_t enabled_by_default;
+    const char* role; /* or null */
+} LumaExportMember;
+/* Writes the .lumas to `out` (UTF-8): pack.json from `head`, a JSON object holding every key of pack.json but "mods",
+   which is made here (each member at mods/<id>.luma with its SHA-256), then the members. Written beside `out` and
+   renamed in place at the end: a failed export leaves nothing. 0 when written; -1 with the reason in
+   luma_export_error (English; valid until the next call on the same thread). */
+int32_t luma_export_pack(const char* out, const char* head, const LumaExportMember* members, uint32_t count);
+const char* luma_export_error(void);
 
 #ifdef __cplusplus
 }

@@ -4,10 +4,12 @@
 //! - NSND, the sound archive (AudioRes/SMR.szs, the disc's BAA): the sound table (BST) and its names (BSTN) as one tree,
 //!   the effect programs (BSC) as one NSEQ, the instrument banks (IBNK) as NBNK, the wave systems (WSYS) as NWBK.
 //! - NSEQ, a sequence program (the BSC, and each BMS of AudioRes/Seqs/JaiSeq.arc): its operations decoded along every
-//!   path from its entries, immediate branch targets as operation indices. The program's bytes stay for the tables,
-//!   envelopes and filters the operations name.
-//! - NMES, the Me phrases (AudioRes/Info/JaiMe.arc's BME): the program's bytes, and per entry its start and the tracks
-//!   it can have alive at once.
+//!   path from its entries, immediate branch targets as operation indices, a send's mix word as its bus, curves and
+//!   panner flag, filter coefficients and levels as floats. The program's bytes stay for the byte tables the operations
+//!   name; the FIR sets and the envelopes (their levels as floats) follow them.
+//! - NMES, the Me phrases (AudioRes/Info/JaiMe.arc's BME): per entry its start and the tracks it can have alive at once,
+//!   the levels the operations set as floats, and the program's bytes, each level operand the index of its float.
+//! - NBNK, an instrument bank: its records, and each oscillator's envelopes with their levels as floats.
 //!
 //! What the console read past its own arrays is refused here, so the game never has to check it.
 
@@ -16,15 +18,15 @@ use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const SEQ_MAGIC: &[u8; 4] = b"NSEQ";
-const SEQ_VERSION: u32 = 2;
+const SEQ_VERSION: u32 = 5;
 const BANK_MAGIC: &[u8; 4] = b"NBNK";
-const BANK_VERSION: u32 = 1;
+const BANK_VERSION: u32 = 2;
 const WAVE_BANK_MAGIC: &[u8; 4] = b"NWBK";
-const WAVE_BANK_VERSION: u32 = 1;
+const WAVE_BANK_VERSION: u32 = 3;
 const ARCHIVE_MAGIC: &[u8; 4] = b"NSND";
-const ARCHIVE_VERSION: u32 = 1;
+const ARCHIVE_VERSION: u32 = 3;
 const ME_MAGIC: &[u8; 4] = b"NMES";
-const ME_VERSION: u32 = 2;
+const ME_VERSION: u32 = 4;
 
 /// Where the game finds a wave system's AW files.
 const WAVE_FOLDER: &str = "/AudioRes/Waves/";
@@ -171,8 +173,11 @@ enum Code {
 
 /// SeqOp::cRegisterForm: written with the register prefix.
 const REGISTER_FORM: u16 = 0x8000;
-/// The console's track had 16 children and a channel 8 note slots.
+/// A return's fall-back where no operation is at its next byte.
+const NO_OPERATION: u32 = u32::MAX;
+/// The console's track had 16 children, 16 ports and a channel 8 note slots.
 const CHILDREN: u32 = 16;
+const PORTS: u32 = 16;
 const NOTE_SLOTS: u32 = 8;
 
 /// An operation from 0xA0 up as the console's parser reads it: its code, operand count and operand widths, two bits an
@@ -447,7 +452,19 @@ fn decode_program(b: &[u8], roots: &[usize]) -> Result<Program> {
             Code::NoteOn if op.registers & 1 == 0 && op.args[0] >= NOTE_SLOTS => {
                 bail!("note slot {} at {at:#x} (the console had {NOTE_SLOTS})", op.args[0])
             }
+            // A port the track's own (the child forms hold the child and the port in four bits each).
+            Code::ReadPort | Code::WritePort | Code::CheckImport | Code::CheckExport | Code::ParentWritePort | Code::ParentReadPort
+                if op.registers & 1 != 0 =>
+            {
+                bail!("a port named by a register at {at:#x}")
+            }
+            Code::ReadPort | Code::WritePort | Code::CheckImport | Code::CheckExport | Code::ParentWritePort | Code::ParentReadPort
+                if op.args[0] >= PORTS =>
+            {
+                bail!("port {} at {at:#x} (a track has {PORTS})", op.args[0])
+            }
             Code::InterruptTable => bail!("an interrupt table at {at:#x}"),
+            Code::InterruptOn | Code::InterruptTimer => bail!("an interrupt turned on at {at:#x} (a program has no interrupt table)"),
             Code::JumpTable | Code::CallTable => {
                 if op.registers & 2 != 0 {
                     bail!("a branch table at an address in a register at {at:#x}");
@@ -494,6 +511,11 @@ fn decode_program(b: &[u8], roots: &[usize]) -> Result<Program> {
     for i in 0..program.ops.len() {
         if falls(program.ops[i].code) && program.ops.get(i + 1).map(|n| n.at) != Some(program.ops[i].end) {
             bail!("the operation at {:#x} runs into the program's end", program.ops[i].at);
+        }
+        // Where a return with no call goes on: the operation at its next byte, or none.
+        if program.ops[i].code == Code::Return {
+            let next = program.ops[i].args[0] as usize;
+            program.ops[i].args[0] = program.index.get(&next).copied().unwrap_or(NO_OPERATION);
         }
         for &a in branch_args(program.ops[i].code) {
             let target = program.ops[i].args[a] as usize;
@@ -594,27 +616,245 @@ fn stack_bound(program: &Program, entry: u32) -> Result<u32> {
     Ok(most)
 }
 
-/// The points of the envelope an envelope operation names (6 bytes each), through the first whose mode (0xD, 0xE, 0xF) ends it.
-fn envelope_points(data: &[u8], op: &Op) -> Result<u32> {
-    if op.registers & 2 != 0 {
-        bail!("an envelope at an address in a register at {:#x}", op.at);
-    }
-    let start = op.args[1] as usize;
-    let mut points = 0u32;
+/// The authored points of the envelope at `start` (6 bytes each, big-endian: mode, time, Q15 value), through the first
+/// whose mode (0xD, 0xE, 0xF) ends it.
+fn envelope_at(data: &[u8], start: usize) -> Result<Vec<[u16; 3]>> {
+    let mut points = Vec::new();
     loop {
-        let mode = be16(data, start + 6 * points as usize).with_context(|| format!("the envelope of {:#x} at {start:#x}", op.at))? as i16;
-        be16(data, start + 6 * points as usize + 4).with_context(|| format!("the envelope of {:#x} at {start:#x}", op.at))?;
-        points += 1;
-        if mode >= 0xd {
+        let at = start + 6 * points.len();
+        let point = [be16(data, at)? as u16, be16(data, at + 2)? as u16, be16(data, at + 4)? as u16];
+        points.push(point);
+        if point[0] as i16 >= 0xd {
             return Ok(points);
         }
     }
 }
 
+/// Envelope points as the game reads them (SeqPoint, 8 bytes each at a 4-byte boundary): mode, time, and the level as a
+/// float (the authored value over 32768, exactly), or for a loop (mode 0xD) the index of the point it goes back to.
+fn put_envelope(out: &mut Vec<u8>, points: &[[u16; 3]]) {
+    align(out, 4);
+    for &[mode, time, value] in points {
+        put16(out, mode);
+        put16(out, time);
+        let value = f32::from(value as i16);
+        putf32(out, if mode as i16 == 0xd { value } else { value / 32768.0 });
+    }
+}
+
+/// The points of the envelope an envelope operation names, through the first whose mode ends it.
+fn envelope_points(data: &[u8], op: &Op) -> Result<u32> {
+    if op.registers & 2 != 0 {
+        bail!("an envelope at an address in a register at {:#x}", op.at);
+    }
+    let start = op.args[1] as usize;
+    let points = envelope_at(data, start).with_context(|| format!("the envelope of {:#x} at {start:#x}", op.at))?;
+    size32(points.len(), "envelope points")
+}
+
+/// A byte parameter's value as the level it stands for: the byte as the high byte of a Q15 value, its low byte the byte's
+/// seven bits again below a set top bit, over 32767.
+fn byte_level(byte: u32) -> f32 {
+    let mut value = (byte << 8) as u16 as i16;
+    if byte & 0x80 == 0 {
+        value |= (byte << 1) as u16 as i16;
+    }
+    f32::from(value) / 32767.0
+}
+
 /// A program as NSEQ: its bytes `data`, entered at the byte offsets of `groups`.
-fn program_file(data: &[u8], groups: &[Vec<usize>]) -> Result<Vec<u8>> {
+/// The mixer's buses (NEBULA_AUDIO_BUSES, native/include/nebula_game_api.h); the driver's bus numbers are the mixer's.
+const BUSES: u32 = 12;
+/// The mix word that puts a note on the surround panner instead of its sends.
+const PANNER_WORD: u32 = 0xFFFF;
+
+/// A send's mix word (bus << 8 | first curve << 4 | second curve, or the panner word) as the send operation's arguments 1
+/// to 4: bus, first curve, second curve, panner (SoundSend, native/petari/include/Game/Sound/SoundSend.hpp). Curves: 0
+/// none, 1 pan, 2 effect send, 3 rear, 5 to 7 the same reversed. A bus past the mixer's or another curve is refused (the
+/// game's programs have none).
+pub(crate) fn send_record(word: u32) -> Result<[u32; 4]> {
+    if word == PANNER_WORD {
+        return Ok([0, 0, 0, 1]);
+    }
+    let (bus, first, second) = (word >> 8, word >> 4 & 0xF, word & 0xF);
+    if bus >= BUSES {
+        bail!("a send to bus {bus} (mix word {word:#x}; the mixer has {BUSES})");
+    }
+    for curve in [first, second] {
+        if !matches!(curve, 0..=3 | 5..=7) {
+            bail!("a send with curve {curve} (mix word {word:#x})");
+        }
+    }
+    Ok([bus, first, second, 0])
+}
+
+/// A DSP coefficient (a 16-bit two's complement fraction of 32768) as the float it stands for, exactly.
+fn coefficient(value: u32) -> f32 {
+    f32::from(value as u16 as i16) / 32768.0
+}
+
+/// The table of 16-bit or wider values a register-table operation at `i` reads, as host-order 32-bit values appended to
+/// `data`: its entries from its address to the next operation's start (or the program's end), `width` bytes each as
+/// authored. Its offset and its count.
+fn type_table(program: &Program, data: &mut Vec<u8>, authored: usize, i: usize, width: usize) -> Result<(u32, u32)> {
+    let op = &program.ops[i];
+    if op.registers & 4 != 0 {
+        bail!("a table at an address in a register at {:#x}", op.at);
+    }
+    let base = op.args[2] as usize;
+    let next = program.ops.iter().map(|o| o.at).find(|at| *at >= base).unwrap_or(authored);
+    let count = next.min(authored).saturating_sub(base) / width;
+    if count == 0 {
+        bail!("a table at {base:#x} with no entry (the operation at {:#x})", op.at);
+    }
+    let values = (0..count).map(|e| be(&data[..authored], base + width * e, width)).collect::<Result<Vec<_>>>()?;
+    align(data, 4);
+    let at = size32(data.len(), "a program")?;
+    for v in values {
+        put32(data, v);
+    }
+    Ok((at, size32(count, "a table")?))
+}
+
+/// Every table and setting of `program` in the forms the game reads, host order: each send as send_record, an IIR set's
+/// four coefficients, a parameter's level, an envelope's scale and an ADSR's sustain level as float bits; appended to
+/// `data` (the authored bytes stay for the byte tables), once per source: each FIR set as eight floats and each envelope
+/// as SeqPoint records (put_envelope; 4-byte boundary), each
+/// branch table as its operation indices and each register table of values wider than a byte as 32-bit values (4-byte
+/// boundary), its operation naming the byte offset (and a table's operation its count: JumpTable and CallTable in
+/// argument 2, RegTable in argument 4). A value read from a register where the cook must know it is refused (none of the
+/// game's programs has one).
+fn type_settings(program: &mut Program, data: &mut Vec<u8>) -> Result<()> {
+    let authored = data.len();
+    let mut fir_sets: HashMap<u32, u32> = HashMap::new();
+    let mut envelopes: HashMap<u32, u32> = HashMap::new();
+    for i in 0..program.ops.len() {
+        match program.ops[i].code {
+            Code::JumpTable | Code::CallTable => {
+                align(data, 4);
+                let at = size32(data.len(), "a program")?;
+                let entries = &program.tables[&i];
+                for t in entries {
+                    put32(data, *t);
+                }
+                let count = size32(entries.len(), "a branch table")?;
+                program.ops[i].args[1] = at;
+                program.ops[i].args[2] = count;
+                continue;
+            }
+            Code::RegTable => {
+                if program.ops[i].registers & 1 != 0 {
+                    bail!("a table read whose kind is in a register at {:#x}", program.ops[i].at);
+                }
+                // Kinds 0xd to 0x10 read 16, 24 and 32-bit values; 0xc reads bytes, which stay as authored.
+                let width = match program.ops[i].args[0] {
+                    0xd => 2,
+                    0xe => 3,
+                    0xf | 0x10 => 4,
+                    _ => continue,
+                };
+                let (at, count) = type_table(program, data, authored, i, width)?;
+                program.ops[i].args[2] = at;
+                program.ops[i].args[4] = count;
+                continue;
+            }
+            _ => {}
+        }
+        let op = &mut program.ops[i];
+        match op.code {
+            Code::EnvSet => {
+                let from = op.args[1];
+                if let Some(at) = envelopes.get(&from) {
+                    op.args[1] = *at;
+                    continue;
+                }
+                let points = envelope_at(&data[..authored], from as usize).with_context(|| format!("the envelope of {:#x}", op.at))?;
+                align(data, 4);
+                let at = size32(data.len(), "a program")?;
+                put_envelope(data, &points);
+                envelopes.insert(from, at);
+                op.args[1] = at;
+            }
+            // A parameter's level from a register is the register's value, scaled when it is read (the game's programs
+            // have 46); the other levels are refused there (they have none).
+            Code::ParamRaw => {
+                if op.registers & 2 == 0 {
+                    op.args[1] = (f32::from(op.args[1] as u16 as i16) / 32767.0).to_bits();
+                }
+            }
+            Code::ParamByte => {
+                if op.registers & 2 != 0 {
+                    bail!("a byte parameter's level read from a register at {:#x}", op.at);
+                }
+                op.args[1] = byte_level(op.args[1]).to_bits();
+            }
+            Code::EnvScale => {
+                if op.registers & 2 != 0 {
+                    bail!("an envelope's scale read from a register at {:#x}", op.at);
+                }
+                op.args[1] = (op.args[1] as f32 / 16383.0).to_bits();
+            }
+            Code::SimpleAdsr => {
+                if op.registers & 8 != 0 {
+                    bail!("an ADSR's sustain level read from a register at {:#x}", op.at);
+                }
+                op.args[3] = (f32::from(op.args[3] as u16 as i16) / 32768.0).to_bits();
+            }
+            Code::BusConnect => {
+                if op.registers & 2 != 0 {
+                    bail!("a send's mix word read from a register at {:#x}", op.at);
+                }
+                let record = send_record(op.args[1]).with_context(|| format!("the send at {:#x}", op.at))?;
+                op.args[1..5].copy_from_slice(&record);
+            }
+            Code::IirSet => {
+                if op.registers & 0xF != 0 {
+                    bail!("an IIR coefficient read from a register at {:#x}", op.at);
+                }
+                for a in &mut op.args[..4] {
+                    *a = coefficient(*a).to_bits();
+                }
+            }
+            Code::FirSet => {
+                if op.registers & 1 != 0 {
+                    bail!("FIR coefficients at an address in a register at {:#x}", op.at);
+                }
+                let from = op.args[0];
+                if let Some(at) = fir_sets.get(&from) {
+                    op.args[0] = *at;
+                    continue;
+                }
+                let mut set = [0f32; 8];
+                for (i, v) in set.iter_mut().enumerate() {
+                    let at = from as usize + 2 * i;
+                    *v = coefficient(be16(&data[..authored], at).with_context(|| format!("the FIR set of {:#x}", op.at))?);
+                }
+                align(data, 4);
+                let at = size32(data.len(), "a program")?;
+                for v in set {
+                    putf32(data, v);
+                }
+                fir_sets.insert(from, at);
+                op.args[0] = at;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn program_file(authored: &[u8], groups: &[Vec<usize>]) -> Result<Vec<u8>> {
     let roots: Vec<usize> = groups.iter().flatten().copied().collect();
-    let program = decode_program(data, &roots)?;
+    let mut program = decode_program(authored, &roots)?;
+    let mut envelope = 0;
+    for op in &program.ops {
+        if op.code == Code::EnvSet {
+            envelope = envelope.max(envelope_points(authored, op)?);
+        }
+    }
+    let mut data = authored.to_vec();
+    type_settings(&mut program, &mut data)?;
+    let data = data.as_slice();
     let entries: Vec<u32> = roots.iter().map(|at| program.index[at]).collect();
     let mut memo = HashMap::new();
     let mut open = HashSet::new();
@@ -624,7 +864,6 @@ fn program_file(data: &[u8], groups: &[Vec<usize>]) -> Result<Vec<u8>> {
     }
     let mut slots = 1;
     let mut stack = 0;
-    let mut envelope = 0;
     for e in &entries {
         stack = stack.max(stack_bound(&program, *e)?);
     }
@@ -634,9 +873,6 @@ fn program_file(data: &[u8], groups: &[Vec<usize>]) -> Result<Vec<u8>> {
         }
         if op.code == Code::OpenTrack {
             stack = stack.max(stack_bound(&program, op.args[1])?);
-        }
-        if op.code == Code::EnvSet {
-            envelope = envelope.max(envelope_points(data, op)?);
         }
     }
     let mut out = Vec::new();
@@ -661,9 +897,6 @@ fn program_file(data: &[u8], groups: &[Vec<usize>]) -> Result<Vec<u8>> {
         put32(&mut out, *e);
     }
     for op in &program.ops {
-        put32(&mut out, size32(op.at, "a program")?);
-    }
-    for op in &program.ops {
         put16(&mut out, op.code as u16);
         put16(&mut out, op.registers);
         for a in op.args {
@@ -675,8 +908,21 @@ fn program_file(data: &[u8], groups: &[Vec<usize>]) -> Result<Vec<u8>> {
 }
 
 /// Whether bytes are a cooked file of `magic`: this version's, or refused as another's.
+/// A cooked sound form from a mod is refused (M-168): the game reads it in place, trusting what the cook refused (this
+/// file's head), and no reader here proves one whole. A mod gives the game's own form, which is cooked and checked.
 fn cooked(bytes: &[u8], magic: &[u8; 4], version: u32) -> Result<bool> {
-    if bytes.len() < 8 || &bytes[..4] != magic {
+    if bytes.len() < 4 || &bytes[..4] != magic {
+        return Ok(false);
+    }
+    if super::refuse::from_a_mod() {
+        let source = match magic {
+            b"NSND" => "AudioRes/SMR.szs (BAA)",
+            b"NSEQ" => "BMS",
+            _ => "BME",
+        };
+        return Err(super::refuse::refuse("Cook.Cooked", &[("kind", String::from_utf8_lossy(magic).into_owned()), ("expected", source.to_string())]));
+    }
+    if bytes.len() < 8 {
         return Ok(false);
     }
     let found = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
@@ -853,7 +1099,88 @@ fn me_stack_bound(b: &[u8], start: usize, memo: &mut HashMap<usize, u32>) -> Res
     Ok(most)
 }
 
-/// A BME (count, start offsets, the program; its addresses from the file's start) as NMES.
+/// The operands wider than a byte of Me operation `code`: each one's offset from the operation's start and its width.
+fn me_wide(code: u32) -> &'static [(usize, usize)] {
+    match code {
+        0x02 | 0x03 | 0x33 | 0x5A | 0x5B | 0x5D => &[(1, 2)],
+        0x04 => &[(1, 2), (3, 2), (5, 2), (7, 2), (9, 2)],
+        0x10 => &[(2, 3)],
+        0x28 => &[(2, 2)],
+        0x30 | 0x31 | 0x35 | 0x36 | 0x3A | 0x3B | 0x40 | 0x81..=0x83 => &[(1, 3)],
+        _ => &[],
+    }
+}
+
+/// The operand of Me operation `code` that is a level: its offset from the operation's start, and the float its authored
+/// 16 bits stand for (the volume and the effect send over 32767, the pitch bend signed over 32767, an ADSR's sustain
+/// level as an envelope point's, signed over 32768).
+fn me_level(code: u32) -> Option<(usize, fn(u16) -> f32)> {
+    match code {
+        0x5A | 0x5D => Some((1, |v| f32::from(v) / 32767.0)),
+        0x5B => Some((1, |v| f32::from(v as i16) / 32767.0)),
+        0x04 => Some((7, |v| f32::from(v as i16) / 32768.0)),
+        _ => None,
+    }
+}
+
+/// The Me program with every operand wider than a byte of each operation reachable from `starts` in host (little-endian)
+/// order, each level operand (me_level) the index of its float in the levels, and the levels, each once. Operations that
+/// overlap, and a note list over an operation's bytes, are refused (the game's program has neither).
+fn me_host_order(bytes: &[u8], starts: &[usize]) -> Result<(Vec<u8>, Vec<f32>)> {
+    let mut found: BTreeMap<usize, MeOp> = BTreeMap::new();
+    let mut work = starts.to_vec();
+    while let Some(at) = work.pop() {
+        if found.contains_key(&at) {
+            continue;
+        }
+        let op = me_op(bytes, at).with_context(|| format!("the Me operation at {at:#x}"))?;
+        if op.goes_on {
+            work.push(op.end);
+        }
+        work.extend(&op.targets);
+        if let Some((_, target)) = op.open {
+            work.push(target);
+        }
+        found.insert(at, op);
+    }
+    let mut end = 0;
+    for (at, op) in &found {
+        if *at < end {
+            bail!("Me operations that overlap at {at:#x}");
+        }
+        end = op.end;
+    }
+    let mut out = bytes.to_vec();
+    let mut levels = Vec::new();
+    for (&at, op) in &found {
+        if matches!(op.code, 0x81..=0x83) {
+            let list = be(bytes, at + 1, 3)? as usize;
+            let to = list + 2 + be8(bytes, list)? as usize;
+            if found.range(..to).next_back().is_some_and(|(_, o)| o.end > list) {
+                bail!("the Me note list of {at:#x} at {list:#x} overlaps an operation");
+            }
+        }
+        for &(offset, width) in me_wide(op.code) {
+            out[at + offset..at + offset + width].reverse();
+        }
+        if let Some((offset, level)) = me_level(op.code) {
+            let value = level(be16(bytes, at + offset)? as u16);
+            let index = match levels.iter().position(|l: &f32| l.to_bits() == value.to_bits()) {
+                Some(index) => index,
+                None => {
+                    levels.push(value);
+                    levels.len() - 1
+                }
+            };
+            let index = u16::try_from(index).context("more than 65536 Me levels")?;
+            out[at + offset..at + offset + 2].copy_from_slice(&index.to_le_bytes());
+        }
+    }
+    Ok((out, levels))
+}
+
+/// A BME (count, start offsets, the program; its addresses from the file's start) as NMES, its operands in host order and
+/// its levels as floats (me_host_order).
 pub fn me_program(bytes: &[u8]) -> Result<Vec<u8>> {
     if cooked(bytes, ME_MAGIC, ME_VERSION)? {
         return Ok(bytes.to_vec());
@@ -869,17 +1196,23 @@ pub fn me_program(bytes: &[u8]) -> Result<Vec<u8>> {
         let stack = me_stack_bound(bytes, start, &mut stacks).with_context(|| format!("Me entry {i}"))?;
         entries.push((size32(start, "a Me program")?, bound, stack));
     }
+    let starts: Vec<usize> = entries.iter().map(|e| e.0 as usize).collect();
+    let (host, levels) = me_host_order(bytes, &starts)?;
     let mut out = Vec::new();
     out.extend_from_slice(ME_MAGIC);
     put32(&mut out, ME_VERSION);
     put32(&mut out, size32(count, "Me entries")?);
     put32(&mut out, size32(bytes.len(), "a Me program")?);
+    put32(&mut out, size32(levels.len(), "Me levels")?);
     for (start, bound, stack) in entries {
         put32(&mut out, start);
         put32(&mut out, bound);
         put32(&mut out, stack);
     }
-    out.extend_from_slice(bytes);
+    for level in levels {
+        putf32(&mut out, level);
+    }
+    out.extend_from_slice(&host);
     Ok(out)
 }
 
@@ -973,24 +1306,30 @@ fn bank_file(b: &[u8], base: usize, wave_bank: u32) -> Result<Vec<u8>> {
     let (oscillators, _) = chunk(b"OSCT")?;
     let (list, _) = chunk(b"LIST")?;
 
-    let mut points = Vec::with_capacity(envelope_bytes);
-    for p in (envelopes..envelopes + (envelope_bytes & !1)).step_by(2) {
-        put16(&mut points, be16(b, p)? as u16);
-    }
-    align(&mut points, 4);
+    // Each envelope an oscillator names, once per authored offset, as SeqPoint records (put_envelope).
+    let authored_points = b.get(envelopes..envelopes + envelope_bytes).context("the bank's envelopes past the archive")?;
+    let mut points = Vec::new();
+    let mut placed: HashMap<usize, i32> = HashMap::new();
     let osc_count = be32(b, oscillators)? as usize;
     let mut oscs = Vec::new();
     for i in 0..osc_count {
         let r = oscillators + 4 + 0x1C * i;
-        let table = be32(b, r + 0xC)? as usize;
-        let release = be32(b, r + 0x10)? as usize;
-        if table >= envelope_bytes || release >= envelope_bytes {
-            bail!("oscillator {i}'s envelopes past the bank's points");
-        }
+        let mut place = |from: usize| -> Result<i32> {
+            if let Some(at) = placed.get(&from) {
+                return Ok(*at);
+            }
+            let envelope = envelope_at(authored_points, from).with_context(|| format!("oscillator {i}'s envelope at {from:#x}"))?;
+            put_envelope(&mut points, &envelope);
+            let at = i32::try_from(points.len() - envelope.len() * 8).context("the bank's envelopes past 31 bits")?;
+            placed.insert(from, at);
+            Ok(at)
+        };
+        let table = place(be32(b, r + 0xC)? as usize)?;
+        let release = place(be32(b, r + 0x10)? as usize)?;
         put32(&mut oscs, be8(b, r + 4)?);
         putf32(&mut oscs, bef32(b, r + 8)?);
-        puti32(&mut oscs, table as i32);
-        puti32(&mut oscs, release as i32);
+        puti32(&mut oscs, table);
+        puti32(&mut oscs, release);
         putf32(&mut oscs, bef32(b, r + 0x14)?);
         putf32(&mut oscs, bef32(b, r + 0x18)?);
     }
@@ -1100,6 +1439,17 @@ fn bank_file(b: &[u8], base: usize, wave_bank: u32) -> Result<Vec<u8>> {
 // ---- wave banks (NWBK)
 
 /// A wave system (WSYS) at `base` as NWBK, each wave's place the cooked AW file's (`layout`).
+/// The volume settings a voice follows (NEBULA_SOUND_MUSIC and NEBULA_SOUND_EFFECT, native/include/nebula_game_api.h).
+const SOUND_MUSIC: u8 = 0;
+const SOUND_EFFECT: u8 = 2;
+
+/// Whether a wave of the disc's format code plays, and the volume setting it follows until a sound names it (WaveEntry):
+/// the code's low three bits, 0 to 3 a sampled format (the store's samples are all PCM16), 3 (PCM16 on the disc) music.
+pub(crate) fn wave_kind(format: u8) -> (bool, u8) {
+    let kind = format & 7;
+    (kind < 4, if kind == 3 { SOUND_MUSIC } else { SOUND_EFFECT })
+}
+
 fn wave_bank_file(b: &[u8], base: usize, number: u32, layout: &BTreeMap<String, Vec<WavePlace>>) -> Result<Vec<u8>> {
     if b.get(base..base + 4) != Some(b"WSYS".as_slice()) {
         bail!("no WSYS magic");
@@ -1144,10 +1494,12 @@ fn wave_bank_file(b: &[u8], base: usize, number: u32, layout: &BTreeMap<String, 
             let disc_length = be32(b, wave + 0xC)? as usize;
             let place = audio_data::place_of(layout, &key, disc_offset, disc_length, format)
                 .with_context(|| format!("wave {w} of group {g} ({key}) not in the wave layout (format {format})"))?;
+            let (playable, category) = wave_kind(format);
             put32(&mut waves, id);
-            waves.push(format);
+            waves.push(u8::from(playable));
             waves.push(be8(b, wave + 2)? as u8);
-            put16(&mut waves, 0);
+            waves.push(category);
+            waves.push(0);
             putf32(&mut waves, bef32(b, wave + 4)?);
             put32(&mut waves, size32(place.new_offset, "a wave archive")?);
             put32(&mut waves, size32(place.new_length, "a wave")?);
@@ -1155,6 +1507,7 @@ fn wave_bank_file(b: &[u8], base: usize, number: u32, layout: &BTreeMap<String, 
             put32(&mut waves, be32(b, wave + 0x14)?);
             put32(&mut waves, be32(b, wave + 0x18)?);
             put32(&mut waves, be32(b, wave + 0x1C)?);
+            put32(&mut waves, g as u32);
             ids = ids.max(id + 1);
         }
         wave_count += count as u32;
@@ -1196,6 +1549,77 @@ struct Tree {
 
 /// The sound table (BST at `table`) and its names (BSTN at `names`) as one tree:
 /// each level as long as the longer of the two, and each entry saying which trees hold it.
+/// A SoundItem's bytes (SoundData.hpp): type, in, priority, volume (a byte each, the voices' priority and the item's
+/// volume), the sequence's file and chord table (u32, ~0 none; the disc's 16 bits, 0xffff none), the switches (4), the
+/// audible switches (12), the channel places (8), the stream path and the name (u32 each, ~0 none).
+const ITEM_BYTES: usize = 44;
+/// A sequence's file or chord table read from the disc's 16 bits: its all-ones is none.
+fn resource(disc: u16) -> u32 {
+    if disc == u16::MAX {
+        u32::MAX
+    } else {
+        u32::from(disc)
+    }
+}
+
+/// SoundSwitches::mFlags (SoundData.hpp).
+const SWITCH_RHYTHM: u8 = 1;
+const SWITCH_FANFARE: u8 = 2;
+const SWITCH_FX_MIX: u8 = 4;
+const SWITCH_LOW_PASS: u8 = 8;
+/// SoundAudibleSwitches::mFlags (SoundData.hpp).
+const AUDIBLE_VOLUME: u8 = 1;
+const AUDIBLE_FX_MIX: u8 = 2;
+const AUDIBLE_PAN: u8 = 4;
+const AUDIBLE_DOLBY: u8 = 8;
+const AUDIBLE_DISTANCE_PRIORITY: u8 = 16;
+const AUDIBLE_FAR_DROPS: u8 = 32;
+
+/// A sound's switches (the table's 16 bits) as SoundSwitches: flags (bit 0 rhythm, 8 fanfare, 9 effect send, 10 low-pass),
+/// the most playing at once (bits 3-4, 0 no limit), the start gap (bits 5-6: none, 1, 5, 10). The bits the game never read
+/// are not kept.
+pub(crate) fn sound_switches(sw: u16) -> [u8; 4] {
+    let mut flags = 0;
+    for (bit, flag) in [(0, SWITCH_RHYTHM), (8, SWITCH_FANFARE), (9, SWITCH_FX_MIX), (10, SWITCH_LOW_PASS)] {
+        if sw >> bit & 1 != 0 {
+            flags |= flag;
+        }
+    }
+    [flags, (sw >> 3 & 3) as u8, [0, 1, 5, 10][usize::from(sw >> 5 & 3)], 0]
+}
+
+/// An effect's audible switch (the table's 16 bits) as SoundAudibleSwitches: flags (bit 10 volume, 9 effect send, 7 pan,
+/// 6 rear, 11 priority by distance, 8 dropped when far), the doppler power (bits 12-15 in fifteenths, as the game
+/// multiplied them) and the far distance's scale (bits 4-5: 1, 2, 4, a half).
+pub(crate) fn audible_switches(sw: u16) -> [u8; 12] {
+    let mut flags = 0;
+    for (bit, flag) in [
+        (10, AUDIBLE_VOLUME),
+        (9, AUDIBLE_FX_MIX),
+        (7, AUDIBLE_PAN),
+        (6, AUDIBLE_DOLBY),
+        (11, AUDIBLE_DISTANCE_PRIORITY),
+        (8, AUDIBLE_FAR_DROPS),
+    ] {
+        if sw >> bit & 1 != 0 {
+            flags |= flag;
+        }
+    }
+    let doppler = f32::from(sw >> 12 & 0xF) * (1.0f32 / 15.0f32);
+    let far = [1.0f32, 2.0, 4.0, 0.5][usize::from(sw >> 4 & 3)];
+    let mut out = [0u8; 12];
+    out[0] = flags;
+    out[4..8].copy_from_slice(&doppler.to_le_bytes());
+    out[8..12].copy_from_slice(&far.to_le_bytes());
+    out
+}
+
+/// A stream's channel control (two bits a channel, from the first) as eight StreamChannelPlace: 0 kept, 1 centre, 2 left,
+/// 3 right.
+pub(crate) fn channel_places(ctrl: u16) -> [u8; 8] {
+    std::array::from_fn(|i| (ctrl >> (2 * i) & 3) as u8)
+}
+
 fn sound_tree(b: &[u8], table: Option<usize>, name_table: Option<usize>, names: &mut Names) -> Result<Tree> {
     let root = |at: Option<usize>, magic: &[u8; 4]| -> Result<Option<(usize, Vec<usize>)>> {
         let Some(base) = at else { return Ok(None) };
@@ -1263,7 +1687,7 @@ fn sound_tree(b: &[u8], table: Option<usize>, name_table: Option<usize>, names: 
             put32(&mut tree.groups, items_names as u32);
             tree.counts[1] += 1;
             for i in 0..items_table.max(items_names) {
-                let mut record = [0u8; 24];
+                let mut record = [0u8; ITEM_BYTES];
                 let mut item_in = 0u8;
                 let mut stream_path = u32::MAX;
                 if let Some((base, words)) = &items {
@@ -1276,22 +1700,19 @@ fn sound_tree(b: &[u8], table: Option<usize>, name_table: Option<usize>, names: 
                             let item = base + at;
                             record[2] = be8(b, item)? as u8;
                             record[3] = be8(b, item + 1)? as u8;
-                            let mut field = |slot: usize, at: usize| -> Result<()> {
-                                record[slot..slot + 2].copy_from_slice(&(be16(b, at)? as u16).to_le_bytes());
-                                Ok(())
-                            };
+                            let half = |at: usize| -> Result<u16> { Ok(be16(b, at)? as u16) };
                             match kind & 0xF0 {
                                 0x50 => {
-                                    field(8, item + 2)?;
-                                    field(10, item + 4)?;
+                                    record[16..28].copy_from_slice(&audible_switches(half(item + 2)?));
+                                    record[12..16].copy_from_slice(&sound_switches(half(item + 4)?));
                                 }
                                 0x60 => {
-                                    field(4, item + 2)?;
-                                    field(6, item + 4)?;
-                                    field(10, item + 6)?;
+                                    record[4..8].copy_from_slice(&resource(half(item + 2)?).to_le_bytes());
+                                    record[8..12].copy_from_slice(&resource(half(item + 4)?).to_le_bytes());
+                                    record[12..16].copy_from_slice(&sound_switches(half(item + 6)?));
                                 }
                                 0x70 => {
-                                    field(12, item + 2)?;
+                                    record[28..36].copy_from_slice(&channel_places(half(item + 2)?));
                                     stream_path = names.add(text(b, offset(b, *base, item + 4)?)?)?;
                                 }
                                 t => bail!("a sound item of type {t:#x} at {item:#x}"),
@@ -1309,8 +1730,8 @@ fn sound_tree(b: &[u8], table: Option<usize>, name_table: Option<usize>, names: 
                     }
                 }
                 record[1] = item_in;
-                record[16..20].copy_from_slice(&stream_path.to_le_bytes());
-                record[20..24].copy_from_slice(&name.to_le_bytes());
+                record[36..40].copy_from_slice(&stream_path.to_le_bytes());
+                record[40..44].copy_from_slice(&name.to_le_bytes());
                 tree.items.extend_from_slice(&record);
                 tree.counts[2] += 1;
             }
@@ -1399,7 +1820,11 @@ pub fn archive(bytes: &[u8]) -> Result<Vec<u8>> {
         files.push(bank_file(bytes, *at, *wave_bank).with_context(|| format!("the bank at {at:#x}"))?);
         bank_files.push(files.len() - 1);
     }
-    let wave_bank_count = wave_banks.keys().next_back().map_or(0, |n| n + 1);
+    // A wave bank's number is any u32 (M-156): the table it sizes, and the head's entries, are charged before they are
+    // made, so one `ws  ` command cannot ask for 64 GiB.
+    let wave_bank_count = wave_banks.keys().next_back().map_or(0u64, |n| u64::from(*n) + 1);
+    super::budget::bytes(wave_bank_count * (std::mem::size_of::<Option<usize>>() as u64 + 8))?;
+    let wave_bank_count = wave_bank_count as u32;
     let mut wave_bank_files = vec![None; wave_bank_count as usize];
     for (number, at) in &wave_banks {
         files.push(wave_bank_file(bytes, *at, *number, &layout).with_context(|| format!("wave bank {number}"))?);
@@ -1456,10 +1881,16 @@ pub fn archive(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The game's sound names (its BSTN, the names `replace` of a mod's sound effect takes) from a cooked NSND, in the
-/// table's order. A name the table has twice is listed once.
+/// table's order. A name the table has twice is listed once. The archive is the game's store's, read while a mod's
+/// file cooks: not `cooked`, whose refusal of a cooked form is for a mod's own files (M-168), so `replace` is held
+/// to the game's names in a mod's cook too.
 pub fn sound_names(nsnd: &[u8]) -> Result<Vec<String>> {
-    if !cooked(nsnd, ARCHIVE_MAGIC, ARCHIVE_VERSION)? {
+    if nsnd.len() < 8 || &nsnd[..4] != ARCHIVE_MAGIC {
         bail!("not a cooked sound archive");
+    }
+    let found = u32::from_le_bytes(nsnd[4..8].try_into().unwrap());
+    if found != ARCHIVE_VERSION {
+        bail!("a NSND file of version {found}, not {ARCHIVE_VERSION} (import the game again)");
     }
     let word = |i: usize| -> Result<usize> {
         let at = 4 * i;
@@ -1472,15 +1903,15 @@ pub fn sound_names(nsnd: &[u8]) -> Result<Vec<String>> {
         .and_then(|v| v.checked_add(groups.checked_mul(16)?))
         .context("groups")?;
     let names_at = items_at
-        .checked_add(items.checked_mul(24).context("items")?)
+        .checked_add(items.checked_mul(ITEM_BYTES).context("items")?)
         .and_then(|v| v.checked_add(banks.checked_add(wave_banks)?.checked_mul(8)?))
         .context("banks")?;
     let names = nsnd.get(names_at..names_at.checked_add(names_size).context("names")?).context("the sound names past the archive")?;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for i in 0..items {
-        let record = &nsnd[items_at + 24 * i..items_at + 24 * i + 24];
-        let name = u32::from_le_bytes(record[20..24].try_into().unwrap());
+        let record = &nsnd[items_at + ITEM_BYTES * i..items_at + ITEM_BYTES * (i + 1)];
+        let name = u32::from_le_bytes(record[40..44].try_into().unwrap());
         if u32::from(record[1]) & IN_NAMES == 0 || name == u32::MAX {
             continue;
         }

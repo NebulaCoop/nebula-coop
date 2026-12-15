@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <vector>
 
 namespace galaxy::pacing {
 
@@ -23,6 +25,29 @@ double average(const std::vector<double>& values) {
     return sum / static_cast<double>(values.size());
 }
 
+// The gaps between two pictures shown one after the other the check of a reported refresh needs before it judges it.
+constexpr std::size_t kLeastGaps = 16;
+
+// The window's refresh period: the renderer's report, unless the pictures shown contradict it. A display that keeps its refresh
+// shows no two pictures less than a refresh apart, so a report longer by more than a twentieth than the median gap between two
+// pictures shown one after the other (gaps under 1 ms, two pictures at one refresh, left out) is not the display's, and that
+// median is (P-335: the tablet's reports said 33.333 ms while its pictures came 8.3 ms apart).
+std::int64_t checked_refresh(const std::vector<Picture>& pictures, std::int64_t reported, std::int64_t frequency) {
+    if (reported <= 0) return reported;
+    std::vector<std::int64_t> gaps;
+    const std::int64_t least = frequency / 1000;
+    std::int64_t last = 0;
+    for (const Picture& p : pictures) {
+        if (p.displayed_qpc <= 0) continue;
+        if (last != 0 && p.displayed_qpc - last >= least) gaps.push_back(p.displayed_qpc - last);
+        last = p.displayed_qpc;
+    }
+    if (gaps.size() < kLeastGaps) return reported;
+    std::nth_element(gaps.begin(), gaps.begin() + static_cast<std::ptrdiff_t>(gaps.size() / 2), gaps.end());
+    const std::int64_t median = gaps[gaps.size() / 2];
+    return median * 20 < reported * 19 ? median : reported;
+}
+
 }  // namespace
 
 void Window::add_step(std::int64_t start_qpc) {
@@ -38,6 +63,18 @@ void Window::add_picture(const Picture& picture) {
 }
 
 void Window::clear() {
+    next();
+    has_before_ = false;
+}
+
+void Window::next() {
+    for (auto p = pictures_.rbegin(); p != pictures_.rend(); ++p) {
+        if (p->displayed_qpc > 0) {
+            before_ = *p;
+            has_before_ = true;
+            break;
+        }
+    }
     steps_.clear();
     step_work_us_.clear();
     pictures_.clear();
@@ -45,8 +82,9 @@ void Window::clear() {
     threads_.clear();
 }
 
-Summary Window::summarize(std::int64_t refresh_qpc, std::int64_t frequency) const {
+Summary Window::summarize(std::int64_t reported_refresh_qpc, std::int64_t frequency) const {
     Summary s;
+    const std::int64_t refresh_qpc = checked_refresh(pictures_, reported_refresh_qpc, frequency);
     const double us_per_tick = 1e6 / static_cast<double>(frequency);
     s.steps = steps_.size();
     if (steps_.size() >= 2) {
@@ -62,16 +100,30 @@ Summary Window::summarize(std::int64_t refresh_qpc, std::int64_t frequency) cons
     std::vector<double> render;
     std::vector<double> generated_render;
     const Picture* last = nullptr;
+    const Picture* shown_before = has_before_ ? &before_ : nullptr;  // the picture shown before, for the jumps
+    std::uint64_t held_run = 0;  // the still run of the last shown picture and all presented since it; 0 broken or none
     for (const Picture& p : pictures_) {
+        if (p.still_run != held_run) held_run = 0;
         (p.generated ? generated_render : render).push_back(static_cast<double>(p.render_ns) / 1000.0);
         if (p.generated) ++s.generated;
         if (p.displayed_qpc < 0) {
             ++s.doubled_pictures;  // the renderer knows it never reached the display
             continue;
         }
-        if (p.displayed_qpc == 0) continue;
+        if (p.displayed_qpc == 0) {
+            ++s.unreported;
+            continue;
+        }
         ++s.displayed;
-        offsets.push_back(static_cast<double>(p.displayed_qpc - p.content_qpc) * us_per_tick);
+        const double offset = static_cast<double>(p.displayed_qpc - p.content_qpc) * us_per_tick;
+        offsets.push_back(offset);
+        if (shown_before != nullptr && !p.seam && !shown_before->seam) {
+            const double change =
+                std::abs(offset - static_cast<double>(shown_before->displayed_qpc - shown_before->content_qpc) * us_per_tick);
+            s.jump_max_us = std::max(s.jump_max_us, change);
+            if (change > 1000.0) ++s.jumps;
+        }
+        shown_before = &p;
         if (!p.generated && p.step_qpc != 0) delays.push_back(static_cast<double>(p.displayed_qpc - p.step_qpc) * us_per_tick);
         if (last != nullptr && refresh_qpc > 0) {
             const double period = static_cast<double>(refresh_qpc);
@@ -81,11 +133,19 @@ Summary Window::summarize(std::int64_t refresh_qpc, std::int64_t frequency) cons
                 ++s.doubled_pictures;
             } else if (shown > asked) {
                 s.missed_refreshes += static_cast<std::uint64_t>(shown - asked);
+                // Due at the one before's display moment + the refreshes asked; called in time by half a refresh: the system's.
+                const double due = static_cast<double>(last->displayed_qpc) + static_cast<double>(asked) * period;
+                if (p.called_qpc != 0 && static_cast<double>(p.called_qpc) + period / 2.0 <= due) {
+                    s.missed_system += static_cast<std::uint64_t>(shown - asked);
+                } else if (held_run != 0) {
+                    s.missed_still += static_cast<std::uint64_t>(shown - asked);
+                }
             } else if (shown == asked) {
                 ++s.on_time;
             }
         }
         last = &p;
+        held_run = p.still_run;
     }
     if (!offsets.empty()) {
         std::vector<double> sorted = offsets;

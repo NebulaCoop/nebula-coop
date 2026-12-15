@@ -8,6 +8,7 @@
 #include "galaxy/platform_paths.h"
 #include "galaxy/game_instance.h"
 #include "galaxy/c_locale_number.h"
+#include "galaxy/wiimote_link.h"
 
 #include <nebula_palette.hpp>
 
@@ -152,8 +153,10 @@ RuntimeSettings sanitize_settings(RuntimeSettings settings) {
         ? std::clamp(settings.audio.wiimote_speaker, 0.0f, 4.0f)
         : 0.0f;
     settings.text_speed = std::clamp(settings.text_speed, 1u, 4u);
-    if (std::find(std::begin(kGameLanguages), std::end(kGameLanguages), settings.language) == std::end(kGameLanguages)) {
-        settings.language = GameLanguage::Auto;
+    // A name is letters only, as a language folder's; anything else is Auto.
+    if (std::any_of(settings.language.begin(), settings.language.end(),
+                    [](char c) { return !std::isalpha(static_cast<unsigned char>(c)); })) {
+        settings.language.clear();
     }
     if (settings.coop.port == 0u) {
         settings.coop.port = kCoopDefaultPort;
@@ -237,10 +240,11 @@ RuntimeInputMode parse_input_mode(
     }
     if (text == "wiimote" || text == "wii_remote" || text == "wii-remote" ||
         text == "real_wiimote" || text == "real-wiimote") {
-        return RuntimeInputMode::RealWiimote;
+        // Without a link to a remote on this platform (wiimote_link.h) the mode is not offered: the fallback (P-087).
+        return galaxy::host::wiimote_link::kBuilt ? RuntimeInputMode::RealWiimote : fallback;
     }
     if (text == "wiimote_motion" || text == "wiimote-motion") {
-        return RuntimeInputMode::WiimoteMotion;
+        return galaxy::host::wiimote_link::kBuilt ? RuntimeInputMode::WiimoteMotion : fallback;
     }
     return fallback;
 }
@@ -285,13 +289,29 @@ void apply_kv(RuntimeSettings& settings, const char* key, const char* value) {
                 settings.focus_loss = static_cast<FocusLoss>(i);
             }
         }
+    } else if (std::strcmp(key, "show_fps") == 0) {
+        for (unsigned i = 0; i <= static_cast<unsigned>(ShowFps::RateAndTime); ++i) {
+            if (::galaxy::text_iequal(value, show_fps_key(static_cast<ShowFps>(i)))) {
+                settings.show_fps = static_cast<ShowFps>(i);
+            }
+        }
     } else if (std::strcmp(key, "menu_text_size") == 0) {
         settings.menu_text_size = static_cast<unsigned>(std::strtoul(value, nullptr, 10));
-    } else if (std::strcmp(key, "audio_sound_output") == 0) {
-        for (unsigned i = 0; i <= static_cast<unsigned>(SoundOutput::Surround); ++i) {
-            if (::galaxy::text_iequal(value, sound_output_key(static_cast<SoundOutput>(i)))) {
-                settings.audio.sound_output = static_cast<SoundOutput>(i);
+    } else if (std::strcmp(key, "audio_speakers") == 0) {
+        for (unsigned i = 0; i <= static_cast<unsigned>(SpeakerChoice::Layout71); ++i) {
+            if (::galaxy::text_iequal(value, speaker_choice_key(static_cast<SpeakerChoice>(i)))) {
+                settings.audio.speakers = static_cast<SpeakerChoice>(i);
             }
+        }
+    } else if (std::strcmp(key, "audio_sound_output") == 0) {
+        // The setting before Speakers, read and never written: mono stays Mono, surround (matrix-encoded on two channels)
+        // is Encoded stereo; stereo, every file's default, carries no choice and is Auto.
+        if (::galaxy::text_iequal(value, "mono")) {
+            settings.audio.speakers = SpeakerChoice::Mono;
+        } else if (::galaxy::text_iequal(value, "surround")) {
+            settings.audio.speakers = SpeakerChoice::Encoded;
+        } else if (::galaxy::text_iequal(value, "stereo")) {
+            settings.audio.speakers = SpeakerChoice::Auto;
         }
     } else if (std::strcmp(key, "button_icons") == 0) {
         for (unsigned i = 0; i <= static_cast<unsigned>(ButtonIcons::Keyboard); ++i) {
@@ -302,10 +322,13 @@ void apply_kv(RuntimeSettings& settings, const char* key, const char* value) {
         // Files of earlier builds name the game's own icons "wii"; the next save writes "game".
         if (::galaxy::text_iequal(value, "wii")) settings.button_icons = ButtonIcons::Game;
     } else if (std::strcmp(key, "language") == 0) {
-        if (::galaxy::text_iequal(value, game_language_key(GameLanguage::Auto))) settings.language = GameLanguage::Auto;
-        for (const GameLanguage language : kGameLanguages) {
-            if (::galaxy::text_iequal(value, game_language_key(language))) settings.language = language;
+        // "auto", or a language's name in any case ("english", "Portuguese"): kept as its folders spell it.
+        std::string name(value);
+        for (std::size_t i = 0; i < name.size(); ++i) {
+            const auto c = static_cast<unsigned char>(name[i]);
+            name[i] = static_cast<char>(i == 0u ? std::toupper(c) : std::tolower(c));
         }
+        settings.language = ::galaxy::text_iequal(value, "auto") ? GameLanguage{} : name;
     } else if (std::strcmp(key, "coop_port") == 0) {
         std::uint16_t port = 0u;
         if (parse_port(value, port)) settings.coop.port = port;
@@ -380,7 +403,10 @@ std::filesystem::path settings_path() {
         return instance / "runtime_settings.ini";  // a second game's own (galaxy/game_instance.h)
     }
     const std::filesystem::path folder = named.empty() ? nebula_data_directory() : named;
-    return folder.empty() ? folder : folder / "runtime_settings.ini";
+    if (folder.empty()) {
+        return folder;
+    }
+    return folder / "runtime_settings.ini";
 }
 
 // A file of an older controls version carries that version's defaults: those bindings move to the
@@ -504,37 +530,38 @@ RuntimeSettings get_runtime_settings() {
 }
 
 namespace {
-// kNotAsked until the game first asks for its language, then that language's number.
-constexpr std::uint8_t kNotAsked = 0xFFu;
-std::atomic<std::uint8_t> s_running_language{kNotAsked};
-// A bit for each GameLanguage the game's data holds (bit `value`); all until set_game_languages.
-std::atomic<std::uint32_t> s_game_languages{~0u};
+// The language the game runs in this session once it asks (s_language_lock).
+std::mutex s_language_lock;
+bool s_running_asked = false;
+GameLanguage s_running_language;
+// The data's language folders (set_game_languages); none until set: the game's own languages then.
+std::vector<std::string> s_language_folders;
+bool s_language_folders_set = false;
 
-// The language a language folder holds, whatever its release ("UsEnglish", "EuEnglish": English); Auto for none.
-GameLanguage folder_language(std::string_view folder) noexcept {
-    static constexpr std::pair<std::string_view, GameLanguage> kNames[] = {
-        {"Japanese", GameLanguage::Japanese}, {"English", GameLanguage::English}, {"German", GameLanguage::German},
-        {"French", GameLanguage::French},     {"Spanish", GameLanguage::Spanish}, {"Italian", GameLanguage::Italian},
-        {"Dutch", GameLanguage::Dutch}};
-    if (folder.size() < 3u) return GameLanguage::Auto;
-    for (const auto& [name, language] : kNames) {
-        if (folder.substr(2) == name) return language;
-    }
-    return GameLanguage::Auto;
+// A language's name past a folder's release ("UsEnglish": "English").
+bool same_name(std::string_view a, std::string_view b) noexcept {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+           });
 }
 
-// The system's language as a game language (Auto: none of the game's).
-GameLanguage system_language() noexcept {
+// The system's language as a game language (empty: none the game names).
+GameLanguage system_language() {
 #if defined(_WIN32)
     switch (PRIMARYLANGID(GetUserDefaultUILanguage())) {
-    case LANG_JAPANESE: return GameLanguage::Japanese;
-    case LANG_ENGLISH: return GameLanguage::English;
-    case LANG_GERMAN: return GameLanguage::German;
-    case LANG_FRENCH: return GameLanguage::French;
-    case LANG_SPANISH: return GameLanguage::Spanish;
-    case LANG_ITALIAN: return GameLanguage::Italian;
-    case LANG_DUTCH: return GameLanguage::Dutch;
-    default: return GameLanguage::Auto;
+    case LANG_JAPANESE: return "Japanese";
+    case LANG_ENGLISH: return "English";
+    case LANG_GERMAN: return "German";
+    case LANG_FRENCH: return "French";
+    case LANG_SPANISH: return "Spanish";
+    case LANG_ITALIAN: return "Italian";
+    case LANG_DUTCH: return "Dutch";
+    case LANG_PORTUGUESE: return "Portuguese";
+    case LANG_KOREAN: return "Korean";
+    case LANG_CHINESE: return "Chinese";
+    case LANG_RUSSIAN: return "Russian";
+    case LANG_POLISH: return "Polish";
+    default: return {};
     }
 #else
     // POSIX locales ("de_DE.UTF-8"): LC_ALL, LC_MESSAGES, then LANG.
@@ -543,73 +570,212 @@ GameLanguage system_language() noexcept {
         locale = std::getenv(name);
         if (locale != nullptr && locale[0] != '\0') break;
     }
-    if (locale == nullptr) return GameLanguage::Auto;
+    if (locale == nullptr) return {};
     const std::string_view code(locale, std::min<std::size_t>(std::strlen(locale), 2u));
-    static constexpr std::pair<std::string_view, GameLanguage> kCodes[] = {
-        {"ja", GameLanguage::Japanese}, {"en", GameLanguage::English}, {"de", GameLanguage::German},
-        {"fr", GameLanguage::French},   {"es", GameLanguage::Spanish}, {"it", GameLanguage::Italian},
-        {"nl", GameLanguage::Dutch}};
+    static constexpr std::pair<std::string_view, std::string_view> kCodes[] = {
+        {"ja", "Japanese"}, {"en", "English"},    {"de", "German"}, {"fr", "French"},  {"es", "Spanish"}, {"it", "Italian"},
+        {"nl", "Dutch"},    {"pt", "Portuguese"}, {"ko", "Korean"}, {"zh", "Chinese"}, {"ru", "Russian"}, {"pl", "Polish"}};
     for (const auto& [prefix, language] : kCodes) {
-        if (code == prefix) return language;
+        if (code == prefix) return GameLanguage(language);
     }
-    return GameLanguage::Auto;
+    return {};
 #endif
+}
+
+// The system's region as two capitals ("CA" of fr-CA, fr_CA.UTF-8); empty when it names none.
+std::string system_region() {
+    std::string locale;
+#if defined(_WIN32)
+    // The first of the user's display languages, by name ("fr-CA").
+    ULONG count = 0;
+    ULONG size = 0;
+    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, nullptr, &size) && size > 0) {
+        std::wstring names(size, L'\0');
+        if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, names.data(), &size)) {
+            for (const wchar_t* c = names.c_str(); *c != L'\0'; ++c) locale.push_back(*c < 0x80 ? static_cast<char>(*c) : '?');
+        }
+    }
+#else
+    for (const char* name : {"LC_ALL", "LC_MESSAGES", "LANG"}) {
+        const char* value = std::getenv(name);
+        if (value != nullptr && value[0] != '\0') {
+            locale = value;
+            break;
+        }
+    }
+#endif
+    locale = locale.substr(0, locale.find_first_of(".@"));
+    // The last part of two letters: zh-Hant-TW, fr_CA.
+    std::size_t end = locale.size();
+    while (end > 0u) {
+        const std::size_t start = locale.find_last_of("-_", end - 1u);
+        const std::size_t begin = start == std::string::npos ? 0u : start + 1u;
+        if (start != std::string::npos && end - begin == 2u && std::isalpha(static_cast<unsigned char>(locale[begin])) &&
+            std::isalpha(static_cast<unsigned char>(locale[begin + 1u]))) {
+            return {static_cast<char>(std::toupper(static_cast<unsigned char>(locale[begin]))),
+                    static_cast<char>(std::toupper(static_cast<unsigned char>(locale[begin + 1u])))};
+        }
+        if (start == std::string::npos) break;
+        end = start;
+    }
+    return {};
 }
 }  // namespace
 
-void set_game_languages(std::span<const std::string> folders) noexcept {
-    std::uint32_t bits = 0u;
+std::string_view host_text_column(std::string_view language, std::string_view region) noexcept {
+    const auto is = [language](std::string_view name) { return same_name(language, name); };
+    if (is("English")) return "UsEnglish";
+    if (is("Japanese")) return "JpJapanese";
+    if (is("German")) return "EuGerman";
+    if (is("French")) return region == "CA" ? "UsFrench" : "EuFrench";
+    if (is("Spanish")) return region == "ES" ? "EuSpanish" : "UsSpanish";
+    if (is("Italian")) return "EuItalian";
+    if (is("Dutch")) return "EuDutch";
+    if (is("Portuguese")) return "UsPortuguese";
+    if (is("Korean")) return "KrKorean";
+    if (is("SimpChinese")) return "CnSimpChinese";
+    if (is("TradChinese")) return "TwTradChinese";
+    if (is("Chinese")) return region == "TW" || region == "HK" || region == "MO" ? "TwTradChinese" : "CnSimpChinese";
+    return {};
+}
+
+std::string host_text_language() {
+    GameLanguage language;
+    if (!running_game_language(language)) language = get_runtime_settings().language;
+    const std::string region = system_region();
+    std::string_view column = host_text_column(language, region);
+    if (column.empty()) column = host_text_column(system_language(), region);
+    return std::string(column.empty() ? std::string_view("UsEnglish") : column);
+}
+
+GameLanguage folder_language(std::string_view folder) {
+    if (folder.size() < 3u || !std::isupper(static_cast<unsigned char>(folder[0])) ||
+        !std::islower(static_cast<unsigned char>(folder[1])) || !std::isupper(static_cast<unsigned char>(folder[2]))) {
+        return {};
+    }
+    const std::string_view name = folder.substr(2);
+    if (std::any_of(name.begin(), name.end(), [](char c) { return !std::isalpha(static_cast<unsigned char>(c)); })) return {};
+    return GameLanguage(name);
+}
+
+void set_game_languages(std::span<const std::string> folders) {
+    std::vector<std::string> kept;
     for (const std::string& folder : folders) {
-        if (const GameLanguage language = folder_language(folder); language != GameLanguage::Auto) {
-            bits |= 1u << static_cast<unsigned>(language);
+        if (!folder_language(folder).empty() && std::find(kept.begin(), kept.end(), folder) == kept.end()) kept.push_back(folder);
+    }
+    const std::lock_guard lock(s_language_lock);
+    s_language_folders = std::move(kept);
+    s_language_folders_set = true;
+}
+
+std::vector<GameLanguage> game_languages() {
+    std::vector<GameLanguage> out;
+    std::vector<GameLanguage> added;
+    {
+        const std::lock_guard lock(s_language_lock);
+        if (!s_language_folders_set) return {std::begin(kGameLanguages), std::end(kGameLanguages)};
+        for (const std::string& folder : s_language_folders) {
+            GameLanguage name = folder_language(folder);
+            const bool own = std::any_of(std::begin(kGameLanguages), std::end(kGameLanguages),
+                                         [&name](std::string_view language) { return same_name(language, name); });
+            if (!own && std::none_of(added.begin(), added.end(), [&name](const GameLanguage& a) { return same_name(a, name); })) {
+                added.push_back(std::move(name));
+            }
         }
     }
-    // No language folder the game knows (not one it plays): English, as the game's own fallback.
-    s_game_languages.store(bits != 0u ? bits : 1u << static_cast<unsigned>(GameLanguage::English),
-                           std::memory_order_release);
-}
-
-bool game_language_available(GameLanguage language) noexcept {
-    return language != GameLanguage::Auto &&
-           (s_game_languages.load(std::memory_order_acquire) >> static_cast<unsigned>(language) & 1u) != 0u;
-}
-
-GameLanguage game_language_resolved(GameLanguage setting) noexcept {
-    if (game_language_available(setting)) return setting;
-    if (const GameLanguage system = system_language(); game_language_available(system)) return system;
-    if (game_language_available(GameLanguage::English)) return GameLanguage::English;
-    for (const GameLanguage language : kGameLanguages) {
-        if (game_language_available(language)) return language;
+    for (const std::string_view language : kGameLanguages) {
+        if (game_language_available(language)) out.emplace_back(language);
     }
-    return GameLanguage::English;
+    std::sort(added.begin(), added.end());
+    out.insert(out.end(), added.begin(), added.end());
+    // No language folder (data with none known): English, the game's own fallback.
+    if (out.empty()) out.emplace_back("English");
+    return out;
 }
 
-GameLanguage game_language_for_boot() noexcept {
-    std::uint8_t running = s_running_language.load(std::memory_order_acquire);
-    if (running == kNotAsked) {
-        const auto chosen = static_cast<std::uint8_t>(game_language_resolved(get_runtime_settings().language));
-        // An exchange that fails with the value still kNotAsked has chosen nothing: it is not an answer.
-        std::uint8_t expected = kNotAsked;
-        while (!s_running_language.compare_exchange_weak(expected, chosen, std::memory_order_acq_rel) &&
-               expected == kNotAsked) {
+bool game_language_available(std::string_view language) {
+    if (language.empty()) return false;
+    const std::lock_guard lock(s_language_lock);
+    if (!s_language_folders_set) {
+        return std::any_of(std::begin(kGameLanguages), std::end(kGameLanguages),
+                           [language](std::string_view own) { return same_name(own, language); });
+    }
+    return std::any_of(s_language_folders.begin(), s_language_folders.end(),
+                       [language](const std::string& folder) { return same_name(folder_language(folder), language); });
+}
+
+GameLanguage game_language_resolved(std::string_view setting) {
+    const auto spelled = [](std::string_view language) {
+        for (const GameLanguage& name : game_languages()) {
+            if (same_name(name, language)) return name;
         }
-        running = expected != kNotAsked ? expected : chosen;
-    }
-    return static_cast<GameLanguage>(running);
+        return GameLanguage(language);
+    };
+    if (game_language_available(setting)) return spelled(setting);
+    if (const GameLanguage system = system_language(); game_language_available(system)) return spelled(system);
+    if (game_language_available("English")) return "English";
+    const std::vector<GameLanguage> languages = game_languages();
+    return languages.empty() ? GameLanguage("English") : languages.front();
 }
 
-bool running_game_language(GameLanguage& language) noexcept {
-    const std::uint8_t running = s_running_language.load(std::memory_order_acquire);
-    if (running == kNotAsked) return false;
-    language = static_cast<GameLanguage>(running);
+std::string game_language_folder(std::string_view game_id, std::string_view language) {
+    // The release's own two letters: the Americas, Europe, Japan or Korea.
+    const char release = game_id.size() >= 4u ? game_id[3] : 'E';
+    const std::string_view own = release == 'P' ? "Eu" : release == 'J' ? "Jp" : release == 'K' ? "Kr" : "Us";
+    std::vector<std::string> folders;
+    {
+        const std::lock_guard lock(s_language_lock);
+        folders = s_language_folders;
+    }
+    for (const std::string_view prefix : {own, std::string_view("Us"), std::string_view("Eu"), std::string_view("Jp"),
+                                          std::string_view("Kr")}) {
+        for (const std::string& folder : folders) {
+            if (folder.compare(0, 2, prefix) == 0 && same_name(folder_language(folder), language)) return folder;
+        }
+    }
+    for (const std::string& folder : folders) {
+        if (same_name(folder_language(folder), language)) return folder;
+    }
+    // No folder of it known (before the data is read): the game's own releases' folders as they ship.
+    const auto is = [language](std::string_view name) { return same_name(language, name); };
+    if (is("Japanese")) return "JpJapanese";
+    if (is("Korean")) return "KrKorean";
+    if (is("German") || is("Italian") || is("Dutch")) return "Eu" + std::string(language);
+    if (release == 'J' && is("English")) return "UsEnglish";
+    if (release == 'J') return "Eu" + std::string(language);
+    return std::string(own) + std::string(language);
+}
+
+GameLanguage game_language_for_boot() {
+    {
+        const std::lock_guard lock(s_language_lock);
+        if (s_running_asked) return s_running_language;
+    }
+    GameLanguage chosen = game_language_resolved(get_runtime_settings().language);
+    const std::lock_guard lock(s_language_lock);
+    if (!s_running_asked) {
+        s_running_language = std::move(chosen);
+        s_running_asked = true;
+    }
+    return s_running_language;
+}
+
+bool running_game_language(GameLanguage& language) {
+    const std::lock_guard lock(s_language_lock);
+    if (!s_running_asked) return false;
+    language = s_running_language;
     return true;
 }
 
-const char* sound_output_key(SoundOutput output) noexcept {
-    switch (output) {
-    case SoundOutput::Mono: return "mono";
-    case SoundOutput::Surround: return "surround";
-    default: return "stereo";
+const char* speaker_choice_key(SpeakerChoice choice) noexcept {
+    switch (choice) {
+    case SpeakerChoice::Mono: return "mono";
+    case SpeakerChoice::Stereo: return "stereo";
+    case SpeakerChoice::Encoded: return "encoded";
+    case SpeakerChoice::Layout31: return "3.1";
+    case SpeakerChoice::Layout51: return "5.1";
+    case SpeakerChoice::Layout71: return "7.1";
+    default: return "auto";
     }
 }
 
@@ -621,6 +787,11 @@ const char* button_icons_key(ButtonIcons icons) noexcept {
 const char* focus_loss_key(FocusLoss focus_loss) noexcept {
     static constexpr const char* kKeys[] = {"keep", "pause", "mute"};
     return kKeys[std::min<std::size_t>(static_cast<std::size_t>(focus_loss), std::size(kKeys) - 1u)];
+}
+
+const char* show_fps_key(ShowFps show_fps) noexcept {
+    static constexpr const char* kKeys[] = {"off", "fps", "fps_frame_time"};
+    return kKeys[std::min<std::size_t>(static_cast<std::size_t>(show_fps), std::size(kKeys) - 1u)];
 }
 
 namespace {
@@ -635,18 +806,11 @@ bool background_muted() noexcept {
     return s_background_muted.load(std::memory_order_relaxed);
 }
 
-const char* game_language_key(GameLanguage language) noexcept {
-    switch (language) {
-    case GameLanguage::Japanese: return "japanese";
-    case GameLanguage::German: return "german";
-    case GameLanguage::French: return "french";
-    case GameLanguage::Spanish: return "spanish";
-    case GameLanguage::Italian: return "italian";
-    case GameLanguage::Dutch: return "dutch";
-    case GameLanguage::Auto: return "auto";
-    case GameLanguage::English: break;
-    }
-    return "english";
+std::string game_language_key(std::string_view language) {
+    if (language.empty()) return "auto";
+    std::string key(language);
+    for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return key;
 }
 
 RuntimeInputModeState get_runtime_input_mode_state() {
@@ -731,13 +895,14 @@ bool save_runtime_settings_to_file() {
                  << "audio_ambience_gain=" << settings.audio.ambience << '\n'
                  << "audio_cutscene_gain=" << settings.audio.cutscene << '\n'
                  << "audio_wiimote_speaker_gain=" << settings.audio.wiimote_speaker << '\n'
-                 << "audio_sound_output=" << sound_output_key(settings.audio.sound_output) << '\n'
+                 << "audio_speakers=" << speaker_choice_key(settings.audio.speakers) << '\n'
                  << "text_speed=" << settings.text_speed << '\n'
                  << "language=" << game_language_key(settings.language) << '\n'
                  << "discord_status=" << (settings.discord_status ? 1 : 0) << '\n'
                  << "button_icons=" << button_icons_key(settings.button_icons) << '\n'
                  << "menu_text_size=" << settings.menu_text_size << '\n'
                  << "focus_loss=" << focus_loss_key(settings.focus_loss) << '\n'
+                 << "show_fps=" << show_fps_key(settings.show_fps) << '\n'
                  << "co_star=" << (settings.co_star ? 1 : 0) << '\n';
         // Co-op isn't playable yet: its keys appear once someone sets them.
         const RuntimeCoopSettings defaults{};

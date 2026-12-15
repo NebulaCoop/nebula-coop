@@ -146,10 +146,11 @@ f = m.figures(folder)
 check(abs(f["step_ms"] - 4.0) < 1e-9 and abs(f["step_p99_ms"] - 4.0) < 1e-9 and abs(f["step_max_ms"] - 300.0) < 1e-9
       and f["steps_over_18"] == 1, "step_ms is the median, step_p99_ms the 99th percentile of the steps' work: %s" % f)
 check(abs(f["gap_max_ms"] - 500.0) < 1e-9 and abs(f["gap_p99_ms"] - 10.0) < 1e-9, "the gap figures beside them: %s" % f)
-check(band.JUDGED == ("cpu_work_ms", "cpu_game_ms", "cpu_render_ms", "gap_p99_ms", "late_per_min", "render_ms", "gpu_ms", "memory_mb")
+check(band.JUDGED == ("cpu_work_ms", "cpu_game_ms", "cpu_render_ms", "gap_p99_ms", "late_per_min", "render_ms", "gpu_ms", "memory_mb",
+                      "video_mb")
       and set(band.JUDGED) <= set(band.FIGURES) and set(band.FIGURES) - set(band.JUDGED) ==
       {"gap_max_ms", "step_ms", "step_p99_ms", "step_max_ms", "steps_over_18", "cpu_ms"},
-      "the judged figures are the frame threads' work and five more; the step's time on the clock and the whole process's processor "
+      "the judged figures are the frame threads' work and six more; the step's time on the clock and the whole process's processor "
       "time (it holds waiting) are shown only: %s" % (band.JUDGED,))
 check("cpu_ms" not in f, "a run whose [pace] lines have no cpu_us_per_step has no cpu_ms (not 0): %s" % f)
 folder_cpu = pathlib.Path(tempfile.mkdtemp()) / "run"
@@ -165,9 +166,9 @@ check(abs(m.figures(folder_cpu)["cpu_ms"] - 3.0) < 1e-9, "cpu_ms is the median o
                                     + (PACE % (0, 1000, " cpu_us_per_step=3000.0")), encoding="utf-8")
 check(abs(m.figures(folder_cpu)["cpu_ms"] - 3.0) < 1e-9, "a window with no cpu_us_per_step is left out of the median")
 row = m.history_row(f, "abc", "pc", "d3d12", "120", folder, context=CONTEXT)
-check(row["step_ms"] == "4.000" and row["step_p99_ms"] == "4.000" and band.COLUMNS[-6:] == (
-    "step_ms", "step_p99_ms", "anchor", "cpu_ms", "cpu_work_ms", "cpu_game_ms", "cpu_render_ms")[-6:],
-      "the cost figures are history columns, added at the end: %s" % (band.COLUMNS[-6:],))
+check(row["step_ms"] == "4.000" and row["step_p99_ms"] == "4.000" and band.COLUMNS[20:] == (
+    "step_ms", "step_p99_ms", "anchor", "cpu_ms", "cpu_work_ms", "cpu_game_ms", "cpu_render_ms", "video_mb"),
+      "the cost figures and the video memory are history columns, added at the end: %s" % (band.COLUMNS[20:],))
 check(row["cpu_ms"] == "-" and row["cpu_work_ms"] == "-" and row["cpu_game_ms"] == "-" and row["cpu_render_ms"] == "-",
       "a cost not measured is -: %s" % row["cpu_work_ms"])
 # The frame threads' work from the [pace] lines: the median over the windows of each field, all together, game and render
@@ -233,7 +234,7 @@ check(last["step_max_ms"] == "300.00" and band.parse_marks(last["marks"]).get("s
 # ================= 2. The floor of each figure's band =================
 check(band.FLOORS == {"gap_max_ms": 0.25, "gap_p99_ms": 0.25, "step_ms": 0.02, "step_p99_ms": 0.02, "render_ms": 0.02,
                       "gpu_ms": 0.02, "late_per_min": 2.0, "memory_mb": 32.0, "cpu_ms": 0.02, "cpu_work_ms": 0.02, "cpu_game_ms": 0.02,
-                      "cpu_render_ms": 0.02},
+                      "cpu_render_ms": 0.02, "video_mb": 32.0},
       "the floors are the brief's: %s" % band.FLOORS)
 for name, floor in (("gap_p99_ms", 0.25), ("cpu_work_ms", 0.02), ("render_ms", 0.02), ("gpu_ms", 0.02),
                     ("late_per_min", 2.0), ("memory_mb", 32.0)):
@@ -594,7 +595,7 @@ with contextlib.redirect_stdout(io.StringIO()):
     check(m.main(["anchor", "--commit", "aaaaaaaaa", "--history", str(odd)]) == 2, "a commit with no trusted line is refused")
 
 # ================= 7. The tablet's gap figures =================
-# The Android game writes no game-frame and no step-wait events; the render thread's content-time events (a = the list's game
+# An Android build before G10.2 (P-334) wrote no game-frame and no step-wait events; the render thread's content-time events (a = the list's game
 # frame) mark the stage's first frame instead. Frame 10 is the first picture shown with a list of frame 10 or later.
 records = [(50, m.PRESENT_END, 0, 0), (60, m.PRESENT_END, 1, 0), (900, m.PRESENT_END, 2, 0),  # before frame 10: left out
            (95, m.CONTENT_TIME, 9, 0)]
@@ -633,6 +634,115 @@ check(abs(f["step_ms"] - 1.2) < 1e-9 and abs(f["step_p99_ms"] - 22.0) < 1e-9 and
 # A [pace] window without those fields (an older game): no step figures, nothing invented.
 (tablet / "run.log").write_text("harness: frame 0 is game frame 10\n" + PACE % (0, 1000, "") * 2, encoding="utf-8")
 check("step_ms" not in m.figures(tablet) and "step_p99_ms" not in m.figures(tablet), "no fields, no step figures")
+
+# ================= 8. The tablet's timeline with the step loop's events (P-334) =================
+# From G10.2 the SDL hosts' step loop records GameFrame, StepWaitBegin and StepWaitEnd as the Windows host does. A step's work
+# runs from its wait's end to the next wait's start: 200 steps 16 ms apart (a longer one's next 4 ms after its work), 196 of
+# them 2 ms, three 10 ms and one 40 ms. By hand: the median is 2.0 ms, the 99th percentile (nearest rank of 200 sorted, index
+# int(0.99 * 199 + 0.5) = 197) is 10.0 ms, the longest 40.0. The [pace] windows of the same run say 2.4 ms and 32.0 ms (their
+# averages' and their percentiles' medians): the figure taken from averages, which the timeline's now replaces.
+records, t = [], 100
+for i in range(200):
+    records.append((t, m.WAIT_END, 0, 0))
+    records.append((t, m.GAME_FRAME, 10 + i, 0))
+    work = 40 if i == 120 else 10 if i in (30, 60, 90) else 2
+    records.append((t + work, m.WAIT_BEGIN, t + 16, 0))
+    records.append((t + work + 1, m.PRESENT_END, i, 0))
+    t += max(16, work + 4)  # the next step after this one's wait
+steps_tablet = pathlib.Path(tempfile.mkdtemp()) / "vulkan"
+steps_tablet.mkdir()
+timeline(steps_tablet / "timeline.bin", sorted(records))
+(steps_tablet / "run.log").write_text("harness: frame 0 is game frame 10\n" + "".join(
+    PACE % (0, 1000, " step_work_avg_us=%.1f step_work_p99_us=%.1f" % pair)
+    for pair in ((2000.0, 10000.0), (2400.0, 32000.0), (2400.0, 32000.0), (2600.0, 40000.0))), encoding="utf-8")
+f = m.figures(steps_tablet)
+check(abs(f.get("step_ms", 0) - 2.0) < 1e-9 and abs(f.get("step_p99_ms", 0) - 10.0) < 1e-9 and
+      abs(f.get("step_max_ms", 0) - 40.0) < 1e-9 and f.get("steps_over_18") == 1,
+      "the tablet's step events: the true median 2.0 ms and 99th percentile 10.0 ms, not the windows' 2.4 and 32.0: %s" % f)
+check(not (abs(f.get("step_ms", 0) - 2.4) < 1e-9 or abs(f.get("step_p99_ms", 0) - 32.0) < 1e-9),
+      "the step figures are not the ones taken from the windows' averages: %s" % f)
+
+# ================= 9. measure/step/tablet: a time fails past its band AND by more than 0.1 ms on the median (the planner, 11-30) ====
+def tablet_go(history, plan, commit, floor=0.1):
+    """measure_runs of the tablet alone; `plan[n]` gives write_run's keywords for the n-th measure."""
+    count = []
+
+    def harness(command, env=None, check=False):
+        if "prepare" in command or "remove" in command:
+            return type("D", (), {"returncode": 0})()
+        count.append(1)
+        write_run(pathlib.Path(command[command.index("--work") + 1]) / "runs" / "measure-route" / "vulkan", steps=None,
+                  **plan[min(len(count), len(plan)) - 1])
+        return type("D", (), {"returncode": 0})()
+    given = dict(vars(targs), history=str(history), commit=commit,
+                 device_lock=str(pathlib.Path(tempfile.mkdtemp()) / "tablet.lock"))
+    if floor is not None:
+        given["floor_ms"] = floor
+    work = pathlib.Path(tempfile.mkdtemp())
+    with contextlib.redirect_stdout(io.StringIO()) as o:
+        code_, _ = m.measure_runs(argparse.Namespace(**given), work, harness, FakeTabletDevice(), FakeGate(), NoPcMachine())
+    return code_, len(count), json.loads((work / "result.json").read_text(encoding="utf-8"))["runs"]["tablet"], o.getvalue()
+
+
+def at(rise=0.0, **more):
+    """A run whose cost of a step reads `rise` ms over the 1 ms of the history (its band: 5 %, 0.05 ms)."""
+    return dict(pace_extra=" cpu_work_us_per_step=%.1f" % (1000.0 + rise * 1000.0), **more)
+
+
+def tablet_history(run):
+    history_ = pathlib.Path(tempfile.mkdtemp()) / "tablet.tsv"
+    for n in range(6):
+        tablet_go(history_, [run], "%09d" % (n + 1))
+    return history_
+
+
+for rises, want, measures in (((0.08,), "ok", 1), ((0.099,), "ok", 1), ((0.101, 0.101), "worse", 2), ((0.3, 0.3), "worse", 2),
+                              ((0.3, 0.08), "worse", 2), ((0.11, 0.06), "ok", 2), ((0.3, 0.0), "ok", 2), ((0.15, 0.04), "ok", 2)):
+    code, made, run_, out = tablet_go(tablet_history(at()), [at(r) for r in rises], "000000007")
+    figure_ = run_["figures"]["cpu_work_ms"]
+    check(made == measures and run_["state"] == want and (code == 1) == (want == "worse") and
+          (figure_["verdict"] == "worse") == (want == "worse"),
+          "tablet %s ms over, band 0.05: %s after %d measure(s): %s %s %s" % (rises, want, measures, code, made, figure_))
+history = tablet_history(at())
+code, made, run_, out = tablet_go(history, [at(0.08)], "000000007")
+check(band.parse_marks(band.read_history(history)[-1]["marks"])["cpu_work_ms"] == "trusted" and
+      "+0.080 ms where more than 0.100 ms is needed" in out, "a rise under the floor passes, is kept and is said: %s" % out)
+# Without the option (every other measure) the band alone judges.
+code, made, run_, out = tablet_go(tablet_history(at()), [at(0.08)], "000000007", floor=None)
+check(code == 1 and made == 2, "no --floor-ms: 0.08 ms past the band is worse, as before: %s %s" % (code, run_["state"]))
+# A second measure that another figure asked for: the time's median over both measures decides.
+for rises, want in (((0.08, 0.3), "worse"), ((0.08, 0.08), "ok")):
+    code, made, run_, out = tablet_go(tablet_history(at()), [at(rises[0], mem_mb=340), at(rises[1])], "000000007")
+    check(made == 2 and run_["state"] == want and (code == 1) == (want == "worse"),
+          "tablet, memory asks for the second measure, the time reads %s ms over: %s: %s %s" % (rises, want, code, run_["state"]))
+# Memory and late pictures have no floor.
+for planted, name in ((dict(mem_mb=340), "memory_mb"), (dict(missed=3), "late_per_min")):
+    code, made, run_, out = tablet_go(tablet_history(at()), [at(**planted)], "000000007")
+    check(code == 1 and made == 2 and run_["figures"][name]["verdict"] == "worse", "tablet: %s keeps its band alone: %s %s" % (
+        name, code, run_["figures"][name]))
+
+
+# The render thread's time per picture (judged after five runs that have it) is a time of a picture too.
+def picture(rise):
+    return dict(pace_extra=" pictures=1200 cpu_work_us_per_step=1000.0 cpu_render_us_per_step=%.1f" % (2000.0 + rise * 2000.0))
+
+
+for rise, want in ((0.08, "ok"), (0.3, "worse")):
+    code, made, run_, out = tablet_go(tablet_history(picture(0.0)), [picture(rise)], "000000007")
+    figure_ = run_["figures"]["cpu_render_picture_ms"]
+    check(figure_["judged"] and run_["state"] == want and (code == 1) == (want == "worse"),
+          "tablet per picture %+.2f ms: %s: %s %s" % (rise, want, code, figure_))
+seen_args = []
+real_run = m.run
+try:
+    m.run = lambda a: seen_args.append(a) or 0
+    m.main(["run", "--bin", "B", "--work", "W", "--commit", "C", "--floor-ms", "0.1"])
+    m.main(["run", "--bin", "B", "--work", "W", "--commit", "C"])
+except SystemExit:
+    pass  # refused by the command line: the check below says so
+finally:
+    m.run = real_run
+check([a.floor_ms for a in seen_args] == [0.1, 0.0], "--floor-ms on the command line of run: %s" % [a.floor_ms for a in seen_args])
 
 if failures:
     print("second_part_test.py: FAILED:\n  " + "\n  ".join(failures))

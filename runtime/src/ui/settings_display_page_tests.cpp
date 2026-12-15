@@ -22,6 +22,10 @@ public:
     bool held = false;
     bool refused = false;
     bool vsync_fixed = false;
+    bool variable = false;
+    bool ten_bit = false;
+    bool ten_bit_in_use = false;
+    bool ten_bit_active = false;
     mutable int last = -1;
     mutable int calibrations = 0;
     galaxy::ui::DisplayPageState query(const galaxy::ui::RenderConfig& render) const override {
@@ -33,12 +37,16 @@ public:
         if (!empty_sizes) state.window_sizes = {{640, 480}, {1280, 720}, {1920, 1080}};
         state.frame_rates.refresh_hz = refresh_hz;
         state.frame_rates.vsync_fixed = vsync_fixed;
+        state.frame_rates.variable_refresh = variable;
         state.hdr_offered = hdr;
         state.hdr_active = hdr_active;
         state.hdr_in_use = hdr_in_use;
         state.hdr_display_on = hdr && display_on;
         state.hdr_held_sdr = held;
         state.hdr_refused = refused;
+        state.ten_bit_offered = ten_bit;
+        state.ten_bit_in_use = ten_bit_in_use;
+        state.ten_bit_active = ten_bit_active;
         return state;
     }
     void calibrate_hdr(const galaxy::ui::RenderConfig&) const override { ++calibrations; }
@@ -81,6 +89,16 @@ int main() {
         rows = galaxy::ui::display_page(config, host);
         check(row(rows, "REFRESH RATE").value == "UNKNOWN", "a refresh rate the system did not report is said so");
         host.refresh_hz = 144;
+        // A variable refresh display (G2.3.5 point 9): the row says so, and how it shows the pictures.
+        host.variable = true;
+        rows = galaxy::ui::display_page(config, host);
+        check(row(rows, "REFRESH RATE").value == "144 HZ (VARIABLE)", "a variable display is said so");
+        check(row(rows, "REFRESH RATE").help == "THE DISPLAY REFRESHES AS EACH PICTURE COMES", "a variable display's help");
+        host.variable = false;
+        rows = galaxy::ui::display_page(config, host);
+        check(row(rows, "REFRESH RATE").value == "144 HZ" &&
+                  row(rows, "REFRESH RATE").help == "SET IN THE SYSTEM DISPLAY SETTINGS",
+              "a fixed display's row");
         // A display that always waits for its refresh: VSYNC is ON whatever was chosen, with no choice and the reason.
         config.vsync_interval = 0u;
         host.vsync_fixed = true;
@@ -136,6 +154,34 @@ int main() {
         row(rows, "HDR CALIBRATION").press(config, 0u);
         check(host.calibrations == 1, "calibrate opens the calibration");
         check(row(rows, "PAPER WHITE").value == "200 NITS", "paper white label");
+        {
+            // 10-BIT OUTPUT: only where the renderer offers it, not over an HDR picture (10 bits already); its wait named.
+            Host ten;
+            galaxy::ui::RenderConfig plain;
+            auto ten_rows = galaxy::ui::display_page(plain, ten);
+            check(std::none_of(ten_rows.begin(), ten_rows.end(), [](const auto& r) { return r.label == "10-BIT OUTPUT"; }),
+                  "no 10-bit row where the renderer has none");
+            ten.ten_bit = true;
+            ten_rows = galaxy::ui::display_page(plain, ten);
+            check(row(ten_rows, "10-BIT OUTPUT").value == "OFF" &&
+                      row(ten_rows, "10-BIT OUTPUT").help == "TEN BITS A CHANNEL TO THE DISPLAY: SMOOTHER SKIES AND SHADOWS",
+                  "the 10-bit row, off");
+            row(ten_rows, "10-BIT OUTPUT").change(plain, 1);
+            check(plain.ten_bit_output, "the 10-bit row turns it on");
+            ten.ten_bit_in_use = true;
+            ten_rows = galaxy::ui::display_page(plain, ten);
+            check(row(ten_rows, "10-BIT OUTPUT").value == "ON" &&
+                      row(ten_rows, "10-BIT OUTPUT").help == "WAITING: THE DISPLAY OR FRAME GENERATION KEEPS IT AT EIGHT BITS",
+                  "8 bits kept: named");
+            ten.ten_bit_active = true;
+            ten_rows = galaxy::ui::display_page(plain, ten);
+            check(row(ten_rows, "10-BIT OUTPUT").help.find("WAITING") == std::string::npos, "10 bits: no wait");
+            ten.hdr = true;
+            plain.hdr = true;
+            ten_rows = galaxy::ui::display_page(plain, ten);
+            check(std::none_of(ten_rows.begin(), ten_rows.end(), [](const auto& r) { return r.label == "10-BIT OUTPUT"; }),
+                  "an HDR picture is 10 bits already");
+        }
         row(rows, "PAPER WHITE").change(config, 3);
         check(config.paper_white == 230u, "paper white steps by 10");
         row(rows, "PAPER WHITE").change(config, -100);
@@ -146,6 +192,15 @@ int main() {
         host.phone = true;
         rows = galaxy::ui::display_page(config, host);
         check(std::none_of(rows.begin(), rows.end(), [](const auto& r) { return r.label == "RESOLUTION" || r.label == "MONITOR" || r.label == "DISPLAY MODE"; }), "phone output follows the surface, without desktop display controls");
+        // P-032: HDR is offered where the renderer writes HDR10 (Direct3D 12, Vulkan) and the display takes it.
+        {
+            galaxy::render::RenderFeatureStatus writes{};
+            check(!galaxy::ui::hdr_offered(writes, true, true), "a renderer that writes no HDR (Direct3D 11, Metal) offers none");
+            writes.implemented = writes.runtime_supported = true;
+            check(galaxy::ui::hdr_offered(writes, true, false) && galaxy::ui::hdr_offered(writes, false, true),
+                  "an HDR renderer offers HDR on an HDR display or one Windows can switch");
+            check(!galaxy::ui::hdr_offered(writes, false, false), "no HDR display: none offered");
+        }
         std::cout << "Display page: passed\n";
         return 0;
     } catch (const std::exception& error) {

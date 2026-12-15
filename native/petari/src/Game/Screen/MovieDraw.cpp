@@ -29,9 +29,9 @@ namespace MovieDraw {
         // The screen in its own pixels, the frame as it is.
         Mtx44 projection;
         NebulaMtxOrtho(projection, 0.0f, screenHeight, 0.0f, screenWidth, 0.0f, -1.0f);
-        Frame::setOrthographic(projection);
-        Frame::setViewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
-        Frame::setScissor(0.0f, 0.0f, 1.0f, 1.0f);
+        Frame::View view = Frame::View::whole();
+        view.orthographic(projection);
+        Frame::useView(view);
 
         const u16 chromaWidth = static_cast< u16 >(textureWidth >> 1);
         const u16 chromaHeight = static_cast< u16 >(textureHeight >> 1);
@@ -43,10 +43,9 @@ namespace MovieDraw {
         setPlane(material, 1, NEBULA_TEXTURE_MOVIE_U, chromaWidth, chromaHeight);
         setPlane(material, 2, NEBULA_TEXTURE_MOVIE_V, chromaWidth, chromaHeight);
         TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-        VertexPT* vtx = site.vertices< VertexPT >(NEBULA_PRIMITIVE_QUADS, 4);
-        *vtx++ = {x, y, 0.0f, 0.0f, 0.0f};
-        *vtx++ = {x + width, y, 0.0f, 1.0f, 0.0f};
-        *vtx++ = {x + width, y + height, 0.0f, 1.0f, 1.0f};
-        *vtx++ = {x, y + height, 0.0f, 0.0f, 1.0f};
+        // The kept square (R4.6, kind 2): the frame's place and size in the matrix.
+        Mtx place;
+        ScreenQuads::place(place, nullptr, x, y, x + width, y + height);
+        ScreenQuads::drawPT(site, place);
     }
 };  // namespace MovieDraw

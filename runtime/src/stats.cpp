@@ -40,7 +40,10 @@ State& state() {
 std::filesystem::path file_path_locked(const State& s) {
     if (!s.path.empty()) return s.path;
     const std::filesystem::path folder = runtime_settings_folder();
-    return folder.empty() ? folder : folder / "stats.ini";
+    if (folder.empty()) {
+        return folder;
+    }
+    return folder / "stats.ini";
 }
 
 // `text`'s counters into `s` (merge): each the larger; how many changed.
@@ -169,6 +172,12 @@ std::uint64_t get(std::string_view name) {
     load_locked(s);
     const auto it = s.counters.find(std::string(name));
     return it == s.counters.end() ? 0u : it->second;
+}
+
+void load() {
+    State& s = state();
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    load_locked(s);
 }
 
 std::string text() {

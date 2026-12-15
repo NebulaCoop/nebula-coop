@@ -28,7 +28,7 @@ EffectSystem::EffectSystem(const char* pName, bool createAdaptors)
 void EffectSystem::init(const TableIter& /*rIter*/) {
 }
 
-ParticleEmitter* EffectSystem::createEmitter(u16 resourceId, u8 groupId, u8 resourceManagerId) {
+ParticleEmitter* EffectSystem::createEmitter(u32 resourceId, u32 groupId, u32 resourceManagerId) {
     ParticleEmitter* pEmitter = mEmitterHolder->findAvailableParticleEmitter();
     if (pEmitter == nullptr) {
         return nullptr;
@@ -36,6 +36,7 @@ ParticleEmitter* EffectSystem::createEmitter(u16 resourceId, u8 groupId, u8 reso
 
     MR::Effect::createParticleEmitter(pEmitter, mEmitterManager, Vec3f(0.0f, 0.0f, 0.0f), resourceId, groupId, resourceManagerId);
     if (pEmitter->mEmitter != nullptr) {
+        mEmitterHolder->taken(pEmitter);
         return pEmitter;
     }
 
@@ -108,7 +109,7 @@ void EffectSystem::entry(ParticleResourceHolder* pResourceHolder, u32 emitterCou
     mEmitterManager->entryResourceManager(pResourceHolder->mResourceMgr, 0);
     startScene();
     mEmitterHolder = new ParticleEmitterHolder(this, emitterCount);
-    pResourceHolder->swapTexture(MR::getScreenResTIMG(), "IndDummy");
+    pResourceHolder->swapTexture(MR::getScreenTexture(), "IndDummy");
 }
 
 void EffectSystem::startScene() {

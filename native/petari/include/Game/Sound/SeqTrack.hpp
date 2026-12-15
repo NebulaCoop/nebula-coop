@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Game/Sound/SoundID.hpp"
+
 #include "Game/Sound/SoundData.hpp"
 #include "Game/Sound/SoundVoices.hpp"
 
@@ -63,8 +65,8 @@ private:
     SeqTrack* mFree = nullptr;
 };
 
-// The filter coefficients of a cutoff index 0 to 128.
-extern const s16 cIIRCutoff[129][4];
+// The IIR coefficients of a cutoff index 0 to 128.
+extern const f32 cIIRCutoff[129][4];
 
 class SeqTrack {
 public:
@@ -125,8 +127,8 @@ public:
     void setTempoRate(f32 rate);
     void setTimebase(u16 timebase);
     void setSecondsClock(SecondsClock clock, void* pData);
-    void setIIR(const s16* pCoefficients);
-    void setFIR(const u8* pBigEndian);
+    void setIIR(const f32* pCoefficients);
+    void setFIR(const f32* pCoefficients);
     void writePort(u32 port, u16 value);
     u16 readPort(u32 port);
     u16 port(u32 port) const {
@@ -159,17 +161,14 @@ public:
     RhythmParser* rhythmParser() const {
         return mRhythm;
     }
-    // A rhythm parser's look ahead leaves the program at a byte: the operation there, or the track ends.
-    void jumpToOffset(u32 offset);
-    const u8* seqData() const {
-        return mData;
+    // A rhythm parser's look ahead leaves the program at an operation.
+    void jumpToOp(u32 op);
+    // The program's operations (none: 0) and one of them, and the operation the innermost call returns to (-1: none).
+    u32 opCount() const;
+    const SeqOp& op(u32 index) const {
+        return mOps[index];
     }
-    u32 seqBytes() const {
-        return mFile != nullptr ? mFile->mDataBytes : 0;
-    }
-    // The byte offset of the next operation (the program's end past the last).
-    u32 nextOffset() const;
-    s32 stackTopOffset() const;
+    s32 stackTopOp() const;
     // Room for a look ahead's own calls (RhythmSeqParser::nextNoteOff): as deep as the track's stack.
     u32* scanStack() const {
         return mScanStack;
@@ -194,7 +193,7 @@ public:
     u16 mBankNumber = 0;
     u16 mProgNumber = 0xf0;
     // The sound whose root this is, for the host's volume categories: its id and route (1 effect, 2 sequence).
-    u32 mOwnerSound = 0;
+    SoundID mOwnerSound;
     u8 mOwnerRoute = 0;
     // The players' list of playing roots.
     SeqTrack* mNextRoot = nullptr;
@@ -202,10 +201,6 @@ public:
 private:
     s32 tickProc();
     s32 seqTick();
-    void interrupt(u32 type);
-    s32 findInterrupt();
-    void checkInterrupt();
-    void timerProcess();
     void updateTimedParam();
     void updateTrack(f32 pan);
     void updateTempo();
@@ -215,16 +210,18 @@ private:
     void overwriteOsc(SoundNote* pNote);
     void updateChannel(SoundNote* pNote, NebulaVoice* pVoice);
     void setChannelPauseFlag(bool pause);
-    void setOscTable(u32 osc, const u8* pBigEndian);
-    void setOscAdsr(s16 attack, s16 decay, s16 sustain, s16 release, u16 directRelease);
+    void setOscTable(u32 osc, const u8* pPoints);
+    void setOscAdsr(s16 attack, s16 decay, s16 sustainTime, f32 sustainLevel, u16 directRelease);
     bool connectChild(u32 index, SeqTrack* pChild);
     void freeTrack();
 
     // The interpreter.
     s32 step();
     u32 arg(const SeqOp& rOp, u32 i) const;
-    u32 target(const SeqOp& rOp, u32 i, u32 value) const;
-    s32 opAt(u32 offset) const;
+    // `op` when it is one of the program's operations; else reported, -1.
+    s32 checkedOp(u32 op) const;
+    // Entry `index` of a branch table operation's table of operation indices.
+    s32 tableTarget(const SeqOp& rOp, u32 index) const;
     bool conditionCheck(u32 condition) const;
     void writeReg(u32 reg, u32 value);
     void execNoteOnGate(u32 key, u32 velocity, u32 time, u32 flags);
@@ -239,10 +236,9 @@ private:
     TrackArena* mArena = nullptr;
     RhythmParser* mRhythm = nullptr;
 
-    // The program: its operations, their byte offsets, its bytes; the next operation (-1: none).
+    // The program: its operations, its data; the next operation (-1: none).
     const SeqFile* mFile = nullptr;
     const SeqOp* mOps = nullptr;
-    const u32* mOffsets = nullptr;
     const u8* mData = nullptr;
     s32 mPc = -1;
     // Call and loop entries, in the track's record: room for the file's mStackBound.
@@ -252,15 +248,7 @@ private:
     u32 mStackRoom = 0;
     u32 mStackDepth = 0;
     s32 mTimer = 0;
-    // The operation an interrupt returns to (-1: none running).
-    s32 mSwap = -1;
-    u32 mIntrTable = 0;
-    u16 mIntrPending = 0;
-    u16 mIntrMask = 0;
-    u8 mIntTimer = 0;
     bool mWaitNote = false;
-    u32 mIntrCount = 0;
-    u32 mIntrPeriod = 0;
 
     u16 mRegs[14] = {};
     u16 mPorts[16] = {};
@@ -292,9 +280,12 @@ private:
     f32 mTremPitch = 1.0f;
     u16 mVibDelay = 0;
     u16 mTremDelay = 0;
-    s16 mFIR[8] = {};
-    s16 mIIR[8] = {};
-    u8 mFilterMode = 0;
+    // The filters its notes play through (VoiceFilter::set): the FIR's taps (0 off) and weights, the IIR on or off and its
+    // coefficients.
+    f32 mFIR[8] = {};
+    f32 mIIR[4] = {};
+    u8 mFirTaps = 0;
+    bool mIirOn = false;
     f32 mPanPower = 1.0f;
     SecondsClock mSecondsClock = nullptr;
     void* mSecondsClockData = nullptr;
@@ -305,13 +296,13 @@ private:
     u8 mNoteOnPrio = 0x40;
     u8 mReleasePrio = 0;
     u8 mGateRate = 100;
-    u16 mMixConfig[6] = {};
+    SoundSend mSends[6] = {};
 };
 
 // What a rhythm parser adds to a track's program: it hears the track's notes and some settings.
 class RhythmParser {
 public:
-    // A note on of slot `slot`; `next` the byte offset after it. Returns noteOn's answer.
+    // A note on of slot `slot`; `next` the operation after it. Returns noteOn's answer.
     virtual bool noteOn(SeqTrack* pTrack, u32 slot, u32 key, u32 velocity, u32 next) = 0;
     virtual void noteOff(SeqTrack* pTrack, u32 slot) = 0;
     // An operation written without the register prefix, before it runs.

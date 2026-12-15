@@ -8,9 +8,13 @@
 #include "Game/LiveActor/Binder.hpp"
 #include "Game/LiveActor/ClippingActorHolder.hpp"
 #include "Game/LiveActor/ClippingDirector.hpp"
+#include "Game/LiveActor/ClippingActorInfo.hpp"
+#include "Game/LiveActor/ClippingJudge.hpp"
 #include "Game/LiveActor/MaterialUpdater.hpp"
 #include "Game/LiveActor/EffectKeeper.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
+#include "Game/LiveActor/HitSensorKeeper.hpp"
+#include "Game/Util/ActorSensorUtil.hpp"
 #include "Game/LiveActor/LiveActor.hpp"
 #include "Game/LiveActor/LiveActorGroup.hpp"
 #include "Game/LiveActor/LiveActorGroupArray.hpp"
@@ -241,7 +245,7 @@ namespace MR {
 
     void initMirrorReflection(LiveActor* pActor) {
         pActor->mModelManager->prepareMaterials();
-        changeModelDataTexAll(pActor, "MirrorTex", *MR::getScreenResTIMG());
+        changeModelDataTexAll(pActor, "MirrorTex", MR::getScreenTexture());
         pActor->mModelManager->mMaterialUpdater->addMirrorReflectionMtxSetter();
     }
 
@@ -723,8 +727,58 @@ namespace MR {
         return pActor->mFlag.mIsClipped;
     }
 
+    void startHold(LiveActor* pActor) {
+        if (pActor->getSensorKeeper() != nullptr) {
+            pActor->mSensorKeeper->invalidateBySystem();
+        }
+        MR::disconnectToSceneTemporarily(pActor);
+        if (pActor->mEffectKeeper != nullptr) {
+            pActor->mEffectKeeper->stopEmitterOnClipped();
+        }
+        if (!MR::isNoEntryDrawBuffer(pActor)) {
+            MR::disconnectToDrawTemporarily(pActor);
+        }
+    }
+
+    void endHold(LiveActor* pActor) {
+        if (pActor->getSensorKeeper() != nullptr) {
+            pActor->mSensorKeeper->validateBySystem();
+            MR::updateHitSensorsAll(pActor);
+        }
+        MR::connectToSceneTemporarily(pActor);
+        if (pActor->mEffectKeeper != nullptr) {
+            pActor->mEffectKeeper->playEmitterOffClipped();
+        }
+        if (!MR::isNoEntryDrawBuffer(pActor)) {
+            MR::connectToDrawTemporarily(pActor);
+        }
+    }
+
+    bool isSeen(const LiveActor* pActor) {
+        const ClippingJudge* const pJudge = MR::getClippingJudge();
+        if (!pJudge->isRunAll()) {
+            return !pActor->mFlag.mIsClipped;
+        }
+
+        ClippingActorInfo* const pInfo = MR::getClippingDirector()->mActorHolder->find(pActor);
+        // An actor outside the clipping (never clipped before): its place.
+        return pInfo != nullptr ? pInfo->isSeen() : !pJudge->isJudgedUnseen(pActor->mPosition, 0.0f, 0);
+    }
+
     bool isInvalidClipping(const LiveActor* pActor) {
         return pActor->mFlag.mIsInvalidClipping;
+    }
+
+    bool isDrawnFar(const LiveActor* pActor) {
+        if (pActor->mFlag.mIsInvalidClipping) {
+            return false;
+        }
+        const ClippingActorHolder* const pHolder = MR::getClippingDirector()->mActorHolder;
+        ClippingActorInfo* const pInfo = pHolder->find(pActor);
+        if (pInfo == nullptr || (pInfo->mList != pHolder->mTargets && pInfo->mList != pHolder->mGroupTargets)) {
+            return false;
+        }
+        return !pInfo->isSeen();
     }
 
     void setBaseTRMtx(LiveActor* pActor, MtxPtr pMtx) {
@@ -1617,7 +1671,7 @@ namespace MR {
         MR::getMirrorCamera()->setMirrorMapInfo(pModelData);
     }
 
-    void changeModelDataTexAll(LiveActor* pActor, const char* pTexName, const ResTIMG& rTimg) {
+    void changeModelDataTexAll(LiveActor* pActor, const char* pTexName, const GameTexture& rTexture) {
         ModelData* pModelData = MR::getModelData(pActor);
 
         for (u32 texIndex = 0; texIndex < pModelData->getTextureCount(); texIndex++) {
@@ -1627,7 +1681,7 @@ namespace MR {
                 continue;
             }
 
-            pModelData->setTexture(texIndex, rTimg);
+            pModelData->setTexture(texIndex, rTexture);
         }
     }
 
@@ -2217,9 +2271,8 @@ namespace MR {
         const char* pCollisionName = "MoveLimit";
         mtx.set(pMtx);
         CollisionParts* pParts = ::createCollisionParts(getResourceHolder(pActor), pCollisionName, pSensor, mtx, CollisionScaleType_Default, CollisionCategory_MoveLimit);
-        pParts->mFollowMtx = pMtx;
-
         if (pParts != nullptr) {
+            pParts->mFollowMtx = pMtx;
             validateCollisionParts(pParts);
         }
 

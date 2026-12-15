@@ -31,8 +31,9 @@ void SceneFunction::executeMovementList() {
     pStopScene->movementDelayRequests();
     luma::draw::view::mainCameraBeforeGame();  // a mod's main camera: the game's own view under its camera (one load with none)
     CategoryList::execute(MR::MovementType_Camera);
-    CategoryList::execute(MR::MovementType_MirrorCamera);
     luma::draw::view::mainCameraAfterGame();  // a mod's main camera before anything reads the camera (one load with none)
+    // The mirror reflects the camera the picture is drawn from: a mod's main camera too (M-056).
+    CategoryList::execute(MR::MovementType_MirrorCamera);
     MR::setStarPointerCameraMtxAtGameScene();
     MR::loadViewMtx();
     CategoryList::execute(MR::MovementType_ClippingDirector);
@@ -95,6 +96,8 @@ void SceneFunction::executeMovementListOnPlayingMovie() {
 
 void SceneFunction::executeCalcAnimList() {
     MR::loadViewMtx();
+    // G3.4: poses nothing outside reads wait until the shadows' pass reads the joints, and are made on the workers.
+    ModelSys::beginPoses();
     CategoryList::execute(MR::CalcAnimType_Environment);
     CategoryList::execute(MR::CalcAnimType_MapObj);
     CategoryList::execute(MR::CalcAnimType_NPC);
@@ -107,6 +110,7 @@ void SceneFunction::executeCalcAnimList() {
     CategoryList::execute(MR::CalcAnimType_Layout);
     CategoryList::execute(MR::CalcAnimType_LayoutDecoration);
     CategoryList::execute(MR::CalcAnimType_MirrorMapObj);
+    ModelSys::endPoses();
     CategoryList::execute(MR::MovementType_ShadowControllerHolder);
     CategoryList::execute(MR::CalcAnimType_AnimParticle);
 }
@@ -133,6 +137,7 @@ void SceneFunction::executeCalcViewAndEntryList2D() {
 
 void SceneFunction::executeDrawBufferListNormalOpaBeforeVolumeShadow() {
     Frame::phase(MotionSignal::ScenePhase_OpaBeforeVolumeShadow);
+    CategoryList::BufferBatch batch;  // the groups' runs on the workers (G3.6 part 2c-3)
     CategoryList::drawOpa(MR::DrawBufferType_CrystalItem);
     CategoryList::drawXlu(MR::DrawBufferType_CrystalItem);
     CategoryList::drawOpa(MR::DrawBufferType_Crystal);
@@ -166,12 +171,14 @@ void SceneFunction::executeDrawBufferListNormalOpaBeforeVolumeShadow() {
 
 void SceneFunction::executeDrawBufferListNormalOpaBeforeSilhouette() {
     Frame::phase(MotionSignal::ScenePhase_OpaBeforeSilhouette);
+    CategoryList::BufferBatch batch;  // the groups' runs on the workers (G3.6 part 2c-3)
     CategoryList::drawOpa(MR::DrawBufferType_NoShadowedMapObj);
     CategoryList::drawOpa(MR::DrawBufferType_NoShadowedMapObjStrongLight);
 }
 
 void SceneFunction::executeDrawBufferListNormalOpa() {
     Frame::phase(MotionSignal::ScenePhase_Opa);
+    CategoryList::BufferBatch batch;  // the groups' runs on the workers (G3.6 part 2c-3)
     CategoryList::drawOpa(MR::DrawBufferType_NoSilhouettedMapObj);
     CategoryList::drawOpa(MR::DrawBufferType_NoSilhouettedMapObjWeakLight);
     CategoryList::drawOpa(MR::DrawBufferType_NoSilhouettedMapObjStrongLight);
@@ -193,6 +200,7 @@ void SceneFunction::executeDrawBufferListNormalOpa() {
 
 void SceneFunction::executeDrawBufferListNormalXlu() {
     Frame::phase(MotionSignal::ScenePhase_Xlu);
+    CategoryList::BufferBatch batch;  // the groups' runs on the workers (G3.6 part 2c-3)
     CategoryList::drawXlu(MR::DrawBufferType_Planet);
     CategoryList::drawXlu(MR::DrawBufferType_PlanetLow);
     CategoryList::drawXlu(MR::DrawBufferType_Environment);
@@ -265,6 +273,7 @@ void SceneFunction::executeDrawAlphaShadow() {
 
 void SceneFunction::executeDrawAfterIndirect() {
     Frame::phase(MotionSignal::ScenePhase_AfterIndirect);
+    CategoryList::BufferBatch batch;  // the groups' runs on the workers (G3.6 part 2c-3)
     CategoryList::drawOpa(MR::DrawBufferType_IndirectPlanet);
     CategoryList::drawOpa(MR::DrawBufferType_IndirectMapObj);
     CategoryList::drawOpa(MR::DrawBufferType_IndirectMapObjStrongLight);

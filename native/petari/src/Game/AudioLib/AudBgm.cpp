@@ -1,4 +1,5 @@
 #include "Game/AudioLib/AudBgm.hpp"
+#include <nebula_module.h>
 #include "Game/AudioLib/AudBgmMgr.hpp"
 #include "Game/AudioLib/AudBgmSetting.hpp"
 #include "Game/AudioLib/AudBgmVolumeController.hpp"
@@ -68,7 +69,7 @@ void AudSingleBgm::movement() {
     }
 }
 
-SoundHandle* AudSingleBgm::start(u32 soundID, bool lock) {
+SoundHandle* AudSingleBgm::start(SoundID soundID, bool lock) {
     SoundID id = soundID;
     mSoundID = soundID;
 
@@ -200,7 +201,7 @@ void AudSingleBgm::updateTrackControl() {
     }
 }
 
-AudMultiBgm::AudMultiBgm() : AudBgm(), mHandle(), mRhythmHandle(), mSyncState(), mBgmId(-1), mIsLocked() {
+AudMultiBgm::AudMultiBgm() : AudBgm(), mHandle(), mRhythmHandle(), mSyncState(), mMultiId(), mIsLocked() {
     init();
 }
 
@@ -211,7 +212,7 @@ void AudMultiBgm::init() {
     }
 }
 
-SoundHandle* AudMultiBgm::start(u32 soundID, bool lock) {
+SoundHandle* AudMultiBgm::start(SoundID soundID, bool lock) {
     if (!isStopping()) {
         stop(0);
     }
@@ -230,7 +231,7 @@ void AudMultiBgm::stop(u32 time) {
     }
 
     mSyncState = 0;
-    mBgmId = -1;
+    mMultiId.setAnonymous();
 }
 
 bool AudMultiBgm::isPreparedPlay() {
@@ -252,16 +253,12 @@ void AudMultiBgm::sendToSyncStream() {
 
     AudRhythmMeSystem* meSystem = AudRhythmMeSystem::getInstance();
     s32 idx = mRhythmStrategy.mBgmIdx;
-    if (idx >= 0) {
-        f32 beatMul = AudBgmSetting::getBeatMulForMultiBgm(mBgmId);
-        u32 introBeats = AudBgmSetting::getIntroBeatsForMultiBgm(mBgmId);
-        u32 loopBeats = AudBgmSetting::getLoopBeatsForMultiBgm(mBgmId);
-        u32 loopStartSamples = AudBgmSetting::getLoopStartSamplesForMultiBgm(mBgmId);
-        u32 loopEndSamples = AudBgmSetting::getLoopEndSamplesForMultiBgm(mBgmId);
+    const AudBgmSetting::MultiBgmSet* pSet = AudBgmSetting::getMultiBgm(mMultiId);
+    if (idx >= 0 && pSet != nullptr) {
         StreamSound* stream = mHandle->asStream();
 
-        meSystem->setTempoStream(idx, stream != nullptr ? stream->player() : nullptr, beatMul, introBeats, loopBeats, loopStartSamples,
-                                 loopEndSamples);
+        meSystem->setTempoStream(idx, stream != nullptr ? stream->player() : nullptr, pSet->mBeatMul, pSet->mIntroBeats, pSet->mLoopBeats,
+                                 pSet->mLoopStartSamples, pSet->mLoopEndSamples);
     }
 }
 
@@ -368,8 +365,8 @@ void AudMultiBgm::changeTrackMuteState(s32 track, s32 time) {
     }
 
     if (track != 0) {
-        u16 extraChordNum = AudBgmSetting::getExtraChordNum(soundID, track);
-        if (extraChordNum != 0xFFFF) {
+        const u32 extraChordNum = AudBgmSetting::getExtraChordNum(soundID, track);
+        if (extraChordNum != ~0u) {
             AudWrap::getSystem()->getChordInfo()->loadChordInfo(extraChordNum, true);
         }
     }
@@ -435,11 +432,14 @@ void AudMultiBgm::updateTrackControl() {
     }
 }
 
-SoundHandle* AudMultiBgm::prepare(u32 id) {
-    u32 bgmId = id & ~(0x01010000);
-
-    u32 seqID = AudBgmSetting::getSeqIdForMultiBgm(bgmId);
-    u32 streamID = AudBgmSetting::getStreamIdForMultiBgm(bgmId);
+SoundHandle* AudMultiBgm::prepare(SoundID id) {
+    const AudBgmSetting::MultiBgmSet* pSet = AudBgmSetting::getMultiBgm(id);
+    if (pSet == nullptr) {
+        nebula_log("audio: multi BGM %llx refused (the table has none)\n", static_cast< unsigned long long >(id.value()));
+        return nullptr;
+    }
+    u32 seqID = pSet->mSeqId;
+    u32 streamID = pSet->mStreamId;
 
     AudWrap::getSystem()->getSeqMgr().startSound(seqID, &mRhythmHandle, nullptr);
     if (mRhythmHandle.isSoundAttached()) {
@@ -469,7 +469,7 @@ SoundHandle* AudMultiBgm::prepare(u32 id) {
         return nullptr;
     }
 
-    mBgmId = bgmId;
+    mMultiId = id;
     mSyncState = 1;
     return &mHandle;
 }

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace galaxy::render::core {
@@ -385,6 +387,7 @@ void read_model(const void* file, const NebulaModelView& view, GpuModel& model, 
     }
     model.tables.draw_matrix_count = view.draw_matrix_count;
     model.tables.joint_count = view.joint_count;
+    model.tables.inverse_bind_count = static_cast<std::uint32_t>(model.inverse_binds.size() / 12u);
     model.tables.has_billboard = (header.flags & NEBULA_MODEL_HAS_BILLBOARD) != 0u;
     model.tables.has_weighted = std::any_of(model.draw_matrices.begin(), model.draw_matrices.end(),
                                             [](const NebulaModelDrawMatrix& matrix) { return matrix.weighted != 0u; });
@@ -398,6 +401,7 @@ void read_model(const void* file, const NebulaModelView& view, GpuModel& model, 
         gpu_mesh.refined_vertex_count = mesh.refined_vertex_count;
         gpu_mesh.index_count = mesh.index_count;
         gpu_mesh.refined_index_count = mesh.refined_index_count;
+        gpu_mesh.refined_bow = std::isfinite(mesh.refined_bow) && mesh.refined_bow > 0.0f ? mesh.refined_bow : 0.0f;
         gpu_mesh.further_stride = mesh.further_stride;
         gpu_mesh.single_matrix = mesh.single_matrix;
         gpu_mesh.index_bytes = mesh.index_bytes;
@@ -531,7 +535,8 @@ void Registries::mesh_free(std::uint32_t mesh) {
     incoming_.freed_meshes.push_back(mesh);
 }
 
-void Registries::place_slot(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows) {
+void Registries::place_slot(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows,
+                            const NebulaModelRowSource* sources) {
     const auto take = [this](std::size_t bytes) {
         bytes = (std::max<std::size_t>(bytes, 16u) + kSlotAlign - 1u) & ~(kSlotAlign - 1u);
         if (!slot_page_ || slot_page_used_ + bytes > slot_page_capacity_) {
@@ -558,6 +563,7 @@ void Registries::place_slot(const float (*rows)[4], std::uint32_t vertex_rows, s
     slot.vertex_rows = vertex_page.gpu + vertex_at;
     slot.pixel_rows = slot_page_.gpu + pixel_at;
     slot.cpu = &rows[0][0];  // the record's copy (material_register_locked, restart): kept for the registries' life
+    slot.sources = sources;
     incoming_.slots.push_back(slot);
 }
 
@@ -611,7 +617,7 @@ void Registries::restart(gpu::Device* device) {
         }
     }
     for (const SlotRecord* record : records) {
-        place_slot(reinterpret_cast<const float (*)[4]>(record->cpu.get()), record->vertex_rows, record->pixel_rows);
+        place_slot(reinterpret_cast<const float (*)[4]>(record->cpu.get()), record->vertex_rows, record->pixel_rows, record->sources.get());
     }
     for (const PipelineEntry& entry : all_pipelines_) {
         incoming_.pipelines.push_back(entry);
@@ -635,14 +641,24 @@ std::uint32_t Registries::material_register(const float (*rows)[4], std::uint32_
     return gate_->use([&] { return material_register_locked(rows, vertex_rows, pixel_rows); });
 }
 
-std::uint32_t Registries::material_register_locked(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows) {
+std::uint32_t Registries::material_form_register(const float (*rows)[4], const NebulaModelRowSource* sources, std::uint32_t vertex_rows,
+                                                 std::uint32_t pixel_rows) {
+    return gate_->use([&] { return material_register_locked(rows, vertex_rows, pixel_rows, sources); });
+}
+
+std::uint32_t Registries::material_register_locked(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows,
+                                                   const NebulaModelRowSource* sources) {
     const std::size_t count = std::size_t{vertex_rows} + pixel_rows;
-    const std::uint64_t hash = hash_bytes(rows, count * 16u, (std::uint64_t{vertex_rows} << 32u) ^ pixel_rows);
+    std::uint64_t hash = hash_bytes(rows, count * 16u, (std::uint64_t{vertex_rows} << 32u) ^ pixel_rows);
+    if (sources != nullptr) {
+        hash = hash_bytes(sources, count * sizeof(NebulaModelRowSource), hash ^ 0x5CB0A11Du);
+    }
     const std::lock_guard guard(lock_);
     auto& bucket = slot_by_hash_[hash];
     for (const SlotRecord& record : bucket) {
-        if (record.vertex_rows == vertex_rows && record.pixel_rows == pixel_rows &&
-            std::memcmp(record.cpu.get(), rows, count * 16u) == 0) {
+        if (record.vertex_rows == vertex_rows && record.pixel_rows == pixel_rows && (record.sources != nullptr) == (sources != nullptr) &&
+            std::memcmp(record.cpu.get(), rows, count * 16u) == 0 &&
+            (sources == nullptr || std::memcmp(record.sources.get(), sources, count * sizeof(NebulaModelRowSource)) == 0)) {
             return record.id;
         }
     }
@@ -655,7 +671,11 @@ std::uint32_t Registries::material_register_locked(const float (*rows)[4], std::
     record.id = id;
     record.cpu = std::make_unique<float[]>(std::max<std::size_t>(count, 1u) * 4u);
     std::memcpy(record.cpu.get(), rows, count * 16u);
-    place_slot(reinterpret_cast<const float (*)[4]>(record.cpu.get()), vertex_rows, pixel_rows);
+    if (sources != nullptr) {
+        record.sources = std::make_unique<NebulaModelRowSource[]>(std::max<std::size_t>(count, 1u));
+        std::memcpy(record.sources.get(), sources, count * sizeof(NebulaModelRowSource));
+    }
+    place_slot(reinterpret_cast<const float (*)[4]>(record.cpu.get()), vertex_rows, pixel_rows, record.sources.get());
     bucket.push_back(std::move(record));
     return id;
 }
@@ -915,6 +935,32 @@ void Registries::retire_idle_tables(std::uint64_t frame, std::vector<gpu::Table>
         table->retired = true;
         ++table_retirements_;
     }
+}
+
+std::string Registries::bad_id(const NebulaFrameList& list) const {
+    const auto past = [](const char* what, std::uint32_t id, std::size_t count) {
+        return std::string(what) + " " + std::to_string(id) + " of " + std::to_string(count);
+    };
+    for (std::uint32_t i = 0; i < list.item_count; ++i) {
+        const NebulaFrameItem& item = list.items[i];
+        if ((item.flags & (NEBULA_ITEM_RING | NEBULA_ITEM_INSTANCES)) == 0u && item.mesh >= meshes_.size()) {
+            return past("mesh", item.mesh, meshes_.size());
+        }
+        if (item.pipeline >= pipelines_.size()) {
+            return past("pipeline", item.pipeline, pipelines_.size());
+        }
+    }
+    for (std::uint32_t b = 0; b < list.block_count; ++b) {
+        if (list.blocks[b].model != 0u && list.blocks[b].model >= models_.size()) {
+            return past("model", list.blocks[b].model, models_.size());
+        }
+    }
+    for (std::uint32_t c = 0; c < list.constants_count; ++c) {
+        if (list.constants[c].slot != NEBULA_NONE32 && list.constants[c].slot >= slots_.size()) {
+            return past("material slot", list.constants[c].slot, slots_.size());
+        }
+    }
+    return {};
 }
 
 Registries::TableCounts Registries::table_counts() const noexcept {

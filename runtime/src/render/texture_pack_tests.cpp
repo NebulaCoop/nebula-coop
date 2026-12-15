@@ -7,7 +7,7 @@
 
 #include "galaxy/windows_api.h"
 
-#include "galaxy/render/block4_astc.h"
+#include "galaxy/render/texture_blocks.h"
 #include "galaxy/render/render_core.h"
 #include "galaxy/render/texture_store.h"
 #include "galaxy/render/texture_pack.h"
@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -58,7 +59,10 @@ void set_names() {
                                            row("ModTex", Category::Objects), row("Coin", Category::Items),
                                            row("Shared", Category::Hud), row("OnlyA", Category::Hud),
                                            row("CacheTex", Category::Objects), row("Mario/Body", Category::MarioLuigi),
-                                           row("Misc/Thing", Category::Other)});
+                                           row("Misc/Thing", Category::Other), row("LoadTex0", Category::Objects),
+                                           row("LoadTex1", Category::Objects), row("LoadTex2", Category::Objects),
+                                           row("LoadTex3", Category::Objects), row("LoadTex4", Category::Objects),
+                                           row("LoadTex5", Category::Objects), row("LoadTex6", Category::Objects)});
 }
 
 void put32(std::vector<std::uint8_t>& v, std::size_t at, std::uint32_t value) { std::memcpy(v.data() + at, &value, 4u); }
@@ -170,6 +174,139 @@ void test_png(const std::filesystem::path& root) {
     { std::ofstream out(root / "bad.png"); out << "not a png"; }
     expect(!load_texture_pack_image(root / "bad.png", false, pixels, &error) && !error.empty(),
            "a broken PNG is refused with a reason");
+
+    // A mod's pictures: PNG or JPEG (16 x 8, all (200, 100, 50), quality 95), each side checked before decoding. A
+    // texture pack's file stays a PNG or a DDS: the same JPEG is refused there.
+    static constexpr std::uint8_t kJpeg[] = {
+        0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x02, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02,
+        0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03, 0x02, 0x02, 0x02, 0x02, 0x05, 0x04,
+        0x04, 0x03, 0x04, 0x06, 0x05, 0x06, 0x06, 0x06, 0x05, 0x06, 0x06, 0x06, 0x07, 0x09, 0x08, 0x06,
+        0x07, 0x09, 0x07, 0x06, 0x06, 0x08, 0x0B, 0x08, 0x09, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x06, 0x08,
+        0x0B, 0x0C, 0x0B, 0x0A, 0x0C, 0x09, 0x0A, 0x0A, 0x0A, 0xFF, 0xDB, 0x00, 0x43, 0x01, 0x02, 0x02,
+        0x02, 0x02, 0x02, 0x02, 0x05, 0x03, 0x03, 0x05, 0x0A, 0x07, 0x06, 0x07, 0x0A, 0x0A, 0x0A, 0x0A,
+        0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A,
+        0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A,
+        0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0xFF, 0xC0,
+        0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+        0x01, 0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+        0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+        0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23,
+        0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A,
+        0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A,
+        0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A,
+        0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+        0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
+        0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5,
+        0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1,
+        0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFF, 0xC4, 0x00, 0x1F, 0x01, 0x00, 0x03,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x11, 0x00,
+        0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+        0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13,
+        0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0, 0x15,
+        0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26, 0x27,
+        0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+        0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+        0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+        0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6,
+        0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4,
+        0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE2,
+        0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9,
+        0xFA, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0xCF,
+        0xA2, 0x8A, 0x2B, 0xF9, 0x5C, 0xFE, 0xD8, 0x3F, 0xFF, 0xD9,
+    };
+    {
+        std::ofstream out(root / "shot.jpg", std::ios::binary);
+        out.write(reinterpret_cast<const char*>(kJpeg), sizeof(kJpeg));
+    }
+    const auto close_to = [](std::uint8_t a, int b) { return a >= b - 3 && a <= b + 3; };
+    expect(load_mod_picture(root / "shot.jpg", 1024u, pixels, &error) && pixels.width == 16u && pixels.height == 8u &&
+               close_to(pixels.levels[0][(3u * 16u + 5u) * 4u], 200) && close_to(pixels.levels[0][(3u * 16u + 5u) * 4u + 1u], 100) &&
+               close_to(pixels.levels[0][(3u * 16u + 5u) * 4u + 2u], 50) && pixels.levels[0][(3u * 16u + 5u) * 4u + 3u] == 255u,
+           "a JPEG picture is read, its colours as made");
+    expect(!load_texture_pack_image(root / "shot.jpg", false, pixels, &error) && error == "not a PNG",
+           "a texture pack's file is no JPEG");
+    expect(!load_mod_picture(root / "shot.jpg", 15u, pixels, &error) && error == "larger than 15 a side",
+           "a picture over the side is refused from its header");
+    expect(load_mod_picture(root / "round.png", 6u, pixels, &error) && pixels.width == 6u && pixels.levels.size() == 3u,
+           "a PNG picture at the side is read");
+    expect(!load_mod_picture(root / "bad.png", 1024u, pixels, &error) && error == "not a PNG, JPEG or WebP",
+           "a picture that is none of them is refused");
+
+    // WebP pictures (made with libwebp through Pillow 12.2): a lossless 16 x 8 (RGBA, its texel 5,3 = 200,100,50,255,
+    // texel 0,0 clear, texel 1,0 = 40,80,120,128), a lossy 24 x 12 of 200,100,50, a lossy 16 x 16 of 200,100,50 at
+    // alpha 128 with the left half of its last row clear (its alpha kept lossless), and an animated 8 x 8 of two frames.
+    static constexpr std::uint8_t kWebpLossless[] = {
+        0x52, 0x49, 0x46, 0x46, 0x42, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+        0x36, 0x00, 0x00, 0x00, 0x2F, 0x0F, 0xC0, 0x01, 0x10, 0x1F, 0x20, 0x10, 0x20, 0x44, 0x08, 0xF3,
+        0xDF, 0x20, 0x48, 0x48, 0x40, 0xC8, 0x56, 0x5A, 0x6A, 0x9B, 0x90, 0x80, 0x4C, 0x19, 0x21, 0x9B,
+        0x43, 0x40, 0x50, 0x74, 0xDD, 0x72, 0x01, 0xD0, 0x6E, 0xDD, 0x41, 0x41, 0xDB, 0x36, 0x2C, 0x46,
+        0xE9, 0xEE, 0x46, 0xF4, 0x3F, 0x1E, 0x00, 0x06, 0x00, 0x00,
+    };
+    static constexpr std::uint8_t kWebpLossy[] = {
+        0x52, 0x49, 0x46, 0x46, 0x42, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+        0x36, 0x00, 0x00, 0x00, 0x30, 0x02, 0x00, 0x9D, 0x01, 0x2A, 0x18, 0x00, 0x0C, 0x00, 0x00, 0x00,
+        0x00, 0x25, 0x00, 0x3B, 0x00, 0x7E, 0x00, 0x7E, 0x80, 0x7F, 0x00, 0x02, 0x11, 0x80, 0x00, 0xFE,
+        0xED, 0xCE, 0xDF, 0xFF, 0xFE, 0x48, 0x3D, 0x79, 0x3C, 0xFC, 0xFF, 0xC9, 0x08, 0xFF, 0xFF, 0xF6,
+        0xA4, 0xFD, 0x79, 0x83, 0x95, 0xFF, 0xDA, 0x64, 0x00, 0x00,
+    };
+    static constexpr std::uint8_t kWebpLossyAlpha[] = {
+        0x52, 0x49, 0x46, 0x46, 0x6E, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58,
+        0x0A, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x41, 0x4C,
+        0x50, 0x48, 0x12, 0x00, 0x00, 0x00, 0x01, 0x0F, 0x30, 0x80, 0x11, 0x11, 0x42, 0x2C, 0x98, 0xE4,
+        0x2F, 0xBD, 0x3B, 0x83, 0x88, 0xFE, 0xA7, 0x19, 0x56, 0x50, 0x38, 0x20, 0x36, 0x00, 0x00, 0x00,
+        0x50, 0x02, 0x00, 0x9D, 0x01, 0x2A, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x25, 0xA0, 0x02,
+        0x74, 0xBA, 0x01, 0xF8, 0x01, 0xFA, 0x01, 0xFC, 0x00, 0x07, 0x90, 0x00, 0xFE, 0xED, 0xCE, 0xDF,
+        0xFF, 0x92, 0x0F, 0x5E, 0x4F, 0x3F, 0x3F, 0xF2, 0x42, 0x3F, 0xFE, 0xD4, 0x9F, 0xAF, 0x30, 0x72,
+        0xBF, 0xFB, 0x4C, 0x80, 0x00, 0x00,
+    };
+    static constexpr std::uint8_t kWebpAnimated[] = {
+        0x52, 0x49, 0x46, 0x46, 0x84, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58,
+        0x0A, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x07, 0x00, 0x00, 0x41, 0x4E,
+        0x49, 0x4D, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0x4E, 0x4D, 0x46,
+        0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x07, 0x00, 0x00,
+        0x64, 0x00, 0x00, 0x02, 0x56, 0x50, 0x38, 0x4C, 0x0F, 0x00, 0x00, 0x00, 0x2F, 0x07, 0xC0, 0x01,
+        0x00, 0x07, 0x10, 0xFD, 0x8F, 0xFE, 0x07, 0x22, 0xA2, 0xFF, 0x01, 0x00, 0x41, 0x4E, 0x4D, 0x46,
+        0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x07, 0x00, 0x00,
+        0x64, 0x00, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4C, 0x0F, 0x00, 0x00, 0x00, 0x2F, 0x07, 0xC0, 0x01,
+        0x00, 0x07, 0x10, 0xD1, 0xFF, 0xFE, 0x07, 0x22, 0xA2, 0xFF, 0x01, 0x00,
+    };
+    write_file(root / "lossless.webp", {std::begin(kWebpLossless), std::end(kWebpLossless)});
+    write_file(root / "lossy.webp", {std::begin(kWebpLossy), std::end(kWebpLossy)});
+    write_file(root / "alpha.webp", {std::begin(kWebpLossyAlpha), std::end(kWebpLossyAlpha)});
+    write_file(root / "moving.webp", {std::begin(kWebpAnimated), std::end(kWebpAnimated)});
+    const auto texel = [&pixels](std::uint32_t x, std::uint32_t y, std::uint32_t c) {
+        return pixels.levels[0][(std::size_t{y} * pixels.width + x) * 4u + c];
+    };
+    expect(load_mod_picture(root / "lossless.webp", 1024u, pixels, &error) && pixels.width == 16u &&
+               pixels.height == 8u && pixels.levels.size() == 5u && texel(5u, 3u, 0u) == 200u &&
+               texel(5u, 3u, 1u) == 100u && texel(5u, 3u, 2u) == 50u && texel(5u, 3u, 3u) == 255u &&
+               texel(0u, 0u, 3u) == 0u && texel(1u, 0u, 0u) == 40u && texel(1u, 0u, 1u) == 80u &&
+               texel(1u, 0u, 2u) == 120u && texel(1u, 0u, 3u) == 128u && texel(9u, 6u, 2u) == 30u,
+           "a lossless WebP picture is read texel for texel, its alpha kept");
+    const auto roughly = [](std::uint8_t a, int b) { return a >= b - 6 && a <= b + 6; };
+    expect(load_mod_picture(root / "lossy.webp", 1024u, pixels, &error) && pixels.width == 24u &&
+               pixels.height == 12u && roughly(texel(11u, 5u, 0u), 200) && roughly(texel(11u, 5u, 1u), 100) &&
+               roughly(texel(11u, 5u, 2u), 50) && texel(11u, 5u, 3u) == 255u,
+           "a lossy WebP picture is read, its colours as made");
+    expect(load_mod_picture(root / "alpha.webp", 1024u, pixels, &error) && pixels.width == 16u &&
+               pixels.height == 16u && roughly(texel(4u, 4u, 0u), 200) && texel(4u, 4u, 3u) == 128u &&
+               texel(3u, 15u, 3u) == 0u && texel(12u, 15u, 3u) == 128u,
+           "a lossy WebP picture with alpha is read, its alpha kept");
+    expect(!load_mod_picture(root / "lossless.webp", 15u, pixels, &error) && error == "larger than 15 a side",
+           "a WebP over the side is refused from its header");
+    expect(!load_mod_picture(root / "moving.webp", 1024u, pixels, &error) && error == "cannot decode the WebP",
+           "an animated WebP is refused");
+    std::vector<std::uint8_t> cut(std::begin(kWebpLossy), std::end(kWebpLossy) - 20);
+    write_file(root / "cut.webp", cut);
+    expect(!load_mod_picture(root / "cut.webp", 1024u, pixels, &error) && !error.empty(),
+           "a cut WebP is refused");
+    expect(!load_texture_pack_image(root / "lossless.webp", false, pixels, &error) && error == "not a PNG",
+           "a texture pack's file is no WebP");
 }
 
 // The pictures the mod check reads (crates/nebula-import cook/pack_texture.rs), each taken or refused by the pack
@@ -363,6 +500,38 @@ bool pump_until(TexturePacks& packs, std::vector<std::pair<std::uint32_t, Textur
         if (changed != nullptr) *changed = *changed || now;
         return done();
     });
+}
+
+// Dev Mode's textures reload: the same folders with another reload number build the index again from the files as they
+// are now (a picture added since is found); the same number builds nothing.
+void test_reload(const std::filesystem::path& root) {
+    const std::filesystem::path folder = root / "reload-mod" / "textures";
+    std::filesystem::create_directories(folder);
+    std::vector<std::uint8_t> pixels(8u * 8u * 4u, 0x33u);
+    expect(write_png(folder / "ModTex.png", 8u, 8u, pixels.data()), "reload: first picture written");
+    TexturePacks packs;
+    TexturePackSettings settings{};
+    settings.packs = {folder};
+    settings.budget_bytes = 64ull << 20;
+    packs.configure(settings);
+    std::vector<std::pair<std::uint32_t, TexturePackPixels>> uploads;
+    expect(pump_until(packs, uploads, [&] { return packs.stats().names == 1u; }), "reload: first index, one texture");
+    expect(packs.live_reload() == 0u, "reload: the first index answers reload 0");
+    expect(write_png(folder / "IconCmpr.png", 8u, 8u, pixels.data()), "reload: second picture written");
+    packs.configure(settings);
+    for (int i = 0; i < 8; ++i) {
+        packs.begin_frame();
+        (void)packs.pump(uploads);
+    }
+    expect(packs.stats().names == 1u, "reload: the same settings build nothing");
+    settings.reload = 1u;
+    packs.configure(settings);
+    bool changed = false;
+    expect(pump_until(packs, uploads, [&] { return packs.live_reload() == 1u; }, &changed) && changed,
+           "reload: a new number builds the index again and the cache looks its textures up again");
+    expect(packs.stats().names == 2u && packs.find(name_hash("IconCmpr")) != TexturePacks::kNone,
+           "reload: the picture added since is found");
+    packs.shutdown();
 }
 
 void test_packs(Gpu& gpu, const std::filesystem::path& root) {
@@ -621,49 +790,204 @@ void test_cache(Gpu& gpu, const std::filesystem::path& root) {
     cache.shutdown();
 }
 
+// P-059: a cooked record's levels drawn by hand are its cook's bit, read; a record the game made is judged once when it is
+// registered; a restage for the video-memory budget judges nothing and keeps the answer.
+void test_judged_once(Gpu& gpu) {
+    // 64x64 RGBA8 records of three levels whose levels are no smaller copies of the first.
+    const auto record = [](std::uint8_t source_format, std::uint8_t flags) {
+        std::vector<std::byte> bytes(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(64u, 64u, 3u, NEBULA_TEXTURE_RGBA8));
+        nebula_texture_init(bytes.data(), 64u, 64u, 3u, NEBULA_TEXTURE_RGBA8, flags);
+        reinterpret_cast<NebulaTexture*>(bytes.data())->source_format = source_format;
+        for (std::size_t i = NEBULA_TEXTURE_HEADER; i < bytes.size(); ++i) {
+            bytes[i] = static_cast<std::byte>(i * 13u + 5u);
+        }
+        return bytes;
+    };
+    std::vector<std::byte> cooked = record(6u, NEBULA_TEXTURE_AUTHORED_LEVELS);  // RGBA8 on the disc
+    std::vector<std::byte> made = record(NEBULA_TEXTURE_MADE, 0u);
+    const auto image_of = [](std::vector<std::byte>& bytes) {
+        NebulaTextureImage image{};
+        image.bytes = bytes.data();
+        image.size = static_cast<std::uint32_t>(bytes.size());
+        image.width = 64u;
+        image.height = 64u;
+        image.format = NEBULA_TEXTURE_IMAGE;
+        image.levels = 3u;
+        return image;
+    };
+    const auto owner = std::make_unique<TextureStore>();
+    TextureStore& store = *owner;
+    DeviceGate gate;
+    gate.set_device(gpu.device.Get());
+    expect(store.initialize(gpu.device.Get(), gate), "store initializes");
+    unsigned frame = 0;
+    std::vector<std::uint32_t> freed;
+    const auto next_frame = [&] {
+        if (frame != 0u) {
+            gpu.run();
+        }
+        store.begin_frame(frame++ % 2u, 2u);
+        store.backend().set_upload_list(gpu.list.Get());
+        if (const auto ops = store.take_ops()) {
+            store.apply_ops(*ops, freed);
+        }
+    };
+    const std::uint64_t before = detail::authored_judgements();
+    const std::uint32_t cooked_id = store.register_image(image_of(cooked));
+    expect(detail::authored_judgements() == before, "a cooked record is not judged: its cook's bit is read");
+    const std::uint32_t made_id = store.register_image(image_of(made));
+    expect(detail::authored_judgements() == before + 1u, "a record the game made is judged once when it is registered");
+    next_frame();
+    const TextureHandle cooked_whole = store.handle(cooked_id);
+    const TextureHandle made_whole = store.handle(made_id);
+    expect(cooked_whole.authored_levels && cooked_whole.mip_levels == 3u, "the cook's bit reaches the handle");
+    // Named by no walk for a few frames, then far over the budget: both are staged again with top levels left out.
+    for (unsigned i = 0; i < 8u; ++i) {
+        next_frame();
+    }
+    store.enforce_budget(std::uint64_t{1} << 30u, std::uint64_t{1} << 20u);
+    next_frame();
+    next_frame();
+    expect(store.budget_stats().reductions >= 2u, "the budget staged both again, smaller");
+    expect(detail::authored_judgements() == before + 1u, "a restage judges nothing");
+    const TextureHandle cooked_reduced = store.handle(cooked_id);
+    const TextureHandle made_reduced = store.handle(made_id);
+    expect(cooked_reduced.mip_levels < 3u && cooked_reduced.authored_levels &&
+               made_reduced.mip_levels < 3u && made_reduced.authored_levels == made_whole.authored_levels,
+           "a reduced texture keeps the answer it was registered with");
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
+}
+
+// P-216: the game paints each larger picture of its icon sheets in one buffer and hands it over (set_built_in) before
+// painting the next in the same memory: each texture shows its own painting. P-343: the store keeps no copy (one was
+// 5.3 MB an icon sheet for as long as the game ran): a device restart drops the paintings and counts in built_ins_lost,
+// and the game hands them again.
+void test_built_in_restart(Gpu& gpu) {
+    const auto record = [](std::uint32_t side) {
+        std::vector<std::byte> bytes(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(side, side, 1u, NEBULA_TEXTURE_RGBA8));
+        nebula_texture_init(bytes.data(), side, side, 1u, NEBULA_TEXTURE_RGBA8, 0u);
+        return bytes;
+    };
+    std::vector<std::byte> first = record(16u);
+    std::vector<std::byte> second = record(16u);
+    const auto image_of = [](std::vector<std::byte>& bytes) {
+        NebulaTextureImage image{};
+        image.bytes = bytes.data();
+        image.size = static_cast<std::uint32_t>(bytes.size());
+        image.width = 16u;
+        image.height = 16u;
+        image.format = NEBULA_TEXTURE_IMAGE;
+        image.levels = 1u;
+        return image;
+    };
+    // The painting buffer: the first texture's painting 64 texels square, then the second's 32 in the same memory.
+    std::vector<std::byte> painting(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(64u, 64u, 1u, NEBULA_TEXTURE_RGBA8));
+    const auto paint = [&](std::uint32_t side) { nebula_texture_init(painting.data(), side, side, 1u, NEBULA_TEXTURE_RGBA8, 0u); };
+    const auto owner = std::make_unique<TextureStore>();
+    TextureStore& store = *owner;
+    DeviceGate gate;
+    gate.set_device(gpu.device.Get());
+    expect(store.initialize(gpu.device.Get(), gate), "store initializes");
+    unsigned frame = 0;
+    std::vector<std::uint32_t> freed;
+    const auto next_frame = [&] {
+        if (frame != 0u) {
+            gpu.run();
+        }
+        store.begin_frame(frame++ % 2u, 2u);
+        store.backend().set_upload_list(gpu.list.Get());
+        if (const auto ops = store.take_ops()) {
+            store.apply_ops(*ops, freed);
+        }
+    };
+    const std::uint32_t first_id = store.register_image(image_of(first));
+    const std::uint32_t second_id = store.register_image(image_of(second));
+    paint(64u);
+    store.set_built_in(first_id, painting.data());
+    paint(32u);
+    store.set_built_in(second_id, painting.data());
+    next_frame();
+    const auto shown_width = [&](std::uint32_t id) {
+        const TextureHandle handle = store.handle(id);
+        return handle.resource != nullptr ? static_cast<std::uint32_t>(handle.resource->GetDesc().Width) : 0u;
+    };
+    expect(shown_width(first_id) == 64u && shown_width(second_id) == 32u, "each texture shows its own painting");
+    expect(store.built_ins_lost() == 0u, "no painting lost before a restart");
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
+    store.restart(gpu.device.Get());
+    frame = 0u;
+    next_frame();
+    expect(shown_width(first_id) == 16u && shown_width(second_id) == 16u,
+           "after a device restart each texture shows the game's own until its painting is handed again");
+    expect(store.built_ins_lost() == 1u, "a restart that dropped paintings is counted");
+    // Handed again, as the game does when the count changes: each its own painting.
+    paint(64u);
+    store.set_built_in(first_id, painting.data());
+    paint(32u);
+    store.set_built_in(second_id, painting.data());
+    next_frame();
+    expect(shown_width(first_id) == 64u && shown_width(second_id) == 32u, "paintings handed again after a restart show");
+    // Taken back: the game's own texture again.
+    store.set_built_in(first_id, nullptr);
+    store.set_built_in(second_id, nullptr);
+    next_frame();
+    expect(shown_width(first_id) == 16u && shown_width(second_id) == 16u, "a painting taken back: the game's texture");
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
+    store.restart(gpu.device.Get());
+    frame = 0u;
+    next_frame();
+    expect(shown_width(first_id) == 16u && shown_width(second_id) == 16u, "no painting after a restart once taken back");
+    expect(store.built_ins_lost() == 1u, "a restart that dropped none is not counted");
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
+}
+
 }  // namespace
 
-// BLOCK4 blocks as ASTC 4x4: two blocks against bytes an independent decoder of the ASTC specification decodes to the
-// record's colours (within the header's bound), and every block back to itself.
-void test_block4_astc() {
-    namespace astc = galaxy::render::block4_astc;
-    const std::uint8_t four[8] = {0x00, 0xF8, 0x1F, 0x00, 0xE4, 0xE4, 0xE4, 0xE4};
-    const std::uint8_t four_astc[16] = {0x43, 0x00, 0xFF, 0x01, 0x00, 0x00, 0x00, 0xFE,
-                                        0x01, 0x00, 0x40, 0x39, 0x8D, 0x70, 0xA4, 0x70};
-    const std::uint8_t three[8] = {0x1F, 0x00, 0x00, 0xF8, 0x24, 0x49, 0x92, 0x24};
-    const std::uint8_t three_astc[16] = {0x51, 0x00, 0x01, 0xFE, 0x01, 0x00, 0xFE, 0x01,
-                                         0x00, 0x00, 0x00, 0x00, 0x00, 0x63, 0xE4, 0x1E};
-    std::uint8_t out[16];
-    astc::from_block4(four, out);
-    expect(std::memcmp(out, four_astc, 16) == 0, "a four-colour block as ASTC");
-    astc::from_block4(three, out);
-    expect(std::memcmp(out, three_astc, 16) == 0, "a three-colour block as ASTC");
-    std::uint32_t state = 12345u;
-    bool round_trip = true;
-    for (unsigned n = 0; n < 20000u; ++n) {
-        std::uint8_t block[8];
-        for (auto& byte : block) {
-            state = state * 1664525u + 1013904223u;
-            byte = static_cast<std::uint8_t>(state >> 24);
+// A block record's blocks decoded as the cook decodes them (crates/nebula-import/src/cook/block_forms.rs bc1_texels,
+// astc_texels): blocks the cook wrote, one ASTC block at each of its weight ranges and BC1 blocks, with the texels the
+// cook's decoder gives them; and a block of another ASTC mode refused.
+void test_texture_blocks() {
+    namespace blocks = galaxy::render::texture_blocks;
+    struct Vector {
+        bool astc;
+        std::uint8_t block[16];
+        std::uint8_t texels[64];
+    };
+    static const Vector kVectors[] = {
+        {true, {67, 0, 133, 132, 130, 146, 98, 98, 0, 0, 0, 128, 60, 244, 0, 4}, {66, 65, 49, 255, 66, 68, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 70, 49, 255, 66, 70, 49, 255, 66, 73, 49, 255, 66, 65, 49, 255, 66, 73, 49, 255, 66, 73, 49, 255, 66, 70, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255}},
+        {false, {70, 66, 6, 66, 93, 165, 4, 86, 0, 0, 0, 0, 0, 0, 0, 0}, {66, 65, 49, 255, 66, 68, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 70, 49, 255, 66, 70, 49, 255, 66, 73, 49, 255, 66, 65, 49, 255, 66, 73, 49, 255, 66, 73, 49, 255, 66, 70, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255, 66, 65, 49, 255}},
+        {true, {81, 2, 165, 104, 165, 210, 131, 66, 128, 193, 238, 126, 60, 24, 17, 6}, {82, 82, 65, 255, 117, 136, 54, 255, 82, 82, 65, 255, 180, 233, 33, 255, 180, 233, 33, 255, 117, 136, 54, 255, 82, 82, 65, 255, 145, 179, 45, 255, 180, 233, 33, 255, 145, 179, 45, 255, 145, 179, 45, 255, 145, 179, 45, 255, 145, 179, 45, 255, 117, 136, 54, 255, 82, 82, 65, 255, 117, 136, 54, 255}},
+        {true, {66, 0, 165, 106, 163, 214, 133, 66, 0, 0, 0, 0, 98, 213, 225, 35}, {82, 81, 66, 255, 114, 132, 55, 255, 82, 81, 66, 255, 181, 235, 33, 255, 181, 235, 33, 255, 114, 132, 55, 255, 82, 81, 66, 255, 149, 184, 44, 255, 181, 235, 33, 255, 149, 184, 44, 255, 149, 184, 44, 255, 149, 184, 44, 255, 149, 184, 44, 255, 114, 132, 55, 255, 82, 81, 66, 255, 114, 132, 55, 255}},
+        {false, {36, 183, 168, 82, 29, 156, 168, 222, 0, 0, 0, 0, 0, 0, 0, 0}, {82, 85, 66, 255, 115, 134, 55, 255, 82, 85, 66, 255, 181, 231, 33, 255, 181, 231, 33, 255, 115, 134, 55, 255, 82, 85, 66, 255, 148, 182, 44, 255, 181, 231, 33, 255, 148, 182, 44, 255, 148, 182, 44, 255, 148, 182, 44, 255, 148, 182, 44, 255, 115, 134, 55, 255, 82, 85, 66, 255, 115, 134, 55, 255}},
+        {false, {209, 241, 111, 241, 67, 192, 88, 162, 0, 0, 0, 0, 0, 0, 0, 0}, {247, 48, 129, 255, 247, 56, 140, 255, 247, 56, 140, 255, 247, 44, 123, 255, 247, 56, 140, 255, 247, 56, 140, 255, 247, 56, 140, 255, 247, 48, 129, 255, 247, 56, 140, 255, 247, 52, 134, 255, 247, 44, 123, 255, 247, 44, 123, 255, 247, 52, 134, 255, 247, 56, 140, 255, 247, 52, 134, 255, 247, 52, 134, 255}},
+        {true, {81, 0, 165, 74, 65, 32, 16, 214, 0, 0, 0, 0, 128, 181, 74, 168}, {124, 24, 58, 255, 124, 24, 58, 255, 124, 24, 58, 255, 82, 32, 8, 255, 82, 32, 8, 255, 165, 16, 107, 255, 82, 32, 8, 255, 124, 24, 58, 255, 165, 16, 107, 255, 82, 32, 8, 255, 124, 24, 58, 255, 165, 16, 107, 255, 165, 16, 107, 255, 124, 24, 58, 255, 124, 24, 58, 255, 124, 24, 58, 255}},
+        {true, {83, 0, 165, 164, 20, 29, 133, 132, 0, 0, 145, 114, 28, 138, 158, 235}, {82, 142, 66, 255, 82, 139, 66, 255, 82, 142, 66, 255, 82, 140, 66, 255, 82, 142, 66, 255, 82, 139, 66, 255, 82, 140, 66, 255, 82, 139, 66, 255, 82, 138, 66, 255, 82, 142, 66, 255, 82, 138, 66, 255, 82, 142, 66, 255, 82, 140, 66, 255, 82, 139, 66, 255, 82, 139, 66, 255, 82, 140, 66, 255}},
+    };
+    bool same = true;
+    for (const Vector& v : kVectors) {
+        blocks::Texel texels[16];
+        if (v.astc) {
+            same = same && blocks::astc_texels(v.block, texels);
+        } else {
+            blocks::bc1_texels(v.block, texels);
         }
-        if (n % 4u == 0u) {
-            block[2] = block[0];
-            block[3] = block[1];
-        }
-        // The record's blocks are opaque (texture.rs blocks_opaque): a three-colour block has no index 3.
-        const unsigned c0 = block[0] | block[1] << 8, c1 = block[2] | block[3] << 8;
-        if (c0 <= c1) {
-            for (unsigned k = 4; k < 8u; ++k) {
-                const unsigned threes = block[k] & block[k] >> 1 & 0x55u;
-                block[k] = static_cast<std::uint8_t>(block[k] & ~threes);
-            }
-        }
-        std::uint8_t back[8];
-        astc::from_block4(block, out);
-        astc::to_block4(out, back);
-        round_trip = round_trip && std::memcmp(back, block, 8) == 0;
+        same = same && std::memcmp(texels, v.texels, sizeof(v.texels)) == 0;
     }
-    expect(round_trip, "every block back to itself");
+    expect(same, "every block decodes as the cook decodes it");
+    // A block of two partitions (bits 11-12 not 0): not one the cook writes.
+    std::uint8_t other[16];
+    std::memcpy(other, kVectors[0].block, 16);
+    other[1] = static_cast<std::uint8_t>(other[1] | 0x08u);
+    blocks::Texel texels[16];
+    expect(!blocks::astc_texels(other, texels) && texels[0] == blocks::Texel{0, 0, 0, 0xFFu}, "another mode is refused");
 }
 
 // A category off leaves its textures out of a pack's index; the others stay.
@@ -697,6 +1021,126 @@ void test_level_bytes() {
            "the levels of 32 x 32 RGBA8");
 }
 
+// G3.7 (N-1083): cooked images the GPU cannot sample in their block form (ASTC 4x4 on Direct3D 12; widened to RGBA8 while
+// dumping) are converted on the load workers, not in register_image. Each texture applied shows its own texels (the
+// dumps read the staged level back), several at once; one freed before it was ever applied, its bytes then scribbled
+// over, harms nothing; and a store shut down with conversions left waits for them.
+void test_load_workers(Gpu& gpu, const std::filesystem::path& root) {
+    constexpr std::uint32_t kSide = 64u;
+    constexpr std::uint32_t kImages = 6u;
+    const std::size_t level = nebula_texture_level_bytes(kSide, kSide, 1u, NEBULA_TEXTURE_ASTC4);
+    std::vector<std::vector<std::byte>> records(kImages + 1u);
+    for (std::uint32_t i = 0; i <= kImages; ++i) {
+        std::vector<std::byte>& bytes = records[i];
+        bytes.resize(NEBULA_TEXTURE_HEADER + level);
+        nebula_texture_init(bytes.data(), kSide, kSide, 1u, NEBULA_TEXTURE_ASTC4, 0u);
+        auto* const record = reinterpret_cast<NebulaTexture*>(bytes.data());
+        record->source_format = 14u;  // cooked from the disc
+        const std::string name = "LoadTex" + std::to_string(i);
+        record->name_hash = name_hash(name.c_str());
+        // Blocks of the form the cook writes (texture_blocks.h astc_texels): mode 0x042 (four weight levels), one
+        // partition, LDR RGB direct endpoints, the second endpoint the brighter; endpoints and weights from the block's
+        // place and the image's number, so each image's texels are its own.
+        for (std::size_t k = 0; k < level / 16u; ++k) {
+            std::uint64_t half[2] = {0u, 0u};
+            const auto put = [&half](std::uint32_t at, std::uint32_t count, std::uint64_t value) {
+                for (std::uint32_t n = 0; n < count; ++n) {
+                    const std::uint32_t bit = at + n;
+                    half[bit / 64u] |= ((value >> n) & 1u) << (bit % 64u);
+                }
+            };
+            put(0u, 11u, 0x042u);
+            put(13u, 4u, 8u);
+            for (std::uint32_t e = 0; e < 3u; ++e) {
+                const std::uint64_t low = (k * 7u + i * 29u + e * 53u) & 0x7Fu;
+                put(17u + 16u * e, 8u, low);
+                put(25u + 16u * e, 8u, low + 0x80u);
+            }
+            put(96u, 32u, (k * 2654435761u) ^ (i * 0x9E3779B9u));
+            std::byte* const block = bytes.data() + NEBULA_TEXTURE_HEADER + k * 16u;
+            for (std::uint32_t b = 0; b < 16u; ++b) {
+                block[b] = static_cast<std::byte>(half[b / 8u] >> (8u * (b % 8u)));
+            }
+        }
+    }
+    const auto image_of = [&](std::vector<std::byte>& bytes) {
+        NebulaTextureImage image{};
+        image.bytes = bytes.data();
+        image.size = static_cast<std::uint32_t>(bytes.size());
+        image.width = kSide;
+        image.height = kSide;
+        image.format = NEBULA_TEXTURE_IMAGE;
+        image.levels = 1u;
+        return image;
+    };
+    const auto owner = std::make_unique<TextureStore>();
+    TextureStore& store = *owner;
+    DeviceGate gate;
+    gate.set_device(gpu.device.Get());
+    expect(store.initialize(gpu.device.Get(), gate), "store initializes");
+    TexturePackSettings settings{};
+    settings.dump = true;
+    settings.dumps = root / "load-worker-dumps";
+    store.configure_texture_packs(settings);
+    unsigned frame = 0;
+    std::vector<std::uint32_t> freed;
+    const auto next_frame = [&] {
+        if (frame != 0u) {
+            gpu.run();
+        }
+        store.begin_frame(frame++ % 2u, 2u);
+        store.backend().set_upload_list(gpu.list.Get());
+        if (const auto ops = store.take_ops()) {
+            store.apply_ops(*ops, freed);
+        }
+    };
+    next_frame();
+    std::vector<std::uint32_t> ids;
+    for (std::uint32_t i = 0; i < kImages; ++i) {
+        ids.push_back(store.register_image(image_of(records[i])));
+    }
+    // Freed before any frame applied it: its conversion is done or waited for when free_image returns.
+    const std::uint32_t gone = store.register_image(image_of(records[kImages]));
+    store.free_image(gone);
+    for (std::size_t b = NEBULA_TEXTURE_HEADER; b < records[kImages].size(); ++b) {
+        records[kImages][b] = std::byte{0xEE};
+    }
+    next_frame();
+    next_frame();
+    for (std::uint32_t i = 0; i < kImages; ++i) {
+        const TextureHandle handle = store.handle(ids[i]);
+        expect(handle.resource != nullptr && handle.resource->GetDesc().Width == kSide, "a converted texture is made");
+        galaxy::render::texture_blocks::Texel probe[16];
+        expect(galaxy::render::texture_blocks::astc_texels(
+                   reinterpret_cast<const std::uint8_t*>(records[i].data()) + NEBULA_TEXTURE_HEADER, probe),
+               "the test's blocks are of the cook's form");
+        std::vector<RGBA8> expected(std::size_t{kSide} * kSide);
+        detail::expand_record_level(NEBULA_TEXTURE_ASTC4,
+                                    reinterpret_cast<const std::uint8_t*>(records[i].data()) + NEBULA_TEXTURE_HEADER, kSide,
+                                    kSide, expected.data());
+        const std::filesystem::path dumped =
+            settings.dumps / TexturePacks::kGameId / "Objects" / ("LoadTex" + std::to_string(i) + ".png");
+        TexturePackPixels pixels;
+        (void)galaxy::test_wait([&] { return load_texture_pack_image(dumped, false, pixels, nullptr); });
+        const bool read = load_texture_pack_image(dumped, false, pixels, nullptr) && pixels.width == kSide &&
+                          pixels.height == kSide && !pixels.levels.empty() &&
+                          pixels.levels[0].size() == expected.size() * 4u;
+        expect(read, "a converted texture's dump reads back");
+        if (read) {
+            expect(std::memcmp(pixels.levels[0].data(), expected.data(), pixels.levels[0].size()) == 0,
+                   "a texture converted on the load workers holds its own texels");
+        }
+    }
+    // Conversions waiting at the end: the store's end finishes them before its device goes.
+    for (std::uint32_t i = 0; i < kImages; ++i) {
+        (void)store.register_image(image_of(records[i]));
+    }
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
+    expect(gpu.device->GetDeviceRemovedReason() == S_OK, "device alive after the load workers' textures");
+}
+
 int main() {
     set_names();
     test_level_bytes();
@@ -709,8 +1153,9 @@ int main() {
     test_pack_pictures();
     test_sampler_shift();
     test_authored_levels();
-    test_block4_astc();
+    test_texture_blocks();
     test_priority(root);
+    test_reload(root);
     Gpu gpu;
     if (!gpu.create()) {
         std::cerr << "FAILED: WARP device\n";
@@ -719,6 +1164,9 @@ int main() {
         try {
             test_packs(gpu, root);
             test_cache(gpu, root);
+            test_judged_once(gpu);
+            test_built_in_restart(gpu);
+            test_load_workers(gpu, root);
         } catch (const std::exception& error) {
             std::cerr << "FAILED: threw: " << error.what() << std::endl;
             ++failures;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Game/Sound/Sound.hpp"
+#include "Game/Sound/StreamClock.hpp"
 #include "Game/Sound/StreamPlayer.hpp"
 #include "Game/System/NebulaList.hpp"
 
@@ -38,6 +39,12 @@ public:
     StreamPlayer* player() const {
         return mStream;
     }
+    // Where the stream is on the step clock (G9.2's staff roll reads it).
+    const StreamClock& clock() const {
+        return mClock;
+    }
+    // A stop's release (StreamPlayer::cStopRelease on the stream's envelope) in whole steps.
+    static u32 stopSteps();
 
     static const int NUM_CHILDREN = StreamPlayer::cChannels;
 
@@ -63,10 +70,13 @@ private:
     StreamPlayer::MessageRoom* mRoom;
     u32 mMessageRoom;
     u32 mPosted;
-    // The stream's file is mapped: it is loaded the moment it is prepared.
+    // The stream is prepared: its header read and checked, its ring sent (its samples are read ahead on the audio side).
     bool mLoaded;
-    // Finished: its last channel stopped (a count the audio thread raises) or it was cancelled.
-    u32 mFinishBase;
+    // The checked header of the stream prepared (rate, loop, end), and the ring its samples are read into (the last one sent).
+    StreamFile mHeader;
+    StreamRing* mRing;
+    // Finished: its end or its stop's end on the step clock, or it was cancelled.
+    StreamClock mClock;
     bool mCanceled;
     u64 mInitSerial;
     // Each channel's values as last sent (none since init: unknown).

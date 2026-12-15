@@ -1,5 +1,6 @@
 #include "Game/Sound/SoundEngine.hpp"
 #include "Game/Sound/MeTrack.hpp"
+#include "Game/Sound/SoundDataCheck.hpp"
 #include "Game/Sound/SoundMemory.hpp"
 #include "Game/Sound/StreamPlayer.hpp"
 #include "Game/System/LumaTime.hpp"
@@ -12,14 +13,6 @@ extern "C" const NebulaHostServices* nebula_host(void);
 SoundEngine* SoundEngine::sEngine;
 
 namespace {
-    // The buses an effect line's two sends name (mBusA and mBusB).
-    const u16 cEffectDestinations[12] = {
-        NEBULA_AUDIO_BUS_LEFT,           NEBULA_AUDIO_BUS_RIGHT,         NEBULA_AUDIO_BUS_EFFECT0,
-        NEBULA_AUDIO_BUS_EFFECT1,        NEBULA_AUDIO_BUS_EFFECT2,       NEBULA_AUDIO_BUS_EFFECT3,
-        NEBULA_AUDIO_BUS_SURROUND_RIGHT, NEBULA_AUDIO_BUS_SURROUND_LEFT, NEBULA_AUDIO_BUS_RIGHT_INVERTED,
-        NEBULA_AUDIO_BUS_DISCARD,        NEBULA_AUDIO_BUS_CENTER,        NEBULA_AUDIO_BUS_NONE,
-    };
-
     void* zeroed(NebulaArena* pArena, u32 bytes, int alignment) {
         void* memory = NebulaArena::alloc(bytes, alignment, pArena);
         if (memory == nullptr) {
@@ -40,7 +33,7 @@ u32 SoundPlayer::bytes(u32 tracks, u32 mgrCount, const TrackRoom& rRoom, u32 nam
            tracks * TrackArena::recordBytes(mgrCount, rRoom);
 }
 
-SoundPlayer* SoundPlayer::create(void* pMemory, u32 tracks, u32 mgrCount, const TrackRoom& rRoom, u32 named, u32 ownerSound,
+SoundPlayer* SoundPlayer::create(void* pMemory, u32 tracks, u32 mgrCount, const TrackRoom& rRoom, u32 named, SoundID ownerSound,
                                  u8 ownerRoute) {
     u8* cursor = static_cast< u8* >(pMemory);
     SoundPlayer* player = new (cursor) SoundPlayer();
@@ -110,14 +103,29 @@ SoundEngine* SoundEngine::create(NebulaArena* pArena) {
 }
 
 void SoundEngine::setupBank(const BankFile* pFile, u32 size, NebulaArena* pArena) {
+    if (const char* pWhy = SoundDataCheck::bank(pFile, size)) {
+        NEBULA_PANIC("%s (%u bytes)", pWhy, size);
+    }
     OscData* oscs = static_cast< OscData* >(zeroed(pArena, sizeof(OscData) * (pFile->mOscCount + 1), 16));
     SoundBank bank;
     if (!bank.setup(pFile, size, oscs)) {
         NEBULA_PANIC("a sound bank not cooked by this version of the importer");
     }
     const u32 number = bank.number();
-    if (number >= cBankNumbers) {
-        NEBULA_PANIC("sound bank number %u out of range", number);
+    if (number > 0xFFFF) {
+        NEBULA_PANIC("sound bank number %u past a track's bank register (65,535)", number);
+    }
+    if (number >= mBankRoom) {
+        const u32 room = number + 1;
+        SoundBank* banks = static_cast< SoundBank* >(zeroed(pArena, sizeof(SoundBank) * room, 16));
+        bool* hasBank = static_cast< bool* >(zeroed(pArena, room, 1));
+        for (u32 i = 0; i < room; i++) {
+            new (&banks[i]) SoundBank(i < mBankRoom ? mBanks[i] : SoundBank());
+            hasBank[i] = i < mBankRoom && mHasBank[i];
+        }
+        mBanks = banks;
+        mHasBank = hasBank;
+        mBankRoom = room;
     }
     mBanks[number] = bank;
     mHasBank[number] = true;
@@ -132,14 +140,20 @@ void SoundEngine::setupWaveBanks(u32 count, NebulaArena* pArena) {
 }
 
 void SoundEngine::setupWaveBank(u32 index, const WaveBankFile* pFile, u32 size, NebulaArena* pArena) {
+    if (const char* pWhy = SoundDataCheck::waveBank(pFile, size)) {
+        NEBULA_PANIC("%s (%u bytes)", pWhy, size);
+    }
     const u32 ids = pFile->mIdCount;
     const u32 groups = pFile->mGroupCount;
-    s32* current = static_cast< s32* >(zeroed(pArena, sizeof(s32) * (ids + 1), 16));
-    u32* live = static_cast< u32* >(zeroed(pArena, sizeof(u32) * (groups + 1), 16));
-    const u8** data = static_cast< const u8** >(zeroed(pArena, sizeof(u8*) * (groups + 1), 16));
-    u32* dataBytes = static_cast< u32* >(zeroed(pArena, sizeof(u32) * (groups + 1), 16));
-    if (index >= mWaveBankCount || !mWaveBanks[index].setup(pFile, size, current, live, data, dataBytes)) {
-        NEBULA_PANIC("a wave bank not cooked by this version of the importer");
+    WaveBank::Memory memory;
+    memory.mCurrent = static_cast< s32* >(zeroed(pArena, sizeof(s32) * (ids + 1), 16));
+    memory.mHolder = static_cast< s32* >(zeroed(pArena, sizeof(s32) * (ids + 1), 16));
+    memory.mNextHolder = static_cast< s32* >(zeroed(pArena, sizeof(s32) * (pFile->mWaveCount + 1), 16));
+    memory.mLive = static_cast< u32* >(zeroed(pArena, sizeof(u32) * (groups + 1), 16));
+    memory.mData = static_cast< const u8** >(zeroed(pArena, sizeof(u8*) * (groups + 1), 16));
+    memory.mDataBytes = static_cast< u32* >(zeroed(pArena, sizeof(u32) * (groups + 1), 16));
+    if (index >= mWaveBankCount || !mWaveBanks[index].setup(pFile, size, memory)) {
+        NEBULA_PANIC("a wave bank whose groups do not hold its waves in order");
     }
 }
 
@@ -229,6 +243,31 @@ void SoundEngine::runJobs(bool speaker) {
             }
             break;
         }
+    }
+    // The streams' rings let go: each given back once its voices have ended and its reads are done (mReleased, the audio
+    // thread's last write to it).
+    for (StreamRing** link = &mLetGo; *link != nullptr;) {
+        StreamRing* ring = *link;
+        if (StreamPlayer::drain(this, ring)) {
+            *link = ring->mNextLetGo;
+            ring->mReleased = true;
+        } else {
+            link = &ring->mNextLetGo;
+        }
+    }
+}
+
+void SoundEngine::letGoStream(StreamRing* pRing) {
+    pRing->mNextLetGo = mLetGo;
+    mLetGo = pRing;
+}
+
+void SoundEngine::countStreamSilence(u32 late, u32 failed) {
+    if (late != 0) {
+        mStreamLate += late;
+    }
+    if (failed != 0) {
+        mStreamFailed += failed;
     }
 }
 
@@ -402,10 +441,10 @@ void SoundEngine::apply(const SoundCommand& rCommand) {
         break;
     }
     case SOUND_STREAM_INIT:
-        static_cast< StreamPlayer* >(rCommand.mTarget)->init();
+        static_cast< StreamPlayer* >(rCommand.mTarget)->init(this);
         break;
     case SOUND_STREAM_PREPARE:
-        static_cast< StreamPlayer* >(rCommand.mTarget)->prepare(this, rCommand.payload< const u8* >(), rCommand.mValue);
+        static_cast< StreamPlayer* >(rCommand.mTarget)->prepare(this, rCommand.payload< StreamRing* >());
         break;
     case SOUND_STREAM_START:
         static_cast< StreamPlayer* >(rCommand.mTarget)->post(StreamPlayer::MESSAGE_START);
@@ -595,23 +634,24 @@ void SoundEngine::setOutputLevel(f32 level) {
 // is off.
 void SoundEngine::setEffectLine(const EffectLineCommand& rLine) {
     NebulaEffectLine& rEffect = mEffects[rLine.mLine];
-    if (rLine.mHasConfig) {
-        rEffect.volume_a = rLine.mVolumeA / 32768.0f;
-        rEffect.bus_a = cEffectDestinations[rLine.mBusA];
-        rEffect.volume_b = rLine.mVolumeB / 32768.0f;
-        rEffect.bus_b = cEffectDestinations[rLine.mBusB];
-        rEffect.subframes = static_cast< u16 >(rLine.mSubframes);
+    const EffectLineSettings* const settings = rLine.mSettings;
+    if (settings != nullptr) {
+        rEffect.volume_a = settings->mVolumeA;
+        rEffect.bus_a = settings->mBusA;
+        rEffect.volume_b = settings->mVolumeB;
+        rEffect.bus_b = settings->mBusB;
+        rEffect.subframes = settings->mSubframes;
         for (int i = 0; i < 8; i++) {
-            rEffect.fir[i] = rLine.mFir[i] / 32768.0f;
+            rEffect.fir[i] = settings->mFir[i];
         }
     }
-    if (rLine.mRestart && rLine.mHasConfig) {
+    if (rLine.mRestart && settings != nullptr) {
         mEffectStarted[rLine.mLine] = true;
         rEffect.generation++;
-    } else if (!rLine.mHasConfig) {
+    } else if (settings == nullptr) {
         mEffectStarted[rLine.mLine] = rLine.mRestart;
     }
-    rEffect.filter = mEffectStarted[rLine.mLine] && rLine.mHasConfig ? rLine.mFilter : 0;
+    rEffect.filter = mEffectStarted[rLine.mLine] && settings != nullptr ? settings->mFilter : 0;
 }
 
 // The reset: the level down to nothing over the ticks asked, then every playing note dropped.
@@ -636,7 +676,7 @@ void SoundEngine::mixVoices(u32 used) {
 }
 
 bool SoundEngine::prepareNote(u32 bankNumber, s32 program, u8 key, u8 velocity, u16 priority, SoundNote* pNote) {
-    const SoundBank* bank = bankNumber < cBankNumbers && mHasBank[bankNumber] ? &mBanks[bankNumber] : nullptr;
+    const SoundBank* bank = bankNumber < mBankRoom && mHasBank[bankNumber] ? &mBanks[bankNumber] : nullptr;
     const WaveBank* waves = bank != nullptr && bank->waveBank() < mWaveBankCount ? &mWaveBanks[bank->waveBank()] : nullptr;
     return SoundBanks::prepareNote(bank, waves, program, key, velocity, priority, &mInstRandom, pNote);
 }
@@ -650,7 +690,7 @@ void SoundEngine::noteEvent(SoundNote* pNote, u32 event, NebulaVoice* pVoice) {
         MeTrack::noteEvent(event, pNote, pVoice, static_cast< MeChannelMgr* >(pNote->mOwnerData));
         break;
     case OWNER_STREAM:
-        StreamPlayer::noteEvent(event, pNote, pVoice, static_cast< StreamPlayer* >(pNote->mOwnerData));
+        StreamPlayer::noteEvent(event, pNote, pVoice, static_cast< StreamRing* >(pNote->mOwnerData));
         break;
     default:
         break;
@@ -659,8 +699,8 @@ void SoundEngine::noteEvent(SoundNote* pNote, u32 event, NebulaVoice* pVoice) {
 
 // The sound a note plays for, for the host's volume categories: a track's root names it (route 1 effect, 2 sequence), a stream
 // is route 3; the Me tracks name none.
-u8 SoundEngine::noteSound(const SoundNote& rNote, u32* pId) const {
-    *pId = 0;
+u8 SoundEngine::noteSound(const SoundNote& rNote, SoundID* pId) const {
+    pId->setAnonymous();
     switch (rNote.mOwner) {
     case OWNER_TRACK: {
         const ChannelMgr* mgr = static_cast< const ChannelMgr* >(rNote.mOwnerData);
@@ -673,8 +713,8 @@ u8 SoundEngine::noteSound(const SoundNote& rNote, u32* pId) const {
         return 0;
     }
     case OWNER_STREAM: {
-        const StreamPlayer* stream = static_cast< const StreamPlayer* >(rNote.mOwnerData);
-        *pId = stream->ownerSound();
+        const StreamRing* stream = static_cast< const StreamRing* >(rNote.mOwnerData);
+        *pId = stream->mOwnerSound;
         return 3;
     }
     default:
@@ -686,8 +726,8 @@ void SoundEngine::reportTrackBound() {
     NEBULA_PANIC("a sequence opened more tracks than its cooked bound");
 }
 
-void SoundEngine::reportBadTarget(u32 offset) {
-    NEBULA_PANIC("a sequence branched to byte %u, not an operation's start", offset);
+void SoundEngine::reportBadTarget(u32 target) {
+    NEBULA_PANIC("a sequence branched or read past its program or table (%u)", target);
 }
 
 // On the host's audio clock thread.

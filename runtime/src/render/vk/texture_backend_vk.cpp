@@ -2,6 +2,7 @@
 // TextureStore's Vulkan side (gpu_texture_backend.h).
 
 #include "galaxy/render/gpu_texture_backend.h"
+#include "galaxy/render/gpu_memory_error.h"
 
 #include "barriers_vk.h"
 
@@ -9,6 +10,7 @@
 #include <atomic>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace galaxy::render {
@@ -23,7 +25,20 @@ void transition(VkCommandBuffer commands, vk::Texture& texture, VkImageLayout to
     texture.layout = to;
 }
 
+std::atomic<std::uint64_t> g_uploads{0};
+std::atomic<std::uint64_t> g_upload_texels{0};
+
 }  // namespace
+
+// renderer_vk.h: [present-stats]' counts.
+std::uint64_t vk_texture_uploads() noexcept;
+std::uint64_t vk_texture_upload_texels() noexcept;
+std::uint64_t vk_texture_uploads() noexcept {
+    return g_uploads.load(std::memory_order_relaxed);
+}
+std::uint64_t vk_texture_upload_texels() noexcept {
+    return g_upload_texels.load(std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -175,7 +190,13 @@ void TextureBackend::publish_view(std::uint32_t index) {
             mirror_grow_(mirror_owner_, index);
         }
         if (index >= mirror_count_) {
-            throw std::runtime_error("[textures] more texture views than the device's image array holds");
+            // The device gives no larger array (its limit, or it refused one): the view stays out of the array and its
+            // draws read the null view (RendererVk::texture_slot). Told once.
+            if (views_past_array_++ == 0u) {
+                std::fprintf(stderr, "[textures] view %u is past the device's image array of %u: it draws empty\n", index,
+                             mirror_count_ + 1u);
+            }
+            return;
         }
     }
     const VkDescriptorImageInfo image{VK_NULL_HANDLE, views_[index], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -297,11 +318,16 @@ TextureBackend::MadeTexture TextureBackend::make_texture(std::uint32_t width, st
                                                          TexelFormat format, bool writable, const Levels* fill) const {
     const VkFormat vk_format = vulkan_format_of(format);
     const bool host = writable && (host_formats_ & (1u << static_cast<unsigned>(format))) != 0u;
+    bool no_memory = false;
     auto texture = vk::Context::get().create_texture(
         width, height, levels, vk_format,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (host ? VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT : 0u), false,
-        nullptr);
+        nullptr, VK_SAMPLE_COUNT_1_BIT, &no_memory);
     if (!texture) {
+        if (no_memory) {
+            throw gpu::OutOfVideoMemory("out of memory: the device refused a " + std::to_string(width) + "x" +
+                                        std::to_string(height) + " texture (VK_ERROR_OUT_OF_DEVICE_MEMORY)");
+        }
         throw std::runtime_error("[TextureStore] create default texture failed");
     }
     if (format == TexelFormat::R8 || format == TexelFormat::Rg8) {
@@ -352,6 +378,8 @@ bool TextureBackend::poolable(vk::Texture* texture, std::uint32_t& width, std::u
 void TextureBackend::record_upload(vk::Texture* texture, bool reused, const UploadChunk& staging,
                                    std::uint64_t offset, std::uint32_t width, std::uint32_t height, unsigned levels,
                                    const std::uint64_t* offsets, const std::uint32_t* pitches) {
+    g_uploads.fetch_add(1u, std::memory_order_relaxed);
+    g_upload_texels.fetch_add(std::uint64_t{width} * height, std::memory_order_relaxed);
     // A reused pooled texture was last sampled; a new one has no contents to keep.
     if (!reused) {
         texture->layout = VK_IMAGE_LAYOUT_UNDEFINED;

@@ -1,4 +1,5 @@
 #include "Game/Enemy/Karikari.hpp"
+#include "Game/LiveActor/ClippingJudge.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/Enemy/KarikariDirector.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
@@ -17,6 +18,7 @@
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
+#include "Game/Screen/StarPointerSpace.hpp"
 #include "Game/Util/StarPointerUtil.hpp"
 #include <nebula_geometry.hpp>
 #include "Game/System/LumaCore.hpp"
@@ -284,7 +286,8 @@ void Karikari::exeWait() {
         return;
     }
 
-    if (MR::isOnGround(this)) {
+    // With the switch on it keeps waiting with its work on: no sleep by the player's distance (P-243).
+    if (MR::isOnGround(this) && !MR::getClippingJudge()->isRunAll()) {
         setNerve(GET_NERVE(Karikari, HostTypeNrvNoCalcWait));
     }
 }
@@ -765,10 +768,16 @@ bool Karikari::tryPointerAttacked() {
         MR::startPointerHitSound();
         s32 padChannel = *MR::getStarPointerLastPointedPort(this);
         Vec2f pointerVel(*MR::getStarPointerScreenVelocity(padChannel));
+        // From the pointer to this one in the rules' space, as the pointer's velocity is (P-244): the one nearest the
+        // pointer is released, and a still pointer pushes it away from itself, alike on every screen shape.
+        Vec2f pointingScreen;
+        Vec2f karikariScreen;
+        MR::getPointerPosOnScreen(&pointingScreen, padChannel);
+        MR::calcScreenPosition(&karikariScreen, mPosition);
         Vec2f pointingPos;
         Vec2f screenPos;
-        MR::getPointerPosOnScreen(&pointingPos, padChannel);
-        MR::calcScreenPosition(&screenPos, mPosition);
+        StarPointerSpace::screenToRules(&pointingPos, pointingScreen);
+        StarPointerSpace::screenToRules(&screenPos, karikariScreen);
         Vec2f fromCursorPos = screenPos;
         fromCursorPos.sub(pointingPos);
         Vec2f vel(pointerVel);

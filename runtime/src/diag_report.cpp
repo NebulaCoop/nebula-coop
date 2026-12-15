@@ -191,6 +191,7 @@ const Rule& benchmark_schema() {
              {"render_parts", parts_to(object({{"average", n}, {"p99", n}, {"worst", n}}))},
              {"gpu_memory_peak_mb", integer()},
              {"process_peak_mb", integer()},
+             {"process_mb", integer()},
              {"slowest_frames", list(slow_frame, 10)}},
             frames));
         const Rule run = object({
@@ -200,7 +201,7 @@ const Rule& benchmark_schema() {
             {"scenes", list(scene, 16)},
         });
         const Rule probe_run = object({{"case", text(48)}, {"settings_held", boolean()}, {"pixels", n},
-                                       {"gpu_ms", spread}, {"average_fps", n}});
+                                       {"gpu_ms", spread}, {"average_fps", n}, {"process_mb", integer()}});
         return object({
             {"schema", [](const Value& v) {
                  return v.type == Value::Number && v.integer && v.number == static_cast<double>(bench::kResultSchema)
@@ -229,7 +230,8 @@ const Rule& benchmark_schema() {
                                          {"gpu_ms_last", n}, {"slowdown", n}, {"average_fps_first", n},
                                          {"average_fps_last", n}}))},
             {"recommendation",
-             nullable(object({{"budget_ms", n}, {"predicted_ms", n}, {"fits", boolean()}, {"cpu_bound", boolean()},
+             nullable(object({{"budget_ms", n}, {"predicted_ms", n}, {"fits", boolean()}, {"predicted_vram_mb", integer()},
+                              {"memory_fits", boolean()}, {"cpu_bound", boolean()},
                               {"cpu_thread", nullable(text(16))}, {"height_left_out", boolean()},
                               {"settings", list(object({{"key", text(32)}, {"current", integer()},
                                                         {"recommended", integer()}}),
@@ -278,8 +280,9 @@ std::string read_tail(const std::filesystem::path& path, std::size_t max) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return {};
     const std::streamoff size = file.tellg();
+    if (size < 0) return {};  // a size it cannot tell: no tail, never a length of -1
     const std::streamoff start = size > static_cast<std::streamoff>(max) ? size - static_cast<std::streamoff>(max) : 0;
-    file.seekg(start);
+    if (!file.seekg(start)) return {};
     std::string out(static_cast<std::size_t>(size - start), '\0');
     file.read(out.data(), static_cast<std::streamsize>(out.size()));
     out.resize(static_cast<std::size_t>(file.gcount()));
@@ -361,10 +364,16 @@ std::filesystem::path last_log() {
 #if defined(_WIN32)
     const std::filesystem::path folder =
         !launch_args().settings.empty() ? launch_args().settings : nebula_data_directory();
-    return folder.empty() ? std::filesystem::path{} : folder / "logs" / "latest.log";
+    if (folder.empty()) {
+        return std::filesystem::path{};
+    }
+    return folder / "logs" / "latest.log";
 #else
     const std::filesystem::path data = nebula_data_directory();
-    return data.empty() ? std::filesystem::path{} : data / "logs" / "game.log";
+    if (data.empty()) {
+        return std::filesystem::path{};
+    }
+    return data / "logs" / "game.log";
 #endif
 }
 

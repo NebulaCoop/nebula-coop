@@ -1,5 +1,7 @@
 #include "Game/LiveActor/ClippingJudge.hpp"
 #include "Game/LiveActor/ClippingDirector.hpp"
+#include "Game/LiveActor/ReferenceVolume.hpp"
+#include "Game/System/NebulaHost.hpp"
 #include "Game/Util.hpp"
 #include "Game/System/LumaCore.hpp"
 
@@ -11,13 +13,57 @@ namespace {
     // Objects closer than this in front of the camera are not drawn or run; the second while in first-person view.
     const f32 cNearClip = 500.0f;
     const f32 cNearClipSubjective = 100.0f;
+
+    // A view's volumes per far level from the camera's matrix and the near rectangle's half `width` and `height` at
+    // `nearClip`: every level shares the four side planes and the near plane; only the far plane differs.
+    void buildVolumes(Hex3f* pVolumes, const Pos3f& rCameraMtx, f32 nearClip, f32 width, f32 height, f32 farZ) {
+        Vec3f front;
+        rCameraMtx.getZDir(front);
+        Vec3f position;
+        Vec3f bottomRight(width, -height, nearClip);
+        Vec3f topRight(width, height, nearClip);
+        Vec3f topLeft(-width, height, nearClip);
+        Vec3f bottomLeft(-width, -height, nearClip);
+        rCameraMtx.getTrans(position);
+        rCameraMtx.mult(topRight, topRight);
+        rCameraMtx.mult(topLeft, topLeft);
+        rCameraMtx.mult(bottomLeft, bottomLeft);
+        rCameraMtx.mult(bottomRight, bottomRight);
+
+        Hex3f& rCamera = pVolumes[0];
+        rCamera.mPlanes[3].set(position, topLeft, topRight);
+        rCamera.mPlanes[1].set(position, topRight, bottomRight);
+        rCamera.mPlanes[2].set(position, bottomRight, bottomLeft);
+        rCamera.mPlanes[0].set(position, bottomLeft, topLeft);
+
+        Vec3f planePosition;
+        planePosition.scaleAdd(nearClip, front, position);
+        rCamera.mPlanes[4].set(front, planePosition);
+
+        Vec3f back;
+        back.negate(front);
+        for (s32 level = 0; level < ClippingJudge::cFarClipLevelNum; level++) {
+            Hex3f& rVolume = pVolumes[level];
+            if (level != 0) {
+                for (s32 plane = 0; plane < 5; plane++) {
+                    rVolume.mPlanes[plane] = rCamera.mPlanes[plane];
+                }
+            }
+
+            planePosition.scaleAdd(level == 0 ? farZ : ::sFarClipDistance[level], front, position);
+            rVolume.mPlanes[5].set(back, planePosition);
+        }
+    }
 };  // namespace
 
-ClippingJudge::ClippingJudge(const char* pName) : NameObj(pName), mFrustums() {
+ClippingJudge::ClippingJudge(const char* pName) : NameObj(pName), mFrustums(), mRunAll(false), mStep(0) {
     lumacore::setClass(this, lumacore::kClassId< ClippingJudge >);
+    // Once a scene: the switch holds for the scene's length.
+    mRunAll = NebulaHost::option(NEBULA_OPTION_RUN_ALL) != 0;
 }
 
 void ClippingJudge::movement() {
+    mStep++;
     calcViewingVolumes(MR::getFarZ());
 }
 
@@ -29,7 +75,12 @@ bool ClippingJudge::isJudgedToClipFrustum(const Vec3f& rPos, f32 radius, s32 far
     return !mFrustums[farClipLevel].mayIntersectBall3(rPos, radius);
 }
 
-// Every level shares the four side planes and the near plane; only the far plane differs.
+bool ClippingJudge::isJudgedUnseen(const Vec3f& rPos, f32 radius, s32 farClipLevel) const {
+    return !mFrustums[farClipLevel].mayIntersectBall3(rPos, radius);
+}
+
+// The run volumes: the camera's matrix and its own field of view with the reference volume's size, never the window's
+// aspect (the picture widens the view only below 4:3, which the reference's height holds).
 void ClippingJudge::calcViewingVolumes(f32 farZ) {
     f32 nearClip = ::cNearClip;
     if (MR::isSubjectiveCameraOnForObjClipping()) {
@@ -39,49 +90,12 @@ void ClippingJudge::calcViewingVolumes(f32 farZ) {
         nearClip = 1.0f;
     }
 
-    f32 aspect = MR::getAspect();
-    f32 fovy = MR::getRenderFovy();
     Pos3f cameraMtx;
     cameraMtx.setPositionFromLookAt(MR::getCameraViewMtx());
-    f32 height = nearClip * static_cast< f32 >(tan(fovy * (FloatUtil::PI() / 360.0f)));
-    f32 width = aspect * height;
-
-    Vec3f front;
-    cameraMtx.getZDir(front);
-    Vec3f position;
-    Vec3f bottomRight(width, -height, nearClip);
-    Vec3f topRight(width, height, nearClip);
-    Vec3f topLeft(-width, height, nearClip);
-    Vec3f bottomLeft(-width, -height, nearClip);
-    cameraMtx.getTrans(position);
-    cameraMtx.mult(topRight, topRight);
-    cameraMtx.mult(topLeft, topLeft);
-    cameraMtx.mult(bottomLeft, bottomLeft);
-    cameraMtx.mult(bottomRight, bottomRight);
-
-    Hex3f& rCamera = mFrustums[0];
-    rCamera.mPlanes[3].set(position, topLeft, topRight);
-    rCamera.mPlanes[1].set(position, topRight, bottomRight);
-    rCamera.mPlanes[2].set(position, bottomRight, bottomLeft);
-    rCamera.mPlanes[0].set(position, bottomLeft, topLeft);
-
-    Vec3f planePosition;
-    planePosition.scaleAdd(nearClip, front, position);
-    rCamera.mPlanes[4].set(front, planePosition);
-
-    Vec3f back;
-    back.negate(front);
-    for (s32 level = 0; level < cFarClipLevelNum; level++) {
-        Hex3f& rVolume = mFrustums[level];
-        if (level != 0) {
-            for (s32 plane = 0; plane < 5; plane++) {
-                rVolume.mPlanes[plane] = rCamera.mPlanes[plane];
-            }
-        }
-
-        planePosition.scaleAdd(level == 0 ? farZ : ::sFarClipDistance[level], front, position);
-        rVolume.mPlanes[5].set(back, planePosition);
-    }
+    f32 across = 0.0f;
+    f32 up = 0.0f;
+    ReferenceVolume::tangents(MR::getFovy(), &across, &up);
+    ::buildVolumes(mFrustums, cameraMtx, nearClip, nearClip * across, nearClip * up, farZ);
 }
 
 namespace MR {

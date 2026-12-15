@@ -313,7 +313,7 @@ void CollisionShadow::draw1() const {
     material.mState.color_write = 0;
     material.mState.alpha_write = 0;
     material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_ADD);
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
     sendPolygons(site, ::cMarkPartBase, false, false);
 }
 
@@ -326,13 +326,22 @@ void CollisionShadow::sendPolygons(TypedDraw& rDraw, u32 partBase, bool sorted, 
         shift = -mDirection * 5.0f;
     }
 
+    // One kept mesh, each polygon a run of its own pattern: four corners a quad, three a triangle (the choice the old
+    // draw made per polygon, R4.3); each polygon is drawn as its range under its own part.
+    SiteStateMesh< VertexPT >& rMesh = mPolygonMeshes[(sorted ? 2 : 0) + (offset ? 1 : 0)];
+    rMesh.begin();
     for (u32 i = 0; i < mPolygonCount; i++) {
-        rDraw.setPart(partBase + getDrawPart(i, sorted));
-        VertexPT* vtx = rDraw.vertices< VertexPT >(mVertsPerPolygon == 4 ? NEBULA_PRIMITIVE_QUADS : NEBULA_PRIMITIVE_TRIANGLES, mVertsPerPolygon);
+        VertexPT* vtx = mVertsPerPolygon == 4 ? rMesh.quads(4) : rMesh.list(mVertsPerPolygon);
         for (u32 j = 0; j < mVertsPerPolygon; j++) {
             const Vec3f& point = sorted ? getDrawPos(i, j) : getDrawPos(i * mVertsPerPolygon + j);
             *vtx++ = {point.x + shift.x, point.y + shift.y, point.z + shift.z, 0.0f, 0.0f};
         }
+    }
+    rMesh.send();
+    const u32 indices = mVertsPerPolygon == 4 ? 6u : mVertsPerPolygon / 3u * 3u;
+    for (u32 i = 0; i < mPolygonCount; i++) {
+        rDraw.setPart(partBase + getDrawPart(i, sorted));
+        rMesh.draw(rDraw, i * indices, indices);
     }
 }
 
@@ -374,8 +383,6 @@ void CollisionShadow::calcView(PlayerModel* pModel, u32 view, PlayerModel* pRefe
     mUpdate = 0;
     mViewDone = 1;
     if (mMode == 3) {
-        Mtx matrix;
-        NebulaMtxCopy(pReference->getBaseTRMtx(), matrix);
         if (pReference != nullptr) {
             pModel->viewCalcRefPos(view, pReference, mReferencePos, mDirection);
         }
@@ -399,8 +406,7 @@ void CollisionShadow::drawAndCaptureTex(PlayerModel* pModel, const Vec3f& rPosit
     }
 
     // Mario's silhouette, a pass into the shadow texture.
-    const ResTIMG* image = mCaptureTex->info();
-    const void* destination = image->image();
+    const void* destination = mCaptureTex->image();
     Frame::targetBegin(destination, mCaptureTex->shareAcross(), mCaptureTex->shareDown(), 0);
     // A pixel of the picture's edge stays clear for the texture's clamp.
     const f32 cEdge = 1.0f / 160.0f;
@@ -412,17 +418,19 @@ void CollisionShadow::drawAndCaptureTex(PlayerModel* pModel, const Vec3f& rPosit
         TDDraw::setupNative(&view, 0, 0, 1);
         Mtx44 projection;
         NebulaMtxOrtho(projection, -150.0f, 150.0f, 150.0f, -150.0f, 10.0f, 100000.0f);
-        Frame::setOrthographic(projection);
+        Frame::View light = Frame::view();
+        light.orthographic(projection);
+        light.scissor(cEdge, cEdge, 1.0f - 2.0f * cEdge, 1.0f - 2.0f * cEdge);
         if (mCaptureOn) {
-            Frame::setViewport(-0.2f, -0.2f, 1.4f, 1.4f, 0.0f, 1.0f);
-            Frame::setScissor(cEdge, cEdge, 1.0f - 2.0f * cEdge, 1.0f - 2.0f * cEdge);
+            light.viewport(-0.2f, -0.2f, 1.4f, 1.4f, 0.0f, 1.0f);
+            Frame::useView(light);
             pModel->setDrawView(2);
             pModel->mDrawPasses = PlayerModel::Pass_ShadowLight | PlayerModel::Pass_ShadowCapture;
             pModel->directDraw();
         }
 
-        Frame::setViewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
-        Frame::setScissor(cEdge, cEdge, 1.0f - 2.0f * cEdge, 1.0f - 2.0f * cEdge);
+        light.viewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
+        Frame::useView(light);
         pModel->setDrawView(2);
         pModel->mDrawPasses = PlayerModel::Pass_ShadowCapture;
         pModel->directDraw();
@@ -470,7 +478,7 @@ void CollisionShadow::drawVolumeBox(const Vec3f& rPosition, const Vec3f& rDepth)
     material.mState.blend_dst = NEBULA_FACTOR_ZERO;
     material.mState.cull = NEBULA_CULL_BACK;
     material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_ADD);
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
     TDDraw::drawFillBox3D(site, rPosition, rDepth * 2.0f, side * mVolumeWidth, up * mVolumeHeight, 0xFFFFFF01);
     material.mState.cull = NEBULA_CULL_FRONT;
     material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_TAKE);
@@ -507,7 +515,7 @@ void CollisionShadow::draw3() const {
     material.mState.blend_src = NEBULA_FACTOR_ONE;
     material.mState.blend_dst = NEBULA_FACTOR_ZERO;
     material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_ZERO);
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
     sendPolygons(site, ::cMarkPartBase, true, true);
     if (mEdgePolygonCount) {
         SiteMaterial clear = material;
@@ -517,13 +525,17 @@ void CollisionShadow::draw3() const {
         // One draw of many triangles, which have no identity inside it: it shows its newest triangles.
         site.setFlags(NEBULA_ITEM_DISCRETE_VERTICES);
         site.setPart(::cEdgePart);
-        VertexPT* vtx = site.vertices< VertexPT >(NEBULA_PRIMITIVE_TRIANGLES, mEdgePolygonCount * 3);
+        // On the shadows' new path a kept mesh, drawn with no motion (its triangles have no identity, R4.3).
+        mEdgeMesh.begin();
+        VertexPT* vtx = mEdgeMesh.list(mEdgePolygonCount * 3);
         for (u32 i = 0; i < mEdgePolygonCount; i++) {
             for (u32 j = 0; j < 3; j++) {
                 const Vec3f& point = *mPolygons[mEdgePolygons[i]].getPos(j);
                 *vtx++ = {point.x, point.y, point.z, -1.0f, -1.0f};
             }
         }
+        mEdgeMesh.send();
+        mEdgeMesh.drawStill(site, 0, 0xFFFFFFFFu);
 
         site.setFlags(0);
     }

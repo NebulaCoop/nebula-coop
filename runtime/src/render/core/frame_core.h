@@ -14,6 +14,7 @@
 #include "render/core/compose.h"
 #include "render/core/gpu_encoder.h"
 #include "render/core/texture_lists.h"
+#include "render/core/frame_plan.h"
 #include "render/core/walk_plan.h"
 
 #include <nebula_frame_list.h>
@@ -22,12 +23,14 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -47,12 +50,15 @@ inline constexpr std::uint32_t kRowsPerLight = 4u;
     return kLightSetHeaderRows + kRowsPerLight * lights;
 }
 static_assert(sizeof(NebulaFrameLight) == kRowsPerLight * 16u);
-// An instanced particle's rows (NebulaParticleInstance), as particle_instances.hlsl reads them.
-inline constexpr std::uint32_t kParticleRows = 10u;
-static_assert(sizeof(NebulaParticleInstance) == kParticleRows * 16u);
+// A particle's shape's rows (NebulaParticleShape), as particle_shapes.hlsl reads them (R4.4).
+inline constexpr std::uint32_t kParticleShapeRows = 5u;
+static_assert(sizeof(NebulaParticleShape) == kParticleShapeRows * 16u);
 // An instanced glyph's rows (NebulaGlyphInstance), as glyph_instances.hlsl reads them.
 inline constexpr std::uint32_t kGlyphRows = 3u;
 static_assert(sizeof(NebulaGlyphInstance) == kGlyphRows * 16u);
+// An instanced shape's rows (NebulaShapeInstance), as shape_instances.hlsl reads them.
+inline constexpr std::uint32_t kShapeRows = 6u;
+static_assert(sizeof(NebulaShapeInstance) == kShapeRows * 16u);
 
 // A presented frame's place between two lists.
 struct WalkTime {
@@ -72,6 +78,7 @@ struct GpuMesh {
     gpu::Address refined_indices = 0u;
     std::uint32_t vertex_count = 0u, refined_vertex_count = 0u;
     std::uint32_t index_count = 0u, refined_index_count = 0u;
+    float refined_bow = 0.0f;  // NebulaModelMesh.refined_bow: 0 unknown, the refined triangles wherever curved surfaces are on
     std::uint32_t site_stride = 0u;     // nonzero: one stream at `positions`
     std::uint32_t further_stride = 0u;
     std::uint32_t single_matrix = NEBULA_MODEL_NONE;
@@ -118,7 +125,7 @@ struct TextureTable {
     gpu::Table samplers{};
     std::uint64_t textures_revision = ~0ull;
     std::uint32_t samplers_generation = 0u;
-    std::uint32_t map_bias = 0u;  // a bound table's maps' SamplerFrameBias (gpu::DrawRoot::map_bias)
+    std::uint32_t map_bias = 0u;  // a bound table's maps' SamplerFrameBias (gpu::DrawRoot::maps)
     bool has_target = false;
     std::uint64_t walk_stamp = 0u;
     std::uint64_t pictures_moved = 0u;  // RenderCore::pictures_moved_ when its target's pictures were named
@@ -135,6 +142,8 @@ struct StaticSlot {
     // A registered material's rows as registered (vertex rows, then pixel rows): the registries' copy, kept for their
     // life. Null for a frame's own constants (their rows are the list's).
     const float* cpu = nullptr;
+    // A form registered with its CROW (material_form_register, FRAME-MODEL 2.11): each row's source, as long as `cpu`.
+    const NebulaModelRowSource* sources = nullptr;
 };
 
 struct PipelineEntry {
@@ -163,6 +172,20 @@ static_assert(offsetof(ViewRows, sky_up) == 128 && offsetof(ViewRows, view_flags
               offsetof(ViewRows, scale) == 144 && offsetof(ViewRows, map_bias) == 160 && sizeof(ViewRows) == 176);
 
 // Everything one list needs that lasts as long as the list.
+// A view's projection at a walk's time (P-254): the list's whole matrix in the host's depth terms (clip z / w 1 at the near
+// plane, 0 at the far one) and a perspective camera's planes and vertical field of view as the game built them.
+struct ViewProjection {
+    float matrix[4][4]{};
+    float near_z = 0.0f;
+    float far_z = 0.0f;
+    float fov_y = 0.0f;
+    bool orthographic = false;
+
+    // The x and y offsets: a perspective view's from z, an orthographic one's constant.
+    [[nodiscard]] float x_offset() const { return orthographic ? matrix[0][3] : matrix[0][2]; }
+    [[nodiscard]] float y_offset() const { return orthographic ? matrix[1][3] : matrix[1][2]; }
+};
+
 struct ListData {
     NebulaFrameList* list = nullptr;
     std::uint64_t fence = 0u;
@@ -185,12 +208,16 @@ struct ListData {
     bool coverage_counted = false;  // --diagnostics present-stats: its items counted in RenderCore::coverage_
     std::vector<EyeMotion> eye_motions;        // an eye-space block's joints, in `joint_motion`'s place
 
-    // The walk's plans (render/core/walk_plan.h), made at the list's first walk: target passes drawn before the list's
-    // other passes, and clears of the scene's depth that nothing after them in the list reads or writes.
-    using EarlyTargets = core::EarlyTargets;
+    // The walk's plans, made at the list's first walk (render/core/frame_plan.h): the runs of passes drawn, in the order
+    // drawn, the passes dropped, and what the frame's depth and stencil are to each pass.
+    bool refused = false;  // it names an id no table holds (Registries::bad_id): never walked
     bool targets_planned = false;
-    std::vector<EarlyTargets> early_targets;
-    std::vector<std::uint32_t> late_depth_clears;
+    std::vector<core::PlannedRun> plan_runs;
+    std::uint32_t plan_dropped = 0u;
+    std::vector<std::uint8_t> scene_depth;  // each pass's core::kDepth* bits (plan_depth_needs)
+    bool color_fresh = false;  // the list's first touch of the frame's colour writes it whole (core::written_whole_first)
+    std::vector<std::uint32_t> copies_unmade;  // the passes of the list-only copies the plan dropped (core::list_only_copy)
+    bool records_parallel = false;          // a draw pass drawn is recorded in parallel (RenderCore::recording_workers)
 
     // Read once from the list.
     bool scanned = false;
@@ -198,9 +225,28 @@ struct ListData {
     std::vector<std::uint32_t> light_camera;
     std::vector<std::uint8_t> block_world_wanted;
 
-    // The last walk's: where the rows and vertices were, and the view terms.
+    // The compose pass's inputs (compose_rows_shape.h, render/core/compose_plan.h), packed once a list and again when its
+    // motions are first ready, in 16-byte rows, and placed once each time in the matrix ring's kept region (compose_kept:
+    // at its row from the ring's base, the block's end and the region's identity then); each walk writes its cameras at t,
+    // and their inverses where a world job reads them (compose_inverses). gpu_block: per block, its rows are the pass's.
+    std::vector<std::uint8_t> gpu_block;
+    std::vector<float> compose_inputs;
+    std::uint32_t compose_jobs = 0u;
+    bool compose_packed = false;
+    bool compose_moving = false;
+    std::uint8_t compose_placed = 0u;  // G2.6: plan_compose's `placed` when packed
+    bool compose_inverses = false;
+    bool compose_kept = false;
+    std::uint32_t compose_kept_row = 0u;
+    std::uint64_t compose_kept_end = 0u;
+    std::uint64_t compose_kept_identity = 0u;
+    // R5.7: per item, its cull bound over both steps in the world (compose_plan.h joint_bound: x, y, z, radius) where the
+    // pass makes its block's rows; a radius below 0 for none (the item is drawn).
+    std::vector<std::array<float, 4>> item_bound;
+
+    // The last walk's: where the rows and vertices were, and the views' projections.
     std::vector<std::uint32_t> block_rows;
-    std::vector<std::array<float, 6>> view_terms;
+    std::vector<ViewProjection> view_projections;
     gpu::Address ring_address = 0u;
     std::uint64_t rows_walk = 0u;
 };
@@ -228,6 +274,9 @@ public:
     std::uint32_t mesh_register(const NebulaFrameMesh& mesh);
     void mesh_free(std::uint32_t mesh);
     std::uint32_t material_register(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows);
+    // A form's block and each row's source (CBLK and CROW, FRAME-MODEL 2.11): one slot for the same rows and sources.
+    std::uint32_t material_form_register(const float (*rows)[4], const NebulaModelRowSource* sources, std::uint32_t vertex_rows,
+                                         std::uint32_t pixel_rows);
     std::uint32_t pipeline_register(const NebulaPipelineDesc& desc, const NebulaLayoutInput* inputs);
     std::uint32_t texture_table(const NebulaFrameTexture* list, std::uint32_t count);
 
@@ -262,10 +311,26 @@ public:
         released_lists_.clear();
     }
 
-    [[nodiscard]] const GpuMesh& mesh(std::uint32_t id) const noexcept { return meshes_[id]; }
-    [[nodiscard]] const GpuModel& model(std::uint32_t id) const noexcept { return models_[id]; }
-    [[nodiscard]] const StaticSlot& slot(std::uint32_t id) const noexcept { return slots_[id]; }
-    [[nodiscard]] const PipelineEntry& pipeline(std::uint32_t id) const noexcept { return pipelines_[id]; }
+    // A list's ids are checked as it arrives (bad_id); a read past the tables is a fault of that check.
+    [[nodiscard]] const GpuMesh& mesh(std::uint32_t id) const noexcept {
+        assert(id < meshes_.size());
+        return meshes_[id];
+    }
+    [[nodiscard]] const GpuModel& model(std::uint32_t id) const noexcept {
+        assert(id < models_.size());
+        return models_[id];
+    }
+    [[nodiscard]] const StaticSlot& slot(std::uint32_t id) const noexcept {
+        assert(id < slots_.size());
+        return slots_[id];
+    }
+    [[nodiscard]] const PipelineEntry& pipeline(std::uint32_t id) const noexcept {
+        assert(id < pipelines_.size());
+        return pipelines_[id];
+    }
+    // After apply, for the list whose ops it applied: the first id it names that no table holds ("mesh 12 of 10"), or
+    // empty. A list with one is refused (ListData::refused).
+    [[nodiscard]] std::string bad_id(const NebulaFrameList& list) const;
     void write_pipeline_list(const std::filesystem::path& path);
     [[nodiscard]] std::uint32_t pipeline_count() const noexcept { return static_cast<std::uint32_t>(pipelines_.size()); }
     // Every pipeline the game has registered (any thread), those the render thread has not been handed yet among them.
@@ -319,6 +384,7 @@ private:
     struct SlotRecord {
         std::uint32_t vertex_rows = 0u, pixel_rows = 0u, id = 0u;
         std::unique_ptr<float[]> cpu;
+        std::unique_ptr<NebulaModelRowSource[]> sources;  // material_form_register's; null for material_register's
     };
     struct TableKey {
         std::vector<NebulaFrameTexture> list;
@@ -342,8 +408,10 @@ private:
     void give_back(std::uint32_t index, std::size_t offset, std::size_t size);
     void place_model(std::uint32_t id, const LiveModel& live, GpuModel model, std::vector<GpuMesh>& meshes, const Placed& placed);
     void place_mesh(std::uint32_t id, const LiveMesh& live);
-    void place_slot(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows);
-    std::uint32_t material_register_locked(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows);
+    void place_slot(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows,
+                    const NebulaModelRowSource* sources = nullptr);
+    std::uint32_t material_register_locked(const float (*rows)[4], std::uint32_t vertex_rows, std::uint32_t pixel_rows,
+                                           const NebulaModelRowSource* sources = nullptr);
     std::uint32_t take_mesh_ids(std::uint32_t count);
     static std::uint64_t make_serial() noexcept;
 
@@ -417,11 +485,14 @@ public:
     std::uint64_t teleports = 0u, flips = 0u, camera_cuts = 0u, game_cuts = 0u;
 
 private:
+    // The last list's blocks by slot: the first of each, `next_in_slot_` chaining the rest.
     struct SlotEntry {
-        std::uint32_t list = 0u;
+        std::uint32_t stamp = 0u;
+        std::uint32_t slot = 0u;
         std::uint32_t first = NEBULA_NONE32;
     };
     std::vector<SlotEntry> slots_;
+    std::uint32_t slot_stamp_ = 0u;
     std::vector<std::uint32_t> next_in_slot_;
     std::vector<std::uint8_t> used_;
     std::vector<std::uint32_t> next_item_;
@@ -443,9 +514,5 @@ private:
     std::vector<std::uint8_t> camera_used_;
     float camera_move_ = 0.0f;
 };
-
-// A block's joints at t through its motions, `out` three rows each. An eye-space block's are eye matrices under `camera_t`.
-void joints_at(const ListData& now, const NebulaFrameBlock& block, std::uint32_t block_index, float t, const Affine34* camera_t,
-               float (*out)[4]) noexcept;
 
 }  // namespace galaxy::render::core

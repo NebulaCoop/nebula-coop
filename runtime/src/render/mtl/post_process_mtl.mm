@@ -4,6 +4,7 @@
 
 #include "galaxy/render/mtl/post_process_mtl.h"
 
+#include "galaxy/platform_time.h"
 #include "galaxy/render/idle_clock.h"
 #include "galaxy/render/mtl/utility_msl.h"
 
@@ -106,41 +107,45 @@ void PostProcessor::initialize(const PostProcessSettings& settings, Format scene
     set_reason(status_.fxaa_reason, "STARTING");
     scene_format_ = scene_format;
     depth_format_ = depth_format;
-    to_build_ = true;
-    // Every program, at every SMAA quality: a settings change then makes pipelines only.
-    const Object metal_device = Context::get().device();
-    compiling_ = std::async(std::launch::async, [metal_device] {
-        Functions made;
-        made.ok = true;
-        @autoreleasepool {
-            id<MTLDevice> const from = (__bridge id<MTLDevice>)metal_device;
-            MTLCompileOptions* const options = [MTLCompileOptions new];
-            options.fastMathEnabled = NO;
-            options.languageVersion = MTLLanguageVersion2_4;
-            for (unsigned program = 0; program < kProgramCount; ++program) {
-                if (program == kEasuHalfPs) {
-                    continue;  // Vulkan's: Metal runs EASU from kEasuPs
-                }
-                for (unsigned quality = 0; quality < 4u; ++quality) {
-                    if (quality != 0u && !kFollowsQuality[program]) {
-                        made.at[program][quality] = retain(made.at[program][0]);
-                        continue;
-                    }
-                    NSError* error = nil;
-                    id<MTLLibrary> const library = [from newLibraryWithSource:@(post_msl(program, quality)) options:options error:&error];
-                    id<MTLFunction> const function = library != nil ? [library newFunctionWithName:@"main0"] : nil;
-                    if (function == nil) {
-                        std::fprintf(stderr, "[post-process] program %u (quality %u) did not compile: %s\n", program, quality,
-                                     error != nil ? error.localizedDescription.UTF8String : "no main0");
-                        made.ok = false;
-                        continue;
-                    }
-                    made.at[program][quality] = own(function);
-                }
+}
+
+bool PostProcessor::build(std::span<const unsigned> sample_counts, Format present_format) {
+    // Every program at every SMAA quality, from utility.metallib (utility_msl.h renderer_function): a settings change
+    // then makes pipelines only.
+    bool made = true;
+    for (unsigned program = 0; program < kProgramCount; ++program) {
+        if (!metal_uses_post(program)) {
+            continue;  // kEasuHalfPs, Vulkan's: Metal runs EASU from kEasuPs
+        }
+        for (unsigned quality = 0; quality < 4u; ++quality) {
+            if (quality != 0u && !kFollowsQuality[program]) {
+                functions_[program][quality] = retain(functions_[program][0]);
+                continue;
+            }
+            functions_[program][quality] = renderer_function(post_msl(program, quality));
+            if (functions_[program][quality] == nullptr) {
+                std::fprintf(stderr, "[post-process] program %u (quality %u) could not be made\n", program, quality);
+                made = false;
             }
         }
-        return made;
-    });
+    }
+    built_ = made && build_pipelines();
+    if (!built_) {
+        return false;
+    }
+    // The scene's anti-aliasing drawn inside a scene pass (finish_scene_aa): over a traded image every channel, else
+    // the colour alone over the kept alpha.
+    for (const unsigned samples : sample_counts) {
+        static_cast<void>(pipeline(kFullscreenVs, kFxaaPs, scene_format_, depth_format_, kRgba, samples));
+        static_cast<void>(pipeline(kFullscreenVs, kFxaaPs, scene_format_, depth_format_, kRgb, samples));
+        static_cast<void>(pipeline(kSmaaBlendVs, kSmaaBlendPs, scene_format_, depth_format_, kRgba, samples));
+        static_cast<void>(pipeline(kSmaaBlendVs, kSmaaBlendKeepPs, scene_format_, depth_format_, kRgb, samples));
+    }
+    // The last pass into the window's picture (prepare_present).
+    for (const Program fragment : {kEasuPs, kResamplePs, kCopyPs, kRcasPs, kRcasScaledPs}) {
+        static_cast<void>(pipeline(kFullscreenVs, fragment, present_format, Format::None, kRgba));
+    }
+    return true;
 }
 
 void PostProcessor::release_pipelines() noexcept {
@@ -151,17 +156,13 @@ void PostProcessor::release_pipelines() noexcept {
 }
 
 void PostProcessor::shutdown() noexcept {
-    if (compiling_.valid()) {
-        functions_ = compiling_.get();
-    }
     release_pipelines();
-    for (auto& program : functions_.at) {
+    for (auto& program : functions_) {
         for (Object& function : program) {
             release(function);
             function = nullptr;
         }
     }
-    functions_.ok = false;
     for (Object& state : stencil_states_) {
         release(state);
         state = nullptr;
@@ -175,11 +176,11 @@ void PostProcessor::shutdown() noexcept {
     edges_ = weights_ = stencil_ = antialiased_ = scaled_ = spatial_output_ = {};
     spatial_.reset();
     ready_ = false;
-    to_build_ = false;
+    built_ = false;
 }
 
 Object PostProcessor::function(Program program) const {
-    return functions_.at[program][kFollowsQuality[program] ? settings_.smaa_quality : 0u];
+    return functions_[program][kFollowsQuality[program] ? settings_.smaa_quality : 0u];
 }
 
 Object PostProcessor::pipeline(Program vertex, Program fragment, Format color, Format depth, std::uint8_t write_mask,
@@ -250,6 +251,12 @@ bool PostProcessor::build_pipelines() {
         descriptor.backFaceStencil = stencil;
         stencil_states_[static_cast<std::size_t>(Stencil::Test)] = own([device() newDepthStencilStateWithDescriptor:descriptor]);
     }
+    // A draw sets these on its pass: a null one would be a validation failure there.
+    if (samplers_[0] == nullptr || samplers_[1] == nullptr || stencil_states_[0] == nullptr || stencil_states_[1] == nullptr ||
+        stencil_states_[2] == nullptr) {
+        std::cerr << "[post-process] a sampler or depth state could not be made\n";
+        return false;
+    }
     // The scaling passes into a picture between passes are required; each AA pass is optional and only reported
     // when it cannot be built. The passes into the window are made for its format at the first present.
     if (pipeline(kFullscreenVs, kEasuPs, scene_format_, Format::None, kRgba) == nullptr ||
@@ -269,16 +276,8 @@ bool PostProcessor::build_pipelines() {
     return true;
 }
 
-bool PostProcessor::poll_ready() {
-    if (!to_build_) {
-        return ready_;
-    }
-    if (!compiling_.valid() || compiling_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-        return false;
-    }
-    to_build_ = false;
-    functions_ = compiling_.get();
-    if (!functions_.ok || !build_pipelines()) {
+bool PostProcessor::finish_build() {
+    if (!built_) {
         std::cerr << "[post-process] scaling pipelines failed; plain blit\n";
         set_reason(status_.skip_reason, "INIT FAILED");
         release_pipelines();
@@ -287,6 +286,10 @@ bool PostProcessor::poll_ready() {
     self_test();
     status_.initialized = true;
     ready_ = true;
+    if (self_test_.pending) {
+        std::cerr << "[post-process] self-test submitted; its result is read when the GPU has run it\n";
+        return true;
+    }
     std::cerr << "[post-process] self-test smaa=" << (status_.smaa_ok ? "pass" : "fail")
               << (status_.smaa_ok ? "" : " smaa-reason=") << status_.smaa_reason.data() << " fxaa="
               << (status_.fxaa_ok ? "pass" : "fail") << (status_.fxaa_ok ? "" : " fxaa-reason=") << status_.fxaa_reason.data()
@@ -362,6 +365,9 @@ void PostProcessor::trim_idle_targets() {
 
 void PostProcessor::draw(Object encoder, Object pipeline_state, Stencil stencil, const Object* inputs, unsigned input_count,
                          const gpu::Rect& viewport, const PostConstants& constants) const {
+    if (pipeline_state == nullptr || encoder == nullptr) {
+        return;  // a pipeline that could not be made (reported when it was tried), or no pass: nothing to draw with
+    }
     id<MTLRenderCommandEncoder> const pass = (__bridge id<MTLRenderCommandEncoder>)encoder;
     [pass setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)pipeline_state];
     [pass setDepthStencilState:(__bridge id<MTLDepthStencilState>)stencil_states_[static_cast<std::size_t>(stencil)]];
@@ -662,7 +668,7 @@ void PostProcessor::finish_present(Object encoder, const PresentStep& step, cons
     set_post_output(constants, output, static_cast<unsigned>(std::max(viewport.right - viewport.left, 0)),
                     static_cast<unsigned>(std::max(viewport.bottom - viewport.top, 0)));
     if (step.ten_bit && !output.hdr) {
-        // A target with the scene's ten bits takes the picture as it is: nothing to round, so nothing to dither.
+        // A target with the scene's ten bits takes the picture as it is: nothing to round, so no triangular noise to add.
         constants.origin[2] = 0;
     }
     draw(encoder, step.pipeline, Stencil::None, &step.input, 1u, viewport, constants);
@@ -699,17 +705,21 @@ bool PostProcessor::create_lookup_textures(Object commands, std::vector<std::sha
     return made;
 }
 
+void PostProcessor::fail_self_test(AaRun pass, const char* why) {
+    if (pass != AaRun::kFxaa && status_.smaa_ok) {
+        status_.smaa_ok = false;
+        set_reason(status_.smaa_reason, why);
+    }
+    if (pass != AaRun::kSmaa && status_.fxaa_ok) {
+        status_.fxaa_ok = false;
+        set_reason(status_.fxaa_reason, why);
+    }
+}
+
+// The tests' commands, submitted: poll_self_test reads them when their fence has passed, so the render thread never
+// waits on the GPU here (P-302). The passes run as built until then.
 void PostProcessor::self_test() {
-    const auto fail = [&](AaRun pass, const char* why) {
-        if (pass != AaRun::kFxaa && status_.smaa_ok) {
-            status_.smaa_ok = false;
-            set_reason(status_.smaa_reason, why);
-        }
-        if (pass != AaRun::kSmaa && status_.fxaa_ok) {
-            status_.fxaa_ok = false;
-            set_reason(status_.fxaa_reason, why);
-        }
-    };
+    const auto fail = [&](AaRun pass, const char* why) { fail_self_test(pass, why); };
     if (!status_.smaa_ok && !status_.fxaa_ok) {
         return;
     }
@@ -725,6 +735,12 @@ void PostProcessor::self_test() {
     std::uint64_t fence = 0u;
     @autoreleasepool {
         id<MTLCommandBuffer> const commands = [(__bridge id<MTLCommandQueue>)context.queue() commandBuffer];
+        if (commands == nil) {
+            // Nothing is submitted, so no fence is waited for: the passes stay as built, and the test is not run.
+            std::cerr << "[post-process] self-test: no command buffer; smaa and fxaa off\n";
+            fail(AaRun::kNone, "NO COMMAND BUFFER");
+            return;
+        }
         commands.label = @"post-process self-test";
         const Object list = (__bridge void*)commands;
         if (status_.smaa_ok && !create_lookup_textures(list, staging)) {
@@ -789,10 +805,42 @@ void PostProcessor::self_test() {
         }
         fence = context.commit(list);
     }
-    if (!context.wait(fence, 5'000'000'000ull)) {
-        fail(AaRun::kNone, "GPU TIMEOUT");
-        return;
+    // The command buffer holds its textures until it completes; the 32 x 32 targets go now instead of at the first
+    // frame.
+    edges_ = weights_ = stencil_ = antialiased_ = {};
+    self_test_.fence = fence;
+    self_test_.since_ms = galaxy::steady_ms();
+    self_test_.readback = std::move(readback);
+    self_test_.staging = std::move(staging);
+    self_test_.recorded[0] = recorded[0];
+    self_test_.recorded[1] = recorded[1];
+    self_test_.pending = true;
+}
+
+bool PostProcessor::poll_self_test() {
+    if (!self_test_.pending) {
+        return false;
     }
+    Context& context = Context::get();
+    if (context.completed_value() < self_test_.fence) {
+        if (galaxy::steady_ms() - self_test_.since_ms < kSelfTestWaitMs) {
+            return false;
+        }
+        // The buffers stay with the submission's own hold; the passes are off.
+        self_test_ = {};
+        fail_self_test(AaRun::kNone, "GPU TIMEOUT");
+        std::cerr << "[post-process] self-test not back within " << kSelfTestWaitMs << " ms: smaa and fxaa off\n";
+        return true;
+    }
+    constexpr unsigned kSize = kPostSelfTestSize;
+    constexpr unsigned kPitch = kSize * 4u;
+    std::array<std::uint8_t, kPitch * kSize> pattern{};
+    write_post_self_test_pattern(pattern.data(), kPitch);
+    const AaRun passes[2] = {AaRun::kSmaa, AaRun::kFxaa};
+    const std::shared_ptr<Buffer> readback = std::move(self_test_.readback);
+    const bool recorded[2] = {self_test_.recorded[0], self_test_.recorded[1]};
+    const auto fail = [&](AaRun pass, const char* why) { fail_self_test(pass, why); };
+    self_test_ = {};
     for (unsigned i = 0; i < 2u; ++i) {
         if (!recorded[i]) continue;
         std::array<std::uint8_t, kPitch * kSize> result_rgba{};
@@ -803,8 +851,11 @@ void PostProcessor::self_test() {
                   << " stray=" << result.stray << '\n';
         if (!result.passed) fail(passes[i], "SELF-TEST");
     }
-    // The 32 x 32 targets go now instead of at the first frame.
-    edges_ = weights_ = stencil_ = antialiased_ = {};
+    std::cerr << "[post-process] self-test smaa=" << (status_.smaa_ok ? "pass" : "fail")
+              << (status_.smaa_ok ? "" : " smaa-reason=") << status_.smaa_reason.data() << " fxaa="
+              << (status_.fxaa_ok ? "pass" : "fail") << (status_.fxaa_ok ? "" : " fxaa-reason=") << status_.fxaa_reason.data()
+              << '\n';
+    return true;
 }
 
 }  // namespace galaxy::render::mtl

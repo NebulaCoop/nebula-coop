@@ -51,6 +51,8 @@ namespace MR {
     void tryShowTimeoutedStarPointerGuidance();
     bool isExistStarPointerTarget(const LiveActor*);
     void setStarPointerTargetRadius3d(LiveActor*, f32);
+    // The actor's pointer sphere is an area, not a body: the pointer's depth never stops at it (StarPointerTarget::mGivesDepth).
+    void setStarPointerTargetArea(LiveActor*);
     bool isStarPointerPointing(const Vec3f&, f32, s32, bool);
     MtxPtr getStarPointerViewMtx();
     Mtx44Ptr getStarPointerProjMtx();
@@ -60,7 +62,10 @@ namespace MR {
     bool isStarPointerInScreen(s32);
     bool isStarPointerInScreenAnyPort(s32*);
     s32* getStarPointerLastPointedPort(const LiveActor*);
+    // A step's move of the pointer in the rules' space (StarPointerSpace.hpp): the same on every screen shape.
     Vec2f* getStarPointerScreenVelocity(s32);
+    // The same move in screen units, for geometry against screen positions.
+    const Vec2f* getStarPointerScreenDelta(s32);
     void getStarPointerWorldVelocityDirection(Vec3f*, s32);
     Vec3f* getStarPointerWorldPosUsingDepth(s32);
     // The scene query (docs/engine/CONSOLE-FREE.md, section 3): the point of the world under a screen point, from the
@@ -105,6 +110,8 @@ namespace MR {
     void updateStarPointerModeWhileSceneHeld();
     void requestStarPointerModePictureBook(void*);
     void requestStarPointerModePauseMenu(void*);
+    // Nebula's settings and HOME Menu: the pause menu's finger pointer over every scene's mode (the title's hides it).
+    void requestStarPointerModeOverlay(void*);
     void requestStarPointerModeBlueStarReady(void*);
     // Each frame `pActor` can be grabbed: a finger landing on it grabs it (NEBULA_CONTEXT_TOUCH_TARGET).
     void reportStarPointerGrabTarget(const LiveActor* pActor);

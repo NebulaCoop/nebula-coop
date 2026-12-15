@@ -9,7 +9,9 @@ each project contributed to.
 ## dav1d (BSD-2-Clause)
 
 - Upstream: <https://code.videolan.org/videolan/dav1d>, version 1.5.1, in `third_party/dav1d` (its C sources and
-  headers; built by `cmake/dav1d.cmake`). Decodes AV1 movies.
+  headers, its 8-bit x86-64 and aarch64 assembly and its checkasm test; built by `cmake/dav1d.cmake`). Decodes AV1
+  movies. `src/ext/x86/x86inc.asm`, which the x86-64 assembly is written with, is the x264 project's, under the
+  ISC license (below the BSD text).
 
 > Copyright © 2018-2019, VideoLAN and dav1d authors
 > All rights reserved.
@@ -34,6 +36,22 @@ each project contributed to.
 > ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 > (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 > SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+x86inc.asm (ISC):
+
+> Copyright (C) 2005-2024 x264 project
+>
+> Permission to use, copy, modify, and/or distribute this software for any
+> purpose with or without fee is hereby granted, provided that the above
+> copyright notice and this permission notice appear in all copies.
+>
+> THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+> WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+> MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+> ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+> WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+> ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+> OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ## Aurora (MIT)
 
@@ -143,6 +161,44 @@ Game Tools and Valve Software, Copyright 2010-2014 Rich Geldreich and Tenacious 
 `third_party/bcdec/bcdec.h` (v0.98) from <https://github.com/iOrange/bcdec> decodes texture packs' BC1-BC5 and BC7
 DDS files. Copyright (c) 2022 Sergii Kudlai, used under the MIT alternative: `third_party/bcdec/LICENSE`.
 
+## libwebp 1.5.0 decoder (BSD-3-Clause)
+
+`third_party/libwebp/` holds unmodified files of libwebp 1.5.0 from <https://chromium.googlesource.com/webm/libwebp>
+(tag v1.5.0): the decoder's sources as upstream's libwebpdecoder builds them (`src/dec`, the decoding parts of
+`src/dsp` and `src/utils`) and the headers they include, built by `third_party/libwebp.cmake`. It reads mods' WebP
+icons, banners and pictures. Copyright (c) 2010, Google Inc. License: `third_party/libwebp/COPYING`; Google's patent
+grant: `third_party/libwebp/PATENTS`; authors: `third_party/libwebp/AUTHORS`.
+
+> Copyright (c) 2010, Google Inc. All rights reserved.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are
+> met:
+>
+>   * Redistributions of source code must retain the above copyright
+>     notice, this list of conditions and the following disclaimer.
+>
+>   * Redistributions in binary form must reproduce the above copyright
+>     notice, this list of conditions and the following disclaimer in
+>     the documentation and/or other materials provided with the
+>     distribution.
+>
+>   * Neither the name of Google nor the names of its contributors may
+>     be used to endorse or promote products derived from this software
+>     without specific prior written permission.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+> "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+> LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+> A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+> HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+> SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+> LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+> DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+> THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+> (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+> OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ## DirectX Shader Compiler (NCSA and MIT; dxil.dll under Microsoft's terms)
 
 Windows installs carry `dxc\dxc.exe`, `dxc\dxcompiler.dll` and `dxc\dxil.dll` from Microsoft's release v1.9.2609,
@@ -154,6 +210,12 @@ build a mod's shaders on the player's PC.
 Built with the headers of Microsoft's NuGet package Microsoft.Direct3D.D3D12 1.620.2
 (<https://devblogs.microsoft.com/directx/directx12agility/>). Windows installs carry its `D3D12Core.dll` in `D3D12\`,
 unchanged, with the package's license beside it; the game asks Windows to load it from there.
+
+## Microsoft Visual C++ 2015-2022 runtime (Microsoft's terms for Distributable Code)
+
+Windows installs carry the runtime's DLLs (`vcruntime140*.dll`, `msvcp140*.dll`, `concrt140.dll`) beside the programs,
+unchanged, from the Visual Studio 2022 redistributable folder (`VC\Redist\MSVC\<version>\x64\Microsoft.VC143.CRT`) of the
+compiler that built them, as Microsoft's terms for app-local deployment allow.
 
 ## BoringSSL 0.20261020.0 (Apache-2.0 and others)
 
@@ -200,7 +262,7 @@ Setup's game importer, `nebula-import.exe` (`crates/nebula-import`), reads disc 
 `nod` crate 1.4.4 by Luke Street (<https://github.com/encounter/nod>, MIT OR Apache-2.0). `nod`
 contains the Wii common keys needed to read a Wii disc partition.
 
-`nebula-import.exe` links 66 crates (`Cargo.lock`) under MIT, Apache-2.0, BSD-2-Clause,
+`nebula-import.exe` links 67 crates (`Cargo.lock`) under MIT, Apache-2.0, BSD-2-Clause,
 BSD-3-Clause, Zlib or 0BSD terms, and the C libraries zstd (BSD-3-Clause), liblzma (0BSD) and
 bzip2 (bzip2 license). Their license texts are in
 [docs/licenses/rust-dependencies.txt](docs/licenses/rust-dependencies.txt). The `nod` crate ships
@@ -241,7 +303,7 @@ game activity. Copyright (C) 1997-2026 Sam Lantinga. License: Zlib, its `LICENSE
   <https://github.com/Kotlin/kotlinx.coroutines>: Apache-2.0. Copyright JetBrains s.r.o. and
   Kotlin Programming Language contributors.
 - `libnebula_import.so` (`crates/nebula-import`, setup from the player's disc image) links `nod`
-  and 60 other crates; their license texts are in
+  and 63 other crates; their license texts are in
   [docs/licenses/rust-dependencies-android.txt](docs/licenses/rust-dependencies-android.txt)
   (`tools/rust_licenses.py`), which the app shows under Open source licenses.
 - libadrenotools, revision `8fae8ce254dfc1344527e05301e43f37dea2df80`, with liblinkernsbypass,

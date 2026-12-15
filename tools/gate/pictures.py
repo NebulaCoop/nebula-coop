@@ -17,6 +17,11 @@ into result.json as "test_path"), or for a test that is written into the run's f
 "tour-RMGP01", "tour-RMGJ01", and "tour@WxH" for a tour played in a window of that size). A picture approved by any passing
 run counts in every level and under any suite name. Rows written before this ("tour-tablet") are read as "tour".
 
+A region disc's tour picture that is the US tour's (the same place, stop, renderer and picture) names the US row: its
+sha256 column is "tour" (N-1063). It is that row's picture, so an approval of the US tour, as a landing makes on the stops it
+plays, carries over to the discs; only a picture that differs, the disc's own text, keeps its own hash. A row set to its US
+row's picture names it, one set to another picture keeps its own hash.
+
 The machine is part of the key: the place says where the runs were drawn (the PC, or the tablet: taken from the run's
 platform unless --place says), and each place and renderer names one adapter and driver (the "machine" rows). The PC's and
 the tablet's Vulkan pictures are two sets of rows. A run on another adapter or driver is not judged against them: it is a
@@ -31,11 +36,19 @@ a picture passes when its pixels are the approved picture's, bit for bit. A fixe
 on one adapter and driver (measured: every tour picture of two gate runs identical on Direct3D 12, Vulkan and Direct3D 11),
 so any changed pixel is a change in what the game shows.
 
-A change that is meant is declared in PICTURES-CHANGE.txt at the root of the branch, one line each:
-    <test path or pattern> <picture or *> <renderer or all> :: <reason>        (shell-style *; the test path is
-    suite/test, as the listing prints it: engine/boot, tour/010-CannonFleetGalaxy-1, tour-RMGP01/*)
+A change that is meant is declared in PICTURES-CHANGE.txt at the root of the branch, one line each, naming a picture by its
+suite and stop, its place, renderer and disc:
+    <suite>/<stop> <picture> <place> <renderer> <disc> :: <reason>
+Each of the five words is a shell-style pattern; `*` (or `all`) is any. The suite is the test's own place without the disc
+(engine, tour, tour@1280x720: a stop of the tour of any disc is tour/<NNN-Stage-N>, the tour's own name without the disc prefix);
+the picture is arrive, after or the name an engine test gives it; the place is pc or tablet; the renderer d3d12, vulkan or d3d11;
+the disc RMGE01 (the US disc, and every engine test), RMGP01 or RMGJ01. Examples:
+    tour/010-CannonFleetGalaxy-1 arrive pc vulkan RMGE01 :: the sky is another blue
+    tour/010-CannonFleetGalaxy-1 * * * * :: the same stop on every renderer, disc and place
+    engine/boot title pc * RMGE01 :: the title's fade is eased
 A differing picture that a line names is new, not changed; one that no line names fails; a line that names no differing picture
-is unused (the gate makes the landing tool: a stale declaration).
+is unused (the gate makes the landing tool: a stale declaration). The gate plays every stop a line names on every renderer, disc
+and place the approved list has a row for, so a line can name any of them.
 
 check: one row per picture. Exit 1 when a picture is changed or missing, or the runs are of another adapter or driver.
 New and declared pictures go to <new-out>/entries.tsv (one line each, complete enough to become its approved row) with
@@ -75,7 +88,8 @@ STORE = os.environ.get("NEBULA_PICTURES", "D:/NebulaWork/pictures")
 HEADER = ("# The approved pictures of the harness's tests (tools/gate/pictures.py). Each picture row names the SHA-256 of\n"
           "# its pixels; the pixels are in the picture store (NEBULA_PICTURES), outside the repository.\n"
           "# machine  place  renderer  adapter  driver\n"
-          "# picture  place  suite  test  renderer  picture  width  height  sha256\n")
+          "# picture  place  suite  test  renderer  picture  width  height  sha256\n"
+          "# A region disc's tour picture that is the US tour's names its row: sha256 \"tour\".\n")
 # A tour's tests are written into the run's folder by gate_tour.py: [DISC-]NNN-Stage-N.
 TOUR_NAME = re.compile(r"^(?:(RMGP01|RMGJ01)-)?\d{3}-[A-Za-z0-9_]+-\d+$")
 # Suite names of rows written before the key was the test's own place: read as the tour they are.
@@ -112,9 +126,66 @@ def maker_of(adapter):
 
 # --- The manifest -------------------------------------------------------------------------------------------------------
 
+# The sha256 of a region disc's tour row that is the US tour's picture (N-1063): the row is the US tour's row of the same
+# place, stop, renderer and picture, so an approval of the US tour (a renderer's change, approved on the US stops a landing
+# plays) carries over to the discs' pictures that were the same. Only the pictures that differ (the disc's own text) keep
+# their own hash.
+FOLLOW = "tour"
+
+
+def us_key(key):
+    """The US tour's row that the row `key` of a region disc's tour would name, or None (a US or engine row)."""
+    place, suite, test, renderer, picture = key
+    base, at, window = suite.partition("@")
+    if not DISC_SUFFIX.search(base) or not DISC_PREFIX.match(test):
+        return None
+    return (place, DISC_SUFFIX.sub("", base) + at + window, DISC_PREFIX.sub("", test), renderer, picture)
+
+
+def region_keys(key):
+    """The rows of the region discs' tours that could name the US tour's row `key`."""
+    place, suite, test, renderer, picture = key
+    base, at, window = suite.partition("@")
+    if base != "tour" or not TOUR_NAME.match(test) or DISC_PREFIX.match(test):
+        return []
+    return [(place, "tour-%s%s%s" % (disc, at, window), "%s-%s" % (disc, test), renderer, picture) for disc in ("RMGP01", "RMGJ01")]
+
+
+class Pictures(dict):
+    """The approved rows, {(place, suite, test, renderer, picture): (width, height, sha256)}, each a picture's own values (a
+    row that names the US tour's row reads as that row's). `follows`: the region rows that name the US row. Setting a row
+    keeps it so: a region row set to its US row's picture follows it, one set to another picture has its own; a US row set
+    to a new picture moves the rows that follow it, and takes in a region row that is already that picture."""
+
+    def __init__(self):
+        super().__init__()
+        self.follows = set()
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        us = us_key(key)
+        if us is not None:
+            if self.get(us) == value:
+                self.follows.add(key)
+            else:
+                self.follows.discard(key)
+            return
+        for region in region_keys(key):
+            if region in self.follows or self.get(region) == value:
+                super().__setitem__(region, value)
+                self.follows.add(region)
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self.follows.discard(key)
+
+    def pop(self, key, *default):
+        self.follows.discard(key)
+        return super().pop(key, *default)
+
 
 def read_manifest(path):
-    machines, pictures = {}, {}
+    machines, pictures, named = {}, Pictures(), []
     if path.exists():
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if not line.strip() or line.startswith("#"):
@@ -127,15 +198,33 @@ def read_manifest(path):
                 machines[(cols[1], cols[2])] = (cols[3], cols[4])
             elif cols[0] == "picture" and len(cols) == 9:
                 key = (cols[1], LEGACY_SUITES.get(cols[2], cols[2])) + tuple(cols[3:6])
-                pictures[key] = (int(cols[6]), int(cols[7]), cols[8])
+                if cols[8] == FOLLOW:
+                    if us_key(key) is None:
+                        raise SystemExit("%s line %d: only a region disc's tour row can name the US tour's row" % (path, n))
+                    named.append((n, key))
+                else:
+                    pictures[key] = (int(cols[6]), int(cols[7]), cols[8])
             else:
                 raise SystemExit("%s line %d: not a machine or picture row" % (path, n))
+    for n, key in named:
+        if us_key(key) not in pictures:
+            raise SystemExit("%s line %d: names the US tour's row %s, which the list does not have" % (
+                path, n, "/".join(us_key(key)[1:])))
+        pictures[key] = pictures[us_key(key)]
+    # A region row written with its own hash that is the US row's picture follows it as well (rows approved before this).
+    pictures.follows = {k for k in pictures if us_key(k) is not None and pictures.get(us_key(k)) == pictures[k]}
     return machines, pictures
 
 
 def write_manifest(path, machines, pictures):
+    """The rows written; a region disc's tour row that is its US row's picture names that row (FOLLOW), whether it came as a
+    Pictures or a plain dict."""
     rows = ["machine\t%s\t%s\t%s\t%s" % (k + v) for k, v in sorted(machines.items())]
-    rows += ["picture\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s" % (k + v) for k, v in sorted(pictures.items())]
+    for k, v in sorted(pictures.items()):
+        us = us_key(k)
+        if us is not None and pictures.get(us) == v:
+            v = (v[0], v[1], FOLLOW)
+        rows.append("picture\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s" % (k + v))
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\r\n") as f:
         f.write(HEADER + "\n".join(rows) + "\n")
@@ -225,9 +314,31 @@ class DeclarationError(Exception):
     pass
 
 
+DECLARATION_FORM = ("`<suite>/<stop> <picture> <place> <renderer> <disc> :: <reason>` (five words, then the reason; `*` is any: "
+                    "for example `tour/010-CannonFleetGalaxy-1 arrive pc vulkan RMGE01 :: the sky is another blue`)")
+DISCS = ("RMGE01", "RMGP01", "RMGJ01")
+US_DISC = "RMGE01"
+DISC_SUFFIX = re.compile(r"-(RMGP01|RMGJ01)$")
+DISC_PREFIX = re.compile(r"^(RMGP01|RMGJ01)-")
+
+
+def disc_of(suite, test=""):
+    """The disc a picture belongs to: the other discs' tours are suites `tour-<disc>`; every other test is the US disc's."""
+    m = DISC_SUFFIX.search(suite.split("@", 1)[0])
+    return m.group(1) if m else US_DISC
+
+
+def stop_name(suite, test):
+    """The suite and test a declaration names a picture by: the suite without its disc and the test without its disc prefix
+    (`tour-RMGJ01` / `RMGJ01-010-CannonFleetGalaxy-1` is `tour/010-CannonFleetGalaxy-1`)."""
+    base, at, window = suite.partition("@")
+    return "%s%s%s/%s" % (DISC_SUFFIX.sub("", base), at, window, DISC_PREFIX.sub("", test))
+
+
 def read_declarations(path):
-    """[(line number, test pattern, picture pattern, renderer pattern, reason)] of a PICTURES-CHANGE.txt (none for a file that
-    is not there). A line that is not `<test> <picture> <renderer> :: <reason>` is a DeclarationError."""
+    """[(line number, test pattern, picture pattern, place pattern, renderer pattern, disc pattern, reason)] of a PICTURES-CHANGE.txt
+    (none for a file that is not there). A line that is not `<suite>/<stop> <picture> <place> <renderer> <disc> :: <reason>` is a
+    DeclarationError (a line of the form before places and discs were named, three words, says so)."""
     path = pathlib.Path(path) if path else None
     if path is None or not path.is_file():
         return []
@@ -237,45 +348,91 @@ def read_declarations(path):
             continue
         head, sep, reason = line.partition(" :: ")
         words = head.split()
-        if not sep or len(words) != 3 or not reason.strip():
-            raise DeclarationError("%s line %d: expected `<test path or pattern> <picture or *> <renderer or all> :: <reason>`"
-                                   % (path.name, n))
-        out.append((n, words[0], words[1], words[2], reason.strip()))
+        if not sep or len(words) != 5 or not reason.strip():
+            raise DeclarationError("%s line %d: expected %s%s" % (
+                path.name, n, DECLARATION_FORM,
+                "; a line of three words names no place and no disc" if sep and len(words) == 3 else ""))
+        out.append((n,) + tuple(words) + (reason.strip(),))
     return out
 
 
-def declared_by(declarations, suite, test, picture, renderer):
+def any_pattern(value, pattern):
+    return pattern in ("*", "all") or fnmatch.fnmatchcase(value, pattern)
+
+
+def declared_by(declarations, place, suite, test, picture, renderer):
     """The declarations that name a picture (all of them, to mark each used)."""
+    named, disc = stop_name(suite, test), disc_of(suite, test)
     hits = []
     for d in declarations:
-        _, test_pattern, picture_pattern, renderer_pattern, _ = d
-        if ((fnmatch.fnmatchcase("%s/%s" % (suite, test), test_pattern) or fnmatch.fnmatchcase(test, test_pattern))
-                and fnmatch.fnmatchcase(picture, picture_pattern)
-                and (renderer_pattern == "all" or fnmatch.fnmatchcase(renderer, renderer_pattern))):
+        _, test_pattern, picture_pattern, place_pattern, renderer_pattern, disc_pattern, _ = d
+        if (fnmatch.fnmatchcase(named, test_pattern) and fnmatch.fnmatchcase(picture, picture_pattern)
+                and any_pattern(place, place_pattern) and any_pattern(renderer, renderer_pattern) and any_pattern(disc, disc_pattern)):
             hits.append(d)
     return hits
 
 
+def declared_stops(declarations, tour_tests):
+    """The stops of the US tour (`tour_tests`: the test names NNN-Stage-N, in the tour's order) that a declaration names, in the
+    tour's order: the stops whose pictures the landing must play on every renderer and disc that has a row for them."""
+    return [t for t in tour_tests if any(fnmatch.fnmatchcase("tour/" + t, d[1]) for d in declarations)]
+
+
+# A line that a step's landing used (mend M-006: a step plays the 12 quick stops) ends with this mark on main until the section's full
+# check, whose approval removes the file: the pictures it named there are approved already, so that check does not call it stale.
+STEP_MARK = "[approved at a step's landing]"
+
+
+def used_lines(entries):
+    """The line numbers of PICTURES-CHANGE.txt that a differing picture of `entries` (a landing's new-pictures lines) uses."""
+    return {int(n) for e in entries if e["kind"] == "declared" for n in str(e["declaration"]).split(",") if n}
+
+
 def unused_declarations(changes_path, entries):
-    """The declarations (line, text) that no differing picture of `entries` (a landing's new-pictures lines) uses."""
-    used = {int(n) for e in entries if e["kind"] == "declared" for n in str(e["declaration"]).split(",") if n}
-    return [(d[0], "%s %s %s :: %s" % d[1:]) for d in read_declarations(changes_path) if d[0] not in used]
+    """The declarations (line, text) that no differing picture of `entries` uses and that no step's landing used before (STEP_MARK)."""
+    used = used_lines(entries)
+    return [(d[0], "%s %s %s %s %s :: %s" % (d[1:5] + (d[5], d[6]))) for d in read_declarations(changes_path)
+            if d[0] not in used and not d[6].endswith(STEP_MARK)]
+
+
+def mark_used(changes_path, used):
+    """Ends each line of PICTURES-CHANGE.txt numbered in `used` with STEP_MARK (once), the file's other lines as they are."""
+    path = pathlib.Path(changes_path)
+    lines = path.read_bytes().decode("utf-8").splitlines(True)     # the file's own line ends kept
+    for i, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        if i + 1 in used and not body.endswith(STEP_MARK):
+            lines[i] = body + " " + STEP_MARK + line[len(body):]
+    path.write_text("".join(lines), encoding="utf-8", newline="")
 
 
 # --- Judging -------------------------------------------------------------------------------------------------------------
 
 
+def unplayed(run):
+    """Whether a run says nothing about the machine its place and renderer were drawn on: it took no picture, and it is of
+    kind env (not-run, device-lost, too-slow) or names no graphics card (mend M-017). A run with a picture always counts."""
+    return not shown_pictures(run.folder) and (run.result.get("kind") == "env" or adapter_of(run.result) == "unknown")
+
+
+def never_started(run):
+    """An unplayed run of kind env that names no graphics card: the test was refused before the game started."""
+    return unplayed(run) and run.result.get("kind") == "env" and adapter_of(run.result) == "unknown"
+
+
 def judge(args, manifest=None):
     """Every picture of the runs, judged: [dict] with kind (same, new, declared, changed, missing, machine), key (the listing's
     name), and for pictures their place, suite, test, renderer, picture, png, w, h, sha, machine, old (the approved row's
-    sha or None), message."""
+    sha or None), message. The machine of a place and renderer is that of its runs that played (unplayed); when none did,
+    that of all of them."""
     import numpy as np
     machines, approved = manifest if manifest is not None else read_manifest(args.manifest)
     declarations = read_declarations(getattr(args, "changes", None))
     runs = runs_in(args.runs, args.renderer, args.place)
     items, seen, other_machine = [], set(), set()
     for place, renderer in sorted({(r.place, r.renderer) for r in runs}):
-        here = {r.machine for r in runs if (r.place, r.renderer) == (place, renderer)}
+        of_pair = [r for r in runs if (r.place, r.renderer) == (place, renderer)]
+        here = {r.machine for r in ([r for r in of_pair if not unplayed(r)] or of_pair)}
         want = machines.get((place, renderer))
         if want is None:
             items.append({"kind": "machine", "key": renderer, "message": "no approved pictures for this renderer at %s" % place})
@@ -302,7 +459,7 @@ def judge(args, manifest=None):
             if have is None:
                 item.update(kind="new", message="no approved picture")
                 continue
-            hits = declared_by(declarations, r.suite, r.test, png.stem, r.renderer)
+            hits = declared_by(declarations, r.place, r.suite, r.test, png.stem, r.renderer)
             source = store_path(args.store, have[2])
             if not source.exists():
                 item.update(kind="changed", message="the approved picture %s is not in the store %s" % (have[2][:12], args.store))
@@ -317,14 +474,20 @@ def judge(args, manifest=None):
                             message="%d of %d pixels, largest difference %d" % (int((d > 0).sum()), w * h, int(d.max())))
             if hits:
                 item["declaration"] = [d[0] for d in hits]
-                item.update(kind="declared", message="declared: %s (%s line %d)" % (hits[0][4], CHANGES_NAME, hits[0][0])
+                item.update(kind="declared", message="declared: %s (%s line %d)" % (hits[0][6], CHANGES_NAME, hits[0][0])
                             + "; " + item["message"])
     if getattr(args, "complete", False):
         suites = {(r.place, r.suite, r.renderer) for r in runs}
+        refused = {(r.place, r.suite, r.test, r.renderer): r.result.get("reason", "") for r in runs if never_started(r)}
         for place, suite, test, renderer, name in sorted(approved):
             if (place, suite, renderer) in suites and (place, suite, test, renderer, name) not in seen:
-                items.append({"kind": "missing", "key": "/".join((suite, test, renderer, name)),
-                              "message": "approved, but the runs took no such picture"})
+                key = "/".join((suite, test, renderer, name))
+                if (place, suite, test, renderer) in refused:
+                    # The machine's line, not a difference: the test was not played (env, as the run itself says).
+                    items.append({"kind": "machine", "key": key, "message": "approved, but the test was not played: %s" % (
+                        refused[(place, suite, test, renderer)])})
+                else:
+                    items.append({"kind": "missing", "key": key, "message": "approved, but the runs took no such picture"})
     return items
 
 
@@ -519,13 +682,14 @@ def tests_line(entries, limit=5):
     return shown + (" and %d more" % (len(names) - limit) if len(names) > limit else "")
 
 
-def approve_landing(tree, work, store, recheck, git, say=print, message_file=None):
+def approve_landing(tree, work, store, recheck, git, say=print, message_file=None, carry=False):
     """The approval of a landing: the new and declared pictures a run left (<work>/new-pictures.tsv) become approved. One
     commit on top of the tested commit that touches only tests/pictures/approved.tsv and PICTURES-CHANGE.txt (removed), plain,
     with the repository's own identity: "pictures: N approved for <the tests>"; then `recheck()` runs the picture checks again
     on the same run folders and returns [(check, state)]; every state must be pass. Returns (sha, None) of the new commit,
     (None, None) when the run left nothing to approve, or (None, why) with the tree back at the tested commit (the pictures
-    are in the store: files under their hash do no harm)."""
+    are in the store: files under their hash do no harm). `carry` (a step's landing, mend M-006): PICTURES-CHANGE.txt is not removed;
+    each line a picture used is marked (STEP_MARK) and the file stays on main for the section's full check, whose approval removes it."""
     tree, work = pathlib.Path(tree), pathlib.Path(work)
     entries = read_entries(work / "new-pictures.tsv")
     if not entries:
@@ -553,7 +717,14 @@ def approve_landing(tree, work, store, recheck, git, say=print, message_file=Non
     except (ValueError, OSError, SystemExit) as error:
         return undo("the pictures could not be approved: %s" % error)
     paths = [MANIFEST_NAME]
-    if changes.exists():
+    if changes.exists() and carry:
+        try:
+            mark_used(changes, used_lines(entries))
+        except (OSError, UnicodeError) as error:
+            return undo("%s could not be marked: %s" % (CHANGES_NAME, error))
+        sh("add", "--", CHANGES_NAME)
+        paths.append(CHANGES_NAME)
+    elif changes.exists():
         if sh("ls-files", "--error-unmatch", CHANGES_NAME).returncode == 0:
             sh("rm", "-q", "-f", CHANGES_NAME)
         else:

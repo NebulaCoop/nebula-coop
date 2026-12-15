@@ -4,7 +4,9 @@
 #include "Game/System/NerveExecutor.hpp"
 
 class NebulaPaneKit;
+class TextRunBuffer;
 class TriggerChecker;
+struct TextRuns;
 namespace Ui {
     class Pane;
     class TextBox;
@@ -12,6 +14,9 @@ namespace Ui {
 
 namespace TitleSequenceProductSub {
     class LogoLayout;
+    // The touch screen's prompt into *pPrompt (cleared first): rText with its first square (U+25A0) the game's tag for
+    // A, the picture group's tag 0 (on Android, the title's "Press A or tap the screen").
+    void makeTapPrompt(TextRunBuffer* pPrompt, const TextRuns& rText);
 };  // namespace TitleSequenceProductSub
 
 class TitleSequenceProduct : public NerveExecutor {
@@ -36,6 +41,7 @@ private:
     void decide();
     void initVersion();
     void stepVersion(f32 target);
+    void setVersionText();
 
     TitleSequenceProductSub::LogoLayout* mLogoLayout;
     SimpleLayout* mPressStartLayout;
@@ -47,6 +53,7 @@ private:
     Ui::Pane* mVersionRoot;
     Ui::TextBox* mVersionText;
     f32 mVersionAlpha;
+    u32 mVersionBadge;  // the mods' title badge (ui 1.4) the line shows: luma::ui::panels::badgeRevision()
 };
 
 namespace TitleSequenceProductSub {

@@ -1,10 +1,11 @@
-#include "Game/Util/TextString.hpp"
 #include "Game/Screen/PowerStarList.hpp"
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/Map/FileSelectFunc.hpp"
 #include "Game/Map/RaceManager.hpp"
 #include "Game/Screen/ButtonPaneController.hpp"
 #include "Game/Screen/ReplaceTagProcessor.hpp"
+#include "Game/Screen/ScreenCounts.hpp"
+#include "Game/Screen/SysInfoWindow.hpp"
 #include "Game/System/GalaxyStatusAccessor.hpp"
 #include "Game/System/GameDataConst.hpp"
 #include "Game/System/GameDataFunction.hpp"
@@ -12,11 +13,13 @@
 #include "Game/Util/EventUtil.hpp"
 #include "Game/Util/PlayerInputUtil.hpp"
 #include "Game/Util/LayoutUtil.hpp"
+#include "Game/Util/MessageTag.hpp"
 #include "Game/Util/MessageUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/SceneUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include <Game/Ui/DrawInfo.hpp>
 #include <Game/Ui/Pane.hpp>
 #include "Game/System/LumaCore.hpp"
@@ -112,7 +115,7 @@ namespace {
     s32 getDisplayRaceBestTimeNum() {
         s32 num = 0;
 
-        for (s32 idx = 0; idx < 5; idx++) {
+        for (s32 idx = 0; idx < RaceManagerFunction::getRaceNum(); idx++) {
             if (RaceManagerFunction::hasPowerStarRaceScenario(idx)) {
                 num++;
             }
@@ -137,7 +140,7 @@ namespace {
         for (ScenarioDataIter iter = MR::makeBeginScenarioDataIter(); !iter.isEnd(); iter.goNext()) {
             galaxies++;
         }
-        return galaxies + 2 * ITEMS_PER_PAGE + 5;
+        return galaxies + 2 * ITEMS_PER_PAGE + RaceManagerFunction::getRaceNum();
     }
 
     s32 getSortedList(ListItem* pItems) {
@@ -179,7 +182,7 @@ namespace {
                 outCount++;
             }
 
-            for (s32 raceIdx = 0; raceIdx < 5; raceIdx++) {
+            for (s32 raceIdx = 0; raceIdx < RaceManagerFunction::getRaceNum(); raceIdx++) {
                 if (RaceManagerFunction::hasPowerStarRaceScenario(raceIdx)) {
                     pItems[outCount].mType = 1;
                     pItems[outCount].mRaceId = raceIdx;
@@ -323,23 +326,14 @@ namespace {
     class TextBuffer {
     public:
         TextBuffer(LayoutActor* pActor, const char* const* pPaneNames, s32 rowsPerPane)
-            : mActor(pActor), mPaneNames(pPaneNames), mRowsPerPane(rowsPerPane), mTail(0) {
-        }
-
-        // The tail, with room for `units` more units after it (the text may move).
-        char16_t* tailFor(u32 units) {
-            return mBuffer.grow(mTail + 1, mTail + units + 1) + mTail;
-        }
-
-        void setTail(const char16_t* pTail) {
-            mTail = static_cast< u32 >(pTail - mBuffer.c_str());
+            : mActor(pActor), mPaneNames(pPaneNames), mRowsPerPane(rowsPerPane) {
         }
 
         void addNewLine(s32 row) {
             s32 paneIndex = row / mRowsPerPane;
 
             if (row - paneIndex * mRowsPerPane != 0) {
-                setTail(MR::addNewLine(tailFor(2)));
+                mBuffer.addCode(u'\n');
             }
         }
 
@@ -347,9 +341,8 @@ namespace {
             s32 paneIndex = row / mRowsPerPane;
 
             if (row - paneIndex * mRowsPerPane == 0) {
-                MR::setTextBoxMessageRecursive(mActor, mPaneNames[paneIndex - 1], mBuffer.c_str());
-                mTail = 0;
-                mBuffer.room(1);
+                MR::setTextBoxMessageRecursive(mActor, mPaneNames[paneIndex - 1], mBuffer.view());
+                mBuffer.clear();
             }
         }
 
@@ -360,14 +353,13 @@ namespace {
                 return;
             }
 
-            MR::setTextBoxMessageRecursive(mActor, mPaneNames[paneIndex], mBuffer.c_str());
+            MR::setTextBoxMessageRecursive(mActor, mPaneNames[paneIndex], mBuffer.view());
         }
 
         LayoutActor* mActor;
         const char* const* mPaneNames;
         s32 mRowsPerPane;
-        MR::Text16 mBuffer;
-        u32 mTail;  // where the text ends
+        TextRunBuffer mBuffer;
     };
 };  // namespace
 
@@ -429,12 +421,10 @@ void PowerStarList::updateList(s32 pageNumber, bool isSinglePage) {
     for (; pItem < pEnd; pItem++) {
         switch (pItem->mType) {
         case 0: {
-            galaxyBuffer.mTail = makeGalaxyNameText(galaxyBuffer.mBuffer, &pItem->mGalaxyAccessor, row % 4 == 0);
-            // A newline, a code for each star, and the terminator.
-            starBuffer.setTail(makeStarNumText(starBuffer.tailFor(pItem->mGalaxyAccessor.getPowerStarNum() + 2), &pItem->mGalaxyAccessor, row % 8 == 0));
-            // A newline, the tag, three digits and the terminator.
-            coinBuffer.setTail(makeCoinText(coinBuffer.tailFor(16), &pItem->mGalaxyAccessor, row % 8 == 0));
-            crownBuffer.setTail(makeCrownText(crownBuffer.tailFor(3), &pItem->mGalaxyAccessor, row % 8 == 0));
+            makeGalaxyNameText(galaxyBuffer.mBuffer, &pItem->mGalaxyAccessor, row % 4 == 0);
+            makeStarNumText(starBuffer.mBuffer, &pItem->mGalaxyAccessor, row % 8 == 0);
+            makeCoinText(coinBuffer.mBuffer, &pItem->mGalaxyAccessor, row % 8 == 0);
+            makeCrownText(crownBuffer.mBuffer, &pItem->mGalaxyAccessor, row % 8 == 0);
             timeBuffer.addNewLine(row);
 
             s32 priority = ::getSortPriority(&pItem->mGalaxyAccessor);
@@ -462,8 +452,8 @@ void PowerStarList::updateList(s32 pageNumber, bool isSinglePage) {
             break;
         }
         case 1:
-            galaxyBuffer.mTail = makeRaceNameText(galaxyBuffer.mBuffer, pItem->mRaceId, row % 4 == 0);
-            timeBuffer.mTail = makeRaceTimeText(timeBuffer.mBuffer, pItem->mRaceId, row % 8 == 0);
+            makeRaceNameText(galaxyBuffer.mBuffer, pItem->mRaceId, row % 4 == 0);
+            makeRaceTimeText(timeBuffer.mBuffer, pItem->mRaceId, row % 8 == 0);
             starBuffer.addNewLine(row);
             coinBuffer.addNewLine(row);
             crownBuffer.addNewLine(row);
@@ -510,28 +500,24 @@ void PowerStarList::updateList(s32 pageNumber, bool isSinglePage) {
 }
 
 namespace {
-    // `rBuffer`'s text with `pName` as a line after it (a new text when `isFirstLine`); its length.
-    u32 addLine(MR::Text16& rBuffer, const char16_t* pName, bool isFirstLine) {
-        const u32 nameLength = static_cast< u32 >(MR::textLength(pName));
-        const u32 used = isFirstLine ? 0 : static_cast< u32 >(MR::textLength(rBuffer.c_str())) + 1;
-        char16_t* const pText = rBuffer.grow(used, used + nameLength + 1);
-        if (!isFirstLine) {
-            pText[used - 1] = u'\n';
+    // Where a new line of `rBuffer`'s text begins: after a line feed, or as a new text when `isFirstLine`.
+    void startLine(TextRunBuffer& rBuffer, bool isFirstLine) {
+        if (isFirstLine) {
+            rBuffer.clear();
+        } else {
+            rBuffer.addCode(u'\n');
         }
-        MR::copyText(pText + used, pName, nameLength + 1);
-        return used + nameLength;
     }
 };  // namespace
 
-u32 PowerStarList::makeGalaxyNameText(MR::Text16& rBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
-    return addLine(rBuffer, MR::getGalaxyNameShortOnCurrentLanguage(pAccessor->getName()), isFirstLine);
+void PowerStarList::makeGalaxyNameText(TextRunBuffer& rBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
+    ::startLine(rBuffer, isFirstLine);
+    rBuffer.addRuns(MR::getGalaxyNameShortOnCurrentLanguage(pAccessor->getName()));
 }
 
-char16_t* PowerStarList::makeStarNumText(char16_t* pBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
-    char16_t* pText = pBuffer;
+void PowerStarList::makeStarNumText(TextRunBuffer& rBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
     if (!isFirstLine) {
-        *pText = u'\n';
-        pText++;
+        rBuffer.addCode(u'\n');
     }
 
     const char* pName = pAccessor->getName();
@@ -540,78 +526,52 @@ char16_t* PowerStarList::makeStarNumText(char16_t* pBuffer, const GalaxyStatusAc
         if (!MR::isOnGameEventFlagPowerStarSuccess(pName, starId)) {
             continue;
         } else if (GameDataConst::isGrandStar(pName, starId)) {
-            *pText = u'K';
-            pText++;
+            rBuffer.addCode(u'K');
         } else if (GameDataConst::isPowerStarGreen(pName, starId)) {
-            *pText = u'O';
-            pText++;
+            rBuffer.addCode(u'O');
         } else if (GameDataConst::isPowerStarRed(pName, starId)) {
-            *pText = u'S';
-            pText++;
+            rBuffer.addCode(u'S');
         } else if (pAccessor->isCometStar(starId)) {
-            *pText = u'e';
-            pText++;
+            rBuffer.addCode(u'e');
         } else {
-            *pText = u'7';
-            pText++;
+            rBuffer.addCode(u'7');
         }
     }
-
-    *pText = u'\0';
-    return pText;
 }
 
-char16_t* PowerStarList::makeCoinText(char16_t* pBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
+void PowerStarList::makeCoinText(TextRunBuffer& rBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
     if (!isFirstLine) {
-        *pBuffer = u'\n';
-        pBuffer++;
+        rBuffer.addCode(u'\n');
     }
 
-    s32 coinScore = MR::getCoinBestScore(pAccessor->getName());
-    // Three digits: a save's score outside 0..999 is held to them.
-    if (coinScore < 0) {
-        coinScore = 0;
-    } else if (coinScore > 999) {
-        coinScore = 999;
+    rBuffer.addTag(MessageTagGroup_Picture, static_cast< u16 >(u'A' - u'0'), nullptr, 0);
+
+    // Three digits at least, as the console showed; a larger score to its own width (P-208).
+    char32_t digits[10];
+    const s32 digitNum = ScreenCounts::toDigits(MR::getCoinBestScore(pAccessor->getName()), 3, digits);
+    for (s32 i = 0; i < digitNum; i++) {
+        rBuffer.addCode(digits[i]);
     }
-
-    pBuffer = MR::addPictureFontTag(pBuffer, u'A');
-
-    *pBuffer = coinScore / 100 + u'0';
-
-    coinScore -= coinScore / 100 * 100;
-    s32 value = coinScore / 10;
-
-    pBuffer[1] = value + u'0';
-    coinScore -= 10 * value;
-    pBuffer[2] = coinScore + u'0';
-    pBuffer[3] = u'\0';
-
-    return pBuffer + 3;
 }
 
-char16_t* PowerStarList::makeCrownText(char16_t* pBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
+void PowerStarList::makeCrownText(TextRunBuffer& rBuffer, const GalaxyStatusAccessor* pAccessor, bool isFirstLine) const {
     if (!isFirstLine) {
-        *pBuffer = u'\n';
-        pBuffer++;
+        rBuffer.addCode(u'\n');
     }
 
     if (MR::isStarComplete(pAccessor->getName())) {
-        *pBuffer = u'P';
-        pBuffer++;
+        rBuffer.addCode(u'P');
     }
-
-    *pBuffer = u'\0';
-    return pBuffer;
 }
 
-u32 PowerStarList::makeRaceNameText(MR::Text16& rBuffer, int raceId, bool isFirstLine) const {
-    return addLine(rBuffer, MR::getRaceNameOnCurrentLanguage(raceId), isFirstLine);
+void PowerStarList::makeRaceNameText(TextRunBuffer& rBuffer, int raceId, bool isFirstLine) const {
+    ::startLine(rBuffer, isFirstLine);
+    rBuffer.addRuns(MR::getRaceNameOnCurrentLanguage(raceId));
 }
 
-u32 PowerStarList::makeRaceTimeText(MR::Text16& rBuffer, int raceId, bool isFirstLine) const {
-    MR::Text16 raceBest;
-    return addLine(rBuffer, MR::makeRaceBestTimeString(raceBest, raceId), isFirstLine);
+void PowerStarList::makeRaceTimeText(TextRunBuffer& rBuffer, int raceId, bool isFirstLine) const {
+    ::startLine(rBuffer, isFirstLine);
+    MR::makeRaceBestTimeString(&rBuffer, raceId);
 }
 
 void PowerStarList::startScrollAnimNext(bool set) {

@@ -1,4 +1,6 @@
 #include "Game/System/LumaSave.hpp"
+#include "Game/System/LumaGrowTable.hpp"
+#include "Game/System/NebulaHost.hpp"
 
 #include "Game/System/GameDataFunction.hpp"
 #include "Game/System/GameDataHolder.hpp"
@@ -67,6 +69,10 @@ namespace luma {
 
             // A key by the rule (item 4). A key kept for a mod ("<mod id>/<name>", item 5) is the user files' only: a
             // global file is not read at a FORGET, so save.global takes names alone.
+            // A value on its way between a mod and the files (get, set, global.get, global.set): the mod's memory is
+            // read and written only through the kernel (M-029). Game thread.
+            u8 sValueBytes[LumaSaveChunk::cValueMost];
+
             bool checkKey(const LumaMod* pMod, const char* pWhere, const char* pKey, bool keptFor = true) {
                 if (LumaSaveChunk::isValidKey(pKey)) {
                     bool slash = false;
@@ -81,6 +87,17 @@ namespace luma {
                 return false;
             }
 
+            // A value read into sValueBytes (length its whole size, room what was read of it) into the mod's buf: its
+            // length, or a wrong buf when buf cannot take what was read.
+            s64 giveValue(const LumaMod* pMod, const char* pWhere, void* pBuf, s64 length, u32 room) {
+                const u64 read = static_cast< u64 >(length) < room ? static_cast< u64 >(length) : room;
+                if (read != 0 && sKernel->copy_out(pMod, pBuf, sValueBytes, read) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "buf");
+                    return LUMA_E_ARGUMENT;
+                }
+                return length;
+            }
+
             // The loaded file's game data, or null at the title and the file select (item 1: LUMA_E_ABSENT).
             GameDataHolder* loadedHolder() {
                 if (!sLoaded || MR::isStageFileSelect()) {
@@ -89,10 +106,17 @@ namespace luma {
                 return GameDataFunction::getCurrentGameDataHolder();
             }
 
-            int64_t svcGet(const LumaMod* pMod, const char* pKey, void* pBuf, uint64_t size) {
+            int64_t svcGet(const LumaMod* pMod, const char* pKeyGiven, void* pBuf, uint64_t size) {
                 const char* const pWhere = "save.get";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                // The mod's key through the kernel (M-029): a longer one than a key can be is a wrong key, as before.
+                char key[LUMA_SAVE_KEY_MOST + 2];
+                const char* const pKey = pKeyGiven != nullptr ? key : nullptr;
+                if (pKeyGiven != nullptr && luma_text_in(sKernel, pMod, pKeyGiven, key) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "key");
+                    return LUMA_E_ARGUMENT;
                 }
                 if (!checkKey(pMod, pWhere, pKey)) {
                     return LUMA_E_ARGUMENT;
@@ -106,14 +130,28 @@ namespace luma {
                     return LUMA_E_ABSENT;  // also a later version's values, kept unread (LumaSaveChunk::isNewer)
                 }
                 const u32 room = size < LumaSaveChunk::cValueMost ? static_cast< u32 >(size) : LumaSaveChunk::cValueMost;
-                const s64 length = pHolder->getLumaChunk()->get(sKernel->mod_id(pMod), pKey, pBuf, room);
-                return length >= 0 ? length : LUMA_E_NOT_FOUND;
+                const s64 length = pHolder->getLumaChunk()->get(sKernel->mod_id(pMod), pKey, room != 0 ? sValueBytes : nullptr, room);
+                return length >= 0 ? giveValue(pMod, pWhere, pBuf, length, room) : LUMA_E_NOT_FOUND;
             }
 
-            int32_t svcSet(const LumaMod* pMod, const char* pKey, const void* pValue, uint64_t bytes) {
+            int32_t svcSet(const LumaMod* pMod, const char* pKeyGiven, const void* pValueGiven, uint64_t bytes) {
                 const char* const pWhere = "save.set";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                // The mod's key through the kernel (M-029): a longer one than a key can be is a wrong key, as before.
+                char key[LUMA_SAVE_KEY_MOST + 2];
+                const char* const pKey = pKeyGiven != nullptr ? key : nullptr;
+                if (pKeyGiven != nullptr && luma_text_in(sKernel, pMod, pKeyGiven, key) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "key");
+                    return LUMA_E_ARGUMENT;
+                }
+                // Its value copied (at most a value's bytes; more is the limit, below).
+                const void* const pValue = pValueGiven != nullptr ? sValueBytes : nullptr;
+                if (pValueGiven != nullptr && bytes <= LumaSaveChunk::cValueMost &&
+                    sKernel->copy_in(pMod, sValueBytes, pValueGiven, bytes) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "value");
+                    return LUMA_E_ARGUMENT;
                 }
                 if (!checkKey(pMod, pWhere, pKey)) {
                     return LUMA_E_ARGUMENT;
@@ -137,17 +175,24 @@ namespace luma {
                     reportLimit(pMod, pWhere, LumaSaveChunk::cModMost);
                     return LUMA_E_LIMIT;
                 case LumaSaveChunk::Result_ChunkFull:
-                    reportLimit(pMod, pWhere, LumaSaveChunk::cChunkMost + BinaryDataChunk::cDataOffset);
+                    reportLimit(pMod, pWhere, LumaSaveChunk::cFileMost);
                     return LUMA_E_LIMIT;
                 default:
                     return LUMA_E_MEMORY;
                 }
             }
 
-            int32_t svcRemove(const LumaMod* pMod, const char* pKey) {
+            int32_t svcRemove(const LumaMod* pMod, const char* pKeyGiven) {
                 const char* const pWhere = "save.remove";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                // The mod's key through the kernel (M-029): a longer one than a key can be is a wrong key, as before.
+                char key[LUMA_SAVE_KEY_MOST + 2];
+                const char* const pKey = pKeyGiven != nullptr ? key : nullptr;
+                if (pKeyGiven != nullptr && luma_text_in(sKernel, pMod, pKeyGiven, key) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "key");
+                    return LUMA_E_ARGUMENT;
                 }
                 if (!checkKey(pMod, pWhere, pKey)) {
                     return LUMA_E_ARGUMENT;
@@ -165,8 +210,9 @@ namespace luma {
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                if (pNumber == nullptr || pCharacter == nullptr) {
-                    report(pMod, pWhere, 101u, pNumber == nullptr ? "number" : "character");
+                const bool numberReady = luma_out_ready(sKernel, pMod, pNumber) == LUMA_OK;
+                if (!numberReady || luma_out_ready(sKernel, pMod, pCharacter) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, !numberReady ? "number" : "character");
                     return LUMA_E_ARGUMENT;
                 }
                 const GameDataHolder* const pHolder = loadedHolder();
@@ -174,8 +220,9 @@ namespace luma {
                     return LUMA_E_ABSENT;
                 }
                 const SaveFileId file = pHolder->getFileId();
-                *pNumber = static_cast< uint32_t >(file.mUser);
-                *pCharacter = file.mKind == SaveFileId::Kind_Mario ? LUMA_SAVE_MARIO : LUMA_SAVE_LUIGI;
+                (void)luma_value_out(sKernel, pMod, pNumber, static_cast< uint32_t >(file.mUser));
+                (void)luma_value_out(sKernel, pMod, pCharacter,
+                                     file.mKind == SaveFileId::Kind_Mario ? LUMA_SAVE_MARIO : LUMA_SAVE_LUIGI);
                 return LUMA_OK;
             }
 
@@ -227,7 +274,7 @@ namespace luma {
             struct GlobalStore {
                 GlobalStore() :
                     mNext(nullptr), mMod(nullptr), mValues(nullptr, LUMA_SAVE_GLOBAL_MOST, LUMA_SAVE_GLOBAL_MOST),
-                    mBuffer(nullptr), mCapacity(0), mLength(0), mLoaded(0), mWriting(false), mDirty(false),
+                    mBuffer(nullptr), mCapacity(0), mLength(0), mLoaded(0), mWaited(false), mWriting(false), mDirty(false),
                     mSettingAside(false), mBackoff(0), mWaitUntil(0) {
                     mId[0] = '\0';
                     mName[0] = '\0';
@@ -246,6 +293,7 @@ namespace luma {
                 u32 mCapacity;
                 u32 mLength;            // the read's file length (the host's)
                 s32 mLoaded;            // 0 reading, 1 the values are here, < 0 the status every call answers
+                bool mWaited;           // a call waited its cWaitNs for the read or the broken file's copy (M-078)
                 bool mWriting;
                 bool mDirty;            // changed since the last write began
                 bool mSettingAside;     // the running write is the broken file's copy (setAside)
@@ -292,15 +340,40 @@ namespace luma {
                 return true;
             }
 
-            // The host stores the status from its own thread (an acquire load each time round).
-            void waitFor(const GlobalStore* pStore) {
+            // The longest the game thread waits for the host's file thread (M-078): a drive that does not answer (asleep,
+            // a network share, a write the system holds) never stops a frame for longer. A local drive answers well
+            // inside it, so a mod's first call still finds its values.
+            const u64 cWaitNs = 50ull * 1000ull * 1000ull;
+
+            // True when the store's request is done, waited for at most cWaitNs. The host stores the status from its own
+            // thread (an acquire load each time round).
+            bool waitFor(const GlobalStore* pStore) {
+                if (pStore->mRequest.isDone()) {
+                    return true;
+                }
+                const NebulaHostServices* const pHost = nebula_host();
+                const u64 until = pHost->clock_ns(pHost->user) + cWaitNs;
                 while (!pStore->mRequest.isDone()) {
+                    if (pHost->clock_ns(pHost->user) >= until) {
+                        return false;
+                    }
 #if defined(__x86_64__) || defined(__i386__)
                     __builtin_ia32_pause();
 #elif defined(__aarch64__) || defined(__arm__)
                     __asm__ volatile("yield");
 #endif
                 }
+                return true;
+            }
+
+            // A call's wait: the first one waits up to cWaitNs, later ones only look (a drive that did not answer then
+            // stops no later frame). True when the request is done.
+            bool waitOnce(GlobalStore* pStore) {
+                if (pStore->mWaited) {
+                    return pStore->mRequest.isDone();
+                }
+                pStore->mWaited = true;
+                return waitFor(pStore);
             }
 
             // A file that does not parse: its bytes are written to luma/<id>.bin.broken first (said, naming it; an older
@@ -316,16 +389,18 @@ namespace luma {
                 luma::services::setSaveHook(saveFrame);
             }
 
-            // Game thread: the read begun at the mod's begin, finished (waited for when still running) and kept.
-            void finishRead(GlobalStore* pStore) {
+            // Game thread: the read begun at the mod's begin, finished and kept. False: still running (waitOnce).
+            bool finishRead(GlobalStore* pStore) {
                 for (;;) {
-                    waitFor(pStore);
+                    if (!waitOnce(pStore)) {
+                        return false;
+                    }
                     const SaveRequest::Result result = pStore->mRequest.getResult();
                     if (result == SaveRequest::Result_Done) {
                         const LumaSaveChunk::Result parsed = pStore->mValues.parse(pStore->mBuffer, pStore->mLength);
                         if (parsed == LumaSaveChunk::Result_NotFound) {
                             setAside(pStore);
-                            return;
+                            return true;  // read; the buffer is the copy's now
                         }
                         pStore->mLoaded = parsed == LumaSaveChunk::Result_Memory ? LUMA_E_MEMORY : 1;
                     } else if (result == SaveRequest::Result_NoFile) {
@@ -334,6 +409,7 @@ namespace luma {
                         // Longer than the buffer: read again at the length the host gave, up to the 1 MiB a file holds.
                         if (pStore->mLength > pStore->mCapacity && pStore->mLength <= LUMA_SAVE_GLOBAL_MOST) {
                             if (startRead(pStore, pStore->mLength)) {
+                                pStore->mWaited = false;  // a new read: its own wait
                                 continue;
                             }
                             pStore->mLoaded = LUMA_E_MEMORY;
@@ -352,6 +428,7 @@ namespace luma {
                 delete[] pStore->mBuffer;
                 pStore->mBuffer = nullptr;
                 pStore->mCapacity = 0;
+                return true;
             }
 
             void writeDone(GlobalStore* pStore);
@@ -362,13 +439,15 @@ namespace luma {
                 if (pStore == nullptr) {
                     return LUMA_E_MEMORY;  // no memory for it at the mod's begin
                 }
-                if (pStore->mLoaded == 0) {
-                    finishRead(pStore);
+                if (pStore->mLoaded == 0 && !finishRead(pStore)) {
+                    return LUMA_E_BUSY;  // the file is still being read (an answer: the header)
                 }
                 if (pStore->mSettingAside) {
                     // The broken file's copy is still being written: a value set now would be answered OK and then
-                    // dropped if the copy were refused, so the copy is waited for here, once.
-                    waitFor(pStore);
+                    // dropped if the copy were refused, so the copy is waited for here (as the read is).
+                    if (!waitOnce(pStore)) {
+                        return LUMA_E_BUSY;
+                    }
                     writeDone(pStore);
                 }
                 *ppStore = pStore;
@@ -468,10 +547,17 @@ namespace luma {
                 luma::services::setSaveHook(saveFrame);
             }
 
-            int64_t svcGlobalGet(const LumaMod* pMod, const char* pKey, void* pBuf, uint64_t size) {
+            int64_t svcGlobalGet(const LumaMod* pMod, const char* pKeyGiven, void* pBuf, uint64_t size) {
                 const char* const pWhere = "save.global.get";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                // The mod's key through the kernel (M-029): a longer one than a key can be is a wrong key, as before.
+                char key[LUMA_SAVE_KEY_MOST + 2];
+                const char* const pKey = pKeyGiven != nullptr ? key : nullptr;
+                if (pKeyGiven != nullptr && luma_text_in(sKernel, pMod, pKeyGiven, key) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "key");
+                    return LUMA_E_ARGUMENT;
                 }
                 if (!checkKey(pMod, pWhere, pKey, false)) {
                     return LUMA_E_ARGUMENT;
@@ -485,14 +571,28 @@ namespace luma {
                     return status;
                 }
                 const u32 room = size < LumaSaveChunk::cValueMost ? static_cast< u32 >(size) : LumaSaveChunk::cValueMost;
-                const s64 length = pStore->mValues.get(pStore->mId, pKey, pBuf, room);
-                return length >= 0 ? length : LUMA_E_NOT_FOUND;
+                const s64 length = pStore->mValues.get(pStore->mId, pKey, room != 0 ? sValueBytes : nullptr, room);
+                return length >= 0 ? giveValue(pMod, pWhere, pBuf, length, room) : LUMA_E_NOT_FOUND;
             }
 
-            int32_t svcGlobalSet(const LumaMod* pMod, const char* pKey, const void* pValue, uint64_t bytes) {
+            int32_t svcGlobalSet(const LumaMod* pMod, const char* pKeyGiven, const void* pValueGiven, uint64_t bytes) {
                 const char* const pWhere = "save.global.set";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                // The mod's key through the kernel (M-029): a longer one than a key can be is a wrong key, as before.
+                char key[LUMA_SAVE_KEY_MOST + 2];
+                const char* const pKey = pKeyGiven != nullptr ? key : nullptr;
+                if (pKeyGiven != nullptr && luma_text_in(sKernel, pMod, pKeyGiven, key) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "key");
+                    return LUMA_E_ARGUMENT;
+                }
+                // Its value copied (at most a value's bytes; more is the limit, below).
+                const void* const pValue = pValueGiven != nullptr ? sValueBytes : nullptr;
+                if (pValueGiven != nullptr && bytes <= LumaSaveChunk::cValueMost &&
+                    sKernel->copy_in(pMod, sValueBytes, pValueGiven, bytes) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "value");
+                    return LUMA_E_ARGUMENT;
                 }
                 if (!checkKey(pMod, pWhere, pKey, false)) {
                     return LUMA_E_ARGUMENT;
@@ -522,10 +622,17 @@ namespace luma {
                 }
             }
 
-            int32_t svcGlobalRemove(const LumaMod* pMod, const char* pKey) {
+            int32_t svcGlobalRemove(const LumaMod* pMod, const char* pKeyGiven) {
                 const char* const pWhere = "save.global.remove";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                // The mod's key through the kernel (M-029): a longer one than a key can be is a wrong key, as before.
+                char key[LUMA_SAVE_KEY_MOST + 2];
+                const char* const pKey = pKeyGiven != nullptr ? key : nullptr;
+                if (pKeyGiven != nullptr && luma_text_in(sKernel, pMod, pKeyGiven, key) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "key");
+                    return LUMA_E_ARGUMENT;
                 }
                 if (!checkKey(pMod, pWhere, pKey, false)) {
                     return LUMA_E_ARGUMENT;
@@ -578,7 +685,13 @@ namespace luma {
                     return;
                 }
                 if (pStore->mWriting) {
-                    waitFor(pStore);
+                    if (!waitFor(pStore)) {
+                        // The last change is written when this write is done (globalsWork), not waited for here
+                        // (M-078): the store stays until then, as an ended mod's does.
+                        pStore->mWaitUntil = sFrame;
+                        luma::services::setSaveHook(saveFrame);
+                        return;
+                    }
                     writeDone(pStore);
                 }
                 if (pStore->mDirty) {
@@ -624,7 +737,6 @@ namespace luma {
             // Per game-data file in memory (6 users, Mario and Luigi): the mods with values in its chunk. Written on
             // the game thread, read by the host from any thread, both under sKeptLock.
             const u32 cKeptFiles = 12;
-            const u32 cForgetMost = 256;  // ids forgotten in one session (one past it is logged, not forgotten)
             struct KeptRow {
                 char mId[LumaSaveChunk::cIdMost + 1];
                 u32 mBytes;
@@ -634,7 +746,10 @@ namespace luma {
                 u32 mCount;
             };
             KeptFile sKeptFiles[cKeptFiles] = {};
-            char sForgetting[cForgetMost][LumaSaveChunk::cIdMost + 1];
+            // The ids forgotten this session, as many as memory holds (N-3008): written under sKeptLock (any thread),
+            // never changed once counted, so the game thread reads those below a count it took under the lock.
+            typedef char ForgetId[LumaSaveChunk::cIdMost + 1];
+            luma::GrowTable<ForgetId> sForgetting;
             u32 sForgettingCount = 0;
             u32 sForgetApplied = 0;  // of them, applied by forgetWork (game thread)
             char sKeptLock = 0;
@@ -667,7 +782,7 @@ namespace luma {
             // Under sKeptLock.
             bool isForgotten(const char* pId) {
                 for (u32 i = 0; i < sForgettingCount; i++) {
-                    if (sameId(sForgetting[i], pId)) {
+                    if (sameId(sForgetting.at(i), pId)) {
                         return true;
                     }
                 }
@@ -694,10 +809,6 @@ namespace luma {
                 u32 mCount;
             };
 
-            // applyForgets' and forgetWork's copy of the forgotten ids, taken under sKeptLock and used outside it (game
-            // thread only; off the stack: 4 KiB is a stack probe the module cannot link).
-            char sApplying[cForgetMost][LumaSaveChunk::cIdMost + 1];
-
             // The frame's start after a FORGET (woken from the host's thread): the new ids out of the files in memory at
             // once, the stored ones and the loaded file's values, and when a stored file held values of one, the files
             // written by the quiet save, so a FORGET holds with no save of the player's. Waits while a sequence runs and
@@ -705,9 +816,6 @@ namespace luma {
             bool forgetWork() {
                 lockKept();
                 const u32 count = sForgettingCount;
-                for (u32 i = sForgetApplied; i < count; i++) {
-                    nebula_snprintf(sApplying[i], sizeof(sApplying[i]), "%s", sForgetting[i]);
-                }
                 unlockKept();
                 if (count == sForgetApplied) {
                     return false;
@@ -727,9 +835,9 @@ namespace luma {
                 bool held = false;
                 GameDataHolder* const pHolder = loadedHolder();
                 for (u32 i = sForgetApplied; i < count; i++) {
-                    held = pSequence->mSaveDataHandler->forgetLumaMod(sApplying[i]) || held;
+                    held = pSequence->mSaveDataHandler->forgetLumaMod(sForgetting.at(i)) || held;
                     if (pHolder != nullptr) {
-                        pHolder->getLumaChunk()->forgetMod(sApplying[i]);
+                        pHolder->getLumaChunk()->forgetMod(sForgetting.at(i));
                     }
                 }
                 sForgetApplied = count;
@@ -746,12 +854,12 @@ namespace luma {
             }
             KeptRow* pRows = nullptr;
             u32 count = 0;
-            u32 at = 0;
-            u32 chunkSize = 0;
-            if (LumaSaveChunk::findInFile(pFile, size, &at, &chunkSize)) {
+            u32 sizeAt = 0;
+            u32 dataAt = 0;
+            u32 dataSize = 0;
+            if (LumaSaveChunk::findInFile(pFile, size, &sizeAt, &dataAt, &dataSize)) {
                 LumaSaveChunk values(nullptr);
-                if (values.parse(pFile + at + BinaryDataChunk::cDataOffset, chunkSize - BinaryDataChunk::cDataOffset) ==
-                    LumaSaveChunk::Result_Ok) {
+                if (values.parse(pFile + dataAt, dataSize) == LumaSaveChunk::Result_Ok) {
                     // A row per mod with values, and per value another mod keeps for a mod ("<id>/" keys): the
                     // REMOVED MODS line lists a mod whose only data is what a library keeps for it, and luma_save_kept
                     // adds its rows up by id.
@@ -786,26 +894,21 @@ namespace luma {
         }
 
         void applyForgets(SaveDataHandler* pHandler, GameDataHolder* pHolder) {
-            char (&ids)[cForgetMost][LumaSaveChunk::cIdMost + 1] = sApplying;
             lockKept();
             const u32 count = sForgettingCount;
-            for (u32 i = 0; i < count; i++) {
-                nebula_snprintf(ids[i], sizeof(ids[i]), "%s", sForgetting[i]);
-            }
             unlockKept();
             // A forgotten mod is a removed one: it cannot come back this session, so its id stays forgotten to the end.
             for (u32 i = 0; i < count; i++) {
-                pHandler->forgetLumaMod(ids[i]);
+                pHandler->forgetLumaMod(sForgetting.at(i));
                 if (pHolder != nullptr) {
-                    pHolder->getLumaChunk()->forgetMod(ids[i]);
+                    pHolder->getLumaChunk()->forgetMod(sForgetting.at(i));
                 }
             }
         }
 
         // ---- save.game (item 8): the game's own file out (export_file, take) and in (offer) ----
         namespace {
-            const u32 cExportsOpen = 4;   // one mod's open export requests
-            const u32 cExportSlots = 32;  // all mods'
+            const u32 cExportsOpen = 4;   // one mod's open export requests (all mods': as many as memory holds, M-079)
             const u32 cUserFiles = 6;
             const u32 cCodeExported = 181;  // Save.Exported
 
@@ -820,7 +923,10 @@ namespace luma {
                 bool mTaken;
                 bool mCancelled;  // no event: freed at its delivery or drop (the kernel may still hold the node)
             };
-            ExportRequest sExports[cExportSlots] = {};
+            // Every mod's requests, a slot each, reused once freed. The kernel holds a posted request's node by its
+            // address, so a slot never moves as the table grows (luma::GrowTable). Game thread only.
+            GrowTable<ExportRequest> sExports;
+            u32 sExportCount = 0;  // slots made
             LumaHandle sLastExport = 0;
 
             void sayExported(const LumaMod* pMod, u32 file) {
@@ -919,7 +1025,8 @@ namespace luma {
                 if (handle == 0) {
                     return nullptr;
                 }
-                for (ExportRequest& rRequest : sExports) {
+                for (u32 i = 0; i < sExportCount; i++) {
+                    ExportRequest& rRequest = sExports.at(i);
                     if (rRequest.mHandle == handle && rRequest.mNode.mod == pMod && !rRequest.mCancelled) {
                         return &rRequest;
                     }
@@ -936,13 +1043,19 @@ namespace luma {
                     report(pMod, pWhere, 101u, "file");
                     return LUMA_E_ARGUMENT;
                 }
-                if (fn == nullptr || pOut == nullptr) {
-                    report(pMod, pWhere, 101u, fn == nullptr ? "fn" : "out");
+                // The mod's function and out through the kernel (M-029).
+                const char* const pUnusable =
+                    fn == nullptr || sKernel->mod_code(pMod, reinterpret_cast<const void*>(fn)) != 1 ? "fn"
+                    : luma_out_ready(sKernel, pMod, pOut) != LUMA_OK                                ? "out"
+                                                                                                    : nullptr;
+                if (pUnusable != nullptr) {
+                    report(pMod, pWhere, 101u, pUnusable);
                     return LUMA_E_ARGUMENT;
                 }
                 u32 open = 0;
                 ExportRequest* pFree = nullptr;
-                for (ExportRequest& rRequest : sExports) {
+                for (u32 i = 0; i < sExportCount; i++) {
+                    ExportRequest& rRequest = sExports.at(i);
                     if (rRequest.mHandle == 0) {
                         if (pFree == nullptr) {
                             pFree = &rRequest;
@@ -951,9 +1064,16 @@ namespace luma {
                         open++;
                     }
                 }
-                if (open >= cExportsOpen || pFree == nullptr) {
-                    reportLimit(pMod, pWhere, open >= cExportsOpen ? cExportsOpen : cExportSlots);
+                if (open >= cExportsOpen) {
+                    reportLimit(pMod, pWhere, cExportsOpen);
                     return LUMA_E_LIMIT;
+                }
+                if (pFree == nullptr) {
+                    pFree = sExports.reserve(sExportCount);
+                    if (pFree == nullptr) {
+                        return LUMA_E_MEMORY;  // an answer (the header)
+                    }
+                    sExportCount++;
                 }
                 if (++sLastExport == 0) {
                     ++sLastExport;
@@ -975,7 +1095,7 @@ namespace luma {
                     freeExport(pFree);
                     return posted;
                 }
-                *pOut = pFree->mHandle;
+                (void)luma_value_out(sKernel, pMod, pOut, pFree->mHandle);
                 return LUMA_PENDING;
             }
 
@@ -994,8 +1114,9 @@ namespace luma {
                     return LUMA_E_ARGUMENT;
                 }
                 const u32 copied = size < pRequest->mLength ? static_cast< u32 >(size) : pRequest->mLength;
-                if (copied != 0) {
-                    __builtin_memcpy(pBuf, pRequest->mBytes, copied);
+                if (copied != 0 && sKernel->copy_out(pMod, pBuf, pRequest->mBytes, copied) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "buf");
+                    return LUMA_E_ARGUMENT;  // not taken: a right buf may take it still
                 }
                 pRequest->mTaken = true;
                 return pRequest->mLength;
@@ -1292,17 +1413,25 @@ namespace luma {
                 return false;
             }
 
-            int32_t svcOffer(const LumaMod* pMod, const char* pPath, LumaEventFn fn, void* pUser, LumaHandle* pOut) {
+            int32_t svcOffer(const LumaMod* pMod, const char* pPathGiven, LumaEventFn fn, void* pUser, LumaHandle* pOut) {
                 const char* const pWhere = "save.game.offer";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                if (!isDataPath(pPath)) {
+                // The mod's path through the kernel (M-029).
+                char path[1024];
+                const char* const pPath = pPathGiven != nullptr ? path : nullptr;
+                if ((pPathGiven != nullptr && luma_text_in(sKernel, pMod, pPathGiven, path) != LUMA_OK) || !isDataPath(pPath)) {
                     report(pMod, pWhere, 101u, "path");
                     return LUMA_E_ARGUMENT;
                 }
-                if (fn == nullptr || pOut == nullptr) {
-                    report(pMod, pWhere, 101u, fn == nullptr ? "fn" : "out");
+                // The mod's function and out through the kernel (M-029).
+                const char* const pUnusable =
+                    fn == nullptr || sKernel->mod_code(pMod, reinterpret_cast<const void*>(fn)) != 1 ? "fn"
+                    : luma_out_ready(sKernel, pMod, pOut) != LUMA_OK                                ? "out"
+                                                                                                    : nullptr;
+                if (pUnusable != nullptr) {
+                    report(pMod, pWhere, 101u, pUnusable);
                     return LUMA_E_ARGUMENT;
                 }
                 const LumaServicesFacts* const pFacts = sFacts;
@@ -1375,7 +1504,7 @@ namespace luma {
                 LumaOfferFacts facts;
                 good = good && offerFacts(pHandler, &facts);
                 rOffer.mStage = Offer_Asked;
-                *pOut = rOffer.mHandle;
+                (void)luma_value_out(sKernel, pMod, pOut, rOffer.mHandle);
                 if (!good) {
                     offerPost(LUMA_E_FORMAT);  // never shown (item 8)
                     return LUMA_PENDING;
@@ -1384,7 +1513,7 @@ namespace luma {
                                                     reinterpret_cast< void* >(static_cast< uintptr_t >(rOffer.mHandle)));
                 if (asked != LUMA_PENDING) {
                     offerFree();
-                    *pOut = 0;
+                    (void)luma_value_out(sKernel, pMod, pOut, LumaHandle(0));
                     return asked == LUMA_E_BUSY ? LUMA_E_BUSY : LUMA_E_ABSENT;  // a screen is up; no menu in this host
                 }
                 return LUMA_PENDING;
@@ -1433,7 +1562,8 @@ namespace luma {
             // After the mod's stop: nothing more for it (a queued request is dropped by the kernel, or freed at delivery).
             void gameGone(void* pUser, const LumaMod* pMod) {
                 (void)pUser;
-                for (ExportRequest& rRequest : sExports) {
+                for (u32 i = 0; i < sExportCount; i++) {
+                    ExportRequest& rRequest = sExports.at(i);
                     if (rRequest.mHandle != 0 && rRequest.mNode.mod == pMod) {
                         rRequest.mCancelled = true;
                     }
@@ -1555,15 +1685,14 @@ NEBULA_GAME_API void luma_save_forget(const char* id) {
     }
     lockKept();
     const bool known = isForgotten(id);
-    const bool room = sForgettingCount < cForgetMost;
-    if (!known && room) {
-        nebula_snprintf(sForgetting[sForgettingCount], sizeof(sForgetting[0]), "%s", id);
+    ForgetId* const pRoom = known ? nullptr : sForgetting.reserve(sForgettingCount);
+    if (pRoom != nullptr) {
+        nebula_snprintf(*pRoom, sizeof(*pRoom), "%s", id);
         sForgettingCount++;
     }
     unlockKept();
-    if (!known && !room) {
-        nebula_log("LumaCore save: %u mods forgotten this session already; %s is not forgotten (FORGET it after a restart)\n",
-                   cForgetMost, id);
+    if (!known && pRoom == nullptr) {
+        nebula_log("LumaCore save: no memory to forget %s (FORGET it after a restart)\n", id);
     } else if (!known) {
         luma::services::wakeSaveHook(saveFrame);
     }

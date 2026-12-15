@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cwctype>
 #include <thread>
 
 #include "miniz.h"
@@ -104,13 +105,35 @@ size_t WriteSink(void* opaque, mz_uint64, const void* buffer, size_t size) {
 
 void ZipReader::ExtractTo(const Entry& entry, const wstring& path, bool overwrite) const {
     CreateDirs(DirName(path));
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, overwrite ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(NativePath(path).c_str(), GENERIC_WRITE, 0, nullptr, overwrite ? CREATE_ALWAYS : CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) FailWin32(GetLastError(), path);
     FileSink sink{h};
     bool ok = mz_zip_reader_extract_to_callback(&state_->zip, entry.index, WriteSink, &sink, 0) != 0;
     CloseHandle(h);
-    if (sink.failed) FailWin32(sink.error, path);
-    if (!ok) Fail(ErrorKind::InvalidData, L"The archive entry " + Widen(entry.name) + L" is damaged.");
+    if (sink.failed || !ok) {
+        // Half an entry (the disk full, the entry's data damaged) is no file: it goes, so nothing reads it as whole.
+        DeleteFileW(NativePath(path).c_str());
+        if (sink.failed) FailWin32(sink.error, path);
+        Fail(ErrorKind::InvalidData, L"The archive entry " + Widen(entry.name) + L" is damaged.");
+    }
+}
+
+wstring SafeArchivePath(const wstring& folder, const wstring& relative) {
+    const wstring path = Slashes(relative);
+    const auto bad = [&relative]() { Fail(ErrorKind::InvalidData, L"The Setup holds a bad file name: " + relative); };
+    if (path.empty() || IsRooted(path) || path.find(L':') != wstring::npos) bad();
+    for (const wstring& part : Split(path, L'\\')) {
+        if (part.empty() || part == L"." || part == L".." || part.back() == L'.' || part.back() == L' ') bad();
+        wstring stem = part.substr(0, part.find(L'.'));
+        std::transform(stem.begin(), stem.end(), stem.begin(), [](wchar_t c) { return wchar_t(towupper(c)); });
+        if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL") bad();
+        if (stem.size() == 4 && (stem.compare(0, 3, L"COM") == 0 || stem.compare(0, 3, L"LPT") == 0) && stem[3] >= L'1' &&
+            stem[3] <= L'9') {
+            bad();
+        }
+    }
+    return PathCombine(folder, path);
 }
 
 struct ZipWriter::State {
@@ -374,7 +397,7 @@ static void Transfer(const wstring& url, const wstring& partial, long long expec
         if (cancel.IsCanceled()) throw Error(ErrorKind::Canceled, L"The operation was canceled.");
         DWORD written = 0;
         if (!WriteFile(output, buffer.data(), DWORD(read), &written, nullptr)) FailWin32(GetLastError(), partial);
-        total += long long(read);
+        total += static_cast<long long>(read);
         if (expectedSize > 0 && total > expectedSize) Fail(ErrorKind::InvalidData, DisplayName(url) + L" is larger than the release says.");
         if (onBytes) onBytes(total);
     }
