@@ -247,27 +247,23 @@ void WaterRoadModelInfo::initMesh() {
 }
 
 
-void WaterRoadModelInfo::drawGD() const {
+void WaterRoadModelInfo::drawKept() const {
     if (mIsLow) {
         const SiteMaterial material = loadMaterialLow();
-        TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+        TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
         mMeshLow.draw(site);
     } else {
         const SiteMaterial material = loadMaterialHigh(nullptr);
-        TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+        TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
         mMeshHigh.draw(site);
     }
 }
 
 void WaterRoadModelInfo::drawDirect(const WaterRoad* pRoad) const {
     const SiteMaterial material = loadMaterialHigh(pRoad);
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
 
     s32 pointNum = calcDemoDrawPointNum(pRoad);
-    u16 numPoints = pointNum * 2;
-    if (pointNum < mNumLinePoints) {
-        numPoints += 2;
-    }
 
     f32 texU0A = 0.0f;
     f32 texU0B = ::sTexRateU0;
@@ -276,15 +272,22 @@ void WaterRoadModelInfo::drawDirect(const WaterRoad* pRoad) const {
     f32 texU2A = 0.0f;
     f32 texU2B = ::sTexRateU2;
 
-    for (s32 loopIdx = 0; loopIdx < mNumLoopPoints; loopIdx++) {
+    // On the strips' new path the rows passed are drawn from the kept mesh (each loop's strip cut after `pointNum` rows)
+    // and only the end, from the last row passed to the mixed one, is written (a kept mesh handed as the road grows).
+    const bool growing = pointNum < mNumLinePoints;
+    if (growing) {
+        mDemoEnd.begin();
+    }
+
+    for (s32 loopIdx = 0; loopIdx < mNumLoopPoints && growing; loopIdx++) {
         s32 nextLoopIdx = loopIdx + 1;
         if (loopIdx == mNumLoopPoints - 1) {
             nextLoopIdx = 0;
         }
 
-        VertexPNT3* vtx = site.vertices< VertexPNT3 >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, numPoints);
+        VertexPNT3* vtx = mDemoEnd.strip(4);
 
-        for (s32 lineIdx = 0; lineIdx < pointNum; lineIdx++) {
+        for (s32 lineIdx = pointNum - 1; lineIdx < pointNum; lineIdx++) {
             f32 texV0 = mRailCoords[lineIdx] * ::sTexRateV0;
             f32 texV1 = mRailCoords[lineIdx] * ::sTexRateV1;
             f32 texV2 = mRailCoords[lineIdx] * ::sTexRateV2;
@@ -346,6 +349,19 @@ void WaterRoadModelInfo::drawDirect(const WaterRoad* pRoad) const {
         texU1B += ::sTexRateU1;
         texU2B += ::sTexRateU2;
     }
+
+    if (growing) {
+        mDemoEnd.send();
+    }
+    // Each loop in the old draw's order: its rows passed (a strip's triangles before its row `pointNum`), then its end.
+    const u32 perLoop = (2u * mNumLinePoints - 2u) * 3u;
+    const u32 passed = (2u * pointNum - 2u) * 3u;
+    for (s32 loopIdx = 0; loopIdx < mNumLoopPoints; loopIdx++) {
+        mMeshHigh.drawRange(site, loopIdx * perLoop, passed);
+        if (growing) {
+            mDemoEnd.draw(site, loopIdx * 6u, 6u);
+        }
+    }
 }
 
 s32 WaterRoadModelInfo::calcDemoDrawPointNum(const WaterRoad* pRoad) const {
@@ -365,7 +381,7 @@ namespace {
     // runtime/src/render/materials/water_road.hlsl at high or low detail: blended by alpha where above zero, depth
     // tested and written, no culling.
     SiteMaterial roadMaterial(const WaterRoad* pRoad, bool high, u8 alpha) {
-        GameTexture screen(MR::getScreenResTIMG());
+        const GameTexture& screen = MR::getScreenTexture();
         SiteMaterial material;
         material.init(NEBULA_SHADER_WATER_ROAD, SiteMaterial::BLEND_ALPHA, NEBULA_COMPARE_LEQUAL, true,
                            NEBULA_CULL_NONE);
@@ -717,11 +733,11 @@ void WaterRoad::draw() const {
     boundedPos.z = MR::clamp(MR::getPlayerPos()->z, mBoundingBox.i.z, mBoundingBox.f.z);
 
     if (MR::getPlayerPos()->distance(boundedPos) > ::sDistanceToLow) {
-        mModelInfoLow->drawGD();
+        mModelInfoLow->drawKept();
     } else {
         mtx[0][2] = mTexUV2.x;
         mtx[1][2] = mTexUV2.y;
         NebulaMtxCopy(mtx, sRoadScroll[2]);
-        mModelInfoHigh->drawGD();
+        mModelInfoHigh->drawKept();
     }
 }

@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Windows Setup's file helpers (installer/native/common.cpp, archive.cpp), P-121: a tree that cannot be deleted leaves no
+// search open behind it; an archive entry is written past MAX_PATH as every other Setup file is; a file is hashed whole by
+// streaming, at the 1 MiB read's edges too.
+#include "archive.h"
+#include "common.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace nebula;
+
+namespace {
+
+int failures = 0;
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAILED: %s\n", what);
+        ++failures;
+    }
+}
+
+DWORD Handles() {
+    DWORD count = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &count);
+    return count;
+}
+
+}  // namespace
+
+// INST-04: Setup's end never cuts a part that must end (the switch of versions, its undoing, an uninstall), and a part that
+// can stop is cancelled and waited for only so long.
+void WorkEnd() {
+    using namespace std::chrono_literals;
+    {
+        // A switch of versions longer than the limit: waited for whole.
+        CancelToken token;
+        std::atomic<int> threads{1};
+        std::atomic<bool> switched{false};
+        std::thread work([&] {
+            {
+                const CriticalPart critical(token);
+                std::this_thread::sleep_for(300ms);
+                switched = true;
+            }
+            --threads;
+        });
+        std::this_thread::sleep_for(20ms);
+        const bool ended = WaitForWorkEnd(threads, token, 50);
+        expect(ended && switched, "a part that must end is waited for past the limit");
+        expect(token.IsCanceled(), "the work is asked to stop");
+        work.join();
+    }
+    {
+        // A conversion that stops when cancelled: waited for until it stops.
+        CancelToken token;
+        std::atomic<int> threads{1};
+        std::thread work([&] {
+            while (!token.IsCanceled()) std::this_thread::sleep_for(5ms);
+            --threads;
+        });
+        expect(WaitForWorkEnd(threads, token, 5000), "cancelable work stops and is waited for");
+        work.join();
+    }
+    {
+        // Work that does not stop and is in no part that must end: the end goes on after the limit.
+        CancelToken token;
+        std::atomic<int> threads{1};
+        const ULONGLONG before = GetTickCount64();
+        expect(!WaitForWorkEnd(threads, token, 100) && GetTickCount64() - before < 2000, "stuck work is left after the limit");
+    }
+}
+
+int main() {
+    WorkEnd();
+    const wstring root = PathCombine(TempDirectory(), L"nebula-setup-helpers-" + std::to_wstring(GetCurrentProcessId()));
+    CreateDirs(root);
+
+    // A file held open deep in a tree: DeleteTree fails (after its retries) and leaves no search handle open, at any level.
+    {
+        const wstring tree = PathCombine(root, L"tree");
+        const wstring deep = PathCombine(tree, L"a", L"b");
+        CreateDirs(deep);
+        const wstring held = PathCombine(deep, L"held.txt");
+        WriteAllBytes(held, "x", 1);
+        WriteAllBytes(PathCombine(tree, L"a", L"other.txt"), "y", 1);
+        HANDLE hold = CreateFileW(held.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        expect(hold != INVALID_HANDLE_VALUE, "the file is held open");
+        bool failed = false;
+        try {
+            DeleteTree(tree);  // the first failure: the system's message tables load once
+        } catch (const Error&) {
+            failed = true;
+        }
+        expect(failed, "a tree with a file held open is not deleted");
+        const DWORD before = Handles();
+        failed = false;
+        try {
+            DeleteTree(tree);
+        } catch (const Error&) {
+            failed = true;
+        }
+        const DWORD after = Handles();
+        expect(failed, "and again");
+        if (after != before) std::printf("handles: %lu before, %lu after\n", before, after);
+        expect(after == before, "a failed delete leaves no search handle open");
+        CloseHandle(hold);
+        DeleteTree(tree);
+        expect(!DirExists(tree), "the tree is deleted once the file is let go");
+    }
+
+    // An archive entry written to a path past MAX_PATH (no long-path setting needed: the \\?\ form).
+    {
+        const wstring zip = PathCombine(root, L"entries.zip");
+        {
+            ZipWriter writer(zip);
+            const std::string text = "the entry's bytes";
+            writer.Add("deep/entry.txt", text.data(), text.size());
+            writer.Finish();
+        }
+        wstring target = PathCombine(root, L"long");
+        while (target.size() < MAX_PATH + 40) target = PathCombine(target, wstring(40, L'd'));
+        const wstring file = PathCombine(target, L"entry.txt");
+        auto reader = ZipReader::OpenFile(zip);
+        const ZipReader::Entry* entry = reader->Find("deep/entry.txt");
+        expect(entry != nullptr, "the archive has its entry");
+        bool written = false;
+        try {
+            if (entry) reader->ExtractTo(*entry, file, false);
+            written = true;
+        } catch (const Error& error) {
+            std::printf("extract: %ls\n", error.message.c_str());
+        }
+        expect(written, "an entry is written past MAX_PATH");
+        expect(written && FileExists(file) && ReadAllBytes(file).size() == 17, "with its bytes");
+    }
+
+    // Damaged archives: an entry whose compressed data is damaged is refused as damaged and leaves no file; a file that is
+    // not a zip and a zip cut short are refused when opened.
+    {
+        const wstring zip = PathCombine(root, L"damaged.zip");
+        std::string text;
+        for (int i = 0; i < 4000; i++) text += "line " + std::to_string(i * 7919 % 10007) + " of a compressed entry\n";
+        {
+            ZipWriter writer(zip);
+            writer.Add("entry.txt", text.data(), text.size());
+            writer.Finish();
+        }
+        Bytes bytes = ReadAllBytes(zip);
+        // The entry's data sits after its 30-byte local header and name; damage its middle.
+        for (size_t i = bytes.size() / 3; i < bytes.size() / 3 + 64; i++) bytes[i] ^= 0x5a;
+        const wstring damaged = PathCombine(root, L"damaged-data.zip");
+        WriteAllBytes(damaged, bytes.data(), bytes.size());
+        const wstring out = PathCombine(root, L"out", L"entry.txt");
+        bool refused = false;
+        try {
+            auto reader = ZipReader::OpenFile(damaged);
+            const ZipReader::Entry* entry = reader->Find("entry.txt");
+            expect(entry != nullptr, "the damaged archive still lists its entry");
+            if (entry) reader->ExtractTo(*entry, out, false);
+        } catch (const Error& error) {
+            refused = error.kind == ErrorKind::InvalidData;
+        }
+        expect(refused, "an entry with damaged data is refused as damaged");
+        expect(!FileExists(out), "and leaves no part of itself");
+
+        const wstring notZip = PathCombine(root, L"not.zip");
+        WriteAllBytes(notZip, "this is text, not a zip", 23);
+        const wstring cut = PathCombine(root, L"cut.zip");
+        WriteAllBytes(cut, ReadAllBytes(zip).data(), ReadAllBytes(zip).size() / 2);
+        for (const wstring& file : {notZip, cut}) {
+            refused = false;
+            try {
+                ZipReader::OpenFile(file);
+            } catch (const Error& error) {
+                refused = error.kind == ErrorKind::InvalidData;
+            }
+            expect(refused, "a file that is not a whole zip is refused when opened");
+        }
+
+        // A file another program holds with no sharing: the write is refused with Windows' reason, the file kept.
+        const wstring held = PathCombine(root, L"held-entry.txt");
+        WriteAllBytes(held, "kept", 4);
+        HANDLE hold = CreateFileW(held.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        expect(hold != INVALID_HANDLE_VALUE, "the target is held");
+        DWORD code = 0;
+        try {
+            auto reader = ZipReader::OpenFile(zip);
+            reader->ExtractTo(*reader->Find("entry.txt"), held, true);
+        } catch (const Error& error) {
+            code = error.win32;
+        }
+        CloseHandle(hold);
+        expect(code == ERROR_SHARING_VIOLATION, "a held target is refused as in use");
+        expect(ReadAllBytes(held).size() == 4, "and keeps its bytes");
+    }
+
+    // Archive names that would leave the folder, or that Windows cannot hold as a file, are refused.
+    {
+        const wstring folder = PathCombine(root, L"payload");
+        for (const wchar_t* name : {L"", L"..\\x", L"a/../b", L"./a", L"a//b", L"C:x", L"C:\\x", L"\\\\server\\x", L"/abs",
+                                    L"a:stream", L"CON", L"nul.txt", L"a/aux/b", L"com1", L"LPT9.log", L"x.", L"dir /x"}) {
+            bool refused = false;
+            try {
+                SafeArchivePath(folder, name);
+            } catch (const Error& error) {
+                refused = error.kind == ErrorKind::InvalidData;
+            }
+            if (!refused) std::printf("accepted: \"%ls\"\n", name);
+            expect(refused, "a bad archive name is refused");
+        }
+        bool accepted = true;
+        for (const wchar_t* name : {L"a/b.txt", L"bin\\Nebula.exe", L"console.txt", L"com10", L"auxiliary/x", L"a.b.c"}) {
+            try {
+                accepted = accepted && SafeArchivePath(folder, name) == PathCombine(folder, Slashes(name));
+            } catch (const Error&) {
+                std::printf("refused: \"%ls\"\n", name);
+                accepted = false;
+            }
+        }
+        expect(accepted, "plain names inside the folder are taken");
+    }
+
+    // The streamed hash of files that end before, at and after the 1 MiB read's edge, against the hash of their bytes.
+    for (size_t size : {size_t(0), size_t(1), size_t(1) << 20, (size_t(1) << 20) + 1, (size_t(3) << 20) - 7}) {
+        std::vector<uint8_t> bytes(size);
+        for (size_t i = 0; i < size; i++) bytes[i] = uint8_t((i * 2654435761u) >> 24);
+        const wstring file = PathCombine(root, L"hash-" + std::to_wstring(size) + L".bin");
+        WriteAllBytes(file, bytes.data(), bytes.size());
+        expect(Sha256File(file) == Sha256Bytes(bytes.data(), bytes.size()), "a file's streamed hash is its bytes' hash");
+    }
+    expect(Sha256Bytes("abc", 3) == L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 of abc");
+
+    DeleteTree(root);
+    if (failures) return 1;
+    std::printf("setup_helpers_tests: pass\n");
+    return 0;
+}

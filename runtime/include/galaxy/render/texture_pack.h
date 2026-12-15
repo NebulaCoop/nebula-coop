@@ -41,11 +41,6 @@
 
 namespace galaxy::render {
 
-// A block record's third and fourth colours (nebula_cooked_texture.h NEBULA_TEXTURE_BLOCK4): 5/8 and 3/8.
-[[nodiscard]] constexpr std::uint8_t block4_interpolated_channel(std::uint8_t primary, std::uint8_t secondary) {
-    return static_cast<std::uint8_t>((5u * primary + 3u * secondary) >> 3u);
-}
-
 // A DDS file's layout: levels are contiguous after the header(s).
 enum class DdsFormat : std::uint8_t { Unknown, BC1, BC2, BC3, BC4, BC5, BC7, RGBA8, BGRA8 };
 struct DdsLayout {
@@ -82,6 +77,10 @@ std::uint64_t texture_pack_staging_layout(std::uint32_t width, std::uint32_t hei
                                           std::vector<std::uint64_t>& offsets, std::vector<std::uint32_t>& pitches);
 [[nodiscard]] bool load_texture_pack_image(const std::filesystem::path& file, bool dds, TexturePackPixels& out,
                                            std::string* error);
+// A mod's picture (its icon, banner or screenshots, as luma.json names them): a PNG or a JPEG, as levels. Refused,
+// before it is decoded, when its header gives a side over `side_most`.
+[[nodiscard]] bool load_mod_picture(const std::filesystem::path& file, std::uint32_t side_most, TexturePackPixels& out,
+                                    std::string* error);
 // RGBA8 rows (tightly packed) as a PNG file (stb_image_write); false when it could not be written.
 bool write_png(const std::filesystem::path& file, std::uint32_t width, std::uint32_t height, const std::uint8_t* rgba);
 
@@ -93,6 +92,9 @@ struct TexturePackSettings {
     std::vector<std::uint32_t> pack_categories_off;  // by folder: the categories left out (galaxy::textures)
     std::filesystem::path dumps;               // dumps go to <dumps>/<GameID>
     std::uint64_t budget_bytes = 0;
+    // Dev Mode's textures reload (mod_plugins.h texture_reload_asked): another number builds the index again from the
+    // files as they are now, with the same folders.
+    std::uint64_t reload = 0;
     bool operator==(const TexturePackSettings&) const = default;
 };
 
@@ -132,6 +134,8 @@ public:
 
     [[nodiscard]] bool enabled() const noexcept { return settings_.enabled && index_ != nullptr; }
     [[nodiscard]] bool dumping() const noexcept { return settings_.dump && !settings_.dumps.empty(); }
+    // The settings' reload number the live index was built for (0 before any index).
+    [[nodiscard]] std::uint64_t live_reload() const noexcept { return index_ != nullptr ? index_->reload : 0u; }
     // The replacement slot for a texture by its name hash (a record's name_hash), or kNone.
     [[nodiscard]] std::uint32_t find(std::uint64_t name) const noexcept;
     // Null until the slot's texture is on the GPU.
@@ -216,6 +220,7 @@ public:
         std::vector<std::string> unknown;  // files naming none of the game's textures
         double ms = 0.0;
         std::uint64_t generation = 0;
+        std::uint64_t reload = 0;  // the settings' reload number it was built for
     };
     [[nodiscard]] static std::shared_ptr<Index> build_index(std::span<const std::filesystem::path> packs,
                                                             std::span<const std::uint32_t> categories_off,

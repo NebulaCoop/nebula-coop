@@ -7,14 +7,21 @@
 #include "Game/System/LumaCore.hpp"
 
 CollisionCategorizedKeeper::CollisionCategorizedKeeper(s32 category)
-    : NameObj("地形コリジョンカテゴリキーパー"), mHitInfoArray(), mNumHits(), mPartsCount(), mCategory(category), mZonesInitialized(),
-      mUpdateZoneBounds(true) {
+    : NameObj("地形コリジョンカテゴリキーパー"), mHitInfoArray(), mRetiredHitInfo(), mRetiredNum(0), mNumHits(), mPartsCount(),
+      mCategory(category), mZonesInitialized(), mUpdateZoneBounds(true), mMoveNoteCount(0), mReshapes(0) {
     lumacore::setClass(this, lumacore::kClassId< CollisionCategorizedKeeper >);
     mHitInfoRoom = 32;
     mHitInfoArray = new HitInfo[mHitInfoRoom];
 }
 
 void CollisionCategorizedKeeper::movement() {
+    // No result of a query made before this step's collision update is read past it.
+    for (s32 i = 0; i < mRetiredNum; i++) {
+        delete[] mRetiredHitInfo[i];
+        mRetiredHitInfo[i] = nullptr;
+    }
+    mRetiredNum = 0;
+
     CollisionParts* pParts;
 
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
@@ -38,10 +45,11 @@ void CollisionCategorizedKeeper::movement() {
                     continue;
                 }
 
-                if (mUpdateZoneBounds) {
+                // A moved part past the zone's box (shrunk by its radius) has the zone's bounds made again once,
+                // after every part moved, not once for each such part (P-130): the bounds only decide which
+                // zones a query looks in, and they hold every part either way.
+                if (mUpdateZoneBounds || (pParts->mStillCount == 0 && (*pZone)->isMoveOuter(pParts))) {
                     remake = true;
-                } else if (pParts->mStillCount == 0) {
-                    (*pZone)->calcMinMaxAndRadiusIfMoveOuter(pParts);
                 }
             }
         }
@@ -74,21 +82,79 @@ void CollisionCategorizedKeeper::movement() {
 void CollisionCategorizedKeeper::addToZone(CollisionParts* pParts, s32 zone) {
     mZones[zone]->addParts(pParts);
     mPartsCount++;
+    noteReshape();
 }
 
 void CollisionCategorizedKeeper::removeFromZone(CollisionParts* pParts, s32 zone) {
     mZones[zone]->eraseParts(pParts);
     mPartsCount--;
+    noteReshape();
 }
 
 void CollisionCategorizedKeeper::addToGlobal(CollisionParts* pParts) {
     mZones[0]->addParts(pParts);
     mPartsCount++;
+    noteReshape();
 }
 
 void CollisionCategorizedKeeper::removeFromGlobal(CollisionParts* pParts) {
     mZones[0]->eraseParts(pParts);
     mPartsCount--;
+    noteReshape();
+}
+
+void CollisionCategorizedKeeper::noteMove(const Vec3f& rFrom, const Vec3f& rTo, f32 radius) {
+    if (mMoveNoteCount == cMoveNotesMost) {
+        noteReshape();
+        return;
+    }
+
+    MoveNote& rNote = mMoveNotes[mMoveNoteCount++];
+    rNote.mFrom = rFrom;
+    rNote.mTo = rTo;
+    rNote.mRadius = radius;
+}
+
+bool CollisionCategorizedKeeper::isLineStill(const Vec3f& rStart, const Vec3f& rDirection, u32 reshapes) {
+    if (reshapes != mReshapes) {
+        return false;
+    }
+
+    // The query's box of the line (collectStrikeLineInto).
+    Vec3f min(rStart);
+    Vec3f max(rStart);
+
+    if (rDirection.x < 0.0f) {
+        min.x += rDirection.x;
+    } else {
+        max.x += rDirection.x;
+    }
+
+    if (rDirection.y < 0.0f) {
+        min.y += rDirection.y;
+    } else {
+        max.y += rDirection.y;
+    }
+
+    if (rDirection.z < 0.0f) {
+        min.z += rDirection.z;
+    } else {
+        max.z += rDirection.z;
+    }
+
+    const Vec3f end = rStart + rDirection;
+    for (s32 i = 0; i < mMoveNoteCount; i++) {
+        const MoveNote& rNote = mMoveNotes[i];
+        const Vec3f* const centres[2] = {&rNote.mFrom, &rNote.mTo};
+        for (const Vec3f* pCentre : centres) {
+            if (isSphereOverlappingWithBox(min, max, *pCentre, rNote.mRadius) &&
+                MR::checkHitSegmentSphere(*pCentre, rStart, end, rNote.mRadius, nullptr)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
 }
 
 s32 CollisionCategorizedKeeper::checkStrikePoint(const Vec3f& rPosition, HitInfo* pHitInfo) {
@@ -109,10 +175,16 @@ s32 CollisionCategorizedKeeper::checkStrikePoint(const Vec3f& rPosition, HitInfo
             }
         }
 
-        int count = (*pZone)->mParts.size();
         CollisionParts* pParts;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        CollisionPartWalk walk(*pZone, rPosition, rPosition);
+        for (int i; (i = walk.next()) >= 0;) {
+#else
+        int count = (*pZone)->mParts.size();
+
         for (int i = 0; i < count; i++) {
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->mIsValid) {
@@ -157,6 +229,11 @@ s32 CollisionCategorizedKeeper::collectStrikeBall(const Vec3f& rPosition, f32 ba
                                                 const TriangleFilterBase* pTriangleFilter) {
     mNumHits = 0;
     s32 hitCount = 0;
+#if defined(NEBULA_PLAIN_MODULE)
+    // The box a part must meet to be tested: the ball's (P-129).
+    const Vec3f queryMin(rPosition.x - ballRadius, rPosition.y - ballRadius, rPosition.z - ballRadius);
+    const Vec3f queryMax(rPosition.x + ballRadius, rPosition.y + ballRadius, rPosition.z + ballRadius);
+#endif
 
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin()) {
@@ -173,10 +250,16 @@ s32 CollisionCategorizedKeeper::collectStrikeBall(const Vec3f& rPosition, f32 ba
             }
         }
 
-        s32 count = (*pZone)->mParts.size();
         CollisionParts* pParts;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        CollisionPartWalk walk(*pZone, queryMin, queryMax);
+        for (int i; (i = walk.next()) >= 0;) {
+#else
+        s32 count = (*pZone)->mParts.size();
+
         for (int i = 0; i < count; i++) {
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->mIsValid) {
@@ -229,6 +312,11 @@ s32 CollisionCategorizedKeeper::collectStrikeBallWithThickness(const Vec3f& rPos
                                                              const TriangleFilterBase* pTriangleFilter) {
     mNumHits = 0;
     s32 hitCount = 0;
+#if defined(NEBULA_PLAIN_MODULE)
+    // The box a part must meet to be tested: the ball's (P-129).
+    const Vec3f queryMin(rPosition.x - ballRadius, rPosition.y - ballRadius, rPosition.z - ballRadius);
+    const Vec3f queryMax(rPosition.x + ballRadius, rPosition.y + ballRadius, rPosition.z + ballRadius);
+#endif
 
     for (CollisionZone** pZone = mZones.begin(); pZone != mZones.end(); pZone++) {
         if (pZone != mZones.begin()) {
@@ -245,10 +333,16 @@ s32 CollisionCategorizedKeeper::collectStrikeBallWithThickness(const Vec3f& rPos
             }
         }
 
-        s32 count = (*pZone)->mParts.size();
         CollisionParts* pParts;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        CollisionPartWalk walk(*pZone, queryMin, queryMax);
+        for (int i; (i = walk.next()) >= 0;) {
+#else
+        s32 count = (*pZone)->mParts.size();
+
         for (int i = 0; i < count; i++) {
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->mIsValid) {
@@ -303,7 +397,18 @@ s32 CollisionCategorizedKeeper::collectStrikeLine(const Vec3f& rStart, const Vec
         maxHits = mHitInfoRoom;
     }
 
-    mNumHits = 0;
+    mNumHits = collectStrikeLineInto(mHitInfoArray, maxHits, rStart, rDirection, pPartsFilter, pTriangleFilter, false);
+    return mNumHits;
+}
+
+s32 CollisionCategorizedKeeper::collectStrikeLine(HitInfo* pHits, s32 maxHits, const Vec3f& rStart, const Vec3f& rDirection,
+                                                const CollisionPartsFilterBase* pPartsFilter, const TriangleFilterBase* pTriangleFilter) {
+    return collectStrikeLineInto(pHits, maxHits, rStart, rDirection, pPartsFilter, pTriangleFilter, true);
+}
+
+s32 CollisionCategorizedKeeper::collectStrikeLineInto(HitInfo* pHits, s32 maxHits, const Vec3f& rStart, const Vec3f& rDirection,
+                                                    const CollisionPartsFilterBase* pPartsFilter,
+                                                    const TriangleFilterBase* pTriangleFilter, bool onlyRead) {
     s32 hitCount = 0;
     Vec3f min(rStart);
     Vec3f max(rStart);
@@ -340,10 +445,17 @@ s32 CollisionCategorizedKeeper::collectStrikeLine(const Vec3f& rStart, const Vec
             }
         }
 
-        s32 count = (*pZone)->mParts.size();
         CollisionParts* pParts;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        CollisionPartWalk walk(*pZone, min, max, onlyRead);
+        for (int i; (i = walk.next()) >= 0;) {
+#else
+        (void)onlyRead;
+        s32 count = (*pZone)->mParts.size();
+
         for (int i = 0; i < count; i++) {
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->mIsValid) {
@@ -365,16 +477,14 @@ s32 CollisionCategorizedKeeper::collectStrikeLine(const Vec3f& rStart, const Vec
                 continue;
             }
 
-            hitCount += pParts->checkStrikeLine(&mHitInfoArray[hitCount], maxHits - hitCount, rStart, rDirection, pTriangleFilter);
+            hitCount += pParts->checkStrikeLine(&pHits[hitCount], maxHits - hitCount, rStart, rDirection, pTriangleFilter);
 
             if (maxHits <= hitCount) {
-                mNumHits = hitCount;
                 return hitCount;
             }
         }
     }
 
-    mNumHits = hitCount;
     return hitCount;
 }
 
@@ -412,10 +522,16 @@ u32 CollisionCategorizedKeeper::createAreaPolygonList(Triangle* pTriangles, u32 
             continue;
         }
 
-        s32 count = (*pZone)->mParts.size();
         CollisionParts* pParts;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        CollisionPartWalk walk(*pZone, min, max);
+        for (int i; (i = walk.next()) >= 0;) {
+#else
+        s32 count = (*pZone)->mParts.size();
+
         for (int i = 0; i < count; i++) {
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->mIsValid) {
@@ -451,10 +567,16 @@ u32 CollisionCategorizedKeeper::createAreaPolygonListArray(Triangle* pTriangles,
             continue;
         }
 
-        s32 count = (*pZone)->mParts.size();
         CollisionParts* pParts;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        CollisionPartWalk walk(*pZone, min, max);
+        for (int i; (i = walk.next()) >= 0;) {
+#else
+        s32 count = (*pZone)->mParts.size();
+
         for (int i = 0; i < count; i++) {
+#endif
             pParts = (*pZone)->mParts[i];
 
             if (!pParts->mIsValid) {
@@ -513,7 +635,11 @@ bool CollisionCategorizedKeeper::searchSameHostParts(CollisionParts** pResult, C
 }
 
 void CollisionCategorizedKeeper::growHitInfo() {
-    delete[] mHitInfoArray;
+    if (mRetiredNum < cRetiredMost) {
+        mRetiredHitInfo[mRetiredNum++] = mHitInfoArray;
+    } else {
+        delete[] mHitInfoArray;
+    }
     mHitInfoRoom *= 2;
     mHitInfoArray = new (NebulaArena::findFromRoot(this), 0) HitInfo[mHitInfoRoom];
 }
@@ -574,9 +700,16 @@ CollisionZone* CollisionCategorizedKeeper::getZone(int zone) {
 }
 
 CollisionZone::CollisionZone(s32 zoneID) : mZoneID(zoneID), mCenter(0, 0, 0), mRadius(), mMin(0, 0, 0), mMax(0, 0, 0) {
+#if defined(NEBULA_PLAIN_MODULE)
+    mChanges = 0;
+#endif
 }
 
 void CollisionZone::addParts(CollisionParts* pParts) {
+#if defined(NEBULA_PLAIN_MODULE)
+    pParts->mListZone = this;
+    mChanges++;
+#endif
     mParts.push_back(pParts);
 
     if (mZoneID != 0) {
@@ -615,6 +748,23 @@ void CollisionZone::calcMinMaxAndRadius() {
 
     mRadius = radius;
 }
+
+#if defined(NEBULA_PLAIN_MODULE)
+bool CollisionZone::isMoveOuter(CollisionParts* pParts) const {
+    f32 radius = pParts->mBoundingRadius;
+    Vec3f position(pParts->getTrans());
+    Vec3f min(mMin);
+    Vec3f max(mMax);
+    min.x += radius;
+    min.y += radius;
+    min.z += radius;
+    max.x -= radius;
+    max.y -= radius;
+    max.z -= radius;
+
+    return !MR::isInRange(position.x, min.x, max.x) || !MR::isInRange(position.y, min.y, max.y) || !MR::isInRange(position.z, min.z, max.z);
+}
+#endif
 
 void CollisionZone::calcMinMaxAndRadiusIfMoveOuter(CollisionParts* pParts) {
     f32 radius = pParts->mBoundingRadius;
@@ -674,6 +824,12 @@ void CollisionZone::eraseParts(CollisionParts* pParts) {
     }
 
     if (pFound != pEnd) {
+#if defined(NEBULA_PLAIN_MODULE)
+        if (pParts->mListZone == this) {
+            pParts->mListZone = nullptr;
+        }
+        mChanges++;
+#endif
         mParts[pFound - mParts.begin()] = mParts[count - 1];
         mParts.pop_back();
     }

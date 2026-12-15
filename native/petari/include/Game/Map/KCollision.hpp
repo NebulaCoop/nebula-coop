@@ -6,6 +6,7 @@
 #include <nebula_math.h>
 
 class Table;
+struct CollisionCodes;
 
 struct KC_PrismData {
     f32 mHeight;
@@ -108,6 +109,10 @@ public:
     KC_PrismData* getPrismData(u32) const;
     s32 getTriangleNum() const;
     TableIter getAttributes(u32) const;
+    // The codes of prism `index`'s attribute row (read at load: makeCodes); CollisionCode::cNoCodes with none.
+    const CollisionCodes& getCodes(u32 index) const;
+    // The attribute rows' codes, once the table is attached.
+    void makeCodes();
     // The list (its unread first word) of the leaf holding the point; *pShift becomes the leaf's width shift.
     const u32* searchBlock(s32* pShift, const u32&, const u32&, const u32&) const;
     bool isInsideMinMaxInLocalSpace(const V3u&) const;
@@ -118,4 +123,17 @@ public:
     Table* mapInfo;
     f32 mMaxVertexDistance;
     KCLFile mModel;  // the view of a cooked file
+    CollisionCodes* mCodes;  // one per attribute row (mapInfo), from makeCodes
+    u32 mCodeNum;
+#if defined(NEBULA_PLAIN_MODULE)
+    // For a cooked file, made once its prisms are final (calcFarthestVertexDistance): a stamp a prism, so a ball or area
+    // query visits a prism once however many blocks list it (P-133). Those queries are made on the game thread only; a
+    // line query reads no stamp. Corners 1 and 2 are made at each use from the prism's normals (P-134): a cross product
+    // and a divide on data the caller mostly has in cache, cheaper than a read of a table of corners (measured on the
+    // benchmark's eight stops: Triangle::fillData with its getPos calls 6.3 us a step with the arithmetic, 11.0 with a
+    // table).
+    u32* mStamps;
+    u32 mStamp;
+    bool beginVisits();
+#endif
 };

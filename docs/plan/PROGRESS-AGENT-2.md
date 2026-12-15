@@ -172,7 +172,7 @@ One dated entry per package step. Newest last. Ledger rows are in ledger.tsv (ag
 ## 2026-11-17 N-2047, N-2048: answers at a fixed frame; mods/m2 on Agent 1's branch
 
 - mods/m2 is rebased on engine/n1011 e76e79c4f (Agent 1's joined branch for the first move of main). The gate's
-  lumalink check and the mods lanes are carried onto his new gate.py (lanes, checks with needs): the mods lanes run the
+  lumalink check and the mods lanes are carried onto Agent 1's new gate.py (lanes, checks with needs): the mods lanes run the
   quick set at the quick level and --mod-parallel tests at once (2), and one helper builds the pinned LumaLink once for
   the lumalink check and every lane. planned.tsv names N-2043 to N-2046. gate_levels_test and gate_lock_test pass.
 - N-2047 and N-2048 fixed d363f6b7c: fs's worker and assets' cooking thread posted their answers when done, so in fixed
@@ -198,4 +198,78 @@ One dated entry per package step. Newest last. Ledger rows are in ledger.tsv (ag
   the workers go on making pipelines after the start's set, and while they run the line reads "Preparing graphics:
   N%" in place of the page's own. aftercrash 6702 and 6709 failed so under load on Vulkan and 6702 on d3d11, and pass
   unloaded. It cannot be a known-failures line (a pass would fail the gate). The renderer, the status line and the
-  host's deterministic mode are Agent 1's files; he takes the row.
+  host's deterministic mode are Agent 1's files; Agent 1 takes the row.
+
+## 2026-11-17 N-2023, N-2024, N-2050, N-2051: a call's needs are proved at build time
+
+- N-2023 and N-2024 fixed (docs/plan/M2-NEEDS-PROOF.md). LumaScript refuses at build time a game call whose needs
+  (luma_functions.json) nothing proves at that place (S0154, with what would prove them). Proofs: the handler's set
+  (system, stage, player: tools/lumacore/guarantees.json; on stage ready and on stage "NAME" prove stage, on player
+  ready and on play prove player, on stage ended proves system), `can(F)`, `holds("SET")` (new, S0156 for a name that
+  is not a set), an if-let on a result that is null without them, a call that makes them (makes in the rows), a hook
+  or an override's own row, and the left side of `and`/`or` inside its right side. A wait ends every proof. The kernel
+  answers holds at run time (LumaCore.holds; LUMA_CAN_CALL 1, API 161), so the C side can ask the same.
+- N-2050 fixed: the rows' merge passed a method's needs to its callers, so 3431 rows needed an object only some
+  stages make; a member call now passes on only needs every scene has (657 left). N-2051 fixed: a call under a test
+  of MR::isExistSceneObj(X) passes on neither X nor the scene (484 left). needs_fixture_test.py fails before each.
+- LumaKit (52 refusals to 0): camera settles only with a stage; cutscene, shop, talk, ride, player forms and replay
+  touch the player only while holds("player"), checked again after every wait; actor, item and projectile kill and
+  give only with their set. 18 kit-* test mods got the same guards after their waits. New game test k12-sets: every
+  handler's order and the sets it proves across two stages and a death (EggStarGalaxy, HoneyBeeKingdomGalaxy).
+
+## 2026-11-17 M-002, M-003, M-005, M-007, M-008, M-028: what a mod gives the kernel cannot end the game
+
+- M-007 fixed: own_class, as_class, is_a, class_data, overrider and call_method read a mod's object, its vtable and
+  the RTTI behind it only through guard::probe, a byte copy that runs under a guard frame of its own (asm leaf per ABI:
+  win-x64, sysv-x64, aarch64). A stale object, a freed block or a number that is no pointer answers -3 or null. A
+  vtable read once is kept per thread (64 slots) until a mod's library closes. A class name for the NoRow report is
+  copied through the probe a page at a time.
+- M-005 fixed: hook, unhook and can_call take a LumaFunction* only when it is one of the rows (luma::isRow);
+  call_method with a null result for a virtual that has one is -1, not a write through null.
+- M-003 fixed: a mod's block record lives in the kernel's slots, with 16 guard bytes each side. A write in front of a
+  block or past its end turns that mod off at free or take-out (MEMORY, Memory.WrittenBefore/After in 14 languages);
+  the game goes on.
+- M-008 fixed: an override that runs on another thread while its mod is taken out proceeds to the base's code from
+  its own call record, and its mod's library closes only after the call left. Harness 1.2 adds thread_start, a thread
+  the game does not wait for.
+- M-002 fixed: every mod taken out waits for the grace (it was only one with a hook), call_mod counts its call off
+  the game thread as a hook's is, and a finished mod record is freed after a second grace, since modAt reads the
+  gone list from any thread. Test guard 1653: a library's call_mod of a callback on another thread while its giver,
+  which has no hook, is taken out; before, the giver's library closed under the call.
+- M-028 fixed: time handlers and draw points are called by the guard itself (LumaServiceKernel.call_words), not through
+  a provider trampoline that was resumable only while the compiler made its call a tail jump.
+  guard_frames_fixture_test.py fails when a provider passes its own function to the kernel's call.
+- Tests: loader 1115 and 1122 (new), objects 1306 and 1307, classes 1409 (new), guard 1653 (new). Each failed on
+  the kernel before its fix: on a2m4, 1115 a guard fault outside the mods' code, 1122 NEB-C02, 1306 and 1307 NEB-M03;
+  on the build before M-008, 1409 a guard catch in lc-late's closed library, then NEB-C02 (slotOriginal's panic); on
+  the build before M-002, 1653 a guard catch in the giver's closed library (call_mod -1).
+  guard_frames_fixture_test.py named the two trampolines. All six pass on d3d12, vulkan and d3d11.
+
+## 2026-11-17 M-013, M-009: a take-out waits for no other thread
+
+- M-013: draw.native's take-out no longer waits for the render thread. The slot is retired (its generation moves on)
+  and wiped when the game sees no call in it; a replace takes a free slot. The trampoline counts its call as a hook
+  list reader (CodeHold), so the mod's library and memory stay until the call has returned.
+- M-009: a mod class's objects are made on the game thread only; the game's arenas take no lock. Its creator called on
+  another thread makes nothing and says so once in the log. modGone's spin for makes in progress is gone.
+- Tests: world 2493-native-late-take-out (fn-late's first call holds the render thread until its stop; the test takes
+  it out once the call says it entered, and the game's tick must then advance while the call still runs) and classes
+  1410-make-off-thread. A first form of 2493, which held each call about 80 ms and hoped the take-out came inside
+  one, missed that window on vulkan and d3d11. On vulkan and d3d11 the game thread does not move while a PRESENT
+  call holds the render thread (ticks_while_held 0 over 1.7 s), so 2493 runs on d3d12 (ticks_while_held 138 there).
+  On the kernel before, the take-out waited for the call, which waited for the stop (stopped_seen 0), and 1410 made
+  a Kuribo off the game thread (off_made_null 0).
+- Ledger: M-013, M-009 fixed; N-2052 opened (renderer feature list, found by Agent 1).
+
+## 2026-11-17 M-110, M-112, N-2053: no silent class id, achievements stop costing, menu pictures are the machine's no more
+
+- M-110: kClassId of a type with no class row stops the build (a static_assert in the primary template) instead of
+  naming its objects NameObj. gen_lumacore.py refuses a class in two headers. class_rows_fixture_test.py (in the gate)
+  compares the committed rows with what the generator makes now, and compiles a probe each way.
+- M-112: achievements are matched by event number, read once; each event's callback walks only its own achievements
+  and ends its subscription once all are unlocked (NebulaModApi.unsubscribe; a callback may end its own while the
+  event runs). Test events 6902: "none waits for stage_start now", and coin's stays for coin-nine.
+- N-2053: a picture of the host's menu waits until the pipelines are made (pipelines_left) and ten frames drawn since
+  are presented, so its status line no longer reads "Preparing graphics" on a loaded machine. Found as safestart
+  6605's failure in the regression.
+- The types fixture's driver gives guard::probe (0e028f210): the M-007 commit had broken its link in the gate.

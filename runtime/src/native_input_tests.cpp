@@ -1,4 +1,4 @@
-// The player's input (PlayerInput): buttons, the virtual remote's pointer, stick and motion; a real Wii Remote's
+// The player's input (PlayerInput): buttons, the pointer, stick and tilt; a real Wii Remote's
 // reports read into it, its output reports and replies; the settings-overlay pad and the input-script integer fields.
 
 #include "galaxy/input/wiimote_input.h"
@@ -78,6 +78,12 @@ bool settings_pad_toggles_navigates_and_hides_buttons() {
     s = step(0u, true, 640u);
     s = step(pad::kA, true, 650u);
     ok &= expect(only_key(s, pad::kKeyAccept), "A changes the selected setting (the overlay reads it as Right)");
+    s = step(0u, true, 652u);
+    s = step(pad::kHome, true, 654u);
+    ok &= expect(only_key(s, pad::kKeyHome) && s.game_neutral, "the home button in a menu: VK_HOME (closes the HOME Menu)");
+    s = step(pad::kHome, true, 656u);
+    ok &= expect(s.key_count == 0u, "a held home button does not repeat");
+    s = step(0u, true, 658u);
     s = step(pad::kShoulderRight, true, 660u);
     ok &= expect(only_key(s, pad::kKeyNextPage), "RB selects the next page");
     s = step(pad::kShoulderLeft, true, 670u);
@@ -97,7 +103,14 @@ bool settings_pad_toggles_navigates_and_hides_buttons() {
                  "Menu then View still toggles");
     s = step(0u, true, 750u);
     s = step(pad::kStart, true, 760u);
-    ok &= expect(only_key(s, pad::kKeyClose), "Menu alone closes the overlay");
+    ok &= expect(only_key(s, pad::kKeyMenu), "Menu alone closes the overlay (as View+Menu: no question's answer)");
+    // Every key one poll can emit reaches the overlay (P-287: four slots dropped the last two).
+    s = step(0u, true, 800u);
+    s = step(pad::kShoulderLeft | pad::kShoulderRight | pad::kA | pad::kY | pad::kX | pad::kDown, true, 810u);
+    ok &= expect(s.key_count == 6u && s.keys[0] == pad::kKeyPreviousPage && s.keys[1] == pad::kKeyNextPage &&
+                     s.keys[2] == pad::kKeyAccept && s.keys[3] == pad::kKeyApply && s.keys[4] == pad::kKeyRevert &&
+                     s.keys[5] == pad::kKeyDown,
+                 "six keys pressed at once all reach the overlay");
     return ok;
 }
 
@@ -149,48 +162,78 @@ bool player_buttons_are_bits() {
     return ok;
 }
 
-// The virtual remote's pointer: on the picture (clamped), level, at its distance; off without a source; lost when the
-// remote points up or down.
+// A pointer no remote measures: on the picture (clamped), with no roll or distance; off without a source. A real remote
+// tells its roll only while level: lost when it points up or down.
 bool virtual_pointer_and_motion() {
     using namespace galaxy::input;
     bool ok = true;
     PlayerInput input{};
-    ok &= expect(!input.pointer_on && input.gravity == Gravity{0.0f, 0.0f, 1.0f} &&
-                     input.nunchuk_gravity == Gravity{0.0f, 0.0f, 1.0f},
-                 "at rest: no pointer, lying still");
+    ok &= expect(!input.pointer_on && input.lean == Lean{0.0f, 0.0f, 1.0f} && input.sub_lean == Lean{0.0f, 0.0f, 1.0f},
+                 "at rest: no pointer, both hands at the neutral");
+    input.has_roll = input.has_distance = true;
     set_pointer(input, -0.26f, 1.7f, true);
-    ok &= expect(input.pointer_on && input.pointer_x == -0.26f && input.pointer_y == 1.0f && input.roll_x == 1.0f &&
-                     input.roll_y == 0.0f,
-                 "a pointer on the picture, clamped, level");
-    ok &= expect_close(input.distance, 1.667255f, 1e-5f, "the virtual remote's distance");
+    ok &= expect(input.pointer_on && input.pointer_x == -0.26f && input.pointer_y == 1.0f && !input.has_roll &&
+                     !input.has_distance,
+                 "a pointer on the picture, clamped, with no remote's roll or distance");
     set_pointer(input, 0.5f, 0.5f, false);
     ok &= expect(!input.pointer_on, "no source, no pointer");
-    ok &= expect(remote_faces_screen({0.0f, 0.0f, 1.0f}), "lying flat: points at the screen");
-    ok &= expect(!remote_faces_screen({0.0f, -1.0f, 0.0f}), "held upright (Star Ball): no pointer");
-    ok &= expect(!remote_faces_screen({0.0f, 1.0f, 0.0f}), "pointing at the floor: no pointer");
-    ok &= expect(remote_faces_screen({0.0f, -0.70f, 0.714f}) && !remote_faces_screen({0.0f, -0.72f, 0.69f}),
-                 "the edge at ~45 degrees");
-    ok &= expect(remote_faces_screen({0.0f, 0.0f, 0.0f}), "no reading: the pointer stays");
+    using wiimote::faces_screen;
+    ok &= expect(faces_screen({0.0f, 0.0f, 1.0f}), "lying flat: points at the screen");
+    ok &= expect(!faces_screen({0.0f, -1.0f, 0.0f}), "held upright (Star Ball): the bar is not seen");
+    ok &= expect(!faces_screen({0.0f, 1.0f, 0.0f}), "pointing at the floor: the bar is not seen");
+    ok &= expect(faces_screen({0.0f, -0.70f, 0.714f}) && !faces_screen({0.0f, -0.72f, 0.69f}), "the edge at ~45 degrees");
+    ok &= expect(faces_screen({0.0f, 0.0f, 0.0f}), "no reading: the pointer stays");
     return ok;
 }
 
-// A stick read as the Nunchuk's: dead zone, linear, full; never longer than 1.
+// A stick as the game takes it (P-084): the native stick's own value (its scheme's radial dead zone already taken), only
+// kept inside the circle whose edge is the Nunchuk's full reach: no second dead zone, no per-axis clamp.
 bool nunchuk_stick_response() {
     using namespace galaxy::input;
     bool ok = true;
-    ok &= expect(nunchuk_stick(0.10f, -0.14f).x == 0.0f && nunchuk_stick(0.10f, -0.14f).y == 0.0f, "inside the dead zone");
-    ok &= expect_close(nunchuk_stick(0.5f, 0.0f).x, (50.5f - 15.0f) / 56.0f, 1e-5f, "linear between");
-    ok &= expect(nunchuk_stick(-0.71f, 0.0f).x == -1.0f && nunchuk_stick(0.0f, 1.0f).y == 1.0f, "full from 71/101");
+    ok &= expect(nunchuk_stick(0.10f, -0.14f).x == 0.10f && nunchuk_stick(0.10f, -0.14f).y == -0.14f,
+                 "a small push is itself: no second dead zone");
+    ok &= expect(nunchuk_stick(0.3f, 0.0f).x == 0.3f && nunchuk_stick(-0.71f, 0.0f).x == -0.71f, "linear to the edge");
+    ok &= expect(nunchuk_stick(1.0f, 0.0f).x == 1.0f && nunchuk_stick(0.0f, -1.0f).y == -1.0f, "the full stick is the full reach");
     const StickValue diagonal = nunchuk_stick(1.0f, 1.0f);
     ok &= expect_close(diagonal.x, 0.70710678f, 1e-5f, "a full diagonal on the circle") &&
           expect_close(diagonal.y, 0.70710678f, 1e-5f, "a full diagonal on the circle (y)");
-    ok &= expect(nunchuk_stick_counts(15.0f, -15.0f).x == 0.0f && nunchuk_stick_counts(71.0f, 0.0f).x == 1.0f &&
-                     nunchuk_stick_counts(-43.0f, 0.0f).x == -0.5f,
-                 "a Nunchuk's own counts: 15 nothing, 43 half, 71 full");
-    // The same bits on every CPU (N-1064): the length's two squares are rounded apart, never fused into one rounding,
-    // which gives 0x1.53a09cp-1 and -0x1.7f242cp-1 here.
-    const StickValue held = nunchuk_stick(0.64f, -0.75f);
-    ok &= expect(held.x == 0x1.53a09ap-1f && held.y == -0x1.7f242ap-1f, "a stick past the circle: the same bits everywhere");
+    // A stick at 30% and 20 degrees keeps its direction and size (the audit's walk).
+    const float angle = 20.0f * 3.14159265f / 180.0f;
+    const StickValue walk = nunchuk_stick(0.3f * std::cos(angle), 0.3f * std::sin(angle));
+    ok &= expect_close(std::atan2(walk.y, walk.x), angle, 1e-5f, "30% at 20 degrees walks at 20 degrees") &&
+          expect_close(std::sqrt(walk.x * walk.x + walk.y * walk.y), 0.3f, 1e-5f, "and at 30%");
+    // The same bits on every CPU (N-1064): the length's two squares are rounded apart, never fused into one rounding.
+    const StickValue held = nunchuk_stick(0.8f, -0.75f);
+    ok &= expect(held.x == 0x1.7585e6p-1f && held.y == -0x1.5e2d88p-1f, "a stick past the circle: the same bits everywhere");
+    ok &= expect(nunchuk_stick(std::nanf(""), 0.5f).x == 0.0f && nunchuk_stick(std::nanf(""), 0.5f).y == 0.0f, "no number is rest");
+    return ok;
+}
+
+// A real Nunchuk (P-074): the centre and reach from its calibration block, one radial dead zone, the full reach at 1.
+bool nunchuk_stick_calibrated() {
+    using namespace galaxy::input;
+    bool ok = true;
+    std::uint8_t block[16] = {};
+    block[8] = 230;   // x max
+    block[9] = 40;    // x min
+    block[10] = 140;  // x centre: off the middle of the travel
+    block[11] = 220;  // y max
+    block[12] = 20;   // y min
+    block[13] = 120;  // y centre
+    NunchukStickCalibration calibration;
+    ok &= expect(nunchuk_stick_calibration(block, calibration) && calibration.centre[0] == 140.0f && calibration.low[1] == 20.0f,
+                 "the calibration block's max, min and centre each way");
+    const StickValue rest = nunchuk_stick_counts(140.0f, 120.0f, calibration);
+    ok &= expect(rest.x == 0.0f && rest.y == 0.0f, "a stick resting at its calibrated centre, off the middle, is at rest");
+    ok &= expect(nunchuk_stick_counts(140.0f + 13.0f, 120.0f, calibration).x == 0.0f, "inside the radial dead zone");
+    ok &= expect(nunchuk_stick_counts(230.0f, 120.0f, calibration).x == 1.0f &&
+                     nunchuk_stick_counts(140.0f, 20.0f, calibration).y == -1.0f,
+                 "the calibrated reach is the full stick, each way its own");
+    const StickValue half = nunchuk_stick_counts(140.0f + 45.0f, 120.0f, calibration);
+    ok &= expect_close(half.x, (0.5f - kNunchukDeadZone) / (1.0f - kNunchukDeadZone), 1e-5f, "linear past the dead zone");
+    std::uint8_t flat[16] = {};
+    ok &= expect(!nunchuk_stick_calibration(flat, calibration), "a block of no stick is no calibration");
     return ok;
 }
 
@@ -272,6 +315,7 @@ bool real_remote_reports() {
     ok &= expect(in.pointer_on, "the bar seen: a pointer");
     ok &= expect_close(in.pointer_x, 0.0f, 0.01f, "the bar's centre: the picture's (x)") &&
           expect_close(in.pointer_y, 0.0f, 0.01f, "the bar's centre: the picture's (y)");
+    ok &= expect(in.has_roll && in.has_distance, "a real remote measures its roll and distance");
     ok &= expect_close(in.roll_x, 1.0f, 1e-6f, "level") && expect_close(in.distance, 1.667255f, 1e-4f, "distance 1.67");
     const float first_x = in.pointer_x;
     const std::array<int, 2> left[2] = {{330, 487}, {490, 487}};
@@ -280,7 +324,7 @@ bool real_remote_reports() {
     const float target = first_x + 100.0f * (2.0f / 1024.0f) * (1.25f / 0.55f);
     ok &= expect_close(in.pointer_x, first_x + (target - first_x) * 0.5f, 1e-4f, "half of a large step: pointing right");
     r = report_0x33(0, 0, 512, 412, 512, left);  // y -1 g: held upright
-    ok &= expect(reader.read(r, in) && !in.pointer_on, "held upright: no pointer");
+    ok &= expect(reader.read(r, in) && !in.pointer_on && !in.has_roll && !in.has_distance, "held upright: no pointer");
     ok &= expect_close(in.gravity[1], -1.0f, 1e-6f, "upright: y -1 g");
     const std::array<int, 2> too_close[2] = {{500, 487}, {520, 487}};
     r = report_0x33(0, 0, 512, 512, 612, too_close);
@@ -440,6 +484,7 @@ int main(int argc, char** argv) {
     ok &= player_buttons_are_bits();
     ok &= virtual_pointer_and_motion();
     ok &= nunchuk_stick_response();
+    ok &= nunchuk_stick_calibrated();
     ok &= real_remote_reports();
     ok &= real_wiimote_protocol();
     ok &= real_wiimote_handoff();

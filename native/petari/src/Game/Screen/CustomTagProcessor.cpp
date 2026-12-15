@@ -1,18 +1,16 @@
-#include "Game/Util/TextString.hpp"
 #include "Game/Screen/CustomTagProcessor.hpp"
 #include "Game/Screen/ReplaceTagProcessor.hpp"
 #include "Game/System/Language.hpp"
-#include "Game/Util/MemoryUtil.hpp"
+#include "Game/Util/ByteView.hpp"
 #include "Game/Util/MessageUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
 #include "Game/Util/SystemUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include <algorithm>
-#include <cstdio>
 #include <Game/Ui/Material.hpp>
 #include <Game/Ui/TextBox.hpp>
 #include <Game/Ui/TextWriterBase.hpp>
-#include "Game/Util/ByteView.hpp"
 
 namespace {
     const f32 mRubyBaseLineOffset = 3.0f;
@@ -25,12 +23,12 @@ namespace {
 
     u8 clampU8(s32 value);
 
-    NebulaColor8 toColor8(NebulaColor16 color) {
+    NebulaColor8 toColor8(const Ui::StageColor& color) {
         NebulaColor8 result;
-        result.r = clampU8(color.r);
-        result.g = clampU8(color.g);
-        result.b = clampU8(color.b);
-        result.a = clampU8(color.a);
+        result.r = clampU8(Ui::StageColorInt(color.r));
+        result.g = clampU8(Ui::StageColorInt(color.g));
+        result.b = clampU8(Ui::StageColorInt(color.b));
+        result.a = clampU8(Ui::StageColorInt(color.a));
         return result;
     }
 
@@ -132,170 +130,8 @@ CustomTagProcessor::Impl::GroupFunctionInfo* CustomTagProcessor::Impl::findGroup
     return nullptr;
 }
 
-namespace Ui {
-    template <>
-    f32 TextWriterBase< char16_t >::PrintImpl(StreamType str, int length) {
-
-        f32 xOrigin = GetCursorX();
-        f32 yOrigin = GetCursorY();
-        const bool bUseLimit = (mWidthLimit < Ui::cWidthUnlimited);
-        const f32 orgCursorY = yOrigin;
-        f32 yCursorAdj = 0.0f;
-        f32 textWidth = 0;
-        bool bCharSpace = false;
-        CharCode prevCode = 0;  // the character before on this line, for the font's kerning (0: none)
-        StreamType prevStreamPos = str;
-        StreamType prevNewLinePos = str;
-
-        {
-            textWidth = AdjustCursor(&xOrigin, &yOrigin, str, length);
-            yCursorAdj = orgCursorY - GetCursorY();
-        }
-
-        PrintContext< CharType > context = {this, str, xOrigin, yOrigin, 0};
-        CharStrmReader reader = GetFont()->GetCharStrmReader();
-        reader.Set(str);
-
-        // The processor's own fade (CustomTagProcessor's): any other processor (a mod's subtitle skips the game's tags
-        // with MessageTagSkipTagProcessor) leaves the writer's alpha alone.
-        const u8 alpha = GetAlpha();
-        mTagProcessor->BeginPrint(str);
-
-        for (CharCode code = reader.Next(); reinterpret_cast< StreamType >(reader.GetCurrentPos()) - str <= length;) {
-            if (code < ' ')
-
-            {
-                typename TagProcessor::Operation operation;
-                context.str = reinterpret_cast< StreamType >(reader.GetCurrentPos());
-                context.flags = 0;
-                context.flags |= bCharSpace ? 0 : CONTEXT_NO_CHAR_SPACE;
-                prevCode = 0;
-
-                if (bUseLimit && (code != '\n') && (prevStreamPos != prevNewLinePos)) {
-                    PrintContext< CharType > context2 = context;
-                    TextWriterBase< CharType > myCopy = *this;
-                    Rect rect;
-
-                    context2.writer = &myCopy;
-                    operation = mTagProcessor->CalcRect(&rect, code, &context2);
-
-                    if ((rect.GetWidth() > 0.0f) && (myCopy.GetCursorX() - context.xOrigin > mWidthLimit)) {
-                        code = '\n';
-                        reader.Set(prevStreamPos);
-                        continue;
-                    }
-                }
-
-                operation = mTagProcessor->Process(code, &context);
-
-                if (operation == TagProcessor::OPERATION_NEXT_LINE) {
-
-                    if (IsDrawFlagSet(HORIZONTAL_ALIGN_MASK, HORIZONTAL_ALIGN_CENTER)) {
-                        const int remain = length - (context.str - str);
-                        const f32 width = CalcLineWidth(context.str, remain);
-                        const f32 offset = (textWidth - width) / 2;
-                        SetCursorX(context.xOrigin + offset);
-                    } else if (IsDrawFlagSet(HORIZONTAL_ALIGN_MASK, HORIZONTAL_ALIGN_RIGHT)) {
-                        const int remain = length - (context.str - str);
-                        const f32 width = CalcLineWidth(context.str, remain);
-                        const f32 offset = textWidth - width;
-                        SetCursorX(context.xOrigin + offset);
-                    } else {
-                        const f32 width = GetCursorX() - context.xOrigin;
-                        textWidth = Max(textWidth, width);
-
-                        SetCursorX(context.xOrigin);
-                    }
-
-                    if (bUseLimit) {
-                        prevNewLinePos = reinterpret_cast< StreamType >(reader.GetCurrentPos());
-                    }
-                    bCharSpace = false;
-                } else if (operation == TagProcessor::OPERATION_NO_CHAR_SPACE) {
-                    bCharSpace = false;
-                } else if (operation == TagProcessor::OPERATION_CHAR_SPACE) {
-                    bCharSpace = true;
-                } else if (operation == TagProcessor::OPERATION_END_DRAW) {
-                    break;
-                }
-
-                reader.Set(context.str);
-            } else
-
-            {
-                if (u8 charAlpha = 0; mTagProcessor->NextCharAlpha(&charAlpha)) {
-                    SetAlpha(charAlpha);
-                }
-
-                const f32 baseY = GetCursorY();
-
-                // The space is used up by the line break (CalcLineRectImpl breaks the line there too).
-                if (bUseLimit && code == ' ' && (prevStreamPos != prevNewLinePos) &&
-                    IsWordBreak(reader, str + length, GetCursorX() - xOrigin, bCharSpace)) {
-                    code = '\n';
-                    continue;
-                }
-
-                // The font's kerning before this character (CalcLineRectImpl measures it the same).
-                const f32 kern = IsWidthFixed() || prevCode == 0 ? 0.0f : GetFont()->GetKerning(prevCode, code) * GetScaleH();
-
-                if (bUseLimit && (prevStreamPos != prevNewLinePos)) {
-                    f32 baseX = GetCursorX();
-                    f32 charSpace = bCharSpace ? GetCharSpace() : 0.0f;
-                    f32 charWidth = IsWidthFixed() ? GetFixedWidth() : GetFont()->GetCharWidth(code) * GetScaleH() + kern;
-
-                    if (baseX - xOrigin + charSpace + charWidth > mWidthLimit) {
-                        code = '\n';
-                        reader.Set(prevStreamPos);
-                        continue;
-                    }
-                }
-
-                if (bCharSpace) {
-                    MoveCursorX(GetCharSpace());
-                }
-                bCharSpace = true;
-                MoveCursorX(kern);
-
-                {
-                    const Font* pFont = GetFont();
-                    const f32 adj = -pFont->GetBaselinePos() * GetScaleV();
-                    MoveCursorY(adj);
-                }
-
-                CharWriter::Print(code);
-                prevCode = code;
-
-
-                SetCursorY(baseY);
-            }
-
-            if (bUseLimit) {
-                prevStreamPos = reinterpret_cast< StreamType >(reader.GetCurrentPos());
-            }
-
-            code = reader.Next();
-        }
-
-        {
-            const f32 width = GetCursorX() - context.xOrigin;
-            textWidth = Max(textWidth, width);
-        }
-
-        if (IsDrawFlagSet(VERTICAL_ORIGIN_MASK, VERTICAL_ORIGIN_MIDDLE) || IsDrawFlagSet(VERTICAL_ORIGIN_MASK, VERTICAL_ORIGIN_BOTTOM)) {
-            SetCursorY(orgCursorY);
-        } else {
-            MoveCursorY(yCursorAdj);
-        }
-
-        SetAlpha(alpha);
-
-        return textWidth;
-    }
-}  // namespace Ui
-
 CustomTagProcessor::CustomTagProcessor(Ui::TextBox* textBox)
-    : mAlphaCtrl(), mPlayedSounds(), mColorMappingMin(::toColor8(textBox->GetMaterial()->GetStageColor(0))),
+    : mAlphaCtrl(), mPlayedSounds(), mSoundNum(0), mSoundIndex(0), mColorMappingMin(::toColor8(textBox->GetMaterial()->GetStageColor(0))),
       mColorMappingMax(::toColor8(textBox->GetMaterial()->GetStageColor(1))) {
     mRubyFontWidth = 0.5f * textBox->mFontSize.width;
     mRubyFontHeight = 0.5f * textBox->mFontSize.height;
@@ -313,28 +149,16 @@ CustomTagProcessor::CustomTagProcessor(Ui::TextBox* textBox)
     mTextBox = textBox;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::CalcRect(Ui::Rect* rect, u16 code, ContextType* context) {
-    if (isIgnoreTag(code, context)) {
-        return MessageTagSkipTagProcessor::CalcRect(rect, code, context);
+void CustomTagProcessor::BeginPrintRuns(const TextRuns* pText) {
+    // Only the box's own text starts the walk again (a string a tag writes in is printed by the same processor).
+    if (pText != &mTextBox->GetTextRuns()) {
+        return;
     }
 
-    if (!mNoCharSpace && !(context->flags & 1)) {
-        context->writer->MoveCursorX(context->writer->GetCharSpace());
-    }
-
-    MessageEditorMessageTag tag(context);
-    Operation operation = OPERATION_DEFAULT;
-    Impl::GroupFunctionInfo* info = Impl::findGroupFunctionInfo(tag.getGroup());
-    if (info) {
-        operation = (this->*info->mFunction)(rect, tag, context);
-    }
-
-    context->str += tag.getSkipLength();
-    return operation;
-}
-
-void CustomTagProcessor::BeginPrint(const char16_t* pStr) {
-    reset(pStr);
+    mSoundIndex = 0;
+    mColorIndex = 0;
+    mAlphaCtrl.mWaitTime = 0;
+    mAlphaCtrl.mCharIndex = 0;
 }
 
 bool CustomTagProcessor::NextCharAlpha(u8* pAlpha) {
@@ -343,125 +167,102 @@ bool CustomTagProcessor::NextCharAlpha(u8* pAlpha) {
     return true;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::Process(u16 code, ContextType* context) {
-    if (isIgnoreTag(code, context)) {
-        return MessageTagSkipTagProcessor::Process(code, context);
-    }
-
-    if (!mNoCharSpace && !(context->flags & 1)) {
-        context->writer->MoveCursorX(context->writer->GetCharSpace());
-    }
-
-    MessageEditorMessageTag tag(context);
-    Operation operation = OPERATION_DEFAULT;
-    Impl::GroupFunctionInfo* info = Impl::findGroupFunctionInfo(tag.getGroup());
-    if (info) {
-        operation = (this->*info->mFunction)(nullptr, tag, context);
-    }
-
-    context->str += tag.getSkipLength();
-    return operation;
+CustomTagProcessor::Operation CustomTagProcessor::ProcessRunTag(const MessageTagRecord& rTag, ContextType* pContext) {
+    return runTag(nullptr, rTag, pContext);
 }
+
+CustomTagProcessor::Operation CustomTagProcessor::CalcRectRunTag(Ui::Rect* pRect, const MessageTagRecord& rTag, ContextType* pContext) {
+    return runTag(pRect, rTag, pContext);
+}
+
+// A tag of a group with no function is skipped; the place after the tag is the writer's.
+CustomTagProcessor::Operation CustomTagProcessor::runTag(Ui::Rect* pRect, const MessageTagRecord& rTag, ContextType* pContext) {
+    Impl::GroupFunctionInfo* info = Impl::findGroupFunctionInfo(rTag.mGroup);
+    if (info == nullptr) {
+        return OPERATION_DEFAULT;
+    }
+
+    if (!mNoCharSpace && !(pContext->flags & 1)) {
+        pContext->writer->MoveCursorX(pContext->writer->GetCharSpace());
+    }
+
+    return (this->*info->mFunction)(pRect, MessageTagView(rTag, *pContext->runs), pContext);
+}
+
+void CustomTagProcessor::calcRestRect(const Ui::TextWriterBase< char16_t >& rWriter, Ui::Rect* pRect, ContextType* pContext) const {
+    rWriter.CalcRunsRect(pRect, *pContext->runs, pContext->runPos, MR::findRunsPageEnd(*pContext->runs, pContext->runPos));
+}
+
+namespace {
+    // The box's run tags of a group that name argument `index` (their third and fourth parameter units, high first, as
+    // getParam32(1) reads them), up to four, each given to `set`.
+    template < class Set >
+    void setRunArgs(Ui::TextBox* pBox, u8 group, s32 index, Set set) {
+        TextRunBuffer* const pRuns = pBox->EditTextRuns();
+        if (pRuns == nullptr) {
+            return;
+        }
+        // The records the text holds now: an argument set adds records of its own, never named.
+        const u32 tagNum = pRuns->getTagNum();
+        u32 found = 0;
+        for (u32 i = 0; i < tagNum && found < 4; i++) {
+            const MessageTagRecord& rTag = pRuns->getTag(i);
+            if (rTag.mGroup != group || rTag.mParamNum < 4) {
+                continue;
+            }
+            const u16* const pParams = pRuns->getParams(i);
+            if ((static_cast< u32 >(pParams[2]) << 16 | pParams[3]) == static_cast< u32 >(index)) {
+                set(pRuns, i);
+                found++;
+            }
+        }
+        pBox->UpdateTextRuns();
+    }
+}  // namespace
 
 void CustomTagProcessor::setArgNumber(s32 number, s32 index) {
-    for (s32 i = 0; i < 4; i++) {
-        MessageEditorMessageTag tag = getReplaceTag(mTextBox->mTextBuf, 6, index, i);
-        if (!tag.mMessage) {
-            break;
-        }
-
-        writeBytes< s32 >(tag.getParamPtr(0), number);
-    }
+    setRunArgs(mTextBox, MessageTagGroup_Number, index, [number](TextRunBuffer* pRuns, u32 tag) { writeBytes< s32 >(pRuns->getParams(tag), number); });
 }
 
-void CustomTagProcessor::setArgString(const char16_t* string, s32 index) {
-    for (s32 i = 0; i < 4; i++) {
-        MessageEditorMessageTag tag = getReplaceTag(mTextBox->mTextBuf, 7, index, i);
-        if (!tag.mMessage) {
-            break;
-        }
-
-        tag.setParamString(string);
-    }
+void CustomTagProcessor::setArgString(const TextRuns& rString, s32 index) {
+    setRunArgs(mTextBox, MessageTagGroup_String, index, [&rString](TextRunBuffer* pRuns, u32 tag) { pRuns->setArgument(tag, rString); });
 }
 
 void CustomTagProcessor::initAlpha(f32 speed, f32 interval, s32 startDelay, s32 endDelay) {
-    mAlphaCtrl.init(MR::countMessageChar(mTextBox->mTextBuf), speed, interval, startDelay, endDelay);
-    mPlayedSounds = 0;
+    mAlphaCtrl.init(static_cast< u32 >(MR::countMessageChar(mTextBox->GetTextRuns())), speed, interval, startDelay, endDelay);
+    const TextRunBuffer* const pRuns = mTextBox->EditTextRuns();
+    mSoundNum = pRuns != nullptr ? pRuns->countTags(MessageTagGroup_Sound) : 0;
+    bool* const pPlayed = mPlayedSounds.room(mSoundNum);
+    for (u32 i = 0; i < mSoundNum; i++) {
+        pPlayed[i] = false;
+    }
     mSoundIndex = 0;
     mColorIndex = 0;
 }
 
-void CustomTagProcessor::reset(const char16_t* string) {
-    if (mTextBox->mTextBuf != string) {
-        return;
-    }
-
-    mSoundIndex = 0;
-    mColorIndex = 0;
-    mAlphaCtrl.mWaitTime = 0;
-    mAlphaCtrl.mCharIndex = 0;
-
-}
-
-MessageEditorMessageTag CustomTagProcessor::getReplaceTag(const char16_t* string, s32 group, s32 index, s32 occurrence) const {
-    while (*string) {
-        if (*string == 0x1A) {
-            string++;
-            MessageEditorMessageTag tag(string);
-            string += tag.getSkipLength();
-            s32 tagGroup = tag.getGroup();
-            if (tagGroup == group && index == tag.getParam32(1)) {
-                if (occurrence == 0) {
-                    return tag;
-                }
-
-                occurrence--;
-            }
-        } else {
-            string++;
-        }
-    }
-
-    return MessageEditorMessageTag(static_cast< const char16_t* >(nullptr));
-}
-
-bool CustomTagProcessor::isIgnoreTag(u16 code, ContextType* context) const {
-    if (code != 0x1A) {
-        return true;
-    }
-
-    MessageEditorMessageTag tag(context);
-    return !Impl::findGroupFunctionInfo(tag.getGroup());
-}
-
-bool CustomTagProcessor::writeString(Ui::Rect* rect, const char16_t* string, ContextType* context) {
-    Ui::TextWriterBase< char16_t >* writer = context->writer;
-    if (!string) {
-        return false;
-    }
-
-    if (!rect) {
+void CustomTagProcessor::writeText(Ui::Rect* pRect, const TextRuns& rText, ContextType* pContext) {
+    Ui::TextWriterBase< char16_t >* writer = pContext->writer;
+    const TextRunPos begin = TextRunReader::begin();
+    const TextRunPos end = MR::findRunsPageEnd(rText, begin);
+    if (!pRect) {
         writer->MoveCursorY(-writer->GetFontAscent());
-        writer->Print(string, MR::getStringLengthWithMessageTag(string));
+        writer->PrintRuns(rText, begin, end);
         writer->MoveCursorY(writer->GetFontAscent());
     } else {
         Ui::TextWriterBase< char16_t > copy = *writer;
         f32 x = copy.GetCursorX();
         f32 y = copy.GetCursorY();
-        copy.CalcStringRect(rect, string, MR::getStringLengthWithMessageTag(string));
-        context->writer->MoveCursorX(rect->GetWidth());
-        context->writer->MoveCursorY(rect->GetHeight() - copy.GetFontHeight());
-        rect->left += x;
-        rect->right += x;
-        rect->top += y;
-        rect->bottom += y;
+        copy.CalcRunsRect(pRect, rText, begin, end);
+        writer->MoveCursorX(pRect->GetWidth());
+        writer->MoveCursorY(pRect->GetHeight() - copy.GetFontHeight());
+        pRect->left += x;
+        pRect->right += x;
+        pRect->top += y;
+        pRect->bottom += y;
     }
-
-    return true;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
+CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
     switch (tag.getTag()) {
     case 0:
         return exeDisplayGroupWait(rect, tag.getParam16(0), context);
@@ -476,39 +277,44 @@ CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroup(Ui::Rect* rect
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeSoundGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* /*context*/) {
+CustomTagProcessor::Operation CustomTagProcessor::exeSoundGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* /*context*/) {
     // Played in the step's walk of the text alone (mIsSoundPass), where its character's fade has begun.
     if (rect || mIsText || !mIsSoundPass || !mAlphaCtrl.alpha()) {
         return OPERATION_NO_CHAR_SPACE;
     }
 
-    // Only the first eight sounds of a message are tracked (a ninth made no mask before either).
-    if (mSoundIndex >= 8) {
-        return OPERATION_NO_CHAR_SPACE;
+    // Each sound tag of the message has its entry (P-201); a walk that meets more than initAlpha counted (a text set
+    // after it) adds theirs, unplayed.
+    if (mSoundIndex >= mSoundNum) {
+        bool* const pPlayed = mPlayedSounds.room(mSoundIndex + 1);
+        for (u32 i = mSoundNum; i <= mSoundIndex; i++) {
+            pPlayed[i] = false;
+        }
+        mSoundNum = mSoundIndex + 1;
     }
 
-    u8 mask = 1 << mSoundIndex;
-
-    if (mask != static_cast< u8 >(mPlayedSounds & mask)) {
+    if (!mPlayedSounds[mSoundIndex]) {
+        // The record's string: the parameters to their first 0.
         MR::FormattedName name;
-        const s32 length = static_cast< s32 >(tag.getParamLength()) / 2 + 1;
-        MR::convertUTF16ToASCII(name.room(length), tag.getParamPtr(0), length);
+        MR::Text16 string;
+        const s32 length = static_cast< s32 >(tag.getString(string)) + 1;
+        MR::convertUTF16ToASCII(name.room(length), string.c_str(), length);
         MR::startSystemSE(name.c_str());
-        mPlayedSounds |= static_cast< u8 >(1 << mSoundIndex);
+        mPlayedSounds[mSoundIndex] = true;
     }
 
     mSoundIndex++;
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exePictureGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
+CustomTagProcessor::Operation CustomTagProcessor::exePictureGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
     Ui::TextWriterBase< char16_t > writer = *context->writer;
     writer.SetFont(*MR::getPictureFont());
-    // The text writer reads one character past the length it is given (its loop's next read precedes the bound
-    // check); a terminator keeps that read inside the buffer.
-    const char16_t pictureText[2] = {static_cast< char16_t >(tag.getTag() + u'0'), 0};
-    const char16_t& picture = pictureText[0];
-    f32 width = writer.CalcStringWidth(&picture, 1) + writer.GetCharSpace();
+    // The picture font's character for the tag, a text of its own.
+    const char32_t picture = static_cast< char32_t >(tag.getTag() + u'0');
+    PlainRuns pictureRuns;
+    const TextRuns pictureText = pictureRuns.view(&picture, 1);
+    f32 width = writer.CalcRunsWidth(pictureText, TextRunReader::begin(), TextRunReader::end(pictureText)) + writer.GetCharSpace();
     context->writer->MoveCursorX(width);
 
     if (rect) {
@@ -525,7 +331,7 @@ CustomTagProcessor::Operation CustomTagProcessor::exePictureGroup(Ui::Rect* rect
 
         writer.MoveCursorY(-writer.GetFontAscent());
 
-        writer.Print(&picture, 1);
+        writer.PrintRuns(pictureText, TextRunReader::begin(), TextRunReader::end(pictureText));
         if (!mIsShadow) {
             context->writer->Setup();
         }
@@ -534,7 +340,7 @@ CustomTagProcessor::Operation CustomTagProcessor::exePictureGroup(Ui::Rect* rect
     return OPERATION_DEFAULT;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeFontSizeGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
+CustomTagProcessor::Operation CustomTagProcessor::exeFontSizeGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
     if (rect != nullptr) {
         return OPERATION_NO_CHAR_SPACE;
     }
@@ -556,7 +362,7 @@ CustomTagProcessor::Operation CustomTagProcessor::exeFontSizeGroup(Ui::Rect* rec
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
+CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
     switch (tag.getTag()) {
     case 0:
         return exeSystemGroupColor(rect, tag.getParam8(0), context);
@@ -567,43 +373,27 @@ CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroup(Ui::Rect* rect,
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeLocalizeGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
-    MR::Text16 string;
-    ReplaceTagProcessor::exeLocalizeGroup(string.room(ReplaceTagProcessor::getLocalizeGroupRoom(tag)), tag);
-    writeString(rect, string.c_str(), context);
+CustomTagProcessor::Operation CustomTagProcessor::exeLocalizeGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
+    // Tag 0, the player's name (a message of the game, its tags as they are); any other, the empty text.
+    TextRunBuffer text;
+    ReplaceTagProcessor::addLocalizeText(&text, tag.getTag(), tag.getParam8(0));
+    writeText(rect, text.view(), context);
     return OPERATION_DEFAULT;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeNumberGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
-    char16_t string[16];  // an s32 is at most 11 characters, "-2147483648", with the terminator
-    s32 number = readBytes< s32 >(tag.getParamPtr(0));
-    switch (tag.getTag()) {
-    case 5:
-        MR::formatText(string, ARRAY_SIZEU(string), u"%02d", number);
-        break;
-    case 6:
-        MR::formatText(string, ARRAY_SIZEU(string), u"%03d", number);
-        break;
-    case 7:
-        MR::formatText(string, ARRAY_SIZEU(string), u"%04d", number);
-        break;
-    case 8:
-        MR::formatText(string, ARRAY_SIZEU(string), u"%05d", number);
-        break;
-    case 9:
-        MR::formatText(string, ARRAY_SIZEU(string), u"%06d", number);
-        break;
-    default:
-        MR::formatText(string, ARRAY_SIZEU(string), u"%d", number);
-        break;
+CustomTagProcessor::Operation CustomTagProcessor::exeNumberGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
+    char16_t figures[ReplaceTagProcessor::cNumberRoom];
+    ReplaceTagProcessor::formatNumber(figures, tag.getTag(), tag.getNumber());
+    PlainText< ReplaceTagProcessor::cNumberRoom > text(figures);
+    writeText(rect, text.view(), context);
+    return OPERATION_DEFAULT;
+}
+
+CustomTagProcessor::Operation CustomTagProcessor::exeStringGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
+    // A record whose argument is not set yet writes nothing.
+    if (tag.hasArgument()) {
+        writeText(rect, tag.getArgument(), context);
     }
-
-    writeString(rect, string, context);
-    return OPERATION_DEFAULT;
-}
-
-CustomTagProcessor::Operation CustomTagProcessor::exeStringGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
-    writeString(rect, tag.getParamString(), context);
     return OPERATION_DEFAULT;
 }
 
@@ -633,7 +423,7 @@ CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroupColor(Ui::Rect* 
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroupRuby(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
+CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroupRuby(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
     if (MR::getLanguage() != LanguageId_JpJapanese) {
         return OPERATION_NO_CHAR_SPACE;
     }
@@ -643,17 +433,35 @@ CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroupRuby(Ui::Rect* r
         return OPERATION_NO_CHAR_SPACE;
     }
 
-    s32 baseLength = tag.getParam8(0);
-    const char16_t* rubyText = tag.getParamPtr(1);
-    s32 rubyLength = (tag.getParamLength() - 2) / sizeof(char16_t);
-    MR::Text16 rubyString;
-    char16_t* const ruby = rubyString.room(static_cast< u32 >(rubyLength) + 1);
-    MR::copyMemory(ruby, rubyText, rubyLength * sizeof(char16_t));
-    ruby[rubyLength] = u'\0';
-    MR::Text16 baseString;
-    char16_t* const base = baseString.room(static_cast< u32 >(baseLength) + 1);
-    MR::copyMemory(base, context->str + tag.getTagLength() / 2, baseLength * sizeof(char16_t));
-    base[baseLength] = u'\0';
+    // The base is the characters that follow the tag, up to its count and never past a tag or the text's end (P-215);
+    // the count is of UTF-16 units, a code point past U+FFFF two, and one that no longer fits ends the base.
+    const s32 baseCount = tag.getParam8(0);
+    TextRunReader reader(*context->runs, TextRunReader::end(*context->runs));
+    reader.Set(context->runPos);
+    TextRunPos baseEnd = reader.GetPos();
+    s32 baseLength = 0;
+    for (;;) {
+        Ui::CharCode code = 0;
+        const MessageTagRecord* pNextTag = nullptr;
+        if (baseLength >= baseCount || reader.Next(&code, &pNextTag) != TextRunReader::Item_Char) {
+            break;
+        }
+        const s32 units = code > 0xFFFF ? 2 : 1;
+        if (baseLength + units > baseCount) {
+            break;
+        }
+        baseLength += units;
+        baseEnd = reader.GetPos();
+    }
+    // The reading is the record's string; its length in UTF-16 units.
+    PlainRuns rubyRuns;
+    const TextRuns ruby = tag.getString(&rubyRuns);
+    s32 rubyLength = 0;
+    for (u32 i = 0; i < ruby.mRunNum; i++) {
+        for (u32 c = 0; c < ruby.mRuns[i].mCount; c++) {
+            rubyLength += ruby.getText(ruby.mRuns[i])[c] > 0xFFFF ? 2 : 1;
+        }
+    }
     Ui::TextWriterBase< char16_t >* writer = context->writer;
     writer->GetDrawFlag();
     writer->GetCharSpace();
@@ -663,8 +471,8 @@ CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroupRuby(Ui::Rect* r
     rubyWriter.SetCharSpace(mRubyCharSpace);
     rubyWriter.SetFontSize(mRubyFontWidth, mRubyFontHeight);
     rubyWriter.SetTagProcessor(this);
-    f32 baseWidth = writer->CalcStringWidth(base, baseLength);
-    f32 rubyWidth = rubyWriter.CalcStringWidth(ruby, rubyLength);
+    f32 baseWidth = writer->CalcRunsWidth(*context->runs, context->runPos, baseEnd);
+    f32 rubyWidth = rubyWriter.CalcRunsWidth(ruby, TextRunReader::begin(), TextRunReader::end(ruby));
     if (!rect) {
         f32 extraWidth = baseWidth - rubyWidth;
         if (extraWidth > 0.0f) {
@@ -681,7 +489,7 @@ CustomTagProcessor::Operation CustomTagProcessor::exeSystemGroupRuby(Ui::Rect* r
         f32 interval = (baseLength * alpha.mCharInterval) / rubyLength;
         mAlphaCtrl.mCharInterval = interval;
         mAlphaCtrl.mCharIndex = index;
-        rubyWriter.Print(ruby, rubyLength);
+        rubyWriter.PrintRuns(ruby, TextRunReader::begin(), TextRunReader::end(ruby));
         mAlphaCtrl = alpha;
     }
 
@@ -696,37 +504,36 @@ CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroupWait(Ui::Rect* 
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroupOffset(Ui::Rect* /*rect*/, const MessageEditorMessageTag& tag,
+CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroupOffset(Ui::Rect* /*rect*/, const MessageTagView& tag,
                                                                         ContextType* context) {
     Ui::TextWriterBase< char16_t >* writer = context->writer;
-    const char16_t* string = context->str + tag.getSkipLength();
     Ui::Rect bounds;
     if (mTextBox->GetTextPositionV() == 0) {
-        writer->CalcStringRect(&bounds, string, MR::getStringLengthWithMessageTag(string));
+        calcRestRect(*writer, &bounds, context);
         writer->MoveCursorY((mTextBox->GetDrawSize().height - bounds.GetHeight()) / 2.0f);
     }
 
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroupCenter(Ui::Rect* /*rect*/, const MessageEditorMessageTag& tag,
+CustomTagProcessor::Operation CustomTagProcessor::exeDisplayGroupCenter(Ui::Rect* /*rect*/, const MessageTagView& tag,
                                                                         ContextType* context) {
     Ui::TextWriterBase< char16_t > writer = *context->writer;
-    const char16_t* string = context->str + tag.getSkipLength();
     Ui::Rect bounds;
-    writer.CalcStringRect(&bounds, string, MR::getStringLengthWithMessageTag(string));
+    calcRestRect(writer, &bounds, context);
     f32 offset = (mTextBox->GetDrawSize().width - bounds.GetWidth()) / 2.0f;
     context->writer->MoveCursorX(offset);
     context->xOrigin += offset;
     return OPERATION_NO_CHAR_SPACE;
 }
 
-CustomTagProcessor::Operation CustomTagProcessor::exeFontGroup(Ui::Rect* rect, const MessageEditorMessageTag& tag, ContextType* context) {
+CustomTagProcessor::Operation CustomTagProcessor::exeFontGroup(Ui::Rect* rect, const MessageTagView& tag, ContextType* context) {
     Ui::TextWriterBase< char16_t > writer = *context->writer;
     writer.SetFont(*MR::getNumberFont());
-    const char16_t* string = tag.getParamPtr(0);
-    s32 length = static_cast< s32 >(tag.getParamLength()) / 2;
-    f32 width = writer.CalcStringWidth(string, length) + writer.GetCharSpace();
+    // The record's string is the number font's text: all of its parameters.
+    PlainRuns fontRuns;
+    const TextRuns fontText = tag.getString(&fontRuns);
+    f32 width = writer.CalcRunsWidth(fontText, TextRunReader::begin(), TextRunReader::end(fontText)) + writer.GetCharSpace();
     context->writer->MoveCursorX(width);
     if (rect) {
         rect->right = rect->left + width;
@@ -740,7 +547,7 @@ CustomTagProcessor::Operation CustomTagProcessor::exeFontGroup(Ui::Rect* rect, c
         }
 
         writer.MoveCursorY(offset);
-        writer.Print(string, length);
+        writer.PrintRuns(fontText, TextRunReader::begin(), TextRunReader::end(fontText));
         if (!mIsShadow) {
             context->writer->Setup();
         }
@@ -751,4 +558,5 @@ CustomTagProcessor::Operation CustomTagProcessor::exeFontGroup(Ui::Rect* rect, c
 
 
 CustomTagProcessor::~CustomTagProcessor() {
+    delete[] mPlayedSounds.mItems;
 }

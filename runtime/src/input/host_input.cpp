@@ -38,6 +38,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -51,7 +52,6 @@
 #include <optional>
 #include <span>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -218,6 +218,15 @@ input::ButtonIconStyle button_icons_auto_style() noexcept {
 
 const input::KeyPositionMap& keyboard_position_map(HKL layout) {
     return key_positions_for_win32_layout(reinterpret_cast<std::uintptr_t>(layout));
+}
+
+bool key_opens_home(std::uintptr_t virtual_key) noexcept {
+    if (virtual_key == 0u || virtual_key > 0xFFu) return false;
+    HKL layout = g_keyboard_layout.load(std::memory_order_acquire);
+    if (layout == nullptr) layout = GetKeyboardLayout(0u);
+    const input::BindingTable keys = input::key_position_labels(
+        input::get_controls_config().table(input::ControlScheme::Keyboard), keyboard_position_map(layout));
+    return input::bindings_take_key(keys[input::GameInput::Home], static_cast<std::uint8_t>(virtual_key));
 }
 
 // What the layout keys (input::key_icon_layout_key) print on the keyboard the game's window reads: each one's
@@ -456,6 +465,17 @@ struct HostPointerButtonSample {
     std::uint64_t transition_absolute_acquired_ms{};
 };
 
+// A journal that breaks its own rules (P-288): logged, asserted in a debug build, and the buttons taken from the pointer's
+// state now with the cursor at the newest edge, as after an overrun; never an exception on the live-controls path.
+void resync_host_pointer_journal(const char* what, std::uint64_t latest_sequence, const HostPointerState& current) {
+    std::cerr << "[input] pointer journal: " << what << " (cursor=" << g_host_pointer_transition_state.cursor
+              << " latest=" << latest_sequence << "), buttons resynchronised\n";
+    assert(!"host pointer journal invariant failed");
+    g_host_pointer_transition_state.cursor = latest_sequence;
+    g_host_pointer_transition_state.left_button = current.left_button;
+    g_host_pointer_transition_state.right_button = current.right_button;
+}
+
 HostPointerButtonSample consume_host_pointer_button_transitions(
     const HostPointerState& current,
     bool preserve_each_edge) {
@@ -480,7 +500,11 @@ HostPointerButtonSample consume_host_pointer_button_transitions(
         const HostPointerTransitionPoll poll =
             provider(g_host_pointer_transition_state.cursor);
         if (poll.current_focus_epoch < g_host_pointer_transition_state.focus_epoch) {
-            throw std::runtime_error("host pointer focus epoch regressed");
+            g_host_pointer_transition_state.focus_epoch = poll.current_focus_epoch;
+            resync_host_pointer_journal("focus epoch went back", poll.latest_sequence, current);
+            sample = {};
+            drain_completed = true;
+            break;
         }
         if (poll.current_focus_epoch > g_host_pointer_transition_state.focus_epoch) {
             // Focus cancellation is authoritative even while older edges are queued. Those edges retire
@@ -508,15 +532,19 @@ HostPointerButtonSample consume_host_pointer_button_transitions(
             break;
         }
         if (poll.result != HostPointerTransitionReadResult::Ready) {
-            throw std::runtime_error(
-                "host pointer transition provider returned an invalid result");
+            resync_host_pointer_journal("invalid read result", poll.latest_sequence, current);
+            sample = {};
+            drain_completed = true;
+            break;
         }
         const HostPointerTransition& transition = poll.transition;
         if (transition.sequence !=
                 g_host_pointer_transition_state.cursor + 1u ||
             transition.focus_epoch > poll.current_focus_epoch) {
-            throw std::runtime_error(
-                "host pointer transition sequence/epoch invariant failed");
+            resync_host_pointer_journal("sequence gap or edge from a later focus", poll.latest_sequence, current);
+            sample = {};
+            drain_completed = true;
+            break;
         }
 
         g_host_pointer_transition_state.cursor = transition.sequence;
@@ -553,8 +581,8 @@ HostPointerButtonSample consume_host_pointer_button_transitions(
         }
     }
     if (!drain_completed) {
-        throw std::runtime_error(
-            "host pointer transition provider did not terminate a bounded drain");
+        resync_host_pointer_journal("drain did not end", g_host_pointer_transition_state.cursor, current);
+        sample = {};
     }
 
     sample.left_button = g_host_pointer_transition_state.left_button;
@@ -619,8 +647,12 @@ std::size_t poll_native_xinput_pads(
         controller.buttons = state.Gamepad.wButtons;
         controller.left_trigger = state.Gamepad.bLeftTrigger;
         controller.right_trigger = state.Gamepad.bRightTrigger;
-        controller.left_x = galaxy::input::normalize_xinput_axis(state.Gamepad.sThumbLX, left_deadzone);
-        controller.left_y = galaxy::input::normalize_xinput_axis(state.Gamepad.sThumbLY, left_deadzone);
+        // One radial dead zone for the stick (P-073): a small push at an angle keeps its angle.
+        const galaxy::input::StickVector left = galaxy::input::apply_radial_deadzone(
+            galaxy::input::normalize_xinput_axis(state.Gamepad.sThumbLX, 0),
+            galaxy::input::normalize_xinput_axis(state.Gamepad.sThumbLY, 0), static_cast<float>(left_deadzone) / 32767.0f);
+        controller.left_x = left.x;
+        controller.left_y = left.y;
         controller.right_x = galaxy::input::normalize_xinput_axis(state.Gamepad.sThumbRX, 0);
         controller.right_y = galaxy::input::normalize_xinput_axis(state.Gamepad.sThumbRY, 0);
     }
@@ -957,6 +989,8 @@ public:
     std::uint64_t now_ms() override { return host_pointer_now_ms(); }
     std::uint64_t now_us() override { return controller_hid_now_us(); }
     bool injected(bool button) override { return native_pointer_input_injected(button); }
+    PresentCursor present_cursor() override { return &::galaxy::host::present_cursor; }
+    PresentCursor present_gyro() override { return &::galaxy::host::present_gyro; }
     PointerSample pointer(bool buttons_allowed, bool check_hover) override {
         const auto provider = g_host_pointer_provider.load(std::memory_order_acquire);
         if (provider == nullptr) return {};
@@ -994,7 +1028,8 @@ public:
                 false};
     }
     LookSample look() override {
-        // The mouse's own counts since the last sample (WM_INPUT): taken always, used only while a look holds it.
+        // The mouse's own counts since the last sample (WM_INPUT), asked only while a mod's look is on; they are counted
+        // only while the window holds the mouse for it (raw input is registered then alone).
         const galaxy::input::RawMouseMotion motion = sample_native_raw_mouse();
         LookSample sample;
         sample.mouse_x = static_cast<float>(motion.x);
@@ -1021,32 +1056,11 @@ private:
     bool focused_;
 };
 
-// A mod's first-person look holds the mouse (LiveControlsResult::mouse_look): the cursor kept in the middle of the
-// window's picture (Windows gives up a clip whenever the window loses the front, so it is set again each sample while
-// held); the window already hides it over the picture. Its counts come from WM_INPUT (raw_mouse_win32).
+// A mod's first-person look holds the mouse (LiveControlsResult::mouse_look). The game's thread only says whether the
+// look wants it; the window's thread holds and gives it back (host_window_win32.cpp apply_mouse_look), at its own
+// messages too, so a minimised or held game, a hang or a quit never leaves the cursor clipped (M-061).
 void hold_mouse_for_look(HWND window, bool hold) {
-    static bool s_held = false;
-    if (hold && window != nullptr) {
-        RECT client{};
-        POINT centre{};
-        if (GetClientRect(window, &client)) {
-            centre.x = (client.left + client.right) / 2;
-            centre.y = (client.top + client.bottom) / 2;
-            if (ClientToScreen(window, &centre)) {
-                const RECT box{centre.x - 8, centre.y - 8, centre.x + 8, centre.y + 8};
-                RECT now{};
-                if (!s_held || !GetClipCursor(&now) || !EqualRect(&now, &box)) {
-                    (void)ClipCursor(&box);
-                }
-                s_held = true;
-                return;
-            }
-        }
-    }
-    if (s_held) {
-        (void)ClipCursor(nullptr);
-        s_held = false;
-    }
+    want_native_mouse_look(hold && window != nullptr);
 }
 
 // The live controls as the player's input: the bindings of every connected controller and of the keyboard and mouse,
@@ -1207,10 +1221,8 @@ galaxy::input::PlayerInput native_game_input(
         star_pointer_mode >= 0 && static_cast<std::uint32_t>(star_pointer_mode) < galaxy::input::kStarPointerModeCount
         ? galaxy::input::play_context_from_star_pointer_mode(static_cast<std::uint32_t>(star_pointer_mode))
         : galaxy::input::PlayContext::Play;
-    const galaxy::input::tilt::Section section = tilt_section == 1u ? galaxy::input::tilt::Section::StarBall
-        : tilt_section == 2u ? galaxy::input::tilt::Section::Ray
-        : galaxy::input::tilt::Section::None;
-    return build_live_input(current_frame, galaxy::get_runtime_input_mode_state(), context, section);
+    return build_live_input(current_frame, galaxy::get_runtime_input_mode_state(), context,
+                            galaxy::input::tilt::section_of(tilt_section));
 }
 
 void native_game_rumble(std::uint8_t strength, std::int32_t star_pointer_mode) noexcept {
@@ -1237,5 +1249,52 @@ void publish_rumble_for_mode(std::uint8_t strength, std::optional<std::uint32_t>
 
 }  // namespace
 
+// The pointer drawn at the picture's moment (G2.6, host_input.h): the cursor read now, through the same projection the
+// controls' sample takes.
+bool present_cursor(float& x, float& y) noexcept {
+    POINT position{};
+    HWND window = nullptr;
+    if (!current_process_runtime_window(window) || window == nullptr || !GetCursorPos(&position)) {
+        return false;
+    }
+    RECT client{};
+    if (!ScreenToClient(window, &position) || !GetClientRect(window, &client)) {
+        return false;
+    }
+    const int width = client.right - client.left, height = client.bottom - client.top;
+    if (width <= 1 || height <= 1 || position.x < 0 || position.y < 0 || position.x >= width || position.y >= height) {
+        return false;
+    }
+    const galaxy::input::NativeMousePointerProjection projected = project_client_mouse_pointer(
+        true, true, true, static_cast<int>(position.x), static_cast<int>(position.y), width, height);
+    if (!projected.visible) {
+        return false;
+    }
+    x = projected.x;
+    y = projected.y;
+    return true;
+}
+
+// The controllers' gyro turns since the controls last took them, read without taking them.
+bool present_gyro(float& x, float& y) noexcept {
+    thread_local std::vector<HidPadState> pads = [] {
+        std::vector<HidPadState> room;
+        room.reserve(8);
+        return room;
+    }();
+    pads.clear();
+    (void)read_hid_pads(pads, false);
+    bool any = false;
+    x = 0.0f;
+    y = 0.0f;
+    for (const HidPadState& pad : pads) {
+        if (pad.imu_live && !pad.gyro_missing) {
+            x += pad.gyro_x;
+            y += pad.gyro_y;
+            any = true;
+        }
+    }
+    return any;
+}
 
 }  // namespace galaxy::host

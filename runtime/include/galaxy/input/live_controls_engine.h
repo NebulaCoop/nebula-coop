@@ -8,6 +8,10 @@
 #include <optional>
 #include <span>
 
+namespace galaxy::host {
+struct MenuFinger;
+}
+
 namespace galaxy::host::controls {
 // One controller this sample: unified pad sample plus its motion output.
 struct LivePad {
@@ -56,7 +60,16 @@ struct LookSample {
 class LiveControlsHost {
 public:
     virtual ~LiveControlsHost() = default;
-    // Taken at every sample (so motion from before a look never arrives late); none by default.
+    // G2.6: what the render thread reads at a picture's moment for the pointer drawn there (host_input.h present_cursor,
+    // present_gyro, menu_finger); none by default (the step's place is drawn).
+    using PresentCursor = bool (*)(float& x, float& y) noexcept;
+    using PresentFinger = bool (*)(MenuFinger& out) noexcept;
+    virtual PresentCursor present_cursor() { return nullptr; }
+    virtual PresentCursor present_gyro() { return nullptr; }
+    virtual PresentFinger present_finger() { return nullptr; }
+    // A mod's look's motion since the last call, asked at each sample while a look is on and never otherwise (M-069). A
+    // host counts motion only while its window holds the mouse for the look, so none from before a look arrives late.
+    // None by default.
     virtual LookSample look() { return {}; }
     virtual std::uint64_t now_ms() = 0;
     virtual std::uint64_t now_us() = 0;

@@ -15,104 +15,13 @@ namespace {
     }
 }  // namespace
 
-bool WaveBank::setup(const WaveBankFile* pFile, u32 size, s32* pCurrent, u32* pLive, const u8** pData, u32* pDataBytes) {
-    if (size < sizeof(WaveBankFile) || pFile->mMagic != WaveBankFile::cMagic || pFile->mVersion != WaveBankFile::cVersion) {
-        return false;
-    }
-    const u32 bytes = sizeof(WaveBankFile) + pFile->mGroupCount * sizeof(WaveGroup) + pFile->mWaveCount * sizeof(WaveEntry) + pFile->mNameBytes;
-    if (bytes > size) {
-        return false;
-    }
-    mFile = pFile;
-    mGroups = after< WaveGroup >(pFile, sizeof(WaveBankFile));
-    mWaves = after< WaveEntry >(mGroups, pFile->mGroupCount * sizeof(WaveGroup));
-    mNames = after< char >(mWaves, pFile->mWaveCount * sizeof(WaveEntry));
-    mCurrent = pCurrent;
-    mLive = pLive;
-    mData = pData;
-    mDataBytes = pDataBytes;
-    for (u32 i = 0; i < pFile->mIdCount; i++) {
-        mCurrent[i] = -1;
-    }
-    for (u32 i = 0; i < pFile->mGroupCount; i++) {
-        mLive[i] = 0;
-        mData[i] = nullptr;
-        mDataBytes[i] = 0;
-    }
-    return true;
-}
-
-void WaveBank::activate(u32 group, const u8* pData, u32 bytes) {
-    if (group >= mFile->mGroupCount) {
-        return;
-    }
-    mData[group] = pData;
-    mDataBytes[group] = bytes;
-    mLive[group] = 1;
-    const WaveGroup& rGroup = mGroups[group];
-    for (u32 i = 0; i < rGroup.mCount; i++) {
-        const u32 wave = rGroup.mFirst + i;
-        mCurrent[mWaves[wave].mId] = static_cast< s32 >(wave);
-    }
-}
-
-void WaveBank::deactivate(u32 group) {
-    if (group >= mFile->mGroupCount || mLive[group] == 0) {
-        return;
-    }
-    mLive[group] = 0;
-    const WaveGroup& rGroup = mGroups[group];
-    for (u32 i = 0; i < rGroup.mCount; i++) {
-        const u32 wave = rGroup.mFirst + i;
-        const u32 id = mWaves[wave].mId;
-        if (mCurrent[id] != static_cast< s32 >(wave)) {
-            continue;
-        }
-        // The id falls back to another live group that holds it.
-        mCurrent[id] = -1;
-        for (u32 g = mFile->mGroupCount; g-- > 0;) {
-            if (mLive[g] == 0) {
-                continue;
-            }
-            for (u32 w = mGroups[g].mFirst; w < mGroups[g].mFirst + mGroups[g].mCount; w++) {
-                if (mWaves[w].mId == id) {
-                    mCurrent[id] = static_cast< s32 >(w);
-                    break;
-                }
-            }
-            if (mCurrent[id] >= 0) {
-                break;
-            }
-        }
-    }
-}
-
-const WaveEntry* WaveBank::find(u32 id, const u32** ppLive, const u8** ppWave, const u8** ppEnd) const {
-    if (id >= mFile->mIdCount || mCurrent[id] < 0) {
-        return nullptr;
-    }
-    const u32 wave = static_cast< u32 >(mCurrent[id]);
-    u32 group = 0;
-    while (group + 1 < mFile->mGroupCount && wave >= mGroups[group].mFirst + mGroups[group].mCount) {
-        group++;
-    }
-    const u8* data = mData[group];
-    if (data == nullptr) {
-        return nullptr;
-    }
-    *ppLive = &mLive[group];
-    *ppWave = data + mWaves[wave].mOffset;
-    *ppEnd = data + mDataBytes[group];
-    return &mWaves[wave];
-}
-
 bool SoundBank::setup(const BankFile* pFile, u32 size, OscData* pOscs) {
     if (size < sizeof(BankFile) || pFile->mMagic != BankFile::cMagic || pFile->mVersion != BankFile::cVersion) {
         return false;
     }
-    const u32 bytes = sizeof(BankFile) + pFile->mProgramCount * sizeof(BankProgram) + pFile->mKeyCount * sizeof(BankKey) +
-                      pFile->mVeloCount * sizeof(BankVelo) + pFile->mPercCount * sizeof(BankPerc) + pFile->mEffectCount * sizeof(BankEffect) +
-                      pFile->mOscCount * sizeof(BankOsc) + pFile->mPointBytes;
+    const u64 bytes = sizeof(BankFile) + u64(pFile->mProgramCount) * sizeof(BankProgram) + u64(pFile->mKeyCount) * sizeof(BankKey) +
+                      u64(pFile->mVeloCount) * sizeof(BankVelo) + u64(pFile->mPercCount) * sizeof(BankPerc) +
+                      u64(pFile->mEffectCount) * sizeof(BankEffect) + u64(pFile->mOscCount) * sizeof(BankOsc) + pFile->mPointBytes;
     if (bytes > size) {
         return false;
     }
@@ -275,7 +184,8 @@ bool SoundBanks::prepareNote(const SoundBank* pBank, const WaveBank* pWaves, s32
         return false;
     }
     pNote->mPriority = priority;
-    pNote->mFormat = entry->mFormat;
+    pNote->mPlayable = entry->mPlayable != 0;
+    pNote->mCategory = entry->mCategory;
     pNote->mBaseKey = entry->mBaseKey;
     pNote->mLoop = entry->mLoop;
     pNote->mLoopStart = entry->mLoopStart;

@@ -1,4 +1,5 @@
 #include "Game/System/LumaContentModel.hpp"
+#include "Game/System/LumaModEnum.hpp"
 
 #include "Game/LiveActor/LiveActor.hpp"
 #include "Game/LiveActor/LodCtrl.hpp"
@@ -11,6 +12,7 @@
 #include "Game/System/LumaCore.hpp"
 #include "Game/System/LumaModLog.hpp"
 #include "Game/System/NebulaArena.hpp"
+#include "Game/System/LumaTable.hpp"
 #include "Game/System/ResourceHolder.hpp"
 #include "Game/Util/FileUtil.hpp"
 #include "Game/Util/FixedPosition.hpp"
@@ -339,6 +341,28 @@ namespace luma {
                 }
 
                 // A dead part for this host, model, follow and joint, or a new one, placed by `rOffset` and `rTurn`.
+                // A part used again starts as a new one (M-089): every colour set_param writes (the registers and
+                // constants of its own material copies) back to the model file's, so no earlier handle's, of this mod
+                // or another, shows on the new one.
+                void freshColours(PartsModel* pActor) {
+                    Model* const pModel = MR::getModel(pActor);
+                    if (pModel == nullptr) {
+                        return;
+                    }
+                    const ModelData* const pData = pModel->getModelData();
+                    for (u32 i = 0; i < pData->getMaterialCount(); i++) {
+                        const Material* const pShared = pData->getMaterialAt(i);
+                        Material* const pOwn = pModel->getMaterial(i);
+                        if (pOwn == pShared) {
+                            continue;  // never written: the file's own
+                        }
+                        for (u32 n = 0; n < 4; n++) {
+                            pOwn->mSources.setRegister(n, pShared->mSources.getRegister(n));
+                            pOwn->mSources.setConstant(n, pShared->mSources.getConstant(n));
+                        }
+                    }
+                }
+
                 Part* partFor(LiveActor* pHost, const char* pArchive, u32 follow, const char* pJoint, const Vec3f& rOffset,
                               const Vec3f& rTurn, bool* pReused) {
                     *pReused = false;
@@ -349,11 +373,13 @@ namespace luma {
                             p->actor->mFixedPosition->mLocalRotate = rTurn;
                             p->actor->makeActorAppeared();
                             MR::showModelIfHidden(p->actor);
+                            freshColours(p->actor);
                             if (p->low != nullptr) {
                                 // Dead until the frame finds the host's far model drawn.
                                 p->low->actor->mFixedPosition->mLocalTrans = rOffset;
                                 p->low->actor->mFixedPosition->mLocalRotate = rTurn;
                                 MR::showModelIfHidden(p->low->actor);
+                                freshColours(p->low->actor);
                             }
                             *pReused = true;
                             return p;
@@ -396,7 +422,31 @@ namespace luma {
 
                 // ---- Facts (harness only) ----
 
-                void attachFact(const Attached& rAttached, const char* pName, u32 follow, const char* pJoint, bool placeholder) {
+                // The registers and constants of the part's material copies that are not the model file's (harness).
+                u32 keptColours(const Part* pPart) {
+                    if (pPart == nullptr) {
+                        return 0;
+                    }
+                    Model* const pModel = MR::getModel(pPart->actor);
+                    if (pModel == nullptr) {
+                        return 0;
+                    }
+                    const ModelData* const pData = pModel->getModelData();
+                    u32 kept = 0;
+                    for (u32 i = 0; i < pData->getMaterialCount(); i++) {
+                        const Material* const pShared = pData->getMaterialAt(i);
+                        const Material* const pOwn = pModel->getMaterial(i);
+                        for (u32 n = 0; pOwn != pShared && n < 4; n++) {
+                            kept += memcmp(pOwn->mSources.getRegister(n), pShared->mSources.getRegister(n), 4 * sizeof(f32)) != 0 ? 1u : 0u;
+                            kept += memcmp(pOwn->mSources.getConstant(n), pShared->mSources.getConstant(n), 4 * sizeof(f32)) != 0 ? 1u : 0u;
+                        }
+                    }
+                    return kept;
+                }
+
+                // Kept out of line: its texts (about 1.6 KiB) inlined into svcAttach would take that frame past 4 KiB, which
+                // needs a stack probe the module does not have (native/CMakeLists.txt); the players' profiled link inlines it.
+                __attribute__((noinline)) void attachFact(const Attached& rAttached, const char* pName, u32 follow, const char* pJoint, bool placeholder) {
                     char mod[160];
                     char name[300];
                     char joint[160];
@@ -407,7 +457,7 @@ namespace luma {
                     char json[1024];
                     nebula_snprintf(json, sizeof(json),
                                     "{\"mod\":%s,\"model\":%s,\"follow\":\"%s\",\"joint\":%s,\"placeholder\":%s,\"drawn\":%s,\"joints\":%u,"
-                                    "\"mapped\":%u,\"reused\":%s,\"levels\":[%s]}",
+                                    "\"mapped\":%u,\"reused\":%s,\"kept_colours\":%u,\"levels\":[%s]}",
                                     mod, name, followName(follow), joint, placeholder ? "true" : "false", pPart != nullptr ? "true" : "false",
                                     pPart != nullptr ? MR::getModelData(pPart->actor)->getJointCount() : 0u, [pPart]() {
                                         u32 mapped = 0;
@@ -416,7 +466,8 @@ namespace luma {
                                         }
                                         return mapped;
                                     }(),
-                                    rAttached.reused ? "true" : "false", pPart != nullptr && pPart->low != nullptr ? "\"Low\"" : "");
+                                    rAttached.reused ? "true" : "false", keptColours(pPart),
+                                    pPart != nullptr && pPart->low != nullptr ? "\"Low\"" : "");
                     char key[48];
                     nebula_snprintf(key, sizeof(key), "model.attach.%llu", static_cast< unsigned long long >(rAttached.handle));
                     luma::modlog::fact(key, json);
@@ -525,18 +576,41 @@ namespace luma {
 
                 // ---- The service ----
 
-                int32_t svcAttach(const LumaMod* pMod, LumaActor actor, LumaModelName name, LumaContentModelFollow follow,
-                                  const char* pJoint, const LumaPlace* pPlace, LumaContentModel* pOut) {
+                int32_t svcAttach(const LumaMod* pMod, LumaActor actor, LumaModelName nameGiven, LumaContentModelFollow follow,
+                                  const char* pJointGiven, const LumaPlace* pPlaceGiven, LumaContentModel* pOut) {
                     const char* const pWhere = "content.model.attach";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
                     }
-                    LiveActor* const pHost = static_cast< LiveActor* >(actor);
-                    const u32 followed = static_cast< u32 >(follow);
+                    // The mod's actor, texts, place and out through the scene's actor list and the kernel (M-029).
+                    char nameText[1024];
+                    const char* const name = nameGiven != nullptr ? nameText : nullptr;
+                    if (nameGiven != nullptr && luma_text_in(sKernel, pMod, nameGiven, nameText) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "model", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    char pJointText[1024];
+                    const char* const pJoint = pJointGiven != nullptr ? pJointText : nullptr;
+                    if (pJointGiven != nullptr && luma_text_in(sKernel, pMod, pJointGiven, pJointText) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "joint", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    LumaPlace pPlaceCopy = {};
+                    const LumaPlace* const pPlace = pPlaceGiven != nullptr ? &pPlaceCopy : nullptr;
+                    if (pPlaceGiven != nullptr) {
+                        uint32_t pPlaceSize = 0;
+                        if (luma_struct_size(sKernel, pMod, pPlaceGiven, &pPlaceSize) != LUMA_OK ||
+                            luma_struct_in(sKernel, pMod, pPlaceGiven, pPlaceSize, &pPlaceCopy) != LUMA_OK) {
+                            report(pMod, pWhere, 101u, "place", nullptr, nullptr);
+                            return LUMA_E_ARGUMENT;
+                        }
+                    }
+                    LiveActor* const pHost = lumacore::liveActorOf(actor);
+                    const u32 followed = modEnum(follow);
                     const char* pWrong = pHost == nullptr                                    ? "actor"
                                          : name == nullptr || name[0] == 0                   ? "model"
                                          : followed > LUMA_CONTENT_MODEL_SKELETON            ? "follow"
-                                         : pOut == nullptr                                    ? "out"
+                                         : luma_out_ready(sKernel, pMod, pOut) != LUMA_OK    ? "out"
                                                                                               : nullptr;
                     if (pWrong == nullptr && (!lumacore::isA(lumacore::classOf(pHost), lumacore::kClassId< LiveActor >) ||
                                               MR::isDead(pHost) || pHost->mModelManager == nullptr)) {
@@ -628,7 +702,7 @@ namespace luma {
                     if (luma::modlog::facts()) {
                         attachFact(rAttached, placeholder ? cPlaceholder : name, followed, pJoint, placeholder);
                     }
-                    *pOut = rAttached.handle;
+                    (void)luma_value_out(sKernel, pMod, pOut, rAttached.handle);
                     return LUMA_OK;
                 }
 
@@ -681,22 +755,35 @@ namespace luma {
                         report(pMod, pWhere, 101u, "parts", nullptr, nullptr);
                         return LUMA_E_ARGUMENT;
                     }
+                    // Each of the mod's parts through the kernel (M-029): its size read, the two names written.
                     for (u32 i = 0; i < count; i++) {
-                        if (pParts[i].size < sizeof(LumaPlayerPart)) {
+                        uint32_t size = 0;
+                        if (luma_struct_size(sKernel, pMod, &pParts[i], &size) != LUMA_OK) {
+                            report(pMod, pWhere, 101u, "parts", nullptr, nullptr);
+                            return LUMA_E_ARGUMENT;
+                        }
+                        if (size < sizeof(LumaPlayerPart)) {
                             char found[16];
                             char expected[16];
-                            nebula_snprintf(found, sizeof(found), "%u", pParts[i].size);
+                            nebula_snprintf(found, sizeof(found), "%u", size);
                             nebula_snprintf(expected, sizeof(expected), "%u", static_cast< u32 >(sizeof(LumaPlayerPart)));
                             report(pMod, pWhere, 103u, "LumaPlayerPart", found, expected);
                             return LUMA_E_ARGUMENT;
                         }
                     }
+                    if (pTotal != nullptr && luma_out_ready(sKernel, pMod, pTotal) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "total", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
                     for (u32 i = 0; i < count && i < cPlayerPartCount; i++) {
-                        pParts[i].name = cPlayerParts[i].name;
-                        pParts[i].joint = cPlayerParts[i].joint;
+                        const char* const names[2] = {cPlayerParts[i].name, cPlayerParts[i].joint};
+                        if (sKernel->copy_out(pMod, &pParts[i].name, names, sizeof(names)) != LUMA_OK) {
+                            report(pMod, pWhere, 101u, "parts", nullptr, nullptr);
+                            return LUMA_E_ARGUMENT;
+                        }
                     }
                     if (pTotal != nullptr) {
-                        *pTotal = cPlayerPartCount;
+                        (void)luma_value_out(sKernel, pMod, pTotal, uint32_t(cPlayerPartCount));
                     }
                     return LUMA_OK;
                 }
@@ -723,13 +810,14 @@ namespace luma {
                     (void)luma::modlog::add(entry, "Content.MissingParam");
                 }
 
-                // The place (0 to 6, the material's rows: NEBULA_ROW_REGISTER 0-2, NEBULA_ROW_CONSTANT 3-6) the cook's
+                // The place (0 to 6: the registers 0-2, the constant colours 3-6) the cook's
                 // <model>.params gives the material's parameter; -1: none (no file, not the cook's table, no row).
                 s32 paramPlace(const ResourceHolder* pHolder, const char* pModel, const char* pMaterial, const char* pParam) {
                     char file[300];
                     nebula_snprintf(file, sizeof(file), "%s.params", pModel);
-                    const void* const pFile = pHolder->findFile(file);
-                    if (pFile == nullptr || memcmp(pFile, "NTBL", 4) != 0) {
+                    u32 length = 0;
+                    const void* const pFile = luma::holderFile(pHolder, file, &length);
+                    if (pFile == nullptr || !luma::tableFits(pFile, length)) {  // every cell inside the file (M-088)
                         return -1;
                     }
                     ::Table table;
@@ -772,31 +860,43 @@ namespace luma {
                         return -1;
                     }
                     Material* const pOwn = pModel->ownMaterial(index);
-                    const auto held = [](f32 value, f32 low, f32 high) {
-                        const f32 steps = std::round(value * 255.0f);
-                        return steps < low ? low : steps > high ? high : steps;
-                    };
+                    // The floats as given (R3.11): not rounded to 255ths, not held to the console's register ranges.
+                    f32 color[4];
+                    for (u32 c = 0; c < 4; c++) {
+                        color[c] = pRgba[c];
+                    }
                     if (place < 3) {
-                        NebulaColor16* const pColor = pOwn->getRegisterColor(static_cast< u32 >(place));
-                        pColor->r = static_cast< s16 >(held(pRgba[0], -1024.0f, 1023.0f));
-                        pColor->g = static_cast< s16 >(held(pRgba[1], -1024.0f, 1023.0f));
-                        pColor->b = static_cast< s16 >(held(pRgba[2], -1024.0f, 1023.0f));
-                        pColor->a = static_cast< s16 >(held(pRgba[3], -1024.0f, 1023.0f));
+                        pOwn->mSources.setRegister(static_cast< u32 >(place), color);
                     } else {
-                        NebulaColor8* const pColor = pOwn->getConstantColor(static_cast< u32 >(place - 3));
-                        pColor->r = static_cast< u8 >(held(pRgba[0], 0.0f, 255.0f));
-                        pColor->g = static_cast< u8 >(held(pRgba[1], 0.0f, 255.0f));
-                        pColor->b = static_cast< u8 >(held(pRgba[2], 0.0f, 255.0f));
-                        pColor->a = static_cast< u8 >(held(pRgba[3], 0.0f, 255.0f));
+                        pOwn->mSources.setConstant(static_cast< u32 >(place - 3), color);
                     }
                     return place;
                 }
 
-                int32_t svcSetParam(const LumaMod* pMod, LumaContentModel model, const char* pMaterial, const char* pParam,
-                                    const float* pRgba) {
+                int32_t svcSetParam(const LumaMod* pMod, LumaContentModel model, const char* pMaterialGiven,
+                                    const char* pParamGiven, const float* pRgbaGiven) {
                     const char* const pWhere = "content.model.set_param";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
+                    }
+                    // The mod's texts and colour through the kernel (M-029).
+                    char pMaterialText[1024];
+                    const char* const pMaterial = pMaterialGiven != nullptr ? pMaterialText : nullptr;
+                    if (pMaterialGiven != nullptr && luma_text_in(sKernel, pMod, pMaterialGiven, pMaterialText) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "material", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    char pParamText[1024];
+                    const char* const pParam = pParamGiven != nullptr ? pParamText : nullptr;
+                    if (pParamGiven != nullptr && luma_text_in(sKernel, pMod, pParamGiven, pParamText) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "param", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    float rgba[4];
+                    const float* const pRgba = pRgbaGiven != nullptr ? rgba : nullptr;
+                    if (pRgbaGiven != nullptr && sKernel->copy_in(pMod, rgba, pRgbaGiven, sizeof(rgba)) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "rgba", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
                     }
                     Attached* const pAttached = attachedOf(pMod, model);
                     if (pAttached == nullptr) {

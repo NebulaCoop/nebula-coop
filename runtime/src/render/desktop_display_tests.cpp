@@ -145,6 +145,22 @@ void placing_again() {
     check(!must_place(full, full_larger, false), "full screen: a windowed size that changed is not a reason");
 }
 
+// P-356: a size the player gives the window and keeps is the windowed size, once; the placed size and its rounding are not.
+void the_players_size() {
+    HandSize hand;
+    check(!hand.step(0u, 1280u, 720u, 1280u, 720u, true), "the placed size is not the player's");
+    check(!hand.step(10u, 1281u, 719u, 1280u, 720u, true) && !hand.step(900u, 1281u, 719u, 1280u, 720u, true),
+          "the system's rounding of the placed size is not a choice");
+    check(!hand.step(1000u, 1500u, 800u, 1280u, 720u, true), "a new size is watched first");
+    check(!hand.step(1200u, 1600u, 900u, 1280u, 720u, true), "a drag goes on");
+    check(!hand.step(1600u, 1600u, 900u, 1280u, 720u, true), "not yet settled");
+    const auto kept = hand.step(1700u, 1600u, 900u, 1280u, 720u, true);
+    check(kept && kept->first == 1600u && kept->second == 900u, "a size held for half a second is kept");
+    check(!hand.step(2500u, 1600u, 900u, 1280u, 720u, true), "kept once");
+    check(!hand.step(3000u, 1600u, 900u, 1280u, 720u, false) && !hand.step(3600u, 1600u, 900u, 1280u, 720u, false),
+          "a maximised or full screen window's size is not the windowed size");
+}
+
 void placing() {
     std::vector<Display> displays{plain("Main", 0, true, 2560, 1440), plain("Side", 2560, false, 1920, 1080)};
     const auto ids = display_ids(displays);
@@ -179,6 +195,22 @@ void full_screen_pixels() {
     check(fullscreen_pixels({0u, 0u}, {1281u, 720u}, 1.5) == Pixels{1281u, 720u}, "a display of unknown size changes nothing");
 }
 
+// The start check's window size (P-345 on KDE's Wayland at 150 %, a 2560 x 1600 panel at 240 Hz): full screen, SDL gave
+// 2561 x 1601 pixels (1707 x 1067 points times 1.5) where the host's swap chain was the display's 2560 x 1600, and the check
+// ended with 7. Full screen holds the swap chain to the display's pixels; a window, and a size past rounding, to SDL's.
+void start_check_window_pixels() {
+    const Pixels panel{2560u, 1600u};
+    check(expected_window_pixels(true, panel, {2561u, 1601u}, 1.5) == panel,
+          "full screen at 150 %: the display's 2560 x 1600, not SDL's 2561 x 1601");
+    check(expected_window_pixels(true, {3840u, 2160u}, {3840u, 2160u}, 2.0) == Pixels{3840u, 2160u},
+          "full screen at a whole scale: the same either way");
+    check(expected_window_pixels(false, panel, {2561u, 1601u}, 1.5) == Pixels{2561u, 1601u},
+          "a window (not full screen) is held to SDL's pixels");
+    check(expected_window_pixels(true, {3840u, 2160u}, {1920u, 1080u}, 2.0) == Pixels{1920u, 1080u},
+          "a swap chain of the points (P-345's own fault) is still caught: SDL's pixels are far from the display's");
+    check(expected_window_pixels(true, {}, {2561u, 1601u}, 1.5) == Pixels{2561u, 1601u}, "a display of unknown size: SDL's");
+}
+
 void the_pointer() {
     check(os_cursor_hidden(true, false), "hidden while the game's window has the focus");
     check(!os_cursor_hidden(false, false), "shown when the window loses the focus (another program, a system dialog)");
@@ -196,8 +228,10 @@ int main() {
         choosing();
         the_choice();
         placing_again();
+        the_players_size();
         placing();
         full_screen_pixels();
+        start_check_window_pixels();
         the_pointer();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';

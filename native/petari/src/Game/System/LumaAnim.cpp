@@ -1,4 +1,5 @@
 #include "Game/System/LumaAnim.hpp"
+#include "Game/System/LumaGrowTable.hpp"
 
 #include "Game/Animation/XanimePlayer.hpp"
 #include "Game/LiveActor/LiveActor.hpp"
@@ -7,6 +8,7 @@
 #include "Game/System/LumaContentModel.hpp"
 #include "Game/System/LumaCore.hpp"
 #include "Game/System/LumaModLog.hpp"
+#include "Game/System/LumaTable.hpp"
 #include "Game/System/ResourceHolder.hpp"
 #include "Game/Util/HashUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
@@ -40,8 +42,6 @@
 namespace luma {
     namespace anim {
         namespace {
-            const u32 kMostOpen = LUMA_ANIM_MOST_PLAYS * 8u;  // across mods
-            const u32 kMostEvents = kMostOpen * 4u;          // marks and ends waiting or being given, across mods
             const u32 cMissingAnimationCode = 627;            // content's block (references.md 6)
             const u32 cEventPastEndCode = 670;
             const u32 kClipMost = 128;                        // a clip name's bytes with its 0
@@ -86,11 +86,14 @@ namespace luma {
             };
 
             const LumaServiceKernel* sKernel = nullptr;
-            Play sPlays[kMostOpen];
-            u32 sHigh = 0;  // slots below are in use or were
+            // Plays and events of every mod, as many as memory holds (M-087): a mod is refused only at its own
+            // LUMA_ANIM_MOST_PLAYS, never for what other mods hold; an event (an END among them) is lost only when no
+            // memory is left, and then reported. Entries never move (a posted event's node is the kernel's).
+            luma::GrowTable< Play > sPlays;
+            u32 sHigh = 0;  // slots below are in use or were (all reserved)
             u32 sLive = 0;  // plays going
             LumaHandle sNextHandle = 0;
-            Event sEvents[kMostEvents];
+            luma::GrowTable< Event > sEvents;
 
             // ---- Calls ----
 
@@ -155,8 +158,8 @@ namespace luma {
                     return nullptr;
                 }
                 for (u32 i = 0; i < sHigh; i++) {
-                    if (sPlays[i].handle == handle) {
-                        return sPlays[i].mod == pMod ? &sPlays[i] : nullptr;
+                    if (sPlays.at(i).handle == handle) {
+                        return sPlays.at(i).mod == pMod ? &sPlays.at(i) : nullptr;
                     }
                 }
                 return nullptr;
@@ -331,11 +334,18 @@ namespace luma {
                 if (rPlay.fn == nullptr) {
                     return;
                 }
-                for (u32 i = 0; i < kMostEvents; i++) {
-                    Event& rEvent = sEvents[i];
-                    if (rEvent.busy) {
-                        continue;
+                const u32 reserved = sEvents.reserved();
+                Event* pFree = nullptr;
+                for (u32 i = 0; i < reserved && pFree == nullptr; i++) {
+                    if (!sEvents.at(i).busy) {
+                        pFree = &sEvents.at(i);
                     }
+                }
+                if (pFree == nullptr) {
+                    pFree = sEvents.reserve(reserved);
+                }
+                if (pFree != nullptr) {
+                    Event& rEvent = *pFree;
                     rEvent.busy = true;
                     rEvent.node.mod = rPlay.mod;
                     rEvent.node.deliver = deliverEvent;
@@ -358,7 +368,8 @@ namespace luma {
                     }
                     return;
                 }
-                nebula_log("anim: no room for an event of %s; it is not given\n", sKernel->mod_id(rPlay.mod));
+                // No memory for one more: the mod is told in its log (its END may be the one lost).
+                report(rPlay.mod, "anim", 104u, "memory", nullptr, nullptr);
             }
 
             // `pName`: an event row's name (null: one of the mod's own marks).
@@ -390,11 +401,12 @@ namespace luma {
                 }
                 char file[kClipMost + 8];
                 nebula_snprintf(file, sizeof(file), "%s.events", pClip);
-                const void* const pFile = pHolder->findFile(file);
+                u32 length = 0;
+                const void* const pFile = luma::holderFile(pHolder, file, &length);
                 if (pFile == nullptr) {
                     return nullptr;
                 }
-                if (memcmp(pFile, "NTBL", 4) != 0) {
+                if (!luma::tableFits(pFile, length)) {  // every cell inside the file: read each frame after (M-088)
                     nebula_log("anim: %s's %s is not a cooked table; its events are not given\n", sKernel->mod_id(pMod), file);
                     return nullptr;
                 }
@@ -453,15 +465,34 @@ namespace luma {
                 }
                 rPlay = Play();
                 sLive--;
-                while (sHigh > 0 && sPlays[sHigh - 1].handle == 0) {
+                while (sHigh > 0 && sPlays.at(sHigh - 1).handle == 0) {
                     sHigh--;
                 }
             }
 
             // ---- The service ----
 
+            // pClip: the kernel's copy (svcPlay, svcPlayOnModel); how, its marks and out are the mod's (M-029).
             s32 playOn(const LumaMod* pMod, const char* pWhere, LiveActor* pActor, LumaHandle model, const char* pClip,
-                       const LumaAnimHow* pHow, LumaEventFn fn, void* pUser, LumaAnimPlay* pOut) {
+                       const LumaAnimHow* pHowGiven, LumaEventFn fn, void* pUser, LumaAnimPlay* pOut) {
+                LumaAnimHow pHowCopy = {};
+                const LumaAnimHow* const pHow = pHowGiven != nullptr ? &pHowCopy : nullptr;
+                if (pHowGiven != nullptr) {
+                    uint32_t pHowSize = 0;
+                    if (luma_struct_size(sKernel, pMod, pHowGiven, &pHowSize) != LUMA_OK ||
+                        luma_struct_in(sKernel, pMod, pHowGiven, pHowSize, &pHowCopy) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "how", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                }
+                if (fn != nullptr && sKernel->mod_code(pMod, reinterpret_cast<const void*>(fn)) != 1) {
+                    report(pMod, pWhere, 101u, "fn", nullptr, nullptr);
+                    return LUMA_E_ARGUMENT;
+                }
+                if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "out", nullptr, nullptr);
+                    return LUMA_E_ARGUMENT;
+                }
                 LumaAnimHow how = {};
                 how.size = sizeof(how);
                 if (pHow != nullptr) {
@@ -475,6 +506,15 @@ namespace luma {
                     }
                     how = *pHow;
                 }
+                // The marks, copied (the mod's count checked below against the most).
+                float marks[LUMA_ANIM_MOST_MARKS];
+                if (how.mark_count != 0 && how.mark_count <= LUMA_ANIM_MOST_MARKS && how.marks != nullptr) {
+                    if (sKernel->copy_in(pMod, marks, how.marks, how.mark_count * sizeof(float)) != LUMA_OK) {
+                        report(pMod, pWhere, 101u, "marks", nullptr, nullptr);
+                        return LUMA_E_ARGUMENT;
+                    }
+                    how.marks = marks;
+                }
                 const f32 rate = how.rate == 0.0f ? 1.0f : how.rate;
                 const char* pWrong = pClip == nullptr || pClip[0] == 0             ? "clip"
                                      : strlen(pClip) >= kClipMost                  ? "clip"
@@ -484,7 +524,6 @@ namespace luma {
                                      : !(how.start >= 0.0f) || !std::isfinite(how.start) ? "start"
                                      : how.mark_count > LUMA_ANIM_MOST_MARKS       ? "marks"
                                      : how.mark_count != 0 && how.marks == nullptr ? "marks"
-                                     : pOut == nullptr                             ? "out"
                                                                                    : nullptr;
                 for (u32 i = 0; pWrong == nullptr && i < how.mark_count; i++) {
                     if (!std::isfinite(how.marks[i])) {
@@ -519,29 +558,30 @@ namespace luma {
                     return LUMA_E_ARGUMENT;
                 }
                 u32 open = 0;
-                u32 slot = kMostOpen;
-                for (u32 i = 0; i < kMostOpen; i++) {
-                    if (sPlays[i].handle == 0) {
-                        if (slot == kMostOpen) {
+                u32 slot = sHigh;  // a free one below, else the next (reserved or reserved now)
+                for (u32 i = 0; i < sHigh; i++) {
+                    if (sPlays.at(i).handle == 0) {
+                        if (slot == sHigh) {
                             slot = i;
                         }
-                        if (i >= sHigh) {
-                            break;
-                        }
-                    } else if (sPlays[i].mod == pMod) {
+                    } else if (sPlays.at(i).mod == pMod) {
                         open++;
                     }
                 }
-                if (open >= LUMA_ANIM_MOST_PLAYS || slot == kMostOpen) {
+                if (open >= LUMA_ANIM_MOST_PLAYS) {
                     char text[16];
-                    nebula_snprintf(text, sizeof(text), "%u", open >= LUMA_ANIM_MOST_PLAYS ? LUMA_ANIM_MOST_PLAYS : kMostOpen);
+                    nebula_snprintf(text, sizeof(text), "%u", LUMA_ANIM_MOST_PLAYS);
                     report(pMod, pWhere, 104u, text, nullptr, nullptr);
                     return LUMA_E_LIMIT;
                 }
+                if (sPlays.reserve(slot) == nullptr) {
+                    report(pMod, pWhere, 104u, "memory", nullptr, nullptr);
+                    return LUMA_E_MEMORY;
+                }
                 // Earlier plays on the actor of a kind this one starts are replaced (any mod's).
                 for (u32 i = 0; i < sHigh; i++) {
-                    if (sPlays[i].handle != 0 && sPlays[i].actor == pActor && (sPlays[i].kinds & kinds) != 0) {
-                        end(sPlays[i], LUMA_ANIM_REPLACED);
+                    if (sPlays.at(i).handle != 0 && sPlays.at(i).actor == pActor && (sPlays.at(i).kinds & kinds) != 0) {
+                        end(sPlays.at(i), LUMA_ANIM_REPLACED);
                     }
                 }
                 // The slot may be above sHigh now (the ends lowered it); it is free either way.
@@ -568,7 +608,7 @@ namespace luma {
                     }
                 }
 
-                Play& rPlay = sPlays[slot];
+                Play& rPlay = sPlays.at(slot);
                 rPlay = Play();
                 rPlay.handle = ++sNextHandle;
                 rPlay.mod = pMod;
@@ -672,7 +712,7 @@ namespace luma {
                         }
                     }
                 }
-                *pOut = rPlay.handle;
+                (void)luma_value_out(sKernel, pMod, pOut, rPlay.handle);
                 return LUMA_OK;
             }
 
@@ -681,13 +721,19 @@ namespace luma {
                        !MR::isDead(pActor) && pActor->mModelManager != nullptr;
             }
 
-            int32_t svcPlay(const LumaMod* pMod, LumaActor actor, const char* pClip, const LumaAnimHow* pHow, LumaEventFn fn,
+            int32_t svcPlay(const LumaMod* pMod, LumaActor actor, const char* pClipGiven, const LumaAnimHow* pHow, LumaEventFn fn,
                             void* pUser, LumaAnimPlay* pOut) {
                 const char* const pWhere = "anim.play";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
                 }
-                LiveActor* const pActor = static_cast< LiveActor* >(actor);
+                char pClipText[kClipMost];
+                const char* const pClip = pClipGiven != nullptr ? pClipText : nullptr;
+                if (pClipGiven != nullptr && luma_text_in(sKernel, pMod, pClipGiven, pClipText) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "clip", nullptr, nullptr);
+                    return LUMA_E_ARGUMENT;
+                }
+                LiveActor* const pActor = lumacore::liveActorOf(actor);
                 if (!isLiveActor(pActor)) {
                     report(pMod, pWhere, 101u, "actor", nullptr, nullptr);
                     return LUMA_E_ARGUMENT;
@@ -695,11 +741,17 @@ namespace luma {
                 return playOn(pMod, pWhere, pActor, 0, pClip, pHow, fn, pUser, pOut);
             }
 
-            int32_t svcPlayOnModel(const LumaMod* pMod, LumaContentModel model, const char* pClip, const LumaAnimHow* pHow,
+            int32_t svcPlayOnModel(const LumaMod* pMod, LumaContentModel model, const char* pClipGiven, const LumaAnimHow* pHow,
                                    LumaEventFn fn, void* pUser, LumaAnimPlay* pOut) {
                 const char* const pWhere = "anim.play_on_model";
                 if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                     return status;
+                }
+                char pClipText[kClipMost];
+                const char* const pClip = pClipGiven != nullptr ? pClipText : nullptr;
+                if (pClipGiven != nullptr && luma_text_in(sKernel, pMod, pClipGiven, pClipText) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "clip", nullptr, nullptr);
+                    return LUMA_E_ARGUMENT;
                 }
                 bool open = false;
                 LiveActor* const pPart = luma::content::model::partOf(pMod, model, &open);
@@ -752,11 +804,13 @@ namespace luma {
                 const FrameCtrl* const pCtrl = ctrlOf(pPlay->actor, pPlay->lead);
                 const f32 frame = pCtrl->getFrame();
                 const f32 last = static_cast< f32 >(pCtrl->getEnd());
-                if (pFrame != nullptr) {
-                    *pFrame = frame;
+                if (pFrame != nullptr && luma_value_out(sKernel, pMod, pFrame, frame) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "frame", nullptr, nullptr);
+                    return LUMA_E_ARGUMENT;
                 }
-                if (pLast != nullptr) {
-                    *pLast = last;
+                if (pLast != nullptr && luma_value_out(sKernel, pMod, pLast, last) != LUMA_OK) {
+                    report(pMod, pWhere, 101u, "last", nullptr, nullptr);
+                    return LUMA_E_ARGUMENT;
                 }
                 if (luma::modlog::facts()) {
                     char key[48];
@@ -783,8 +837,8 @@ namespace luma {
             void modGone(void* pUser, const LumaMod* pMod) {
                 (void)pUser;
                 for (u32 i = 0; i < sHigh; i++) {
-                    if (sPlays[i].handle != 0 && sPlays[i].mod == pMod) {
-                        end(sPlays[i], LUMA_ANIM_MOD);
+                    if (sPlays.at(i).handle != 0 && sPlays.at(i).mod == pMod) {
+                        end(sPlays.at(i), LUMA_ANIM_MOD);
                     }
                 }
             }
@@ -845,7 +899,7 @@ namespace luma {
                 return;
             }
             for (u32 i = 0; i < sHigh; i++) {
-                Play& rPlay = sPlays[i];
+                Play& rPlay = sPlays.at(i);
                 if (rPlay.handle == 0) {
                     continue;
                 }
@@ -888,7 +942,7 @@ namespace luma {
                 return;
             }
             for (u32 i = 0; i < sHigh; i++) {
-                Play& rPlay = sPlays[i];
+                Play& rPlay = sPlays.at(i);
                 if (rPlay.handle != 0 && static_cast< const char* >(static_cast< const void* >(rPlay.actor)) >= static_cast< const char* >(pStart) &&
                     static_cast< const char* >(static_cast< const void* >(rPlay.actor)) < static_cast< const char* >(pEnd)) {
                     end(rPlay, LUMA_ANIM_SCENE);

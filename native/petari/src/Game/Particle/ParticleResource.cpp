@@ -14,8 +14,11 @@
 #include "Game/Particle/ParticleKey.hpp"
 #include "Game/Particle/ParticleCore.hpp"
 #include "Game/Particle/ParticleResources.hpp"
+#include "Game/System/NebulaFrameClock.hpp"
 
 ParticleResource::ParticleResource() {
+    mBucketStamp = 0;
+    mBucket = 0;
     mpBaseShape = NULL;
     mpExtraShape = NULL;
     mpChildShape = NULL;
@@ -28,6 +31,8 @@ ParticleResource::ParticleResource() {
     mFieldBlockNum = 0;
     mUsrIdx = 0;
     mPlan = Plan();
+    mMaterialMade[0] = false;
+    mMaterialMade[1] = false;
 }
 
 namespace {
@@ -57,6 +62,21 @@ namespace {
     // Anim of a shape's animation type (0 normal .. 4 random).
     u8 animOf(u32 type) {
         return type <= 4 ? static_cast< u8 >(type + 1) : ParticleResource::Anim_None;
+    }
+
+    // The texture animation's type, as the cook normalises it (P-263, crates/nebula-import/src/cook/particles.rs
+    // texture_animation), for a file cooked elsewhere: Normal for Reverse over one key (one of no key is no animation,
+    // init's is_tex_anm).
+    u8 texAnimOf(const ParticleShape& rShape) {
+        const u8 anim = animOf(rShape.getTexAnmType());
+        return rShape.getTexAnmKeyNum() == 1 && anim == ParticleResource::Anim_Reverse ? ParticleResource::Anim_Normal : anim;
+    }
+
+    // The colour animation, as the cook normalises it (particles.rs color_animation): Normal for Reverse over a last
+    // frame of 0.
+    u8 clrAnimOf(const ParticleShape& rShape) {
+        const u8 anim = animOf(rShape.getClrAnmType());
+        return rShape.getClrAnmMaxFrm() == 0 && anim == ParticleResource::Anim_Reverse ? ParticleResource::Anim_Normal : anim;
     }
 
     // ScaleAnim of an extra shape's scale animation type (0 normal, 1 repeat, 2 reverse).
@@ -193,6 +213,17 @@ namespace {
         }
     }
 
+    // ParticleRebuildAxes' kind for a shape and stripe: a stripe's, else the direction shapes'.
+    u32 axisKind(u8 shape, u8 stripe) {
+        if (stripe == ParticleResource::Stripe_Plain) {
+            return 2;
+        }
+        if (stripe == ParticleResource::Stripe_Cross) {
+            return 3;
+        }
+        return shape == ParticleResource::Shape_Direction || shape == ParticleResource::Shape_RotDirection ? 1 : 0;
+    }
+
     void stripe(u8 kind, EmitterWork* pWork) {
         if (kind == ParticleResource::Stripe_Plain) {
             ParticleDrawStripe(pWork);
@@ -207,7 +238,8 @@ void ParticleResource::init() {
     const bool is_glbl_tex_anm = mpBaseShape->isGlblTexAnm();
     const bool is_prm_anm = mpBaseShape->isPrmAnm();
     const bool is_env_anm = mpBaseShape->isEnvAnm();
-    const bool is_tex_anm = mpBaseShape->isTexAnm();
+    // A texture animation of no key is none (P-263; the cook writes it so, a file cooked elsewhere may not).
+    const bool is_tex_anm = mpBaseShape->isTexAnm() && mpBaseShape->getTexAnmKeyNum() != 0;
     const bool is_tex_crd_anm = mpBaseShape->isTexCrdAnm();
     const bool is_prj_tex = mpBaseShape->isPrjTex();
     const bool is_enable_scale_anm = mpExtraShape != NULL && mpExtraShape->isEnableScaleAnm();
@@ -227,19 +259,19 @@ void ParticleResource::init() {
 
     // Each emitter frame: the texture and colour indices and colours when the whole emitter shares them.
     if (is_glbl_tex_anm && is_tex_anm) {
-        p.mEmitterTexIdx = animOf(mpBaseShape->getTexAnmType());
+        p.mEmitterTexIdx = texAnimOf(*mpBaseShape);
     }
     if (is_glbl_clr_anm) {
         p.mEmitterPrm = is_prm_anm;
         p.mEmitterEnv = is_env_anm;
         if (is_prm_anm || is_env_anm) {
-            p.mEmitterClrIdx = animOf(mpBaseShape->getClrAnmType());
+            p.mEmitterClrIdx = clrAnimOf(*mpBaseShape);
         }
     }
 
     // Each particle frame.
     if (!is_glbl_tex_anm && is_tex_anm) {
-        p.mTexIdx = animOf(mpBaseShape->getTexAnmType());
+        p.mTexIdx = texAnimOf(*mpBaseShape);
     }
     if (!base_type_5_6 && is_enable_alpha_anm) {
         p.mAlpha = is_enable_alpha_flick ? Alpha_Flick : Alpha_Anim;
@@ -248,7 +280,7 @@ void ParticleResource::init() {
         p.mPrm = is_prm_anm;
         p.mEnv = is_env_anm;
         if (is_prm_anm || is_env_anm) {
-            p.mClrIdx = animOf(mpBaseShape->getClrAnmType());
+            p.mClrIdx = clrAnimOf(*mpBaseShape);
         }
     } else {
         p.mColorCopy = true;
@@ -289,7 +321,6 @@ void ParticleResource::init() {
     } else {
         p.mTexCrd = TexCrd_Identity;
     }
-    p.mPosMtxCam = base_type_0_1;
     if (base_type_0_1 && !is_enable_scale_anm) {
         p.mSize = base_type == 0 ? Size_Point : Size_Line;
     }
@@ -327,7 +358,6 @@ void ParticleResource::init() {
     if (is_draw_child && child_type_5_6) {
         p.mChildStripe = mpChildShape->getType() == 5 ? Stripe_Plain : Stripe_Cross;
     }
-    p.mChildPosMtxCam = child_type_0_1;
     p.mChildPrmEnv = mpChildShape != NULL && !mpChildShape->isAlphaOutOn() && !mpChildShape->isAlphaInherited() &&
                      !mpChildShape->isColorInherited();
     if (is_draw_child && mpChildShape != NULL && !child_type_5_6) {
@@ -424,6 +454,13 @@ bool ParticleResource::calc(EmitterWork* work, EmitterCore* emtr) {
             child = childNext;
         }
 
+        // P-262: the base axis rebuilt once a step for the shapes that face along it; the draws only read it.
+        calcWorkData_d(work);
+        ParticleRebuildAxes(work, &emtr->mAlivePtclBase, mpBaseShape->getDirType(), axisKind(mPlan.mShape, mPlan.mStripe));
+        if (mpChildShape != NULL) {
+            ParticleRebuildAxes(work, &emtr->mAlivePtclChld, mpChildShape->getDirType(), axisKind(mPlan.mChildShape, mPlan.mChildStripe));
+        }
+
         emtr->mTick++;
     }
 
@@ -434,7 +471,17 @@ void ParticleResource::draw(EmitterWork* work, EmitterCore* emtr) {
     work->mpEmtr = emtr;
     work->mpRes = this;
     work->mDrawCount = 0;
-    calcWorkData_d(work);
+    // P-149: the emitter's draw rotation and direction made at its first draw of a game frame, kept for its others.
+    if (emtr->mDrawWorkFrame != NebulaFrameClock::count() || !emtr->mDrawWorkMade) {
+        calcWorkData_d(work);
+        NebulaMtxCopy(work->mGlobalRot, emtr->mDrawRot);
+        emtr->mDrawDir = work->mGlobalEmtrDir;
+        emtr->mDrawWorkFrame = NebulaFrameClock::count();
+        emtr->mDrawWorkMade = true;
+    } else {
+        NebulaMtxCopy(emtr->mDrawRot, work->mGlobalRot);
+        work->mGlobalEmtrDir = emtr->mDrawDir;
+    }
     mpBaseShape->setPass(work);
     for (s32 i = 1; i <= emtr->getDrawTimes(); i++) {
         work->mDrawCount++;
@@ -447,7 +494,7 @@ void ParticleResource::draw(EmitterWork* work, EmitterCore* emtr) {
 }
 
 void ParticleResource::drawP(EmitterWork* work) {
-    ParticleDraw::setSource(MotionSignal::drawEmitter(this, work->mpEmtr, false));
+    ParticleDraw::setSource(MotionSignal::drawEmitter(work->mpEmtr, false));
     work->mpEmtr->clearStatus(0x80);
 
     work->mGlobalPtclScl.x = work->mpEmtr->mGlobalPScl.x * mpBaseShape->getBaseSizeX();
@@ -476,6 +523,8 @@ void ParticleResource::drawP(EmitterWork* work) {
     work->mpAlivePtcl = &work->mpEmtr->mAlivePtclBase;
     setPTev();
 
+    // The emitter's own colours first (P-150: none carries over from the emitter drawn before); its plan's follow.
+    ParticleRegistPrmEnv(work);
     switch (mPlan.mEmitterColor) {
     case EmitterColor_PrmEnv:
         ParticleRegistPrmEnv(work);
@@ -491,9 +540,6 @@ void ParticleResource::drawP(EmitterWork* work) {
         ParticleSetPointSize(work);
     } else if (mPlan.mSize == Size_Line) {
         ParticleSetLineWidth(work);
-    }
-    if (mPlan.mPosMtxCam) {
-        ParticleLoadPosMtxCam(work);
     }
     switch (mPlan.mTexCrd) {
     case TexCrd_Identity:
@@ -517,6 +563,8 @@ void ParticleResource::drawP(EmitterWork* work) {
     if (mPlan.mExTex) {
         ParticleLoadExTex(work);
     }
+    // The emitter's projection, once (the shapes take the corner's place in the view from the vertex stage).
+    ParticleDraw::projection(work);
     ParticleDrawEmitterCallBackB(work);
     stripe(mPlan.mStripe, work);
 
@@ -545,7 +593,7 @@ void ParticleResource::drawP(EmitterWork* work) {
 }
 
 void ParticleResource::drawC(EmitterWork* work) {
-    ParticleDraw::setSource(MotionSignal::drawEmitter(this, work->mpEmtr, true));
+    ParticleDraw::setSource(MotionSignal::drawEmitter(work->mpEmtr, true));
     work->mpEmtr->setStatus(0x80);
 
     if (mpChildShape->isScaleInherited()) {
@@ -574,11 +622,10 @@ void ParticleResource::drawC(EmitterWork* work) {
     work->mpAlivePtcl = &work->mpEmtr->mAlivePtclChld;
     setCTev(work);
 
+    // The emitter's own colours first (P-150), the children's after.
+    ParticleRegistPrmEnv(work);
     if (mPlan.mChildPrmEnv) {
         ParticleRegistChildPrmEnv(work);
-    }
-    if (mPlan.mChildPosMtxCam) {
-        ParticleLoadPosMtxCam(work);
     }
     ParticleDrawEmitterCallBackB(work);
     stripe(mPlan.mChildStripe, work);
@@ -608,42 +655,35 @@ void ParticleResource::drawC(EmitterWork* work) {
 }
 
 namespace {
-    // runtime/src/render/materials/particle.hlsl for the emitter's draws: the base shape's modes and alpha test, the
-    // textures the emitter's functions chose, the blending, depth and culling the
-    // shape and the manager set.
-    // The particle material in use and the colours the emitter and particle functions set (ParticleMaterial): prm and
-    // env carry over from one emitter to the next and travel on the particles' instances and corners.
-    SiteMaterial sParticle;
-    bool sParticleSent = false;
-    // The textures the emitter's functions chose, by slot.
-    const SiteTexture* sParticleTextures[4] = {nullptr, nullptr, nullptr, nullptr};
-    NebulaColor8 sPrm = {0, 0, 0, 0};
-    NebulaColor8 sEnv = {0, 0, 0, 0};
-    // The indirect matrix the emitter's extra texture shape gives (its rows scaled by 2^exponent), or none.
-    f32 sIndirect[2][4];
+    // The particle material a writer of lists draws with (G3.6: each its own, Frame::local).
+    struct MaterialState {
+        // runtime/src/render/materials/particle.hlsl for the emitter's draws: the base shape's modes and alpha test, the
+        // textures the emitter's functions chose, the blending, depth and culling the
+        // shape and the manager set.
+        // The particle material in use and the colours the emitter and particle functions set (ParticleMaterial): each
+        // emitter's draw starts from its own (ParticleRegistPrmEnv, P-150), and they travel on the particles' instances and
+        // corners.
+        SiteMaterial mParticle;
+        // The textures the emitter's functions chose, by slot.
+        const SiteTexture* mParticleTextures[4] = {nullptr, nullptr, nullptr, nullptr};
+        NebulaColor8 mPrm = {0, 0, 0, 0};
+        NebulaColor8 mEnv = {0, 0, 0, 0};
+        // The indirect matrix the emitter's extra texture shape gives (its rows scaled by 2^exponent), or none.
+        f32 mIndirect[2][4];
+    };
 
-    // The material with its own values: the indirect matrix (rows 0-1), the alpha test's references. prm and env are
-    // not in its constants (the colour registers stay zero): the shader reads them from each particle's instance or
-    // corner, and sPrm and sEnv carry over from the emitter drawn before, so they would only make the rows change from
-    // frame to frame with nothing reading them.
-    void sendParticle() {
-        SiteMaterial& rMaterial = sParticle;
-        for (u32 row = 0; row < 2; row++) {
-            for (u32 c = 0; c < 4; c++) {
-                rMaterial.constants[48 + row * 4 + c] = sIndirect[row][c];
-            }
-        }
-        rMaterial.constants[80] = rMaterial.constants[88 + 4] / 255.0f;
-        rMaterial.constants[81] = rMaterial.constants[88 + 5] / 255.0f;
+    MaterialState& drawerState() {
+        return Frame::local< MaterialState >(Frame::Local_ParticleMaterial);
     }
 
-    // runtime/src/render/materials/particle.hlsl for the emitter's draws: the base shape's modes and alpha test, the
-    // textures as the emitter's functions load them (the drawing state's maps), the blending, depth and culling the
-    // shape and the manager set; its colours from ParticleMaterial. `place` and `coord`: the first corner place and
-    // coordinate of the draws' quad in particle_instances.hlsl's tables.
-    void sendParticleMaterial(const ParticleShape* pShape, u32 flags, u32 place, u32 coord) {
-        ParticleDraw::begin((flags & 7) != 0);
-        SiteMaterial& material = sParticle;
+    // runtime/src/render/materials/particle.hlsl for the emitter's draws, made once per resource and shape (P-150): the
+    // base shape's modes and alpha test, the indirect matrix (rows 0-1 of its own, the indirect matrix as setIndirect left it), the
+    // alpha test's references, the blending, depth and culling the shape sets and, for the base shape's draws
+    // (`animation`), its coordinate animation (particle_shapes.hlsl). prm and env are not in its constants: the shader
+    // reads them from each particle's instance or corner. `place` and `coord`: the first corner place and coordinate of
+    // the draws' quad in the quad tables.
+    void makeParticleMaterial(SiteMaterial& material, const ParticleShape* pShape, u32 flags, u32 place, u32 coord, bool animation) {
+        MaterialState& rLocal = drawerState();
         material.init(NEBULA_SHADER_PARTICLE, SiteMaterial::BLEND_OPAQUE, NEBULA_COMPARE_ALWAYS, false,
                            NEBULA_CULL_NONE);
         material.mState.blend_op = pShape->getBlendMode();
@@ -662,19 +702,47 @@ namespace {
         material.constants[91] = static_cast< f32 >(coord);
         material.mState.pixel_shading = nebula_alpha_test_always(pShape->getAlphaCmp0(), pShape->getAlphaCmp1(),
                                                                 pShape->getAlphaOp()) != 0;
-        // The references (whole values; sendParticle scales them into the alpha test's slots).
+        // The references (whole values; scaled below into the alpha test's slots).
         material.constants[92] = static_cast< f32 >(pShape->getAlphaRef0());
         material.constants[93] = static_cast< f32 >(pShape->getAlphaRef1());
-        for (u32 slot = 0; slot < 4; slot++) {
-            if (sParticleTextures[slot] != nullptr) {
-                material.setTexture(slot, *sParticleTextures[slot]);
+        for (u32 row = 0; row < 2; row++) {
+            for (u32 c = 0; c < 4; c++) {
+                material.constants[48 + row * 4 + c] = (flags & 1) != 0 ? rLocal.mIndirect[row][c] : 0.0f;
             }
         }
-        sParticleSent = true;
-        sendParticle();
+        material.constants[80] = material.constants[88 + 4] / 255.0f;
+        material.constants[81] = material.constants[88 + 5] / 255.0f;
+        if (animation) {
+            // particle.hlsl's coord_anim: the translation's, scale's and turn's start and step, the tile's centre.
+            material.constants[16] = pShape->getInitTransX();
+            material.constants[17] = pShape->getIncTransX();
+            material.constants[18] = pShape->getInitTransY();
+            material.constants[19] = pShape->getIncTransY();
+            material.constants[20] = pShape->getInitScaleX();
+            material.constants[21] = pShape->getIncScaleX();
+            material.constants[22] = pShape->getInitScaleY();
+            material.constants[23] = pShape->getIncScaleY();
+            material.constants[24] = static_cast< f32 >(pShape->getInitRot());
+            material.constants[25] = static_cast< f32 >(pShape->getIncRot());
+            material.constants[26] = 0.5f * (1.0f + pShape->getTilingS());
+            material.constants[27] = 0.5f * (1.0f + pShape->getTilingT());
+        }
+    }
+
+    // The emitter's draw takes its record and the textures the emitter's functions load (the drawing state's maps).
+    void useParticleMaterial(const SiteMaterial& rRecord) {
+        MaterialState& rLocal = drawerState();
+        ParticleDraw::begin();
+        rLocal.mParticle = rRecord;
+        for (u32 slot = 0; slot < 4; slot++) {
+            if (rLocal.mParticleTextures[slot] != nullptr) {
+                rLocal.mParticle.setTexture(slot, *rLocal.mParticleTextures[slot]);
+            }
+        }
     }
 
     void setIndirect(const f32 (*pMtx)[3], s8 scaleExp) {
+        MaterialState& rLocal = drawerState();
         f32 scale = 1.0f;
         for (s32 e = scaleExp; e > 0; e--) {
             scale *= 2.0f;
@@ -684,9 +752,9 @@ namespace {
         }
         for (u32 row = 0; row < 2; row++) {
             for (u32 c = 0; c < 3; c++) {
-                sIndirect[row][c] = pMtx[row][c] * scale;
+                rLocal.mIndirect[row][c] = pMtx[row][c] * scale;
             }
-            sIndirect[row][3] = 0.0f;
+            rLocal.mIndirect[row][3] = 0.0f;
         }
     }
 
@@ -694,86 +762,111 @@ namespace {
 
 namespace ParticleMaterial {
     const SiteMaterial& material() {
-        return sParticle;
+        MaterialState& rLocal = drawerState();
+        return rLocal.mParticle;
     }
 
     void lineWidth(f32 pixels) {
-        sParticle.mState.line_width = pixels;
-        sParticle.mState.spread_lines = true;
+        MaterialState& rLocal = drawerState();
+        rLocal.mParticle.mState.spread_lines = true;
+        // Each line's own (the shape's), the run kept.
+        ParticleDraw::size(pixels);
     }
 
     void pointSize(f32 pixels) {
-        sParticle.mState.point_size = pixels;
-        sParticle.mState.spread_points = true;
+        MaterialState& rLocal = drawerState();
+        rLocal.mParticle.mState.spread_points = true;
+        ParticleDraw::size(pixels);
     }
 
     void texture(u32 slot, const SiteTexture* pTexture) {
-        if (sParticleTextures[slot] == pTexture) {
+        MaterialState& rLocal = drawerState();
+        if (rLocal.mParticleTextures[slot] == pTexture) {
             return;
         }
         ParticleDraw::flush();
-        sParticleTextures[slot] = pTexture;
-        sParticle.setTexture(slot, *pTexture);
-        if (sParticleSent) {
-            sendParticle();
-        }
+        rLocal.mParticleTextures[slot] = pTexture;
+        rLocal.mParticle.setTexture(slot, *pTexture);
     }
 
     u32 prmWord() {
-        return (static_cast< u32 >(sPrm.r) << 24) | (static_cast< u32 >(sPrm.g) << 16) | (static_cast< u32 >(sPrm.b) << 8) | sPrm.a;
+        MaterialState& rLocal = drawerState();
+        return (static_cast< u32 >(rLocal.mPrm.r) << 24) | (static_cast< u32 >(rLocal.mPrm.g) << 16) | (static_cast< u32 >(rLocal.mPrm.b) << 8) | rLocal.mPrm.a;
     }
     u32 envWord() {
-        return (static_cast< u32 >(sEnv.r) << 24) | (static_cast< u32 >(sEnv.g) << 16) | (static_cast< u32 >(sEnv.b) << 8) | sEnv.a;
+        MaterialState& rLocal = drawerState();
+        return (static_cast< u32 >(rLocal.mEnv.r) << 24) | (static_cast< u32 >(rLocal.mEnv.g) << 16) | (static_cast< u32 >(rLocal.mEnv.b) << 8) | rLocal.mEnv.a;
     }
     void prm(const NebulaColor8& rColor) {
-        sPrm = rColor;
+        MaterialState& rLocal = drawerState();
+        rLocal.mPrm = rColor;
     }
 
     void env(const NebulaColor8& rColor) {
-        sEnv = rColor;
+        MaterialState& rLocal = drawerState();
+        rLocal.mEnv = rColor;
     }
 
     void prmEnv(const NebulaColor8& rPrm, const NebulaColor8& rEnv) {
-        sPrm = rPrm;
-        sEnv = rEnv;
+        MaterialState& rLocal = drawerState();
+        rLocal.mPrm = rPrm;
+        rLocal.mEnv = rEnv;
+    }
+
+    void projection(const f32 (*pRows)[4]) {
+        MaterialState& rLocal = drawerState();
+        for (u32 row = 0; row < 3; row++) {
+            for (u32 c = 0; c < 4; c++) {
+                rLocal.mParticle.constants[row * 4 + c] = pRows[row][c];
+            }
+        }
     }
 }  // namespace ParticleMaterial
 
 void ParticleResource::setPTev() {
-    u32 flags = 0;
-    int base_plane_type = (mpBaseShape->getType() == 3 || mpBaseShape->getType() == 7) ? mpBaseShape->getBasePlaneType() : 0;
-    int center_offset;
-    if (mpExtraShape != NULL) {
-        center_offset = (mpExtraShape->getScaleCenterX() + 3 * mpExtraShape->getScaleCenterY()) * 0xC;
-    } else {
-        center_offset = 0x30;
-    }
-    const u32 place = (center_offset + base_plane_type * 0x6C) / 3;
-    const u32 coord = (mpBaseShape->getTilingS() + 2 * mpBaseShape->getTilingT()) * 4;
-
-    if (mpExTexShape != NULL) {
-        if (mpExTexShape->isUseIndirect()) {
-            f32 indTexMtx[2][3];
-            mpExTexShape->getIndTexMtx(indTexMtx);
-            setIndirect(indTexMtx, mpExTexShape->getExpScale());
-            flags |= 1;
+    // P-150: the record is made at the resource's first draw; each draw takes it.
+    if (!mMaterialMade[0]) {
+        u32 flags = 0;
+        int base_plane_type = (mpBaseShape->getType() == 3 || mpBaseShape->getType() == 7) ? mpBaseShape->getBasePlaneType() : 0;
+        int center_offset;
+        if (mpExtraShape != NULL) {
+            center_offset = (mpExtraShape->getScaleCenterX() + 3 * mpExtraShape->getScaleCenterY()) * 0xC;
+        } else {
+            center_offset = 0x30;
         }
-        if (mpExTexShape->isUseSecTex()) {
-            flags |= 2;
-        }
-    }
+        const u32 place = (center_offset + base_plane_type * 0x6C) / 3;
+        const u32 coord = (mpBaseShape->getTilingS() + 2 * mpBaseShape->getTilingT()) * 4;
 
-    if (mpBaseShape->isPrjTex()) {
-        flags |= 4;
+        if (mpExTexShape != NULL) {
+            if (mpExTexShape->isUseIndirect()) {
+                f32 indTexMtx[2][3];
+                mpExTexShape->getIndTexMtx(indTexMtx);
+                setIndirect(indTexMtx, mpExTexShape->getExpScale());
+                flags |= 1;
+            }
+            if (mpExTexShape->isUseSecTex()) {
+                flags |= 2;
+            }
+        }
+
+        if (mpBaseShape->isPrjTex()) {
+            flags |= 4;
+        }
+        makeParticleMaterial(mMaterials[0], mpBaseShape, flags, place, coord, true);
+        mMaterialMade[0] = true;
     }
-    sendParticleMaterial(mpBaseShape, flags, place, coord);
+    useParticleMaterial(mMaterials[0]);
 }
 
 void ParticleResource::setCTev(EmitterWork* work) {
     int base_plane_type = (mpChildShape->getType() == 3 || mpChildShape->getType() == 7) ? mpChildShape->getBasePlaneType() : 0;
     const u32 place = (0x30 + base_plane_type * 0x6C) / 3;
     work->mpResMgr->use(work->mpRes->getTexIdx(mpChildShape->getTexIdx()), 1);
-    sendParticleMaterial(mpBaseShape, 8, place, 0);
+    if (!mMaterialMade[1]) {
+        makeParticleMaterial(mMaterials[1], mpBaseShape, 8, place, 0, false);
+        mMaterialMade[1] = true;
+    }
+    useParticleMaterial(mMaterials[1]);
 }
 
 // Each particle frame, last chosen first: scale, colour, alpha, texture index.

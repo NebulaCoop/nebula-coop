@@ -39,17 +39,25 @@ u32 ConfigDataMii::getSignature() const {
     return 'MII ';
 }
 
-s32 ConfigDataMii::serialize(u8* pBuffer, u32 size) const {
-    SaveWriter writer(pBuffer, size);
-
-    writer.write(&mFlag, sizeof(mFlag));
-    writer.write(&mMiiId, sizeof(mMiiId));
-    writer.write(&mIconId, sizeof(mIconId));
-
-    return writer.getPosition();
+const char* ConfigDataMii::getRecordName() const {
+    return "mii";
 }
 
-s32 ConfigDataMii::deserialize(const u8* pBuffer, u32 size) {
+// The record: the flag byte, the Mii's id and the icon byte.
+void ConfigDataMii::writeRecord(SaveWriter& rWriter) const {
+    rWriter.writeU8(mFlag);
+    rWriter.write(&mMiiId, sizeof(mMiiId));
+    rWriter.writeU8(mIconId);
+}
+
+ChunkRead ConfigDataMii::readRecord(SaveReader& rReader) {
+    mFlag = rReader.readU8();
+    rReader.read(&mMiiId, sizeof(mMiiId));
+    mIconId = rReader.readU8();
+    return ChunkRead::Ok;
+}
+
+ChunkRead ConfigDataMii::deserialize(const u8* pBuffer, u32 size) {
     initializeData();
 
     SaveReader reader(pBuffer, size);
@@ -65,7 +73,7 @@ s32 ConfigDataMii::deserialize(const u8* pBuffer, u32 size) {
         reader.read(&mIconId, sizeof(mIconId));
     }
 
-    return 0;
+    return ChunkRead::Ok;
 }
 
 void ConfigDataMii::initializeData() {

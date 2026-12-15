@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -38,6 +39,7 @@
 #include <optional>
 #include <set>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace galaxy::save_transfer {
@@ -85,7 +87,9 @@ constexpr std::size_t kMiiDatabaseSize = 0x1F1E0;
 constexpr std::size_t kMiiHiddenOffset = 0x1D00;
 
 constexpr std::uint32_t kNativeMagic = 0x5653424E;  // "NBSV"
-constexpr std::uint32_t kNativeVersion = 4;
+constexpr std::uint32_t kNativeVersion = 5;
+// The oldest Nebula.sav the game reads: version 4, its files in the console's chunk layout, converted once at its load.
+constexpr std::uint32_t kOldestNativeVersion = 4;
 constexpr std::size_t kNativeHeader = 16;
 constexpr std::size_t kNativeRow = 20;
 
@@ -94,6 +98,8 @@ std::atomic<int> gCommitCrash{0};
 
 // An import's moves end by this throw when a test stops it as the process ending would (set_commit_crash).
 struct CommitCrash {};
+// A test's journal that will not be removed, as a file another program holds open (set_journal_stays).
+std::atomic<bool> gJournalStays{false};
 
 // ---- bytes ----
 
@@ -254,8 +260,8 @@ bool is_native_magic(ByteSpan bytes) noexcept {
     return bytes.size() >= 4 && le32(bytes.data()) == kNativeMagic;
 }
 
-// As SaveDataHandler::readNative reads it: "NBSV", version 4, the CRC-32 of what follows the header, the rows' sizes
-// inside the file.
+// As SaveDataHandler::readNative reads it: "NBSV", version 4 or 5, the CRC-32 of what follows the header, the rows'
+// sizes inside the file. The rows' contents are the game's (a version 4 file's are converted by the game at its load).
 Error check_native_save(ByteSpan bytes) noexcept {
     if (bytes.size() < kNativeHeader || !is_native_magic(bytes)) {
         return Error::kUnsupported;
@@ -264,7 +270,7 @@ Error check_native_save(ByteSpan bytes) noexcept {
     if (version > kNativeVersion) {
         return Error::kNewerVersion;
     }
-    if (version != kNativeVersion) {
+    if (version < kOldestNativeVersion) {
         return Error::kUnsupported;
     }
     const std::size_t count = le32(bytes.data() + 12);
@@ -1194,7 +1200,11 @@ bool holds_other_title(const fs::path& root) {
     }
     for (fs::directory_iterator it(titles, error), end; !error && it != end; it.increment(error)) {
         const std::string name = path_text(it->path().filename());
-        if (name.size() == 8 && !is_release_code(code_of_hex(name)) && is_folder(it->path() / "data")) {
+        if (name.size() != 8 || is_release_code(code_of_hex(name))) {
+            continue;
+        }
+        const fs::path data = it->path() / "data";
+        if (is_folder(data)) {
             return true;
         }
     }
@@ -1434,6 +1444,25 @@ fs::path free_sibling(const fs::path& root, const std::string& suffix) {
     return candidate;
 }
 
+// An import's journal gone: tried again a few times over half a second (a scanner or indexer may hold the file a moment).
+// False when it is still there.
+bool remove_journal(const fs::path& journal) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (attempt != 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::error_code error;
+        if (!gJournalStays.load()) {
+            fs::remove(journal, error);
+        }
+        const bool there = fs::exists(journal, error);
+        if (!there && !error) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool move_file(const fs::path& from, const fs::path& to) {
     if (const int fault = gCommitFault.load(); fault > 0 && gCommitFault.fetch_sub(1) == 1) {
         return false;
@@ -1523,6 +1552,46 @@ std::string native_save_path(std::string_view code) {
 
 std::string game_data_path(std::string_view code) {
     return "title/00010000/" + hex_of_code(code) + "/data/" + std::string(kGameData);
+}
+
+std::vector<std::byte> left_console_save(const fs::path& save_root, std::string_view code) noexcept {
+    try {
+        if (save_root.empty() || !is_release_code(code)) {
+            return {};
+        }
+        for (const std::string_view copy : kCopies) {
+            if (is_file(save_root / text_path(native_save_path(code) + std::string(copy)))) {
+                return {};  // converted already: the game reads its Nebula.sav
+            }
+        }
+        for (const std::string_view copy : kCopies) {
+            const fs::path file = save_root / text_path(game_data_path(code) + std::string(copy));
+            Bytes bytes;
+            if (is_file(file) && read_file(file, kMaxFileBytes, &bytes) == Error::kNone &&
+                check_game_data(bytes).error == Error::kNone) {
+                return bytes;
+            }
+        }
+    } catch (...) {
+    }
+    return {};
+}
+
+void copy_left_console_save(const fs::path& from_root, const fs::path& to_root, std::string_view code) noexcept {
+    try {
+        if (from_root.empty() || to_root.empty() || !is_release_code(code)) {
+            return;
+        }
+        const fs::path from = from_root / text_path(game_data_path(code));
+        if (!is_file(from)) {
+            return;
+        }
+        std::error_code error;
+        const fs::path folder = (to_root / text_path(game_data_path(code))).parent_path();
+        fs::create_directories(folder, error);
+        fs::copy(from.parent_path(), folder, fs::copy_options::recursive | fs::copy_options::skip_existing, error);
+    } catch (...) {
+    }
 }
 
 ImportPlan plan_import(std::span<const std::byte> bytes, std::string_view target_code) noexcept {
@@ -1658,6 +1727,16 @@ ImportResult commit_import(const ImportPlan& plan, const std::filesystem::path& 
             return result;
         }
         std::vector<std::pair<fs::path, fs::path>> moved;
+        // Each move made so far undone, in reverse: true when every file is back where it was.
+        const auto undo_moves = [&moved] {
+            bool undone = true;
+            for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+                std::error_code back;
+                fs::rename(it->second, it->first, back);
+                undone = undone && !back;
+            }
+            return undone;
+        };
         bool failed = false;
         for (const std::string& path : replaced) {
             const fs::path from = root / text_path(path);
@@ -1677,26 +1756,25 @@ ImportResult commit_import(const ImportPlan& plan, const std::filesystem::path& 
             }
             moved.emplace_back(from, to);
         }
+        // Every file in: the import is done once its journal is gone. A journal that stays would make the next start
+        // undo the import, and every save made after it, once the player was told it was done (P-285): the import is
+        // undone now and fails.
+        if (!failed && !remove_journal(journal_path(root))) {
+            failed = true;
+        }
         if (failed) {
-            bool undone = true;
-            for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
-                std::error_code back;
-                fs::rename(it->second, it->first, back);
-                undone = undone && !back;
-            }
-            if (undone) {
+            if (undo_moves()) {
                 fs::remove_all(staging, error);
                 if (!backup.empty()) {
                     fs::remove_all(backup, error);  // empty again: every file went back
                 }
-                fs::remove(journal_path(root), error);
+                (void)remove_journal(journal_path(root));
             }
-            // Else the journal stays, with the folders it names: the next start puts the rest back.
+            // Else, or when it will not go, the journal stays with the folders it names: the next start puts back what
+            // is not back yet (recover_import), and leaves alone what is.
             result.error = Error::kIo;
             return result;
         }
-        // Every file in: the import is done once its journal is gone.
-        fs::remove(journal_path(root), error);
         fs::remove_all(staging, error);
         result.backup = backup;
         result.written = plan.files.size();
@@ -1987,9 +2065,10 @@ std::atomic<NebulaSaveImportRead> gGameReader{nullptr};
 constexpr std::array<std::string_view, 3> kFileKinds = {"mario", "luigi", "config"};  // SaveDataHandler.cpp cKinds
 
 // A Nebula.sav's rows by name (the 16-byte name without its padding), each its data's span; a later row of a name
-// wins, as the game reads them. False: not a Nebula.sav the game reads.
+// wins, as the game reads them. False: not a Nebula.sav of the form the game writes (version 5: both saves merged are
+// the game's own, read and made again by it).
 bool read_native_rows(ByteSpan save, std::map<std::string, ByteSpan>* rows) {
-    if (check_native_save(save) != Error::kNone) {
+    if (check_native_save(save) != Error::kNone || le32(save.data() + 4) != kNativeVersion) {
         return false;
     }
     const std::size_t count = le32(save.data() + 12);
@@ -2439,6 +2518,10 @@ void set_commit_fault(int step) noexcept {
 
 void set_commit_crash(int step) noexcept {
     gCommitCrash.store(step);
+}
+
+void set_journal_stays(bool stays) noexcept {
+    gJournalStays.store(stays);
 }
 
 }  // namespace detail

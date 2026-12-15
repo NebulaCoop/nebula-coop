@@ -6,8 +6,10 @@
 #include "galaxy/render/present_slots.h"
 
 #include "galaxy/game_step.h"
+#include "galaxy/launch_args.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +44,24 @@ constexpr std::int64_t kCpuNs = 1'000'000;
 constexpr std::size_t kFeedbackLag = 3u;
 constexpr double kSeconds = 60.0;
 
+// What VK_GOOGLE_display_timing tells of a present as Android's loader works it out (swapchain.cpp TimingInfo::calculate):
+// the margin from the picture being ready to the compositor's latch of the refresh that showed it, and the earliest
+// refresh, moved back a refresh at a time (the refresh taken off the margin each time) while the margin is over a refresh
+// and that refresh is still after the latch.
+struct Told {
+    std::int64_t earliest, margin;
+};
+Told told(std::int64_t actual, std::int64_t ready, std::int64_t latch, std::int64_t vsync) {
+    const std::int64_t latched = actual - latch;
+    std::int64_t margin = latched - ready;
+    std::int64_t early = actual;
+    while (margin > vsync && early - vsync > latched) {
+        early -= vsync;
+        margin -= vsync;
+    }
+    return {early, margin};
+}
+
 struct Result {
     unsigned uneven = 0;          // after the first 5 s: pictures shown a different time after their moment than the
                                   // picture before, with the same depth
@@ -64,7 +84,7 @@ Result run(double hz, unsigned slot_vsyncs, Load load) {
     PresentSlots slots;
     Random random;
     struct Pending {
-        std::int64_t requested, earliest, actual, margin;
+        std::int64_t requested, earliest, actual, need;
     };
     std::deque<Pending> feedback;
     struct Shown {
@@ -81,7 +101,7 @@ Result run(double hz, unsigned slot_vsyncs, Load load) {
     for (std::int64_t moment = grid; moment < end; moment += step, ++i) {
         while (feedback.size() > kFeedbackLag) {
             const Pending& p = feedback.front();
-            slots.observe(p.requested, p.earliest, p.actual, p.margin, step, vsync / 2);
+            slots.observe(p.requested, p.earliest, p.actual, p.need, step, vsync / 2);
             feedback.pop_front();
         }
         PresentClock clock;
@@ -113,7 +133,8 @@ Result run(double hz, unsigned slot_vsyncs, Load load) {
         if (last_actual != 0) earliest = std::max(earliest, last_actual + vsync);
         const std::int64_t actual = std::max(earliest, vsync_at_or_after(slot - vsync / 2));
         last_actual = actual;
-        feedback.push_back({slot, earliest, actual, slot - (ready + kLatchNs)});
+        const Told t = told(actual, ready, kLatchNs, vsync);
+        feedback.push_back({slot, earliest, actual, PresentSlots::need_of(t.earliest, t.margin, clock.moment)});
         shown.push_back({actual - clock.moment, slots.depth_used(), hitch_left > 0u});
         result.depth_most = std::max(result.depth_most, slots.depth_used());
     }
@@ -149,12 +170,13 @@ void check_rate(double hz, unsigned slot_vsyncs) {
         if (load != Load::Spikes && r.changes_late != 0u) fail("the depth still changing after 30 s");
         if (r.depth_most > 4 * galaxy::kGameStepNs + vsync) fail("a depth over four frames");
         if (load == Load::Steady) {
-            // As low as the GPU's work allows: a calm stretch steps down while each picture is ready a present period
-            // and 2 ms before the latch.
+            // What the GPU's work asks (a game that does not tell its moments: the depth moves at every window): the
+            // least whole vsync at or above the time from the moment to the latch the picture was ready for, with the
+            // 1 ms guard, and never under the least.
             const std::int64_t least = (PresentSlots::kLeastDepthNs + vsync - 1) / vsync * vsync;
-            const std::int64_t ready = kCpuNs + std::llround(0.6 * static_cast<double>(step)) + kLatchNs;
-            const std::int64_t calm = (ready + step + 2'000'000 + vsync - 1) / vsync * vsync;
-            if (r.latency_last > std::max(least, calm)) fail("the depth not down to what the GPU's work allows");
+            const std::int64_t need = kCpuNs + std::llround(0.6 * static_cast<double>(step)) + kLatchNs;
+            const std::int64_t asked = (need + PresentDepth::kGuardNs + vsync - 1) / vsync * vsync;
+            if (r.latency_last != std::max(least, asked)) fail("the depth not what the GPU's work asks");
         }
     }
 }
@@ -228,8 +250,9 @@ void check_swap_queues() {
 
 }  // namespace
 
-// After a second of late presents, calm ones: the time until the depth comes down again is the same at every rate (it
-// was counted in presents: at 240 Hz a quarter of the time at 60).
+// After a second of late presents, calm ones, in a game that does not tell its moments (the depth moves at every window):
+// the time until the depth comes down again is the same at every rate (windows are seconds of shown times, not counts of
+// presents: at 240 Hz a count would be a quarter of the time at 60).
 std::int64_t ms_to_step_down(double hz) {
     const std::int64_t vsync = std::llround(1e9 / hz);
     const std::int64_t grid = 1'000'000'000;
@@ -249,10 +272,10 @@ std::int64_t ms_to_step_down(double hz) {
             moment += vsync;  // a picture fewer: the depth comes down a vsync
         }
         if (moment - grid < 1'500'000'000) {
-            // Late by a vsync (missed by less than two frame periods: the device's pace).
-            slots.observe(slot, slot + vsync, slot + vsync, 0, vsync, vsync / 2);
+            // Late by a vsync (missed by less than two frame periods: the device's pace): it needed a vsync more.
+            slots.observe(slot, slot + vsync, slot + vsync, depth + vsync, vsync, vsync / 2);
         } else {
-            slots.observe(slot, slot, slot, 50'000'000, vsync, vsync / 2);
+            slots.observe(slot, slot, slot, 5'000'000, vsync, vsync / 2);
             if (depth < raised) {
                 return (moment - grid) / 1'000'000;
             }
@@ -276,9 +299,424 @@ void check_windows_by_time() {
     }
 }
 
+// The depth's moments (brief AD, G10.5m): in play it holds but for a lasting spell, one step a spell: up after three late
+// windows of four, down after eight clean windows whose needs ask less; where it may move (a closed wipe, a scene loading)
+// it goes to what the needs ask, down as well as up; a load's worst is kept for the next four loads while they load, and a
+// load's end takes play's needs again; a stall's need sizes nothing; a game that does not tell moves at every window.
+// Depths in refreshes of 240 Hz.
+void check_moments() {
+    const std::int64_t vsync = 4'166'667;
+    const auto refreshes = [vsync](std::int64_t ns) { return static_cast<long long>((ns + vsync / 2) / vsync); };
+    const auto fail = [&](const char* what, std::int64_t got, long long wanted) {
+        std::printf("FAIL: depth moments: %s: %lld refreshes, %lld wanted\n", what, refreshes(got), wanted);
+        ++failures;
+    };
+    std::int64_t t = 1'000'000'000;
+    // Presents a vsync apart for `ns`, each needing `need` and shown `late` after its slot.
+    const auto run = [&](PresentDepth& depth, std::int64_t ns, std::int64_t need, std::int64_t late) {
+        for (const std::int64_t end = t + ns; t < end; t += vsync) {
+            (void)depth.depth(3 * vsync, vsync, 8 * vsync, vsync);
+            depth.observe(t, t + late, t + late, need, vsync, vsync / 2);
+        }
+        return depth.depth(3 * vsync, vsync, 8 * vsync, vsync);
+    };
+    PresentDepth depth;
+    depth.allow(false, false);  // play
+    if (const auto d = run(depth, 9'000'000'000, vsync, 0); refreshes(d) != 2) fail("a clean spell in play lowers it a step", d, 2);
+    if (const unsigned steps = depth.take_steps_in_play(); steps != 1u) fail("the step down is one event", steps * vsync, 1);
+    depth.allow(true, true);  // a closed wipe
+    // 4.17 ms and the 1 ms guard: two refreshes.
+    if (const auto d = run(depth, 1'500'000'000, vsync, 0); refreshes(d) != 2) fail("a wipe takes it to the needs", d, 2);
+    depth.allow(false, false);
+    // In play late by two refreshes (needing 3.5): two late windows are no lasting spell; the third is, one step up. (Shown
+    // two refreshes late, the windows close two presents sooner: 2 s holds two windows, 2.5 s three.)
+    if (const auto d = run(depth, 2'000'000'000, 7 * vsync / 2, 2 * vsync); refreshes(d) != 2) fail("two late windows hold it", d, 2);
+    if (const auto d = run(depth, 1'000'000'000, 7 * vsync / 2, 2 * vsync); refreshes(d) != 3) fail("one step up in play", d, 3);
+    if (const unsigned steps = depth.take_steps_in_play(); steps != 1u) fail("one step up is one event", steps * vsync, 1);
+    depth.allow(true, true);
+    // The next wipe: the play's needs within the last 8 s (3.5 refreshes and the guard: 4).
+    if (const auto d = run(depth, 1'500'000'000, vsync, 0); refreshes(d) != 4) fail("the wipe after holds play's needs", d, 4);
+    depth.allow(false, false);
+
+    // A stall's need (more than two game steps above the depth) sizes nothing where the depth may move.
+    PresentDepth stalled;
+    stalled.allow(true, true);
+    run(stalled, 1'500'000'000, vsync, 0);
+    if (const auto d = run(stalled, 1'500'000'000, 3 * vsync + 3 * galaxy::kGameStepNs, 0); refreshes(d) != 2)
+        fail("a stall's need left out", d, 2);
+
+    // A load's worst is kept for the next four loads: a load needing 5 refreshes, then loads needing 1.
+    PresentDepth loads;
+    loads.allow(true, true);
+    if (const auto d = run(loads, 2'000'000'000, 5 * vsync, 0); refreshes(d) != 6) fail("a load's need", d, 6);
+    for (int load = 1; load <= 5; ++load) {
+        loads.allow(false, false);
+        run(loads, 9'000'000'000, vsync, 0);
+        loads.allow(true, true);
+        const std::int64_t d = run(loads, 1'500'000'000, vsync, 0);
+        if (refreshes(d) != (load <= 4 ? 6 : 2)) fail(load <= 4 ? "the load kept for four loads" : "the fifth load after it forgets it", d,
+                                                      load <= 4 ? 6 : 2);
+    }
+
+    // Not told: at every window to the needs, at once.
+    PresentDepth untold;
+    if (const auto d = run(untold, 1'500'000'000, 7 * vsync / 2, 2 * vsync); refreshes(d) != 4) fail("not told: to the needs at once", d, 4);
+    if (const unsigned steps = untold.take_steps_in_play(); steps != 0u) fail("not told: no step in play", steps * vsync, 0);
+}
+
+// R-010: a load's end with no window of play yet is at play's depth before any need, in whole units of the period read then.
+// Main's Vulkan run on the PC (R3.2a's landing, 240 Hz, a queue of one: `initial` the least, one refresh): the first call read
+// the refresh as 4167.3 us, the boot load's end as 4166.8 us; the first call's `initial` rounded up in the shorter unit was two
+// refreshes. The lead rose a refresh at the load's end (covered=0), carried into play, and came down there about 25 s later
+// (the clean windows' step), a 4.17 ms jump. Here: the boot and the title in play (a stage load's quiet: no need counted), the
+// galaxy's load with late windows asking two refreshes (the load's target), the period read 500 ns shorter by then; the load's
+// end is at one refresh, and play's clean windows hold it, no step.
+void check_load_end_play_depth() {
+    const std::int64_t vsync = 4'166'667;
+    const auto refreshes = [vsync](std::int64_t ns) { return static_cast<long long>((ns + vsync / 2) / vsync); };
+    std::int64_t t = 1'000'000'000;
+    PresentDepth depth;
+    // Presents a refresh apart; the depth asked as the display model does with a queue of one: `initial` and the least one
+    // unit (the period read as `unit`), the most two.
+    const auto run = [&](std::int64_t ns, std::int64_t need, std::int64_t late, std::int64_t unit, bool move, bool load) {
+        for (const std::int64_t end = t + ns; t < end; t += vsync) {
+            depth.allow(move, load);
+            depth.observe(t, t + late, t + late, need, vsync, vsync / 2);
+            (void)depth.depth(unit, unit, 2 * unit, unit);
+        }
+        return depth.depth(unit, unit, 2 * unit, unit);
+    };
+    depth.quiet(t);  // a stage load: the boot and the title in play, no need counted
+    run(1'500'000'000, 2'900'000, 0, 4'167'300, false, false);
+    depth.quiet(t);
+    const std::int64_t loaded = run(3'500'000'000, 3 * vsync / 2, vsync, 4'166'800, true, true);  // the load's late windows
+    const std::int64_t ended = run(vsync, 2'900'000, 0, 4'166'800, false, false);
+    const std::int64_t played = run(10'000'000'000, 2'900'000, 0, 4'166'800, false, false);
+    const unsigned steps = depth.take_steps_in_play();
+    if (refreshes(loaded) != 2 || refreshes(ended) != 1 || refreshes(played) != 1 || steps != 0u) {
+        std::printf("FAIL: a load's end takes play's depth: in the load %lld refreshes (2 wanted), at its end %lld (1), after 10 s of "
+                    "play %lld (1), %u steps in play (0)\n", refreshes(loaded), refreshes(ended), refreshes(played), steps);
+        ++failures;
+    }
+}
+
+// G10.14, lever 1: the tight figure is the GPU's time against the room the depth leaves it. At 60 Hz and two refreshes, a
+// need of 30 ms of which 8 ms is the GPU's is not tight (8 of 11.3 ms), though it is 0.9 of the depth (tight against the
+// whole depth, --diagnostics tight-whole); 11 ms of GPU in a need of 33 is (11 of 11.3).
+void check_tight_gpu_room() {
+    const std::int64_t vsync = 16'666'667;
+    const auto share = [vsync](std::uint64_t diagnostics, std::int64_t gpu) {
+        galaxy::g_launch_args.diagnostics = diagnostics;
+        PresentDepth depth;
+        depth.allow(false, false);
+        for (std::int64_t t = 1'000'000'000; t < 3'500'000'000; t += vsync) {
+            (void)depth.depth(2 * vsync, vsync, 4 * vsync, vsync);
+            depth.gpu(gpu);
+            depth.observe(t, t, t, 22'000'000 + gpu, vsync, vsync / 2);
+        }
+        galaxy::g_launch_args.diagnostics = 0u;
+        return depth.ready_tight();
+    };
+    if (share(0u, 8'000'000) != 0.0 || share(galaxy::kDiagnoseTightWhole, 8'000'000) != 1.0 || share(0u, 11'000'000) != 1.0) {
+        std::printf("FAIL: the tight figure against the GPU's room: %.2f (0 wanted), whole depth %.2f (1), at 11 ms %.2f (1)\n",
+                    share(0u, 8'000'000), share(galaxy::kDiagnoseTightWhole, 8'000'000), share(0u, 11'000'000));
+        ++failures;
+    }
+}
+
+// The need is the same however late a present was shown (a refresh or two after the earliest it could have been: the
+// depth plant, --diagnostics pace-depth, asks one later): Android tells the margin against the earliest refresh, and from
+// the refresh that showed it the need would be the depth asked.
+void check_need_of() {
+    const std::int64_t vsync = std::llround(1e9 / 60.0);
+    const std::int64_t latch = vsync + 2'000'000;
+    const std::int64_t moment = 1'000'000'000;
+    const std::int64_t ready = moment + 12'000'000;
+    const std::int64_t wanted = ready + latch - moment;
+    const std::int64_t earliest = moment + 2 * vsync;  // the first refresh latched after `ready`
+    for (std::int64_t later = 0; later <= 2; ++later) {
+        const Told t = told(earliest + later * vsync, ready, latch, vsync);
+        const std::int64_t need = PresentSlots::need_of(t.earliest, t.margin, moment);
+        const std::int64_t by_shown = PresentSlots::need_of(earliest + later * vsync, t.margin, moment);
+        if (need != wanted || (later > 0 && by_shown == wanted)) {
+            std::printf("FAIL: the need of a present shown %lld refreshes late: %.2f ms (by the shown refresh %.2f), %.2f wanted\n",
+                        static_cast<long long>(later), need / 1e6, by_shown / 1e6, wanted / 1e6);
+            ++failures;
+        }
+    }
+}
+
+// G10.6: the ready-time figure the arbiter reads. In play at two refreshes, a window of needs at half the depth leaves
+// none past three quarters of it; a window with one need in five at nine tenths of it gives about a fifth, past the
+// arbiter's tenth; the depth itself holds (no picture was late).
+void check_ready_tight() {
+    const std::int64_t vsync = std::llround(1e9 / 60.0);
+    PresentDepth depth;
+    depth.allow(false, false);
+    const std::int64_t d = depth.depth(2 * vsync, PresentSlots::kLeastDepthNs, 4 * vsync, vsync);
+    std::int64_t at = 1'000'000'000;
+    const auto feed = [&](int n, int tight_every) {
+        for (int i = 0; i < n; ++i) {
+            const std::int64_t need = tight_every != 0 && i % tight_every == 0 ? d * 9 / 10 : d / 2;
+            depth.observe(at, at, at, need, vsync, vsync / 2);
+            at += vsync;
+        }
+    };
+    const bool none_before = depth.ready_tight() == 0.0;
+    feed(61, 0);
+    const double calm = depth.ready_tight();
+    feed(60, 5);
+    const double tight = depth.ready_tight();
+    const std::int64_t after = depth.depth(2 * vsync, PresentSlots::kLeastDepthNs, 4 * vsync, vsync);
+    if (!none_before || calm != 0.0 || tight < 0.15 || tight > 0.25 || after != d) {
+        std::printf("FAIL: the ready-time figure: before %d, calm %.3f, one in five tight %.3f (0.15 to 0.25), depth %.2f ms of %.2f\n",
+                    none_before ? 1 : 0, calm, tight, after / 1e6, d / 1e6);
+        ++failures;
+    }
+}
+
+// G10.5's proof 1 on a simulated display that latches a picture a refresh and 2 ms before the refresh it shows (the
+// compositor latches at the vsync before), pictures a vsync apart each ready a set time after its moment, the presentation
+// times back three presents later, and two pictures due at one refresh: the newer shown (the queue drops the older).
+struct Stage {
+    explicit Stage(double hz) : vsync(std::llround(1e9 / hz)), latch(vsync + 2'000'000) {}
+    std::int64_t vsync, latch;
+    std::int64_t grid = 1'000'000'000;
+    std::int64_t moment = 1'000'000'000;
+    PresentSlots slots;
+    struct Pending {
+        std::int64_t requested, earliest, actual, need;
+    };
+    std::deque<Pending> feedback;
+    unsigned late = 0;
+    unsigned steps = 0;
+    unsigned quiet_late = 0;
+    std::int64_t deep_ns = 0;
+    unsigned images = 0u;               // the swap chain's images (0: as many as the depth asks)
+    bool told_images = true;            // the clock is told them (PresentClock::images; false: the depth before)
+    std::deque<std::int64_t> shown_at;  // the latest presents' shown times, the newest last
+    unsigned lost = 0u;                 // slots no picture was drawn for: the render thread waited for an image past them
+    // `covered`: 1 a closed wipe or a scene loading, 0 play, -1 a game that does not tell (lead_covered).
+    void play(std::int64_t ns, std::int64_t ready_ns, int covered) {
+        for (const std::int64_t end = moment + ns; moment < end; moment += vsync) {
+            slots.allow(covered != 0, covered == 1);
+            while (feedback.size() > kFeedbackLag) {
+                const Pending& p = feedback.front();
+                slots.observe(p.requested, p.earliest, p.actual, p.need, vsync, vsync / 2);
+                feedback.pop_front();
+            }
+            steps += slots.take_steps_in_play();
+            quiet_late += slots.take_quiet_late();
+            deep_ns += slots.take_deep_ns();
+            PresentClock clock;
+            clock.by_moment = true;
+            clock.moment = moment;
+            clock.grid = grid;
+            clock.vsync = vsync;
+            clock.step = vsync;
+            clock.images = told_images ? images : 0u;
+            const std::int64_t slot = slots.place(clock);
+            const std::int64_t reference = slots.reference();
+            if (slots.take_skip()) moment += vsync;
+            // An image to draw into: one is free once the picture presented images - 1 ago is on the display (the one
+            // before it let go, the ones after it waiting for their slots). The wait is in the picture's ready time.
+            std::int64_t start = clock.moment;
+            if (images > 1u && shown_at.size() >= images - 1u) {
+                start = std::max(start, shown_at[shown_at.size() - (images - 1u)]);
+            }
+            const std::int64_t ready = start + ready_ns;
+            const std::int64_t earliest = grid + (ready + latch - grid + vsync - 1) / vsync * vsync;
+            const std::int64_t actual = std::max(earliest, slot);
+            if (actual > slot + vsync / 2) ++late;
+            const Told t = told(actual, ready, latch, vsync);
+            feedback.push_back({slot, t.earliest, actual, PresentSlots::need_of(t.earliest, t.margin, reference)});
+            shown_at.push_back(actual);
+            if (shown_at.size() > 16u) shown_at.pop_front();
+            // The next picture is drawn for a slot after the wait: the slots it passed have none.
+            for (; moment + vsync < start; moment += vsync) ++lost;
+        }
+    }
+    [[nodiscard]] long long refreshes() const { return (slots.depth_used() + vsync / 2) / vsync; }
+};
+
+void check_ready_time_proofs() {
+    constexpr std::int64_t s = 1'000'000'000;
+    const auto fail = [](const char* what, long long got, long long wanted) {
+        std::printf("FAIL: G10.5 proof 1: %s: %lld, %lld wanted\n", what, got, wanted);
+        ++failures;
+    };
+    // (a) A ready time of 12 ms at 60 Hz: two refreshes (12 + 18.67 + the 1 ms guard). A burst of 30 ms in play, a lasting
+    // late spell, steps it up once to three; the clean spell after it, eight windows past the burst, takes it back to two in
+    // play (one step down, the second event); the wipe after holds two. The margin rule before G10.5 held three for good
+    // here: Android's margin is under a refresh (its loader takes whole refreshes off it), never the refresh and 2 ms the
+    // rule stepped down at.
+    {
+        Stage st(60.0);
+        st.play(3 * s, 12'000'000, 1);  // the boot's load
+        if (st.refreshes() != 2) fail("(a) after the boot's load, refreshes", st.refreshes(), 2);
+        st.play(5 * s, 12'000'000, 0);
+        st.play(5 * s, 30'000'000, 0);
+        if (st.refreshes() != 3 || st.steps != 1u) fail("(a) the burst in play: refreshes (one step up)", st.refreshes() * 10 + st.steps, 31);
+        st.play(10 * s, 12'000'000, 0);
+        if (st.refreshes() != 2 || st.steps != 2u) fail("(a) 10 s of play after the burst: refreshes (one step down)", st.refreshes() * 10 + st.steps, 22);
+        st.play(s + s / 2, 12'000'000, 1);  // a scene change under a closed wipe
+        if (st.refreshes() != 2) fail("(a) the wipe after the burst: refreshes", st.refreshes(), 2);
+        const unsigned late = st.late;
+        st.play(5 * s, 12'000'000, 0);
+        if (st.late != late || st.steps != 2u) fail("(a) play after: late pictures", st.late - late, 0);
+        // A game that does not tell: the depth follows the needs and is back within 10 s too.
+        Stage untold(60.0);
+        untold.play(3 * s, 12'000'000, -1);
+        untold.play(5 * s, 30'000'000, -1);
+        if (untold.refreshes() != 3) fail("(a) not told, the burst: refreshes", untold.refreshes(), 3);
+        untold.play(10 * s, 12'000'000, -1);
+        if (untold.refreshes() != 2) fail("(a) not told, 10 s after the burst: refreshes", untold.refreshes(), 2);
+    }
+    // (b) A ready time of 20 ms at 60 Hz: three refreshes (20 + 18.67 + 1 = 39.67 ms), above two game steps: the fault
+    // state. The boot's load ends at play's depth before any (two): its late windows in play, a lasting spell, step it up
+    // once to three, held then with no picture late, every second of it counted (the [present-timing] line names it).
+    {
+        Stage st(60.0);
+        st.play(3 * s, 20'000'000, 1);
+        // Two pictures in play: the load has ended (allow); the second is placed at the lower depth (the first's slot comes
+        // a vsync after the last one's, PresentSlots::place, and skips one).
+        st.play(3 * st.vsync, 20'000'000, 0);
+        if (st.refreshes() != 2) fail("(b) the boot load's end: play's depth before any need, refreshes", st.refreshes(), 2);
+        st.play(4 * s - 3 * st.vsync, 20'000'000, 0);
+        if (st.refreshes() != 3 || st.steps != 1u) fail("(b) the late spell: refreshes (one step up)", st.refreshes() * 10 + st.steps, 31);
+        const unsigned late = st.late;
+        const std::int64_t deep = st.deep_ns;
+        st.play(10 * s, 20'000'000, 0);
+        if (st.refreshes() != 3 || st.steps != 1u) fail("(b) refreshes held", st.refreshes(), 3);
+        if (st.deep_ns - deep < 9 * s) fail("(b) seconds counted above two steps", (st.deep_ns - deep) / s, 10);
+        if (st.late != late) fail("(b) late pictures at three refreshes", st.late - late, 0);
+    }
+    // (c) A mode change and a stage load do not deepen: late pictures in the 2 s after either neither step it up nor size
+    // the next moment's depth; they are counted. Past the 2 s late pictures step it up again.
+    {
+        Stage st(60.0);
+        st.play(3 * s, 12'000'000, 1);
+        st.play(3 * s, 12'000'000, 0);
+        for (const char* what : {"a mode change", "a stage load"}) {
+            st.slots.quiet(st.moment);
+            const unsigned counted = st.quiet_late;
+            st.play(s + s / 2, 30'000'000, 0);
+            st.play(3 * s, 12'000'000, 0);
+            if (st.refreshes() != 2 || st.steps != 0u || st.quiet_late == counted) {
+                std::printf("FAIL: G10.5 proof 1 (c): after %s: %lld refreshes, %u steps, %u late counted\n", what, st.refreshes(),
+                            st.steps, st.quiet_late - counted);
+                ++failures;
+            }
+        }
+        st.play(s + s / 2, 12'000'000, 1);
+        if (st.refreshes() != 2) fail("(c) the wipe after: refreshes", st.refreshes(), 2);
+        st.play(3 * s, 12'000'000, 0);
+        st.play(4 * s, 30'000'000, 0);
+        if (st.refreshes() != 3 || st.steps != 1u) fail("(c) a burst past the 2 s: refreshes (one step up)", st.refreshes() * 10 + st.steps, 31);
+    }
+    // (d) The depth is at most what the swap chain's images hold (PresentClock::images): 120 Hz, 5 images, a picture each
+    // refresh, ready 9 ms after its moment (three refreshes with the latch and the guard), a game that does not tell (the
+    // depth moves at every window). Hitches of 45 ms ask seven refreshes. Not told the images (the depth before), a picture
+    // at seven waits three refreshes for an image, slots pass with no picture drawn, and the wait in its need asks six or
+    // more again: G10.5's tablet run at 120 Hz, six refreshes for its last minute and a fifth of the pictures never shown.
+    // Told them, four refreshes at the most, and after the hitches no picture waits or is late.
+    for (const bool told_images : {false, true}) {
+        Stage st(120.0);
+        st.images = 5u;
+        st.told_images = told_images;
+        st.play(3 * s, 9'000'000, -1);
+        st.play(2 * s, 45'000'000, -1);
+        st.play(2 * s, 9'000'000, -1);
+        const unsigned late = st.late, lost = st.lost;
+        st.play(10 * s, 9'000'000, -1);
+        const long long refreshes = st.refreshes();
+        const unsigned lost_in_play = st.lost - lost, late_in_play = st.late - late;
+        if (!told_images && (refreshes < 6 || lost_in_play == 0u)) {
+            std::printf("FAIL: G10.5 proof 1 (d): not told the images: %lld refreshes, %u slots lost (6 or more and some "
+                        "wanted: the fault this proof is about)\n", refreshes, lost_in_play);
+            ++failures;
+        }
+        if (told_images && (refreshes > 4 || lost_in_play != 0u || late_in_play != 0u || st.steps != 0u)) {
+            std::printf("FAIL: G10.5 proof 1 (d): told 5 images: %lld refreshes (4 at most), %u slots lost, %u late, %u steps "
+                        "in play (none wanted)\n", refreshes, lost_in_play, late_in_play, st.steps);
+            ++failures;
+        }
+    }
+}
+
+// G10.7 (queue-two): the next refresh on a grid, and the queue the asked slots hold. A game that runs ahead of the display
+// (each picture ready at once, each asking the refresh after the one before) fills the queue without the bound, and holds
+// it to kQueueBound with it; a game at 60 on a 120 Hz display at two refreshes' depth never waits.
+void check_queue() {
+    const std::int64_t vsync = std::llround(1e9 / 120.0);
+    const std::int64_t vblank = 1'000'000'000;
+    if (PresentSlots::next_refresh(vblank, vblank, vsync) != vblank ||
+        PresentSlots::next_refresh(vblank + 1, vblank, vsync) != vblank + vsync ||
+        PresentSlots::next_refresh(vblank - 1, vblank, vsync) != vblank ||
+        PresentSlots::next_refresh(vblank - vsync - 1, vblank, vsync) != vblank - vsync ||
+        PresentSlots::next_refresh(vblank + 5, vblank, 0) != vblank + 5) {
+        std::printf("FAIL: the next refresh on the grid\n");
+        ++failures;
+    }
+    constexpr std::size_t kRing = 64;
+    for (const bool bound : {false, true}) {
+        std::array<std::int64_t, kRing> slots{};
+        std::array<std::uint32_t, kRing> ids{};
+        std::int64_t now = vblank;
+        std::int64_t last_slot = vblank;
+        unsigned most = 0u;
+        for (std::uint32_t id = 1; id <= 40; ++id) {
+            std::int64_t first = 0;
+            const std::int64_t slot = last_slot + vsync;  // the refresh after the one before
+            while (bound && PresentSlots::queued(slots.data(), ids.data(), kRing, id,
+                                                 PresentSlots::next_refresh(now, vblank, vsync), first) >=
+                                PresentSlots::kQueueBound) {
+                now = first + 1;  // the wait: until the first waiting picture's refresh has come
+            }
+            slots[id % kRing] = slot;
+            ids[id % kRing] = id;
+            last_slot = slot;
+            most = std::max(most, PresentSlots::queued(slots.data(), ids.data(), kRing, 0u,
+                                                       PresentSlots::next_refresh(now, vblank, vsync), first));
+        }
+        if (bound ? most > PresentSlots::kQueueBound : most < 20u) {
+            std::printf("FAIL: a game ahead of the display, %s: %u pictures waiting at most\n",
+                        bound ? "the queue held" : "no bound", most);
+            ++failures;
+        }
+    }
+    // 60 on 120 Hz, two refreshes deep: each picture presented at its step's start asks the refresh two later.
+    {
+        std::array<std::int64_t, kRing> slots{};
+        std::array<std::uint32_t, kRing> ids{};
+        unsigned waits = 0u;
+        for (std::uint32_t id = 1; id <= 120; ++id) {
+            const std::int64_t now = vblank + static_cast<std::int64_t>(id) * 2 * vsync + 3'000'000;
+            std::int64_t first = 0;
+            if (PresentSlots::queued(slots.data(), ids.data(), kRing, id, PresentSlots::next_refresh(now, vblank, vsync),
+                                     first) >= PresentSlots::kQueueBound) {
+                ++waits;
+            }
+            slots[id % kRing] = vblank + (static_cast<std::int64_t>(id) + 1) * 2 * vsync;
+            ids[id % kRing] = id;
+        }
+        if (waits != 0u) {
+            std::printf("FAIL: 60 on 120 Hz at two refreshes' depth waited %u times\n", waits);
+            ++failures;
+        }
+    }
+}
+
 int main() {
+    check_queue();
     check_swap_queues();
     check_windows_by_time();
+    check_moments();
+    check_load_end_play_depth();
+    check_tight_gpu_room();
+    check_need_of();
+    check_ready_tight();
+    check_ready_time_proofs();
     // Refresh rates that are and are not multiples of 60, fractional ones, and pictures one and two vsyncs apart.
     const double rates[] = {59.94, 60.0, 72.0, 75.0, 90.0, 100.0, 119.88, 120.0, 143.98, 144.0, 165.0, 170.0, 180.0,
                             185.0, 200.0, 240.0, 360.0};

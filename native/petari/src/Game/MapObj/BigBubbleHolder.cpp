@@ -2,9 +2,12 @@
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/MapObj/BigBubbleDrawer.hpp"
 #include "Game/MapObj/BigBubbleMoveLimitter.hpp"
+#include "Game/Render/FrameList.hpp"
+#include "Game/Render/TypedDraw.hpp"
 #include "Game/Ride/BigBubble.hpp"
 #include "Game/Scene/SceneFunction.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
+#include "Game/Scene/ScenePools.hpp"
 #include "Game/System/Arenas.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/Util.hpp"
@@ -38,12 +41,18 @@ void BigBubbleHolder::movement() {
 
 void BigBubbleHolder::draw() const {
     // The bubbles draw far to near, an order that changes as they and the camera move: each draws as an object of its own
-    // (its slot, its life), so its surface pairs with itself whatever its place in the order.
+    // (its slot, its life), so its surface pairs with itself whatever its place in the order. sortDrawOrder's order at the
+    // step's camera is a sort run (merged bubbles last, then far first by the depth of the centre plus the scale), which
+    // an in-between picture orders again at its own camera.
+    Frame::sortBegin(TypedDraw::gameCamera());
     for (s32 idx = 0; idx < mNumBubbles; idx++) {
         BigBubble* pBubble = mDrawBubbles[idx];
+        const f32 point[3] = {pBubble->mPosition.x, pBubble->mPosition.y, pBubble->mPosition.z};
+        Frame::sortEntry(point, pBubble->mScale.x, pBubble->isMerged() ? 1u : 0u);
         MotionSignal::drawObject(pBubble->mDrawSlot, pBubble->mMotionEpoch);
         pBubble->draw();
     }
+    Frame::sortEnd();
 }
 
 void BigBubbleHolder::addMoveLimitter(BigBubbleMoveLimitter* pLimitter) {
@@ -77,8 +86,19 @@ BigBubble* BigBubbleHolder::generateBigBubble(LiveActor* pHost, const Vec3f& rPo
 
     pBubble->setHost(pHost);
     pBubble->generate(rPos, rUp, volume, isObstruct, actionType, shapeType, limitter);
+    ScenePools::ask(this, [](void* pPool) { static_cast< BigBubbleHolder* >(pPool)->growSpare(); });
 
     return pBubble;
+}
+
+void BigBubbleHolder::growSpare() {
+    for (s32 idx = 0; idx < mBubbles.size(); idx++) {
+        if (MR::isDead(mBubbles[idx])) {
+            return;
+        }
+    }
+
+    createBubble()->initAfterPlacement();
 }
 
 BigBubble* BigBubbleHolder::createBubble() {

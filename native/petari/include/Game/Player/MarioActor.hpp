@@ -70,6 +70,13 @@ extern bool gIsLuigi;  // set by MarioActor::init2 from MR::isPlayerLuigi
 class NebulaPaletteSkin;
 extern s32 gPlayerCharacter;  // set with it: the character played (NebulaCharacters), Mario's or Luigi's or a mod's
 
+namespace MR {
+    // The hidden body's carried object (tests/engine/mod-hidden-carry, M-064): two of Mario's own actors taken in and out
+    // of his hand while a mod hides his body, then the body shown. The checks that failed (0: none), 0xffffffff
+    // without a player.
+    u32 checkModHiddenCarry();
+}  // namespace MR
+
 // MarioActor::mModHidden's bits (player.set_drawn; luma_player.h LUMA_PLAYER_DRAWN_*).
 const u8 kModHiddenBody = 1;
 const u8 kModHiddenShadow = 2;
@@ -185,6 +192,9 @@ public:
     void forceGameOverSink();
 
     void updateCameraInfo();
+    // The camera's turn since the last update for the turn hold (Mario::fixHeadFrontVecByGravity): the main camera's, or
+    // under a mod's main camera the game's own one's, the main camera's at a cut draw.view states (M-068).
+    f32 getCameraTurn() const;
     bool binderFilter(const Triangle*);
 
     void setPunchHitTimer(u8);
@@ -409,6 +419,9 @@ public:
     void writeBackScreenBox() const;
     void calc1stPersonView();
     void hideBeeFur();
+    void hideMorphParts();
+    void hideModAttached(LiveActor* pCarried);
+    void showModAttached();
     void calcFogLighting();
     void resetFog();
     void updateAlphaList(u8);
@@ -432,6 +445,7 @@ public:
     void initDarkMask();
     void updateDarkMask(u16);
     void showBeeFur();
+    void showMorphParts();
     bool drawDarkMask() const;
 
     // Defined in MarioActorMatrix
@@ -705,6 +719,7 @@ public:
     // LumaCore's note that it hid his attachments (the Bee's fur and wings, what he carries, the Rainbow's glow). He
     // still moves, animates and plays effects; his reflection stays.
     u8 mModHidden;
+    LiveActor* mModHiddenCarry;  // what a mod's hidden body hid in his hand (hideModAttached), shown again when it leaves
     Vec3f mThrowProbePos;  // the throw vector's probe point (updateThrowVector)
     f32 mTakingWobble;  // the taken item's wobble phase
     FixedPosition* mTakingFixedPos;  // the hand point the taken item follows
@@ -818,7 +833,6 @@ public:
     IceStep** mIceSteps;  // the ice form's steps, reused in turn
     u16 mIceStepIndex;  // the next ice step
     FireMarioBall* mFireBalls[3];  // the fire form's balls
-    const ModelTexture** mSwapTextures;  // the model's textures (swapTextureInit)
     u8 mEyeLidReset;  // the eyelid came from the eye resource: the blink restarts (updateBlink)
     u16 mEyeLidFrame;  // the eyelid texture's frame (swapTexture EyeLid_v)
     const void** mSwapImages;  // the swap textures' images by slot
@@ -829,6 +843,7 @@ public:
     Clip* mEyeRes;
     GameTexture* mBlurTexture; // the full-screen blur's target
     GameTexture* mMaskTextures[2];  // the mask's two buffers
+    GameTexture* mWallShadeTexture;  // the wall shade's level: every texel the mask's mean opacity (updateRandomTexture)
     u16 mMaskIndex;  // the mask texture drawn (0 or 1)
     MarioNullBck* mNullAnimation;
     bool mAnimationFrozen;  // animation changes are ignored (game over, press, freeze, talk, demo)

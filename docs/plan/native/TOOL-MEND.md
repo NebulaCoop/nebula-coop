@@ -2,10 +2,15 @@
 
 You are a helper of the agent that builds the native plan. The agent started you because one test tool, the step tool,
 a hook or a GitHub job is at fault, and the step it was working on cannot go on until the tool is mended. You mend that
-one fault. The agent waits for you and does nothing else meanwhile. Nobody else is there: the owner is away and does not
+one fault. The agent waits for you only for the steps your mend touches: `plan.py` holds a step (`next`, `start`, `stack`, `ahead`,
+`land` answer `WAIT: mend M-00N is open`) when a file named in its card's "Where" or changed by its commits is a file your mend touches
+(the files under heading 4 of the sheet and the files your branch `mend/M-00N` changes: the same file, a folder that holds it, its bare
+name, any file of the same `tools/<folder>/`, the self-test of a tool file). Every other step goes on meanwhile, and its landing waits
+behind yours in the gate's line. So change only the files you need: each file your branch adds to the sheet's list holds more steps.
+Nobody else is there: the owner is away and does not
 answer. Decide from this file, the sheet and the code, and say in your report what you decided.
 
-You get three lines: read this file, read the sheet at a path, your mend is M-00N. This file is everything else you
+You get four lines: read this file, read the sheet at a path, your mend is M-00N, report once, at the end. This file is everything else you
 need. Read it whole, then the sheet, then the manual of the tools, `docs/plan/04-GATE-AND-MAIN.md`, for the sections
 about the tool you will change.
 
@@ -49,8 +54,8 @@ are never a tool fault. Report `NOT MENDED M-00N` with that line and stop.
   default). `build_apk.ps1` signs with the owner's release key unless it is given `''`: a test passes `''`.
 - Before a build or a game run of your own, see that `D:/NebulaWork/plan/gate.lock` (a folder) does not exist; while
   it does, wait. Only that lock counts: a row `running` in `landing-queue.tsv` with the lock free is a landing that
-  waits for GitHub. A self-test of a tool on your own tree is no game run: start it after
-  `python -X utf8 -I tools/gate/measure_wait.py`, which waits while a speed measure runs.
+  waits for GitHub. A self-test of a tool on your own tree is no game run: start it as `NEBULA_SELF_TEST=1 python -X utf8 -I
+  tools/gate/tests/guarded.py <the test> --work <a folder>`, which first waits while a speed measure runs.
 - A proof that needs the whole machine (a load on every processor, runs whose time is the result) runs through the gate
   (a plant run, `gate.py --main --only ...`, section 7), which takes `gate.lock` itself and waits for it, or through a
   tool's own lock option (`measure.py --gate-lock`). You never take `gate.lock`, `tablet.lock`, `measure.lock` or any
@@ -88,7 +93,7 @@ Your folder is `D:/NebulaWork/MarioGalaxyRecomp/Nebula-mend`. Never the agent's 
    phrase what breaking change you saw it catch.
 3. Change the tool. Run the test again: it passes. Keep that output too.
 4. Run the whole self-test file of every tool you changed and of every tool that uses it. The landing runs the whole
-   set of the tools' self-tests (the check `harness/self`, about 16 minutes); it must pass there.
+   set of the tools' self-tests (the check `harness/self`, several scripts side by side); it must pass there.
 5. Documents: the manual `docs/plan/04-GATE-AND-MAIN.md` says what the tool does now (the section that described it
    is changed, not a new one added beside it), and `docs/plan/native/AGENT.md` where the agent would see a
    difference. A file or line you name in a document must exist: `python -X utf8 -I tools/verify/doc_refs.py <file>`.
@@ -186,8 +191,8 @@ From your folder, on the branch `mend/M-00N`, clean:
 
 It runs the references check, the census and the strictness check, each refused in seconds with the lines, and hands
 the branch to the gate with `--who "mend M-00N"`, the tablet and the waiting options. Run it as a background command
-with no time limit. Expect 20 to 30 minutes in the gate's line for a change under `tools/` (the check `harness/self`
-alone takes about 16).
+with no time limit. Expect 10 to 20 minutes in the gate's line for a change under `tools/` (the check `harness/self`
+took 4.3 minutes on 11-28).
 
 - A refusal in seconds: read the lines, supply what is missing, run it again.
 - When the sheet says `plan.py` itself is at fault, `mend land` cannot run. Run by hand what it runs, from your folder:

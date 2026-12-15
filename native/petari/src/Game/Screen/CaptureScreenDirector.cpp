@@ -24,18 +24,33 @@ CaptureScreenDirector::CaptureScreenDirector() : NameObj("画面キャプチャ"
     mTimingInfo = findFromName(mTimingType);
 }
 
-void CaptureScreenDirector::captureIfAllow(const char* pName) {
+bool CaptureScreenDirector::isAllow(const char* pName) const {
     const TimingInfo* pInfo = findFromName(pName);
+    return getUsingTiming() == pInfo && (getUsingTiming()->mRequestOnly == 0 || mIsCaptureRequested);
+}
 
-    if (getUsingTiming() == pInfo && (getUsingTiming()->mRequestOnly == 0 || mIsCaptureRequested)) {
+void CaptureScreenDirector::captureIfAllow(const char* pName) {
+    if (isAllow(pName)) {
         capture();
 
         mIsCaptureRequested = false;
     }
 }
 
+// The "Indirect" timing's picture is read by the distortion draws after it in the frame (the indirect models, water,
+// particles, layouts) and by the screen blurs before it in the next frame, never later: a frame with none of them leaves
+// it unmade (G10.16). The other timings' pictures are read in later frames (the pause screen, the camera's cover, wipes).
 void CaptureScreenDirector::capture() {
-    mTexture->copyFrame();
+    mTexture->copyFrame(getUsingTiming() == findFromName("Indirect"));
+}
+
+void CaptureScreenDirector::beginTarget() {
+    mIsCaptureRequested = false;
+    Frame::targetBegin(mTexture->image(), mTexture->shareAcross(), mTexture->shareDown(), 0);
+}
+
+void CaptureScreenDirector::endTarget() {
+    Frame::targetEnd(mTexture->image(), NEBULA_TARGET_RGBA);
 }
 
 void CaptureScreenDirector::requestCaptureTiming(const char* pName) {
@@ -62,10 +77,6 @@ void CaptureScreenDirector::invalidateCaptureTiming(const char* pName) {
             mRequestedInfo = nullptr;
         }
     }
-}
-
-const ResTIMG* CaptureScreenDirector::getResTIMG() const {
-    return mTexture->info();
 }
 
 const TimingInfo* CaptureScreenDirector::getUsingTiming() const {

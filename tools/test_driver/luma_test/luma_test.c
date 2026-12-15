@@ -25,6 +25,7 @@ static const LumaFunction* opening_camera;  /* bool MR::isStageStateScenarioOpen
 static const LumaFunction* scenario_start;  /* bool MR::isExecScenarioStarter() */
 static const LumaFunction* scenario_parser; /* ScenarioDataParser *ScenarioDataFunction::getScenarioDataParser() */
 static const LumaFunction* scenario_data;   /* const ScenarioData *ScenarioDataParser::getScenarioData(const char *) const */
+static const LumaFunction* scenario_max;    /* s32 ScenarioData::getScenarioNoMax() const */
 static const LumaFunction* player_actor;    /* MarioActor *MarioAccess::getPlayerActor() */
 static const LumaFunction* player_pos;      /* Vec3f *MR::getPlayerPos() */
 static const LumaFunction* set_player_pos;  /* void MR::setPlayerPos(const Vec3f &) */
@@ -33,7 +34,7 @@ static const LumaFunction* set_mode;        /* void MarioActor::setPlayerMode(u1
 static const LumaFunction* input_disabled;  /* bool MarioModule::isInputDisable() const */
 static const LumaFunction* grant_spin;      /* void MR::onGameEventFlagEnableToSpinAndStarPointer() */
 static const LumaFunction* set_swing;       /* void MR::setPlayerSwingPermission(bool) */
-static const LumaFunction* passed_story;    /* bool GameDataFunction::isPassedStoryEvent(const char *) */
+static const LumaFunction* passed_story;    /* bool GameDataFunction::isPassedStoryEvent(StoryEvent) */
 static const LumaFunction* flag_exists;     /* bool GameEventFlagTable::isExist(const char *) */
 static const LumaFunction* flag_on;         /* void GameDataFunction::onGameEventFlag(const char *) */
 static const LumaFunction* is_flag_on;      /* bool GameDataFunction::isOnGameEventFlag(const char *) */
@@ -549,6 +550,7 @@ static int32_t file_from, file_to;
 static int file_mario = 1;
 static char pending_stage[64];
 static int32_t pending_scenario;
+static int pending_loaded; /* the stage's "ready": "loaded": ready once it is the asked stage and scenario (no player) */
 static int32_t pending_file; /* the user file `setup file` made current; 0 before one */
 static uint32_t pending_frames;
 static int pending_is_step;
@@ -600,6 +602,8 @@ static int stage_ready(Out* why) {
         put_int(why, pending_scenario);
         put(why, " expected, found ");
         put_int(why, scenario);
+    } else if (pending_loaded) {
+        return 1; /* a stage with no player: loaded is ready */
     } else if (opening != 0) {
         put(why, "ready: MR::isStageStateScenarioOpeningCamera still true");
     } else if (starting != 0) {
@@ -813,7 +817,7 @@ static void file_step_tick(void) {
     finish(1, 0);
 }
 
-static void start_stage(const char* name, const char* scenario_text, int is_step) {
+static void start_stage(const char* name, const char* scenario_text, int is_step, int loaded) {
     int good = 0;
     const int64_t scenario = to_int(scenario_text, &good);
     void* parser = 0;
@@ -827,10 +831,28 @@ static void start_stage(const char* name, const char* scenario_text, int is_step
         finish(0, "the game has no stage of that name");
         return;
     }
+    /* A scenario the galaxy's table does not have is refused here: the game, asked for one, crashes at the stage change. */
+    int32_t most = 0;
+    void* max_args[] = {(void*)data};
+    scenario_max->invoke(max_args, &most);
+    if (scenario < 1 || scenario > most) {
+        static Out text;
+        out_empty(&text);
+        put(&text, "the galaxy ");
+        put(&text, name);
+        put(&text, " has no scenario ");
+        put_int(&text, scenario);
+        put(&text, " (its scenarios are 1 to ");
+        put_int(&text, most);
+        put(&text, ")");
+        finish(0, text.text);
+        return;
+    }
     for (uint32_t i = 0; i <= length(name); i++) {
         pending_stage[i] = name[i];
     }
     pending_scenario = (int32_t)scenario;
+    pending_loaded = loaded;
     pending_frames = 0;
     pending_is_step = is_step;
     pending = Pending_Stage;
@@ -889,7 +911,11 @@ static void setup_save(const Words* w) {
             unsigned char on = 1;
             call1(set_swing, &on, 0);
         }
-        const int passed = ask_text(passed_story, "\xe3\x82\xb9\xe3\x83\x94\xe3\x83\xb3\xe6\xa8\xa9\xe5\x88\xa9"); /* スピン権利 */
+        /* StoryEvent_SpinPermission (StoryEvent.hpp, an enum of u16): the table's スピン権利. */
+        unsigned short spin_permission = 3;
+        unsigned char answer = 0;
+        call1(passed_story, &spin_permission, &answer);
+        const int passed = answer != 0;
         fact_bool("setup.save.spin", passed);
         finish(passed == want, "save.spin did not take");
         return;
@@ -1542,8 +1568,8 @@ static void do_line(const char* line) {
         const char* const item = w.word[1];
         if (same(item, "file") && w.count == 3u) {
             setup_file(w.word[2]);
-        } else if (same(item, "stage") && w.count == 4u) {
-            start_stage(w.word[2], w.word[3], 0);
+        } else if (same(item, "stage") && (w.count == 4u || (w.count == 5u && same(w.word[4], "loaded")))) {
+            start_stage(w.word[2], w.word[3], 0, w.count == 5u);
         } else if (item[0] == 's' && item[1] == 'a' && item[2] == 'v' && item[3] == 'e' && item[4] == '.') {
             setup_save(&w);
         } else if (item[0] == 'p' && item[1] == 'l' && item[2] == 'a' && item[3] == 'y' && item[4] == 'e' && item[5] == 'r' && item[6] == '.') {
@@ -1582,8 +1608,8 @@ static void do_line(const char* line) {
         }
         return;
     }
-    if (same(w.word[0], "stage") && w.count == 3u) {
-        start_stage(w.word[1], w.word[2], 1);
+    if (same(w.word[0], "stage") && (w.count == 3u || (w.count == 4u && same(w.word[3], "loaded")))) {
+        start_stage(w.word[1], w.word[2], 1, w.count == 4u);
         return;
     }
     if (same(w.word[0], "file") && w.count >= 3u) {
@@ -1710,6 +1736,7 @@ static const LumaImport imports[] = {
     LUMA_FUNCTION(scenario_start, "MR::isExecScenarioStarter", "bool()"),
     LUMA_FUNCTION(scenario_parser, "ScenarioDataFunction::getScenarioDataParser", "ScenarioDataParser *()"),
     LUMA_FUNCTION(scenario_data, "ScenarioDataParser::getScenarioData", "const ScenarioData *(const char *) const"),
+    LUMA_FUNCTION(scenario_max, "ScenarioData::getScenarioNoMax", "s32() const"),
     LUMA_FUNCTION(player_actor, "MarioAccess::getPlayerActor", "MarioActor *()"),
     LUMA_FUNCTION(player_pos, "MR::getPlayerPos", "Vec3f *()"),
     LUMA_FUNCTION(set_player_pos, "MR::setPlayerPos", "void(const Vec3f &)"),
@@ -1717,7 +1744,7 @@ static const LumaImport imports[] = {
     LUMA_FUNCTION(set_mode, "MarioActor::setPlayerMode", "void(u16, bool)"),
     LUMA_FUNCTION(grant_spin, "MR::onGameEventFlagEnableToSpinAndStarPointer", "void()"),
     LUMA_FUNCTION(set_swing, "MR::setPlayerSwingPermission", "void(bool)"),
-    LUMA_FUNCTION(passed_story, "GameDataFunction::isPassedStoryEvent", "bool(const char *)"),
+    LUMA_FUNCTION(passed_story, "GameDataFunction::isPassedStoryEvent", "bool(StoryEvent)"),
     LUMA_FUNCTION(flag_exists, "GameEventFlagTable::isExist", "bool(const char *)"),
     LUMA_FUNCTION(flag_on, "GameDataFunction::onGameEventFlag", "void(const char *)"),
     LUMA_FUNCTION(is_flag_on, "GameDataFunction::isOnGameEventFlag", "bool(const char *)"),

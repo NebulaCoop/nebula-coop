@@ -42,9 +42,17 @@ namespace GameAssets {
     AssetFolder* findArchive(const char* pPath, NebulaArena** ppArena, bool game = false);
     // Holds pFolder under pPath until pArena goes.
     void holdArchive(const char* pPath, AssetFolder* pFolder, NebulaArena* pArena, bool game = false);
+    // pFolder held under pPath (not the game's own copy) in place of the one held there, until pArena goes (Dev Mode's
+    // reloads); held anew when none is.
+    void replaceArchive(const char* pPath, AssetFolder* pFolder, NebulaArena* pArena);
 
     // A whole file or folder (an archive: the bytes of its files, side by side), or its first `maxLength` bytes when that is not 0, read into pDst, or into a new block of pArena (the
     // current arena when null): null when there is no such file. A block has a zero past the file.
     void* load(const char* pPath, u8* pDst, u32 maxLength, NebulaArena* pArena, u32* pSize);
     void* load(s32 entry, u8* pDst, u32 maxLength, NebulaArena* pArena, u32* pSize);
+    // The files load has given so far and their bytes (mapped views and copies alike): --diagnostics scene-loads.
+    void loadCounts(u32* pFiles, u64* pBytes);
+    // The file or archive at pPath will be loaded soon: the host reads it into the system's file cache on its own thread
+    // (asset_read_ahead), so the load does not wait for the drive. Changes nothing the game reads; no such file: nothing.
+    void readAhead(const char* pPath);
 }  // namespace GameAssets

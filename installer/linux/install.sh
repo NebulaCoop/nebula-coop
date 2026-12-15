@@ -11,8 +11,10 @@
 # --yes       Do not ask questions.
 #
 # Started in a terminal, it asks there. Started without one (a file manager, a launcher), it asks and answers in windows
-# of the desktop (zenity or kdialog, and notify-send or xmessage for answers); with none of those it writes its answer to
-# nebula-message.txt beside this file. It never ends without saying why.
+# of the desktop (zenity or kdialog, and notify-send or xmessage for answers): whether to install for the account or as a
+# portable folder, the disc image, and with zenity a window that shows how far the import is (closing it stops the
+# import); with none of those it writes its answer to nebula-message.txt beside this file. It never ends without saying
+# why. An install for the account adds "Uninstall Nebula" to the menu entry's actions.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -93,6 +95,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# The package is built for one processor family (support/ARCH, x64 or arm64): the computer must be of it.
+[ -f "$support/ARCH" ] || fail "this is not the whole download: support/ARCH is missing. Unpack the archive again and run install.sh from the folder it made."
+arch=$(cat "$support/ARCH")
+case $(uname -m) in
+    x86_64 | amd64) machine=x64 ;;
+    aarch64 | arm64) machine=arm64 ;;
+    *) machine=$(uname -m) ;;
+esac
+[ "$arch" = "$machine" ] || fail "this download is for $arch computers and this computer is $machine. Download the Linux $machine package of Nebula instead."
+
 # A file chooser when the desktop has one, else the terminal.
 choose_disc() {
     if has_screen && command -v zenity >/dev/null 2>&1; then
@@ -104,6 +116,96 @@ choose_disc() {
         read -r answer
         printf '%s' "$answer"
     fi
+}
+
+# Install for the account or portable, asked in a window (zenity, else kdialog). Prints install or portable; OK with
+# nothing chosen is the recommended one; a closed window is an error.
+choose_mode() {
+    if command -v zenity >/dev/null 2>&1; then
+        answer=$(zenity --list --radiolist --title=Nebula --text="How do you want to install Nebula?" --hide-header \
+            --column=Choice --column=Key --column=Way --hide-column=2 --print-column=2 \
+            TRUE install "Install for your account (recommended)" FALSE portable "Portable (choose a folder)" 2>/dev/null) || return 1
+    else
+        answer=$(kdialog --title Nebula --radiolist "How do you want to install Nebula?" \
+            install "Install for your account (recommended)" on portable "Portable (choose a folder)" off 2>/dev/null) || return 1
+    fi
+    case $answer in
+        portable*) echo portable ;;
+        *) echo install ;;
+    esac
+}
+# The folder a portable Nebula goes in, chosen in a window: its folder Nebula. Prints nothing when none was chosen.
+choose_portable() {
+    if command -v zenity >/dev/null 2>&1; then
+        chosen=$(zenity --file-selection --directory --title="Choose where the portable Nebula folder goes" 2>/dev/null) || true
+    else
+        chosen=$(kdialog --title Nebula --getexistingdirectory "${HOME:-/}" 2>/dev/null) || true
+    fi
+    [ -z "$chosen" ] || printf '%s/Nebula' "${chosen%/}"
+}
+# How far the import is, for zenity --progress, read from its log ($1) while it runs (its process $2): the step's name
+# ("# <text>") and the part done (0 to 99); 100 once it ended.
+import_progress() {
+    while kill -0 "$2" 2>/dev/null; do
+        step=$(grep '^STEP ' "$1" 2>/dev/null | tail -n 1 | cut -d ' ' -f 3-) || true
+        [ -z "$step" ] || printf '# %s\n' "$step"
+        grep '^PROGRESS ' "$1" 2>/dev/null | tail -n 1 | awk '$3 > 0 { p = int($2 * 100 / $3); if (p > 99) p = 99; print p }' || true
+        sleep 1
+    done
+    echo 100
+}
+# The importer: the disc image $1 into the folder $2. Without a terminal, a window shows how far it is (zenity's, else
+# kdialog's driven through D-Bus by qdbus); its lines then go to <install folder>/import.log, and closing the window
+# (Cancel in kdialog's) stops it: the end is then 2.
+run_import() {
+    if [ "$windows" = 1 ] && command -v zenity >/dev/null 2>&1; then
+        LD_LIBRARY_PATH="$target${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$target/nebula-import" import "$1" --output "$2" > "$root/import.log" 2>&1 &
+        worker=$!
+        if ! import_progress "$root/import.log" "$worker" |
+            zenity --progress --title=Nebula --text="Preparing the game from the disc image" --percentage=0 --auto-close 2>/dev/null; then
+            kill "$worker" 2>/dev/null || true
+            wait "$worker" 2>/dev/null || true
+            return 2
+        fi
+        wait "$worker"
+        return
+    fi
+    bus=
+    dialog=
+    if [ "$windows" = 1 ] && command -v kdialog >/dev/null 2>&1; then
+        bus=$(command -v qdbus6 2>/dev/null || command -v qdbus 2>/dev/null || true)
+        [ -z "$bus" ] || dialog=$(kdialog --title Nebula --progressbar "Preparing the game from the disc image" 100 2>/dev/null) || dialog=
+    fi
+    if [ -n "$dialog" ]; then
+        service=${dialog%% *}
+        object=${dialog#* }
+        LD_LIBRARY_PATH="$target${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$target/nebula-import" import "$1" --output "$2" > "$root/import.log" 2>&1 &
+        worker=$!
+        stopped=0
+        import_progress "$root/import.log" "$worker" | while read -r line; do
+            case $line in
+                "# "*) "$bus" "$service" "$object" setLabelText "${line#\# }" >/dev/null 2>&1 || true ;;
+                *) "$bus" "$service" "$object" Set "" value "$line" >/dev/null 2>&1 || true ;;
+            esac
+            [ "$("$bus" "$service" "$object" wasCancelled 2>/dev/null)" != true ] || exit 3
+        done || stopped=1
+        "$bus" "$service" "$object" close >/dev/null 2>&1 || true
+        if [ "$stopped" = 1 ]; then
+            kill "$worker" 2>/dev/null || true
+            wait "$worker" 2>/dev/null || true
+            return 2
+        fi
+        wait "$worker"
+        return
+    fi
+    LD_LIBRARY_PATH="$target${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$target/nebula-import" import "$1" --output "$2"
+}
+
+# `$1` as one argument of a desktop entry's Exec (the Desktop Entry Specification, "The Exec key"): in double quotes, with ",
+# `, $ and \ escaped by a backslash for the quoting, every backslash then doubled for the string the value is (so a backslash
+# is four, a quote \\"), and % doubled (a field code otherwise).
+desktop_quoted() {
+    printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
 }
 
 say "Nebula $version"
@@ -118,6 +220,13 @@ if [ -z "$portable" ] && [ "$ask" = 1 ] && [ "$windows" = 0 ]; then
         printf 'Folder for portable Nebula [%s]: ' "$PWD/Nebula"
         read -r portable
         [ -n "$portable" ] || portable=$PWD/Nebula
+    fi
+fi
+if [ -z "$portable" ] && [ "$ask" = 1 ] && [ "$windows" = 1 ]; then
+    mode=$(choose_mode) || fail "no choice was made. Run install.sh again and choose how to install Nebula."
+    if [ "$mode" = portable ]; then
+        portable=$(choose_portable)
+        [ -n "$portable" ] || fail "no folder was chosen for portable Nebula. Run install.sh again and choose one."
     fi
 fi
 
@@ -138,6 +247,21 @@ previous=
 [ -f "$root/current.json" ] && previous=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/current.json")
 have_game=0
 [ -f "$root/content/game.pak" ] && have_game=1
+# A game prepared by an older version, of another form than this one's importer writes (files/STORE_VERSION; bytes 8 to
+# 11 of game.pak, galaxy/asset_store.h): prepared again, from the disc image it was made from (game-source.txt) when that
+# is where it was, as the game cannot read it.
+if [ "$have_game" = 1 ] && [ -f "$here/files/STORE_VERSION" ] &&
+    [ "$(od -An -tu4 -j8 -N4 "$root/content/game.pak" 2>/dev/null | tr -d ' \n')" != "$(tr -d ' \r\n' < "$here/files/STORE_VERSION")" ]; then
+    have_game=0
+    if [ -z "$disc" ] && [ -f "$root/game-source.txt" ]; then
+        remembered=$(sed -n 1p "$root/game-source.txt")
+        size=$(sed -n 2p "$root/game-source.txt")
+        if [ -d "$remembered" ] && [ "$size" = folder ]; then disc=$remembered
+        elif [ -f "$remembered" ] && [ "$(wc -c < "$remembered" | tr -d ' ')" = "$size" ]; then disc=$remembered
+        fi
+    fi
+    say "This version of Nebula reads the game files in a newer form: they are prepared again from your disc image."
+fi
 if [ -z "$disc" ] && [ "$have_game" = 0 ]; then
     [ "$ask" = 1 ] || fail "give your disc image or extracted game folder with --disc (./install.sh --disc <file>), or run ./install.sh in a terminal to be asked"
     say ""
@@ -166,8 +290,35 @@ fi
 if [ -n "$disc" ]; then
     say ""
     announce "Reading the disc image and preparing the game. This takes a few minutes. Nebula tells you when it is done."
-    LD_LIBRARY_PATH="$target${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$target/nebula-import" import "$disc" --output "$root/content" ||
+    # Into content.new (the importer makes it and refuses one that is there), then in place of the game before, whole: a
+    # failed import leaves the game that was there.
+    rm -rf "$root/content.new" "$root/content.old"
+    status=0
+    run_import "$disc" "$root/content.new" || status=$?
+    if [ "$status" = 2 ] && [ "$windows" = 1 ]; then
+        rm -rf "$root/content.new"
+        fail "the import was stopped when its window was closed. Run install.sh again to prepare the game."
+    fi
+    if [ "$status" != 0 ] || [ ! -f "$root/content.new/game.pak" ]; then
+        rm -rf "$root/content.new"
+        if [ -f "$root/import.log" ]; then
+            fail "the disc image could not be read (is it Super Mario Galaxy?). What the import wrote is in $root/import.log."
+        fi
         fail "the disc image could not be read (is it Super Mario Galaxy?)"
+    fi
+    rm -f "$root/import.log"
+    if [ -d "$root/content" ]; then
+        mv "$root/content" "$root/content.old" || { rm -rf "$root/content.new"; fail "the game in $root/content cannot be replaced"; }
+    fi
+    if ! mv "$root/content.new" "$root/content"; then
+        [ ! -d "$root/content.old" ] || mv "$root/content.old" "$root/content" || true
+        fail "the prepared game could not be put in $root/content"
+    fi
+    rm -rf "$root/content.old"
+    # The disc image the game was prepared from, with its size: an update whose game is of another form prepares it
+    # again from it without a question (nebula-launch, the next install.sh).
+    if [ -d "$disc" ]; then size=folder; else size=$(wc -c < "$disc" | tr -d ' '); fi
+    printf '%s\n%s\n' "$disc" "$size" > "$root/game-source.txt" 2>/dev/null || true
 fi
 [ -f "$root/content/game.pak" ] || fail "there is no game in $root/content"
 
@@ -183,7 +334,24 @@ if [ -z "$portable" ]; then
     # The menu entry, the icon, .luma files and nebula:// links opening in Nebula, and nebula-launch on PATH.
     share=${XDG_DATA_HOME:-$HOME/.local/share}
     mkdir -p "$share/applications" "$share/mime/packages" "$share/icons/hicolor/256x256/apps" "$HOME/.local/bin"
-    sed "s#^Exec=nebula-launch#Exec=\"$root/nebula-launch\"#" "$support/dev.nebula.galaxy.desktop" > "$share/applications/dev.nebula.galaxy.desktop"
+    # The entry's Exec names the install folder's scripts, quoted by the Desktop Entry rules (desktop_quoted): any folder name
+    # (a space, &, #, a quote, $, %, a backslash) starts the same scripts. Copied line by line: no sed replacement holds the path.
+    # A % in the path is a field code to KDE's and GLib's launchers, %% too (they look for the program before they read it):
+    # the entry names the link on PATH instead, which leads to the install, and has no Uninstall action.
+    launch=$(desktop_quoted "$root/nebula-launch")
+    case $root in *%*) launch=$(desktop_quoted "$HOME/.local/bin/nebula-launch") ;; esac
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in
+            Exec=nebula-launch*) printf 'Exec=%s%s\n' "$launch" "${line#Exec=nebula-launch}" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done < "$support/dev.nebula.galaxy.desktop" > "$share/applications/dev.nebula.galaxy.desktop"
+    # "Uninstall Nebula" among the menu entry's actions (uninstall.sh asks what to remove in a window).
+    case $root in
+        *%*) say "The menu entry has no Uninstall action: the folder's name holds a %, which app menus cannot start. To uninstall, run $root/uninstall.sh." ;;
+        *) printf 'Actions=uninstall;\n\n[Desktop Action uninstall]\nName=Uninstall Nebula\nExec=%s\n' "$(desktop_quoted "$root/uninstall.sh")" \
+            >> "$share/applications/dev.nebula.galaxy.desktop" ;;
+    esac
     # The .luma type: a package with no mod support has no type file.
     [ ! -f "$support/dev.nebula.galaxy.xml" ] || cp "$support/dev.nebula.galaxy.xml" "$share/mime/packages/dev.nebula.galaxy.xml"
     cp "$support/dev.nebula.galaxy.png" "$share/icons/hicolor/256x256/apps/dev.nebula.galaxy.png"

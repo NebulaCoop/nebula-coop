@@ -59,19 +59,23 @@ u32 ConfigDataMisc::getSignature() const {
     return 'MISC';
 }
 
-s32 ConfigDataMisc::serialize(u8* pBuffer, u32 size) const {
-    SaveWriter stream(pBuffer, size);
-
-    const u8 flag = mFlag;
-    stream.write(&flag, sizeof(flag));
-
-    const s64 lastModified = mLastModified;
-    stream.write(&lastModified, sizeof(lastModified));
-
-    return stream.getPosition();
+const char* ConfigDataMisc::getRecordName() const {
+    return "misc";
 }
 
-s32 ConfigDataMisc::deserialize(const u8* pBuffer, u32 size) {
+// The record: the flag byte, then the last save's time in seconds (NebulaCalendar::SaveTime).
+void ConfigDataMisc::writeRecord(SaveWriter& rWriter) const {
+    rWriter.writeU8(mFlag);
+    rWriter.writeS64(mLastModified);
+}
+
+ChunkRead ConfigDataMisc::readRecord(SaveReader& rReader) {
+    mFlag = rReader.readU8();
+    mLastModified = rReader.readS64();
+    return ChunkRead::Ok;
+}
+
+ChunkRead ConfigDataMisc::deserialize(const u8* pBuffer, u32 size) {
     initializeData();
 
     SaveReader stream(pBuffer, size);
@@ -90,7 +94,7 @@ s32 ConfigDataMisc::deserialize(const u8* pBuffer, u32 size) {
         mLastModified = NebulaCalendar::fromSaved(lastModified);
     }
 
-    return 0;
+    return ChunkRead::Ok;
 }
 
 void ConfigDataMisc::initializeData() {

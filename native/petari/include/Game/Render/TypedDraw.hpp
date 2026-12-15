@@ -4,11 +4,13 @@
 #include "Game/Util/Color.hpp"
 #include <NebulaGpu.h>
 #include "Game/Render/GameTexture.hpp"
+#include "Game/Render/IndexPatterns.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include <cstddef>
 #include <string.h>
 
-// How a site's vertices group; TypedDraw turns each into triangle indices (lines and points widen to triangles).
+// How vertices group: a site's are drawn by a registered index pattern (quads, strips, fans) or as triangles; lines
+// and points name only the particles' own corners (ParticleDraw), a site's being shapes.
 enum NebulaPrimitive {
     NEBULA_PRIMITIVE_QUADS = 0,          // drawn as (0 1 2)(0 2 3)
     NEBULA_PRIMITIVE_TRIANGLES = 1,
@@ -124,12 +126,25 @@ struct VertexPCT4 {
     f32 s3, t3;
 };
 
-// A particle's corner: where it was a game frame ago rides in the normal's place.
-struct VertexCorner {
+// A band site's record for one corner (FRAME-MODEL 2.12's band sites, R4.2; NEBULA_ITEM_BAND): the point's position,
+// side and front, the corner's numbers (corner = position + side x + front y; z is 1), its colour and coordinates.
+struct VertexBand {
     f32 x, y, z;
-    f32 bx, by, bz;
-    Rgba8 prm, env;
+    f32 sx, sy, sz;
+    f32 fx, fy, fz;
+    f32 cx, cy, cz;
+    Rgba8 color;
     f32 s, t;
+};
+// The same with two coordinate pairs.
+struct VertexBand2 {
+    f32 x, y, z;
+    f32 sx, sy, sz;
+    f32 fx, fy, fz;
+    f32 cx, cy, cz;
+    Rgba8 color;
+    f32 s0, t0;
+    f32 s1, t1;
 };
 
 template < class T >
@@ -151,6 +166,27 @@ struct VertexLayout< VertexPC > {
     static constexpr u32 count = 1;
     static const NebulaLayoutInput* inputs() {
         static const NebulaLayoutInput list[] = {NEBULA_INPUTC(NEBULA_INPUT_COLOR0, VertexPC, color)};
+        return list;
+    }
+};
+template <>
+struct VertexLayout< VertexBand > {
+    static constexpr u32 count = 5;
+    static const NebulaLayoutInput* inputs() {
+        static const NebulaLayoutInput list[] = {NEBULA_INPUT3(NEBULA_INPUT_NORMAL, VertexBand, sx), NEBULA_INPUT3(NEBULA_INPUT_TANGENT, VertexBand, fx),
+                                                 NEBULA_INPUT3(NEBULA_INPUT_BINORMAL, VertexBand, cx),
+                                                 NEBULA_INPUTC(NEBULA_INPUT_COLOR0, VertexBand, color), NEBULA_INPUT2(NEBULA_INPUT_COORD0, VertexBand, s)};
+        return list;
+    }
+};
+template <>
+struct VertexLayout< VertexBand2 > {
+    static constexpr u32 count = 6;
+    static const NebulaLayoutInput* inputs() {
+        static const NebulaLayoutInput list[] = {NEBULA_INPUT3(NEBULA_INPUT_NORMAL, VertexBand2, sx), NEBULA_INPUT3(NEBULA_INPUT_TANGENT, VertexBand2, fx),
+                                                 NEBULA_INPUT3(NEBULA_INPUT_BINORMAL, VertexBand2, cx),
+                                                 NEBULA_INPUTC(NEBULA_INPUT_COLOR0, VertexBand2, color), NEBULA_INPUT2(NEBULA_INPUT_COORD0, VertexBand2, s0),
+                                                 NEBULA_INPUT2(NEBULA_INPUT_COORD0 + 1, VertexBand2, s1)};
         return list;
     }
 };
@@ -274,52 +310,20 @@ struct VertexLayout< VertexPCT4 > {
         return list;
     }
 };
-template <>
-struct VertexLayout< VertexCorner > {
-    static constexpr u32 count = 4;
-    static const NebulaLayoutInput* inputs() {
-        static const NebulaLayoutInput list[] = {NEBULA_INPUT3(NEBULA_INPUT_NORMAL, VertexCorner, bx), NEBULA_INPUTC(NEBULA_INPUT_COLOR0, VertexCorner, prm),
-                                                 NEBULA_INPUTC(NEBULA_INPUT_COLOR1, VertexCorner, env), NEBULA_INPUT2(NEBULA_INPUT_COORD0, VertexCorner, s)};
-        return list;
-    }
-};
-
-// A particle corner for shapes that read coordinates 1 and 2.
-struct VertexCornerExtras {
-    f32 x, y, z;
-    f32 bx, by, bz;
-    Rgba8 prm, env;
-    f32 s, t;
-    f32 s1, t1;
-    f32 q0, q1;
-};
-
-template <>
-struct VertexLayout< VertexCornerExtras > {
-    static constexpr u32 count = 6;
-    static const NebulaLayoutInput* inputs() {
-        static const NebulaLayoutInput list[count] = {
-            NEBULA_INPUT3(NEBULA_INPUT_NORMAL, VertexCornerExtras, bx),
-            NEBULA_INPUTC(NEBULA_INPUT_COLOR0, VertexCornerExtras, prm),
-            NEBULA_INPUTC(NEBULA_INPUT_COLOR1, VertexCornerExtras, env),
-            NEBULA_INPUT2(NEBULA_INPUT_COORD0, VertexCornerExtras, s),
-            NEBULA_INPUT2(NEBULA_INPUT_COORD0 + 1, VertexCornerExtras, s1),
-            NEBULA_INPUT2(NEBULA_INPUT_COORD0 + 2, VertexCornerExtras, q0),
-        };
-        return list;
-    }
-};
 
 struct NebulaModelSampler;
 
 namespace SiteTextures {
-    void toFrame(const SiteTexture& rTexture, NebulaFrameTexture* pOut);
+    // The frame's record of a site texture: `id` and the sampler decided when the texture was set up (P-155).
+    NebulaFrameTexture frameOf(const SiteTexture& rTexture, u32 id);
     // `pImage` at its size: linear filters, no levels.
     void init(SiteTexture* pTexture, const void* pImage, u32 width, u32 height, u8 wrapS = NEBULA_WRAP_CLAMP, u8 wrapT = NEBULA_WRAP_CLAMP);
     void setFilter(SiteTexture* pTexture, u8 minFilter, u8 magFilter, f32 minLod, f32 maxLod, f32 lodBias, bool edgeLod, u8 maxAniso);
-    // A sampler decoded at the cook (a model's texture). The site keeps the filter numbers (NEBULA_FILTER_*) until
-    // E3 step 4 (P-155); toFrame gives back this same sampler.
+    // A sampler decoded at the cook (a model's texture): the site's sampler is this one; the filter numbers
+    // (NEBULA_FILTER_*) are kept for the interface's readers (TexMap).
     void setSampler(SiteTexture* pTexture, const NebulaModelSampler& rSampler);
+    // The sampler again from the site's wrap and filter numbers, after a caller set them (GameTexture::setSampling).
+    void resample(SiteTexture* pTexture);
 }  // namespace SiteTextures
 
 // Everything a site's draws take: a written shader, its constants and textures, its fixed state. A plain value the site
@@ -451,6 +455,10 @@ struct SiteMaterial {
         mState = rState;
     }
 
+    // The list's record of this material's values (R4.0, FRAME-MODEL 2.12): its constants and texture table, listed at
+    // the first draw of a list and named again by every later draw of the list while the values are the same.
+    void listed(u32* pConstants, u32* pTable) const;
+
     NebulaShaderId mShader;
     PassState mState;
     DrawConstants constants;
@@ -458,6 +466,18 @@ struct SiteMaterial {
     DrawMatrixRows mCoordRows;
     DrawTextures mTextures;
     u32 mTextureCount;
+
+private:
+    // The record last listed: the list's id (Frame::listId), the record, and the values it holds in that list's memory.
+    mutable u32 mListedIn = 0xFFFFFFFFu;
+    mutable u32 mListedConstants = 0;
+    mutable u32 mListedTable = 0;
+    mutable u32 mListedRowCount = 0;
+    mutable u32 mListedCoordCount = 0;
+    mutable u32 mListedTextureCount = 0;
+    mutable const f32 (*mpListedRows)[4] = nullptr;
+    mutable const u32* mpListedCoordRows = nullptr;
+    mutable const NebulaFrameTexture* mpListedTextures = nullptr;
 };
 
 namespace FrameRing {
@@ -467,8 +487,6 @@ namespace FrameRing {
     // has. A draw's instances are consecutive rows.
     void* instanceRows(u32 count, u32* pFirst);
     u32 instanceRowCount();
-    // The frame's next instanced particle (written in place before the next is asked for).
-    NebulaParticleInstance& particle();
 }  // namespace FrameRing
 
 class Mesh;
@@ -485,7 +503,14 @@ public:
     TypedDraw(const SiteMaterial& rMaterial, const f32 (*pWorld)[4], const f32 (*pCamera)[4]);
     // Through a cooked material's programs and values, as `rMaterial` holds them now.
     TypedDraw(MaterialDraw& rMaterial, const f32 (*pWorld)[4], const f32 (*pCamera)[4]);
-    ~TypedDraw();
+    // Under the game's camera (MR::getCameraViewMtx), named by its role (R4.0): the scene's camera while the scene's view
+    // is the one models draw in, else the game's camera listed as another.
+    struct GameCamera {};
+    static constexpr GameCamera cGameCamera = {};
+    TypedDraw(const SiteMaterial& rMaterial, const f32 (*pWorld)[4], GameCamera);
+    TypedDraw(MaterialDraw& rMaterial, const f32 (*pWorld)[4], GameCamera);
+    // The list's camera those draws take.
+    static u32 gameCamera();
 
     // `pEye` in eye space already (a view the site made): moves as a whole from frame to frame.
     static TypedDraw eyeSpace(const SiteMaterial& rMaterial, const f32 (*pEye)[4]);
@@ -502,13 +527,11 @@ public:
     }
     // Normals by the inverse transpose of the matrix, for a place that scales.
     void setNormalsScaled() {
-        finish();
         mNormalsScaled = true;
         mBlockKnown = false;
     }
     // The number the next draw takes among the object's draws (Frame::setPart); an empty draw (no vertices) keeps its number.
     void setPart(u32 part) {
-        finish();
         Frame::setPart(part);
     }
     // Item flags for the draws after this.
@@ -523,58 +546,66 @@ public:
     void setModelJoints(const ModelData* pData, const f32 (*pJoints)[4]);
     // The block the next item draws under.
     u32 currentBlock() {
-        finish();
         return block();
     }
     // Model-file meshes under a block that already holds the model's joints.
     void setModelBlock(const ModelData* pData, u32 modelBlock) {
-        finish();
         mJointsOf = pData;
         mBlock = modelBlock;
         mBlockKnown = true;
         mEye = false;
     }
-    // A registered site mesh of `indexCount` indices under the site's matrix.
-    void drawSiteMesh(u32 mesh, u32 indexCount, u32 stride, const NebulaLayoutInput* pInputs, u32 inputCount, u32 flags);
-    // `count` instanced particles from instance row `firstRow`, `vertices` each, through the particle material.
-    void drawParticles(u32 firstRow, u32 count, u32 vertices);
+    // A registered site mesh's `indexCount` indices from index `firstIndex`, under the site's matrix.
+    void drawSiteMesh(u32 mesh, u32 indexCount, u32 stride, const NebulaLayoutInput* pInputs, u32 inputCount, u32 flags,
+                      u32 firstIndex = 0, u32 beforeMesh = 0);
+    // `count` particle shapes (NebulaParticleShape) from `firstRow`, `vertices` each; points and lines widened by their
+    // own sizes in lines of the 456-line picture, spread by the material's choice (R4.4).
+    void drawParticleShapes(u32 firstRow, u32 count, u32 vertices);
     // `count` NebulaGlyphInstance from instance row `firstRow`, through the font material.
     void drawGlyphs(u32 firstRow, u32 count);
+    // A shape made by the vertex stage from its numbers (NebulaShapeInstance, shape_instances.hlsl), `vertices` of them,
+    // coloured by the site's written shader.
+    void drawShape(const NebulaShapeInstance& rShape, u32 vertices);
+    // `count` shapes of `vertices` vertices each in one draw; lines widened by the material's line width.
+    void drawShapes(const NebulaShapeInstance* pShapes, u32 count, u32 vertices);
     // `count` instances of `rows` rows from instance row `firstRow`, `vertices` each, through `pipeline`.
     void drawInstances(u32 pipeline, u32 firstRow, u32 count, u32 rows, u32 vertices);
+    // A kept mesh under the site's matrix times `pPlace` (a 2-D site's square, R4.6); the draws after are under the
+    // site's matrix again.
+    template < class Kept >
+    void drawPlaced(const Kept& rMesh, const f32 (*pPlace)[4]) {
+        beginPlace(pPlace);
+        rMesh.draw(*this);
+        endPlace();
+    }
 
     template < class T >
     T* vertices(NebulaPrimitive primitive, u32 count) {
-        finish();
         return static_cast< T* >(begin(primitive, count, sizeof(T), VertexLayout< T >::inputs(), VertexLayout< T >::count));
     }
 
     // Room for `count` vertices of `stride` bytes each, read through `inputCount` inputs that stay valid for the frame:
     // for vertices whose layout is only known as the site runs.
     void* vertices(NebulaPrimitive primitive, u32 count, u32 stride, const NebulaLayoutInput* pInputs, u32 inputCount) {
-        finish();
         return begin(primitive, count, stride, pInputs, inputCount);
     }
 
-    // Writes nothing and draws what was written so far.
-    void finish();
 
 private:
     struct EyeTag {};
     TypedDraw(const SiteMaterial& rMaterial, const f32 (*pEye)[4], EyeTag);
     TypedDraw(const f32 (*pEye)[4], EyeTag);
     void* begin(NebulaPrimitive primitive, u32 count, u32 stride, const NebulaLayoutInput* pInputs, u32 inputCount);
-    void widen();
     u32 block();
-    u32 pipelineOf(const NebulaLayoutInput* pInputs, u32 inputCount, u32 stride, bool wide) const;
+    void beginPlace(const f32 (*pPlace)[4]);
+    void endPlace();
+    u32 pipelineOf(const NebulaLayoutInput* pInputs, u32 inputCount, u32 stride) const;
     void clearFields();
 
     u64 mFormVertex;
     u64 mFormPixel;
     const u8* mFormInputs;
     u32 mFormInputCount;
-    const NebulaLayoutInput* mLayout;
-    u32 mLayoutCount;
     u32 mConstants;
     u32 mTable;
     PassState mState;
@@ -589,12 +620,11 @@ private:
     u32 mCamera;
     u32 mSource;
     u32 mFlags;
-    NebulaPrimitive mPrimitive;
-    u32 mCount;
-    u32 mStride;
     u32 mRingAt;
-    u32 mItem;
-    bool mOpen;
+    // The site's matrix and block while a placed draw is under another (drawPlaced).
+    Mtx mUnplaced;
+    u32 mUnplacedBlock;
+    bool mUnplacedKnown;
 };
 
 // Geometry a site builds once and draws for a long time: handed to the renderer, which keeps its own copy. The arena
@@ -612,7 +642,9 @@ protected:
     void initData(u32 stride, u32 maxVertices);
     void initIndexedData(u32 stride, u32 vertexCount, u32 indexCount, void** ppVertices, u32** ppIndices);
     void* stripData(u32 count);
-    void drawData(TypedDraw& rDraw, const NebulaLayoutInput* pInputs, u32 inputCount, u32 flags) const;
+    // All its indices, or the first `indexCount`.
+    void drawData(TypedDraw& rDraw, const NebulaLayoutInput* pInputs, u32 inputCount, u32 flags, u32 indexCount = 0xFFFFFFFFu,
+                  u32 firstIndex = 0) const;
 
 private:
     u32 mId;
@@ -620,6 +652,7 @@ private:
     u32 mStride;
     u32 mVertexCount;
     u32 mWritten;
+    u32 mRoom;  // the vertices the writing room holds
     u8* mVertices;
     u32* mIndices;
 };
@@ -643,11 +676,117 @@ public:
     void draw(TypedDraw& rDraw) const {
         drawData(rDraw, VertexLayout< T >::inputs(), VertexLayout< T >::count, NEBULA_ITEM_ONE_MATRIX);
     }
+    // Its first `indexCount` indices only.
+    void drawFirst(TypedDraw& rDraw, u32 indexCount) const {
+        drawData(rDraw, VertexLayout< T >::inputs(), VertexLayout< T >::count, NEBULA_ITEM_ONE_MATRIX, indexCount);
+    }
+    // `indexCount` of its indices from `firstIndex`.
+    void drawRange(TypedDraw& rDraw, u32 firstIndex, u32 indexCount) const {
+        drawData(rDraw, VertexLayout< T >::inputs(), VertexLayout< T >::count, NEBULA_ITEM_ONE_MATRIX, indexCount, firstIndex);
+    }
     // The vertices carry their own matrix numbers, read through the site's block.
     void drawJointed(TypedDraw& rDraw) const {
         drawData(rDraw, VertexLayout< T >::inputs(), VertexLayout< T >::count, 0);
     }
 };
+
+// A shape from the game's state (FRAME-MODEL 2.12, kind 3): the site writes it whole at each draw into memory this keeps,
+// and `send` hands it to the renderer only when it differs from what was handed last, as a new mesh, the one before
+// freed. The renderer keeps a freed mesh until the last list naming it has walked for good, so every list in flight
+// draws the shape of its own step (a copy per list in flight while the shape changes), and a shape that stays is handed
+// once. The arena holding it destroys it, if its owner has not.
+class SiteStateData : public ArenaOwned {
+public:
+    SiteStateData();
+    ~SiteStateData() override;
+    SiteStateData(const SiteStateData&) = delete;
+    SiteStateData& operator=(const SiteStateData&) = delete;
+    // Hands the shape written since `begin`, when it changed.
+    void send();
+    // The indices written so far: where the next run's begin.
+    u32 indexCount() const {
+        return mIndexCount;
+    }
+    // Whether a shape was handed: a site whose shape never changes writes it once.
+    bool held() const {
+        return mId != 0u;
+    }
+
+protected:
+    // A run's kind: one of the fixed patterns, or a triangle list (cList: each index its own vertex).
+    static constexpr IndexPatterns::Kind cList = IndexPatterns::Kind_Count;
+    // drawData's flag for a draw with no motion (not an item flag).
+    static constexpr u32 cStill = 1u << 31;
+    void beginData(u32 stride);
+    void* runData(IndexPatterns::Kind kind, u32 count);
+    void drawData(TypedDraw& rDraw, const NebulaLayoutInput* pInputs, u32 inputCount, u32 firstIndex, u32 indexCount, u32 flags) const;
+
+private:
+    u32 mId;
+    // The mesh handed before this one, kept one hand-over more; the draws' motion while this list's send changed the
+    // shape (NEBULA_ITEM_BEFORE_MESH), none when it stayed.
+    u32 mBeforeId;
+    u32 mMotionId;
+    u32 mStride;
+    u8* mVertices;
+    u32 mVertexCount, mVertexRoom;
+    u32* mIndices;
+    u32 mIndexCount, mIndexRoom;
+    // What `send` handed last.
+    u8* mSentVertices;
+    u32 mSentVertexBytes, mSentVertexRoom;
+    u32* mSentIndices;
+    u32 mSentIndexCount, mSentIndexRoom;
+};
+
+template < class T >
+class SiteStateMesh : public SiteStateData {
+public:
+    void begin() {
+        beginData(sizeof(T));
+    }
+    // Room for `count` vertices drawn as quads (0 1 2, 0 2 3 per four) or as a strip.
+    T* quads(u32 count) {
+        return static_cast< T* >(runData(IndexPatterns::Kind_Quads, count));
+    }
+    T* strip(u32 count) {
+        return static_cast< T* >(runData(IndexPatterns::Kind_Strip, count));
+    }
+    T* fan(u32 count) {
+        return static_cast< T* >(runData(IndexPatterns::Kind_Fan, count));
+    }
+    // Room for `count` vertices drawn as a triangle list (each three a triangle).
+    T* list(u32 count) {
+        return static_cast< T* >(runData(cList, count));
+    }
+    // `indexCount` indices of what was sent, from `firstIndex`, under the site's matrix.
+    void draw(TypedDraw& rDraw, u32 firstIndex, u32 indexCount) const {
+        drawData(rDraw, VertexLayout< T >::inputs(), VertexLayout< T >::count, firstIndex, indexCount, 0);
+    }
+    // As draw, with no motion: a shape whose vertices have no identity from one hand-over to the next.
+    void drawStill(TypedDraw& rDraw, u32 firstIndex, u32 indexCount) const {
+        drawData(rDraw, VertexLayout< T >::inputs(), VertexLayout< T >::count, firstIndex, indexCount, cStill);
+    }
+    // All of it: band records (VertexBand), each vertex a corner the vertex stage places.
+    void drawBand(TypedDraw& rDraw) const {
+        drawData(rDraw, VertexLayout< T >::inputs(), VertexLayout< T >::count, 0, 0xFFFFFFFFu, NEBULA_ITEM_BAND);
+    }
+};
+
+// The 2-D sites' squares (R4.6, FRAME-MODEL 2.12 kinds 1 and 2): corners (0, 0) (1, 0) (1, 1) (0, 1) at depth 0 drawn as
+// a site's quad (0 1 2, 0 2 3), each corner's coordinates the corner itself; made once for the game. A site places one by
+// a matrix: its rectangle in numbers, never vertices written at the draw.
+namespace ScreenQuads {
+    // `pBase` (null: none) times the square stretched over x0 to x1 and y0 to y1 at depth `z`.
+    void place(Mtx pOut, const f32 (*pBase)[4], f32 x0, f32 y0, f32 x1, f32 y1, f32 z = 0.0f);
+    // The square under the site's matrix, times `pPlace` when it is given: positions only (VertexP), coordinate 0
+    // (VertexPT), coordinates 0 and 1 the same (VertexPT2), or a colour, 0x000000FF or 0xFFFFFFFF, with coordinate 0
+    // (VertexPCT; `mirrored`: s runs from 1 to 0).
+    void drawP(TypedDraw& rDraw, const f32 (*pPlace)[4] = nullptr);
+    void drawPT(TypedDraw& rDraw, const f32 (*pPlace)[4] = nullptr);
+    void drawPT2(TypedDraw& rDraw, const f32 (*pPlace)[4] = nullptr);
+    void drawPCT(TypedDraw& rDraw, u32 color, bool mirrored, const f32 (*pPlace)[4] = nullptr);
+}  // namespace ScreenQuads
 
 // Sites of matrices the game keeps as its current view.
 namespace ModelSys {

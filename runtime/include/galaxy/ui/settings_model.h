@@ -30,6 +30,7 @@ struct SettingsRow {
     std::function<void(RenderConfig&, unsigned)> press;
     std::uint8_t list = 0u;  // the MODS page's lists: 1 off, 2 on (a mod, or the list's title)
     bool held = false;       // a mod picked up to move
+    bool fault = false;      // a mod with errors (its line says what): shown red on the lists
     // A setting along a range (a slider): its steps from the first value and where it is.
     std::uint16_t slider_steps = 0u;
     std::uint16_t slider_at = 0u;
@@ -39,7 +40,7 @@ struct SettingsRow {
 SettingsRow button_row(std::string label, std::vector<std::string> buttons,
                        std::function<void(RenderConfig&, unsigned)> press, std::string help);
 inline constexpr unsigned kNativeSettingsVisibleRows = 9u;
-const char* game_language_name(GameLanguage language);
+std::string game_language_name(std::string_view language);
 unsigned native_settings_first_row(unsigned first, unsigned selected, unsigned count);
 float step_gain(float current, int delta);
 bool display_settings_differ(const RenderConfig& a, const RenderConfig& b);
@@ -63,12 +64,19 @@ struct FrameRateCaps {
     bool vsync_fixed = false;
     // The display varies its refresh with the presents: every rate shows evenly.
     bool variable_refresh = false;
+    // No display clock runs, so interpolated frames are not timed to the display's refreshes (Linux until its clock
+    // is fitted from the presents, I-005): the INTERPOLATION row says so.
+    bool display_clock_missing = false;
 };
 // A frame-rate target as the settings list it: frames a second, 0 for the display's rate, kUnlimitedTarget for no cap.
 inline constexpr unsigned kUnlimitedTarget = std::numeric_limits<unsigned>::max();
 unsigned frame_rate_target(float max_fps);
 float frame_rate_of_target(unsigned target);
 Interpolation interpolation_of(const RenderConfig& render);
+// The mode as the renderer runs it with these caps: a saved frame generation it does not offer is never read (Direct3D 11,
+// Metal, or no DLSS frame generation installed), and Nebula's own frames run only where a target above the step rate is
+// offered. The settings show and step from this mode, not from the saved one.
+Interpolation interpolation_acting(const RenderConfig& render, const FrameRateCaps& caps);
 std::vector<unsigned> interpolation_targets(Interpolation mode, const FrameRateCaps& caps);
 std::vector<Interpolation> interpolation_modes(const FrameRateCaps& caps);
 void normalize_interpolation(RenderConfig& render, const FrameRateCaps& caps);

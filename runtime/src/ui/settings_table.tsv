@@ -24,11 +24,12 @@ hdr	config	hdr	bool	0|1	0	Display	-	y	y	the display reports HDR	HDR
 paper_white	config	paper_white	int	80..500/10	200	Display	-	y	y	HDR on	Paper white
 hdr_peak	config	hdr_peak	int	0..10000	0	Display	-	y	-	HDR on (HDR calibration); 0 the display's report	Peak brightness
 hdr_black	config	hdr_black	int	0..127	0	Display	-	y	-	HDR on (HDR calibration)	Black level
+ten_bit_output	config	ten_bit_output	bool	0|1	0	Display	-	y	-	Direct3D 12 and Vulkan; an SDR picture (Metal's is 10 bits always)	10-bit output
 hud_output_resolution	config	hud_output_resolution	bool	0|1	0	Display	-	y	y	-	HUD at display resolution
 hud_internal_resolution	config	hud_internal_resolution	bool	0|1	0	Display	-	y	-	-	HUD at internal resolution
 gpu	config	gpu	text	-	-	System	-	y	-	more than one GPU; applies at the next start	Graphics card
 renderer	config	renderer	enum	auto|d3d12|d3d11|vulkan	0	System	-	y	-	Windows and Linux: the renderers the GPU runs; applies at the next start	Renderer
-upscaler	config	upscaler	enum	bilinear|fsr|fsr3|dlss|xess|sgsr2|metalfx	0	Graphics	-	y	y	D3D12 0-4 (DLSS on NVIDIA RTX), Vulkan 0-5, Metal 0,1,6	Upscaling
+upscaler	config	upscaler	enum	bilinear|fsr|fsr3|dlss|xess|sgsr2|metalfx	0	Graphics	-	y	y	D3D12 0-4 (DLSS on NVIDIA RTX), Vulkan 0-5, Metal 0,1,5,6	Upscaling
 internal_height	config	internal_height	set	0|144|240|360|480|720|1080|1440|2160	0	Graphics	-	y	y	upscaling off	Internal resolution
 dynamic_resolution	config	dynamic_resolution	bool	0|1	0	Graphics	-	y	-	the renderer offers it (dynamic_resolution_offered), upscaling off	Dynamic resolution
 temporal_quality	config	temporal_quality	enum	native|quality|balanced|performance|ultra_performance|ultra_quality	1	Graphics	-	y	y	a temporal upscaler; DLSS has no ultra_quality	Upscaler quality
@@ -50,7 +51,7 @@ texture_packs	config	texture_packs	bool	0|1	1	Graphics	-	y	y	one choice with tex
 texture_pack_preload	config	texture_pack_preload	bool	0|1	0	Graphics	-	y	y	one choice with texture_packs	Texture packs
 texture_dump	config	texture_dump	bool	0|1	0	Graphics	-	y	y	-	Dump textures
 texture_pack_budget_mb	config	texture_pack_budget_mb	int	64..65536	2048	-	-	-	-	-	-
-texture_lod_bias	config	texture_lod_bias	int	0..8	0	-	-	-	-	read by the Metal renderer only	-
+texture_lod_bias	config	texture_lod_bias	int	0..8	0	-	-	-	-	read by every renderer (Metal before macOS 26 and iOS 26: by the programs, the settings part only)	-
 wide_scene	config	wide_scene	bool	0|1	1	-	-	-	-	-	-
 post_process	config	post_process	bool	0|1	1	-	-	s	-	-	-
 input_mode	runtime	input_mode	enum	auto|keyboard_mouse|controller|real_wiimote|phone|wiimote_motion	auto	Controls	-	y	y	real_wiimote, wiimote_motion where a Wii Remote can connect; phone on Android	Input
@@ -62,12 +63,14 @@ audio_voice_gain	runtime	voice	float	0..2/0.05	1	Audio	-	y	y	-	Voices
 audio_ambience_gain	runtime	ambience	float	0..2/0.05	1	Audio	-	y	y	-	Ambience
 audio_cutscene_gain	runtime	cutscene	float	0..2/0.05	1	Audio	-	y	y	-	Cutscenes
 audio_wiimote_speaker_gain	runtime	wiimote_speaker	float	0..2/0.05	0	Audio	-	y	y	-	Wiimote sounds
-audio_sound_output	runtime	sound_output	enum	mono|stereo|surround	stereo	Audio	-	y	y	-	Sound output
+audio_speakers	runtime	speakers	enum	auto|mono|stereo|encoded|3.1|5.1|7.1	auto	Audio	-	y	y	the layouts the device has speakers for	Speakers
+audio_sound_output	runtime	-	enum	mono|stereo|surround	-	-	-	-	-	read into audio_speakers (mono, encoded, auto), never written	-
 text_speed	runtime	text_speed	int	1..4	1	General	-	y	y	-	Text speed
 language	runtime	language	enum	auto|english|german|french|spanish|italian|dutch|japanese	auto	General	-	y	y	languages the game's data holds	Language
 button_icons	runtime	button_icons	enum	auto|game|xbox|nintendo|playstation|keyboard	auto	General	-	y	y	-	Button icons
 menu_text_size	runtime	menu_text_size	int	0..200	0	General	-	y	y	0 automatic, else 70..200	Menu text size
 focus_loss	runtime	focus_loss	enum	keep|pause|mute	keep	General	-	y	y	desktop	On losing focus
+show_fps	runtime	show_fps	enum	off|fps|fps_frame_time	off	General	-	y	y	-	Show FPS
 discord_status	runtime	discord_status	bool	0|1	1	General	-	y	y	desktop	Discord status
 controls_version	runtime	-	state	-	-	-	-	-	-	-	-
 tune.*.stick_deadzone	runtime	stick_deadzone	float	0..0.9	scheme	Controls	-	y	y	-	Stick deadzone %

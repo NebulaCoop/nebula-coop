@@ -10,7 +10,10 @@
 #include "Game/System/LumaClasses.hpp"
 #include "Game/System/LumaMake.hpp"
 #include "Game/System/LumaGuard.hpp"
+#include "Game/System/LumaGrowTable.hpp"
 #include "Game/System/LumaNumbers.hpp"
+#include "Game/System/LumaWeak.hpp"
+#include "Game/System/LumaText.hpp"
 #include "Game/System/NebulaText.hpp"
 #include <luma_host.h>
 #include <luma_modlog.h>
@@ -39,13 +42,40 @@ namespace luma {
 
     // One block a mod took with core->alloc, just before the bytes it gives. `free` reads it only after finding the
     // pointer in the mod's own set; the check word is a second check.
-    struct Block {
-        void* start;  // what malloc gave
-        u64 size;     // what the mod asked for
-        const LumaMod* owner;
-        uintptr_t check;  // the block's address mixed with kBlockCheck; 0 once freed
-    };
+    // A block alloc gave a mod: its bytes, with kGuardBytes of guard on either side that the mod must not write (an
+    // index -1, or one past the end, lands there and not on malloc's own records). What the kernel knows of the block
+    // (where malloc's memory starts, its size) is in the mod's BlockSet, never in memory the mod can reach.
+    const u32 kGuardBytes = 16;
     const uintptr_t kBlockCheck = static_cast<uintptr_t>(0x4C554D41424C4B21ull);
+
+    // The guard's bytes for the block at `at`: a pattern of the address, so a block's guard is not another's.
+    u8 guardByte(uintptr_t at, u32 i) { return static_cast<u8>(((at ^ kBlockCheck) >> ((i & 7u) * 8u)) ^ (i * 0x3Bu)); }
+
+    void putGuards(uintptr_t at, u64 size) {
+        u8* const pBefore = reinterpret_cast<u8*>(at) - kGuardBytes;
+        u8* const pAfter = reinterpret_cast<u8*>(at) + size;
+        for (u32 i = 0; i < kGuardBytes; i++) {
+            pBefore[i] = guardByte(at, i);
+            pAfter[i] = guardByte(at, i + kGuardBytes);
+        }
+    }
+
+    // Which guard the mod wrote over: 0 none, 1 the one before its bytes, 2 the one after (1 when both).
+    u32 guardWritten(uintptr_t at, u64 size) {
+        const u8* const pBefore = reinterpret_cast<const u8*>(at) - kGuardBytes;
+        const u8* const pAfter = reinterpret_cast<const u8*>(at) + size;
+        for (u32 i = 0; i < kGuardBytes; i++) {
+            if (pBefore[i] != guardByte(at, i)) {
+                return 1;
+            }
+        }
+        for (u32 i = 0; i < kGuardBytes; i++) {
+            if (pAfter[i] != guardByte(at, i + kGuardBytes)) {
+                return 2;
+            }
+        }
+        return 0;
+    }
 
     // One thing a mod's code reported: its place and code, its args the first time, how often.
     const u32 kReportArgs = 8;
@@ -61,9 +91,16 @@ namespace luma {
         const luma::modlog::Entry* entry;  // its entry in the mod log, counted with it; null: not kept
     };
 
-    // The addresses alloc gave one mod: open addressing, kept at most half full. 0 is an empty slot, 1 a taken-out one.
+    // One block alloc gave a mod: the address it gave, what malloc gave, the size the mod asked for.
+    struct BlockSlot {
+        uintptr_t at;  // 0: an empty slot; 1: a taken-out one
+        void* start;
+        u64 size;
+    };
+
+    // The blocks alloc gave one mod, by address: open addressing, kept at most half full.
     struct BlockSet {
-        uintptr_t* slots;
+        BlockSlot* slots;
         u32 capacity;  // a power of two, or 0
         u32 used;      // live and taken-out slots
 
@@ -71,18 +108,18 @@ namespace luma {
             return static_cast<u32>(((p >> 4) * static_cast<uintptr_t>(0x9E3779B97F4A7C15ull)) >> 32) & (capacity - 1);
         }
 
-        bool add(uintptr_t p) {
+        bool add(const BlockSlot& rBlock) {
             if ((used + 1) * 2 > capacity) {
                 const u32 grown = capacity == 0 ? 64u : capacity * 2u;
-                uintptr_t* const pSlots = static_cast<uintptr_t*>(zeroed(grown, sizeof(uintptr_t)));
+                BlockSlot* const pSlots = static_cast<BlockSlot*>(zeroed(grown, sizeof(BlockSlot)));
                 if (pSlots == nullptr) {
                     return false;
                 }
                 u32 live = 0;
                 for (u32 i = 0; i < capacity; i++) {
-                    if (slots[i] > 1) {
-                        u32 at = hash(slots[i], grown);
-                        while (pSlots[at] != 0) {
+                    if (slots[i].at > 1) {
+                        u32 at = hash(slots[i].at, grown);
+                        while (pSlots[at].at != 0) {
                             at = (at + 1) & (grown - 1);
                         }
                         pSlots[at] = slots[i];
@@ -94,25 +131,26 @@ namespace luma {
                 capacity = grown;
                 used = live;
             }
-            u32 at = hash(p, capacity);
-            while (slots[at] > 1) {
+            u32 at = hash(rBlock.at, capacity);
+            while (slots[at].at > 1) {
                 at = (at + 1) & (capacity - 1);
             }
-            if (slots[at] == 0) {
+            if (slots[at].at == 0) {
                 used++;
             }
-            slots[at] = p;
+            slots[at] = rBlock;
             return true;
         }
 
-        // Taken out when there; false when this set never held it.
-        bool remove(uintptr_t p) {
+        // Taken out when there (*pBlock what it was); false when this set never held it.
+        bool remove(uintptr_t p, BlockSlot* pBlock) {
             if (capacity == 0) {
                 return false;
             }
-            for (u32 at = hash(p, capacity), n = 0; n < capacity && slots[at] != 0; at = (at + 1) & (capacity - 1), n++) {
-                if (slots[at] == p) {
-                    slots[at] = 1;
+            for (u32 at = hash(p, capacity), n = 0; n < capacity && slots[at].at != 0; at = (at + 1) & (capacity - 1), n++) {
+                if (slots[at].at == p) {
+                    *pBlock = slots[at];
+                    slots[at] = BlockSlot{1, nullptr, 0};
                     return true;
                 }
             }
@@ -131,13 +169,13 @@ struct LumaMod {
     u64 bytes;
     u32 blockCount;
     u32 lock;
+    bool saidMemoryMost;  // alloc refused past LUMA_MEMORY_MOST, said once; under `lock`
     // Its library, closed by the kernel.
     void* library;
     LumaCloseLibrary close;
     bool begun;      // its begin ran (so finish runs; T-2: a mod refused before begin runs no terminator)
-    bool published;  // a hook of it was in a chain at some time (so its end waits for the grace)
-    u32 grace;       // the grace mark of its end
-    LumaMod* nextGone;
+    u32 grace;       // the grace mark of its end, then of its finish
+    LumaMod* nextGone;  // in sGone, then in sDead
     // What its code reported, for the Mods page and the mod log; under `lock`. Past kReportsKept, counted.
     luma::Report* reports;
     u32 reportCount;
@@ -165,6 +203,7 @@ struct LumaMod {
     uintptr_t codeBegin;
     uintptr_t codeEnd;
     u32 faulted;
+    u32 wroteOver;  // 1 once it wrote over a guard of its memory (wroteOver; atomic): said once
     u32 costSlot;  // its code-time slot (LumaGuard.cpp): 0 none, else index + 1
     // Between luma_begin_mod and luma_start_begun (or luma_drop_begun): bound and begun, not started. `hostId` and
     // `hostFile` are the host's strings, copied whole, for a refusal of its start.
@@ -184,31 +223,43 @@ namespace luma {
                   "luma.h and LumaHook.hpp number the hook kinds alike");
 
     namespace {
-        const u32 cMaxMods = LUMA_MAX_MODS;
         // luma.h's LumaModInfo before begin and finish: a mod built so far still binds; it has neither.
         const u32 cInfoLeast = static_cast<u32>(offsetof(LumaModInfo, begin));
-        LumaMod* sMods[cMaxMods];
+        // The mods on: as many as memory holds (N-3008). Entries never move (modAt reads them on any thread); a begin
+        // reserves its place in both lists and the take-out list first, so a start never runs out.
+        GrowTable<LumaMod*> sMods;
         u32 sModCount = 0;
-        // Begun and not started yet (luma_begin_mod): later mods bind to their exports; they count toward cMaxMods.
-        LumaMod* sWaiting[cMaxMods];
+        // Begun and not started yet (luma_begin_mod): later mods bind to their exports.
+        GrowTable<LumaMod*> sWaiting;
         u32 sWaitingCount = 0;
         // Mods taken out (or refused after their code ran) whose grace has not ended.
         LumaMod* sGone = nullptr;
+        // Finished mods whose own record waits for a second grace: modAt (any thread, a fault's handler and call_mod)
+        // may have read one from sGone just before it was unlinked.
+        LumaMod* sDead = nullptr;
         u32 sStartedCount = 0;
 
         // Take-out requests (reload.md 2): any thread queues a mod's id under sTakeLock; the game thread takes them all
-        // at a frame's start. No request, no cost: sTakeCount is 0 and the frame's check is one load.
-        const u32 cTakeQueue = 16;
+        // at a frame's start. No request, no cost: sTakeCount is 0 and the frame's check is one load. The queue grows.
         const u32 cIdBytes = 64;  // LumaMod::name's size: an id is at most 63 bytes
-        char sTakeQueue[cTakeQueue][cIdBytes];
+        typedef char TakeId[cIdBytes];
+        TakeId* sTakeQueue = nullptr;  // under sTakeLock
+        u32 sTakeRoom = 0;
         u32 sTakeCount = 0;
         u32 sTakeLock = 0;
-        // takeOutRequested's own lists (game thread only), here rather than on its stack: the module links no
-        // __chkstk, so no frame may reach a page (LUMA_MAX_MODS pointers are 2 KiB).
-        char sTakeIds[cTakeQueue][cIdBytes];
-        LumaMod* sTakeOut[cMaxMods];
+        // takeOutRequested's own lists (game thread only): the ids taken from the queue, and the mods each takes out
+        // (room for every mod on: a begin grows it).
+        TakeId* sTakeIds = nullptr;
+        u32 sTakeIdsRoom = 0;
+        LumaMod** sTakeOut = nullptr;
+        u32 sTakeOutRoom = 0;
         // The host, told each mod's id as it is taken out (luma_set_taken_out); null: nobody.
         LumaTakenOut sTakenOut = nullptr;
+        // The game's end (N-2020): asked from any thread (sQuitAsked, release), run on the game thread (sQuitDone,
+        // release, once). sQuitting while quitMods takes the mods out: unloadMod writes each one's fact.
+        u32 sQuitAsked = 0;
+        u32 sQuitDone = 0;
+        bool sQuitting = false;
 
         // What a mod's stop kept for its next load this session (keep and kept, reload.md 4): one entry a mod id, the
         // bytes copied. An entry goes when its bytes are read (after the start that read them) or kept as nothing.
@@ -218,7 +269,7 @@ namespace luma {
             u32 size;
             bool read;  // given by kept during the start under way
         };
-        Kept sKept[cMaxMods];
+        GrowTable<Kept> sKept;  // game thread; an entry is used again once free
         const u32 cKeepMost = 1u << 20;
 
         const LumaFunction* asPublic(const Function* pFunction) { return reinterpret_cast<const LumaFunction*>(pFunction); }
@@ -315,9 +366,6 @@ namespace luma {
             }
             const HookResult result =
                 addHook(asRow(pFunction), static_cast<HookKind>(kind), reinterpret_cast<HookCallback>(pHook), pUser, pMod, pMod->order);
-            if (result == HookResult_Added) {
-                pMod->published = true;
-            }
             return result;
         }
 
@@ -755,7 +803,9 @@ namespace luma {
                 return -3;
             }
             if (pOwn->type == nullptr) {
-                const char* const args[1] = {typeInfoName(pOwn->typeInfo)};
+                char name[128];
+                copyTypeInfoName(pOwn->typeInfo, name, sizeof(name));
+                const char* const args[1] = {name};
                 apiReport(pMod, pWhere, 0, kCodeObjectNoRow, args, 1);
                 return -2;
             }
@@ -829,6 +879,12 @@ namespace luma {
             if (ppArgs == nullptr) {
                 ppArgs = pOwnArgs;
             }
+            // A result to put somewhere: a function with one is not called with none (it would write through null).
+            const char* const pRowSignature = pVirtual->function->signature;
+            if (pResult == nullptr && !(pRowSignature[0] == 'v' && pRowSignature[1] == 'o' && pRowSignature[2] == 'i' &&
+                                        pRowSignature[3] == 'd' && pRowSignature[4] == '(')) {
+                return -1;
+            }
             OwnClass own;
             const s32 state = readObject(pMod, pObject, "call_method", &own);
             if (state == -1) {
@@ -862,7 +918,43 @@ namespace luma {
             return false;
         }
 
+        // A mod wrote over a guard of a block of its memory (1 before its bytes, 2 after them): said once a mod, in the log
+        // and the mod log (the Mods screen), and the mod is off as after a fault the guard caught: its code does not
+        // run again this session, and it is taken out at the next frame's start (once more is nothing).
+        void wroteOver(LumaMod* pMod, u32 written) {
+            if (__atomic_exchange_n(&pMod->wroteOver, 1u, __ATOMIC_ACQ_REL) != 0u) {
+                return;
+            }
+            __atomic_store_n(modFaulted(pMod), 1u, __ATOMIC_RELEASE);
+            nebula_log("[mod %s] MEMORY: it wrote %s a block of its memory. It is off until the next start; what it was "
+                       "changing may be half done.\n",
+                       pMod->name, written == 1 ? "in front of" : "past the end of");
+            LumaModLogEntry entry = {};
+            entry.size = sizeof(entry);
+            entry.source = LUMA_MODLOG_GUARD;
+            entry.level = LUMA_MODLOG_ERROR;
+            entry.mod = pMod->name;
+            luma::modlog::add(entry, written == 1 ? "Memory.WrittenBefore" : "Memory.WrittenAfter");
+            if (!pMod->going) {
+                requestTakeOut(pMod->name);
+            }
+        }
+
         // luma.h's types: uint64_t is unsigned long on LP64 Android and Linux, which u64 (unsigned long long) is not.
+        // An alloc past LUMA_MEMORY_MOST: said once per mod; the mod gets null.
+        void refuseMemoryMost(LumaMod* pMod, u64 size) {
+            lockMod(pMod);
+            const bool said = pMod->saidMemoryMost;
+            pMod->saidMemoryMost = true;
+            const u64 held = pMod->bytes;
+            unlockMod(pMod);
+            if (!said) {
+                nebula_log("[mod %s] alloc(%llu): it holds %llu MiB and a mod may hold at most %llu MiB; it gave nothing (said once)\n",
+                           pMod->name, static_cast<unsigned long long>(size), static_cast<unsigned long long>(held >> 20),
+                           static_cast<unsigned long long>(LUMA_MEMORY_MOST >> 20));
+            }
+        }
+
         void* apiAlloc(const LumaMod* pConstMod, uint64_t size, uint64_t align) {
             LumaMod* const pMod = const_cast<LumaMod*>(pConstMod);
             if (pMod == nullptr) {
@@ -875,20 +967,26 @@ namespace luma {
                            pMod->name, static_cast<unsigned long long>(size), static_cast<unsigned long long>(align));
                 return nullptr;
             }
-            const u64 total = sizeof(Block) + size + align;
+            // At most LUMA_MEMORY_MOST held at once (luma.h): looked at before the malloc, so a mod asking for more than
+            // it may hold is not given it even for a moment, and again as the block is counted.
+            lockMod(pMod);
+            const bool room = size <= LUMA_MEMORY_MOST - (pMod->bytes < LUMA_MEMORY_MOST ? pMod->bytes : LUMA_MEMORY_MOST);
+            unlockMod(pMod);
+            if (!room) {
+                refuseMemoryMost(pMod, size);
+                return nullptr;
+            }
+            const u64 total = kGuardBytes + size + kGuardBytes + align - 1;
             void* const pStart = ::malloc(static_cast<size_t>(total));
             if (pStart == nullptr) {
                 return nullptr;
             }
-            // The bytes start at the first `align` boundary with room for the block before them.
-            const uintptr_t at = (reinterpret_cast<uintptr_t>(pStart) + sizeof(Block) + align - 1) & ~static_cast<uintptr_t>(align - 1);
-            Block* const pBlock = reinterpret_cast<Block*>(at) - 1;
-            pBlock->start = pStart;
-            pBlock->size = size;
-            pBlock->owner = pMod;
-            pBlock->check = reinterpret_cast<uintptr_t>(pBlock) ^ kBlockCheck;
+            // The bytes start at the first `align` boundary with room for the guard before them.
+            const uintptr_t at = (reinterpret_cast<uintptr_t>(pStart) + kGuardBytes + align - 1) & ~static_cast<uintptr_t>(align - 1);
+            putGuards(at, size);
             lockMod(pMod);
-            const bool kept = pMod->blocks.add(at);
+            const bool fits = size <= LUMA_MEMORY_MOST - (pMod->bytes < LUMA_MEMORY_MOST ? pMod->bytes : LUMA_MEMORY_MOST);
+            const bool kept = fits && pMod->blocks.add(BlockSlot{at, pStart, size});
             if (kept) {
                 pMod->bytes += size;
                 pMod->blockCount++;
@@ -896,6 +994,9 @@ namespace luma {
             unlockMod(pMod);
             if (!kept) {
                 ::free(pStart);
+                if (!fits) {
+                    refuseMemoryMost(pMod, size);
+                }
                 return nullptr;
             }
             return reinterpret_cast<void*>(at);
@@ -908,16 +1009,11 @@ namespace luma {
             }
             // Nothing is read through `p` until the mod's own set has it.
             lockMod(pMod);
-            const bool held = pMod->blocks.remove(reinterpret_cast<uintptr_t>(p));
-            Block* const pBlock = static_cast<Block*>(p) - 1;
-            if (held && (pBlock->check != (reinterpret_cast<uintptr_t>(pBlock) ^ kBlockCheck) || pBlock->owner != pMod)) {
-                unlockMod(pMod);
-                NEBULA_PANIC("LumaCore: %s's block at %p was written over in front of its bytes", pMod->name, p);
-            }
+            BlockSlot block = {};
+            const bool held = pMod->blocks.remove(reinterpret_cast<uintptr_t>(p), &block);
             if (held) {
-                pMod->bytes -= pBlock->size;
+                pMod->bytes -= block.size;
                 pMod->blockCount--;
-                pBlock->check = 0;
             }
             unlockMod(pMod);
             if (!held) {
@@ -926,7 +1022,11 @@ namespace luma {
                            pMod->name, p);
                 return;
             }
-            ::free(pBlock->start);
+            const u32 written = guardWritten(block.at, block.size);
+            if (written != 0) {
+                wroteOver(pMod, written);
+            }
+            ::free(block.start);
         }
 
         // What freeAll found and freed.
@@ -935,21 +1035,24 @@ namespace luma {
             u64 bytes;
         };
 
-        // Everything a mod still holds, after its grace, counted (reload.md 3): every block is checked and counted
-        // before any is freed, and the count must be the mod's own; a broken set would free the wrong memory.
+        // Everything a mod still holds, after its grace, counted (reload.md 3): every block is counted before any is
+        // freed, and the count must be the mod's own (the set is the kernel's memory, which no mod writes). A guard a
+        // mod wrote over is said, once.
         Held freeAll(LumaMod* pMod) {
             BlockSet& rSet = pMod->blocks;
             Held held = {0, 0};
+            u32 written = 0;
             for (u32 i = 0; i < rSet.capacity; i++) {
-                if (rSet.slots[i] > 1) {
-                    const Block* const pBlock = reinterpret_cast<const Block*>(rSet.slots[i]) - 1;
-                    if (pBlock->check != (reinterpret_cast<uintptr_t>(pBlock) ^ kBlockCheck) || pBlock->owner != pMod) {
-                        NEBULA_PANIC("LumaCore: %s's block at %p was written over in front of its bytes", pMod->name,
-                                     reinterpret_cast<void*>(rSet.slots[i]));
-                    }
+                if (rSet.slots[i].at > 1) {
                     held.blocks++;
-                    held.bytes += pBlock->size;
+                    held.bytes += rSet.slots[i].size;
+                    if (written == 0) {
+                        written = guardWritten(rSet.slots[i].at, rSet.slots[i].size);
+                    }
                 }
+            }
+            if (written != 0) {
+                wroteOver(pMod, written);
             }
             if (held.blocks != pMod->blockCount || held.bytes != pMod->bytes) {
                 NEBULA_PANIC("LumaCore: %s's memory count is wrong: %u blocks and %llu bytes kept, %u and %llu found", pMod->name,
@@ -957,10 +1060,8 @@ namespace luma {
                              static_cast<unsigned long long>(held.bytes));
             }
             for (u32 i = 0; i < rSet.capacity; i++) {
-                if (rSet.slots[i] > 1) {
-                    Block* const pBlock = reinterpret_cast<Block*>(rSet.slots[i]) - 1;
-                    pBlock->check = 0;
-                    ::free(pBlock->start);
+                if (rSet.slots[i].at > 1) {
+                    ::free(rSet.slots[i].start);
                 }
             }
             ::free(rSet.slots);
@@ -970,11 +1071,29 @@ namespace luma {
             return held;
         }
 
+        // Places for one more mod in every list a mod is on (sMods, sWaiting, sTakeOut), made before it begins.
+        bool roomForOneMore() {
+            const u32 n = sModCount + sWaitingCount + 1u;
+            if (n == 0u || !sMods.reserveTo(n) || !sWaiting.reserveTo(n)) {
+                return false;
+            }
+            if (sTakeOutRoom < n) {
+                const u32 room = n < 16u ? 16u : n * 2u;
+                LumaMod** const pGrown = static_cast<LumaMod**>(::realloc(sTakeOut, sizeof(LumaMod*) * room));
+                if (pGrown == nullptr) {
+                    return false;
+                }
+                sTakeOut = pGrown;
+                sTakeOutRoom = room;
+            }
+            return true;
+        }
+
         // The kept entry for a mod id, or null.
         Kept* keptOf(const char* pId) {
-            for (u32 i = 0; i < cMaxMods; i++) {
-                if (sKept[i].id[0] != 0 && sameText(sKept[i].id, pId)) {
-                    return &sKept[i];
+            for (u32 i = 0; i < sKept.reserved(); i++) {
+                if (sKept.at(i).id[0] != 0 && sameText(sKept.at(i).id, pId)) {
+                    return &sKept.at(i);
                 }
             }
             return nullptr;
@@ -998,14 +1117,16 @@ namespace luma {
             }
             Kept* pEntry = keptOf(pConstMod->name);
             if (pEntry == nullptr) {
-                for (u32 i = 0; i < cMaxMods && pEntry == nullptr; i++) {
-                    if (sKept[i].id[0] == 0) {
-                        pEntry = &sKept[i];
+                for (u32 i = 0; i < sKept.reserved() && pEntry == nullptr; i++) {
+                    if (sKept.at(i).id[0] == 0) {
+                        pEntry = &sKept.at(i);
                     }
                 }
                 if (pEntry == nullptr) {
-                    // Every entry is a mod's that kept bytes and was not loaded again; said, never silent.
-                    nebula_log("[mod %s] keep: the game already holds kept bytes for %u mods; nothing was kept\n", pConstMod->name, cMaxMods);
+                    pEntry = sKept.reserve(sKept.reserved());
+                }
+                if (pEntry == nullptr) {
+                    nebula_log("[mod %s] keep: no memory for one more mod's kept bytes; nothing was kept\n", pConstMod->name);
                     return -1;
                 }
             }
@@ -1140,6 +1261,19 @@ namespace luma {
         void* apiPlacedAt(const LumaMod* pMod, const LumaPlacement* pPlace) { return luma::make::placedAt(pMod, pPlace); }
 
         // Gravity classes (classes.md, "gravity").
+        // A game function's needs, and the sets handlers prove (docs/plan/M2-NEEDS-PROOF.md): read on the game thread
+        // only, where the scene's objects come and go.
+        s32 apiCanCall(const LumaFunction* pFunction) {
+            return luma::onGameThread() && luma::canCall(asRow(pFunction)) ? 1 : 0;
+        }
+
+        s32 apiHolds(const char* pSet) {
+            if (!luma::onGameThread()) {
+                return luma::holds(pSet, false) < 0 ? -1 : 0;
+            }
+            return luma::holds(pSet);
+        }
+
         void* apiMakeGravity(const LumaMod* pMod, const char* pClass, const LumaGravityPlace* pPlace) {
             return refusedWhileGoing(pMod, "make_gravity") ? nullptr : luma::classes::makeGravity(pMod, pClass, pPlace);
         }
@@ -1148,7 +1282,8 @@ namespace luma {
             sizeof(LumaCore), LUMA_API, apiLog, apiFunction, apiFunctionAt, apiHook, apiProceed, apiField, apiSizeOf, apiClassOf, apiIsA, apiService,
             apiGameThread, apiUnhook, apiAlloc, apiFree, apiReport, apiOwnClass, apiAsClass, apiMethod, apiOverrider, apiCallMethod,
             apiKeep, apiKept, apiDefineClass, apiClassData, apiNumber, apiSetNumber, apiTable, apiSetTable, apiMake,
-            apiAliasClass, apiPlacementOf, apiPlacedAt, apiMakeGravity, luma::guard::callMod,
+            apiAliasClass, apiPlacementOf, apiPlacedAt, apiMakeGravity, luma::guard::callMod, apiCanCall, apiHolds,
+            luma::weak::make, luma::weak::get, luma::text::runs, luma::text::write,
         };
 
         // One import: its function (functions and hooks) or number (fields, sizes, classes). False: the game has none,
@@ -1277,16 +1412,34 @@ namespace luma {
             return pB[length] == 0;
         }
 
-        // A loaded mod by id, started or begun and waiting for its start; null when none is.
-        LumaMod* loadedMod(const char* pId, u32 length) {
-            for (u32 i = 0; i < sModCount; i++) {
-                if (sameUpTo(pId, length, sMods[i]->name)) {
-                    return sMods[i];
+        // Whether a mod loaded as `pName` is the mod `pId` (`length` bytes) names: its own id, or a modpack's member,
+        // loaded as "<pack>+<member>", by its member id (MODQA-037: a pack that carries LumaKit gives LumaKit).
+        bool namesMod(const char* pId, u32 length, const char* pName, bool member) {
+            if (!member) {
+                return sameUpTo(pId, length, pName);
+            }
+            const char* pPlus = nullptr;
+            for (const char* p = pName; *p != 0; p++) {
+                if (*p == '+') {
+                    pPlus = p;
                 }
             }
-            for (u32 i = 0; i < sWaitingCount; i++) {
-                if (sameUpTo(pId, length, sWaiting[i]->name)) {
-                    return sWaiting[i];
+            return pPlus != nullptr && sameUpTo(pId, length, pPlus + 1);
+        }
+
+        // A loaded mod by id, started or begun and waiting for its start; null when none is. A mod of that very name
+        // first, then a pack's member of that id (the mods list keeps one copy of an id on).
+        LumaMod* loadedMod(const char* pId, u32 length) {
+            for (u32 pass = 0; pass < 2; pass++) {
+                for (u32 i = 0; i < sModCount; i++) {
+                    if (namesMod(pId, length, sMods.at(i)->name, pass == 1)) {
+                        return sMods.at(i);
+                    }
+                }
+                for (u32 i = 0; i < sWaitingCount; i++) {
+                    if (namesMod(pId, length, sWaiting.at(i)->name, pass == 1)) {
+                        return sWaiting.at(i);
+                    }
                 }
             }
             return nullptr;
@@ -1399,7 +1552,9 @@ namespace luma {
             const Held held = freeAll(pMod);
             if (pMod->library != nullptr && pMod->close != nullptr) {
                 pMod->close(pMod->library);
+                forgetVtables();
             }
+            luma::classes::modFinished(pMod);
             if (pMod->takenOut || pMod->startRefused) {
                 if (held.blocks != 0) {
                     nebula_log("[mod %s] held %u blocks (%llu bytes) when it ended; the game freed them\n", pMod->name, held.blocks,
@@ -1425,16 +1580,15 @@ namespace luma {
             ::free(pMod->hostId);
             ::free(pMod->hostFile);
             ::free(pMod->chosen);
-            delete pMod;
+            pMod->grace = graceMark();
+            pMod->nextGone = sDead;
+            sDead = pMod;
         }
 
-        // A mod whose code may still run on another thread waits for the grace; one whose code cannot ends now.
+        // Every mod waits for the grace: its code may still run on another thread through a hook, an override of its
+        // class (slotCall) or a library's call of a function it gave (call_mod), each counted as a list's reader is.
         void endMod(LumaMod* pMod) {
             luma::guard::modEnd(pMod);
-            if (!pMod->published) {
-                finishMod(pMod);
-                return;
-            }
             pMod->grace = graceMark();
             pMod->nextGone = sGone;
             sGone = pMod;
@@ -1460,13 +1614,13 @@ namespace luma {
     // ones and the ones in their grace, whose code can still be on a stack.
     LumaMod* modAt(uintptr_t pc) {
         for (u32 i = 0; i < sModCount; i++) {
-            if (pc >= sMods[i]->codeBegin && pc < sMods[i]->codeEnd) {
-                return sMods[i];
+            if (pc >= sMods.at(i)->codeBegin && pc < sMods.at(i)->codeEnd) {
+                return sMods.at(i);
             }
         }
         for (u32 i = 0; i < sWaitingCount; i++) {
-            if (pc >= sWaiting[i]->codeBegin && pc < sWaiting[i]->codeEnd) {
-                return sWaiting[i];
+            if (pc >= sWaiting.at(i)->codeBegin && pc < sWaiting.at(i)->codeEnd) {
+                return sWaiting.at(i);
             }
         }
         for (LumaMod* pMod = sGone; pMod != nullptr; pMod = pMod->nextGone) {
@@ -1503,7 +1657,16 @@ namespace luma {
 
     void frame() {
         luma::guard::frameEnd();
-        reclaim(sGone != nullptr);
+        reclaim(sGone != nullptr || sDead != nullptr);
+        for (LumaMod** ppAt = &sDead; *ppAt != nullptr;) {
+            LumaMod* const pMod = *ppAt;
+            if (graceOver(pMod->grace)) {
+                *ppAt = pMod->nextGone;
+                delete pMod;
+            } else {
+                ppAt = &pMod->nextGone;
+            }
+        }
         for (LumaMod** ppAt = &sGone; *ppAt != nullptr;) {
             LumaMod* const pMod = *ppAt;
             if (graceOver(pMod->grace)) {
@@ -1521,7 +1684,7 @@ namespace luma {
 
     namespace {
         // After the mod's code ran (its begin, its layers call or its start) and it will not run: the hooks its code added
-        // itself go, the mods it imported from are told, and it ends after the grace when any hook was published.
+        // itself go, the mods it imported from are told, and it ends after the grace.
         void endBegun(LumaMod* pMod) {
             pMod->going = true;
             removeHooks(pMod);
@@ -1529,11 +1692,12 @@ namespace luma {
             luma::numbers::modGone(pMod);
             tellDependentGone(pMod);
             luma::services::modGone(pMod);
+            luma::text::modGone(pMod);
             // A begun mod may have bound to this one's exports: it never started, so this one has nothing of it to drop,
             // and it must not be told about it later, when this one's library is closed (a mod that needs this one is
             // dropped before its start).
             for (u32 w = 0; w < sWaitingCount; w++) {
-                LumaMod* const pOther = sWaiting[w];
+                LumaMod* const pOther = sWaiting.at(w);
                 u32 kept = 0;
                 for (u32 k = 0; k < pOther->useCount; k++) {
                     if (pOther->uses[k] != pMod) {
@@ -1574,7 +1738,7 @@ namespace luma {
         // a lower mod's replace of the same function is refused at its begin, as against a published one (section 1).
         const LumaMod* waitingReplacer(const Function* pFunction) {
             for (u32 w = 0; w < sWaitingCount; w++) {
-                const LumaModInfo* const pInfo = sWaiting[w]->info;
+                const LumaModInfo* const pInfo = sWaiting.at(w)->info;
                 for (u32 i = 0; i < pInfo->import_count; i++) {
                     const LumaImport& rImport = pInfo->imports[i];
                     if (rImport.kind != LUMA_IMPORT_HOOK || rImport.hook_kind != LUMA_REPLACE) {
@@ -1583,7 +1747,7 @@ namespace luma {
                     const Function* pOther = nullptr;
                     s32 number = -1;
                     if (resolve(rImport, &pOther, &number) && pOther == pFunction) {
-                        return sWaiting[w];
+                        return sWaiting.at(w);
                     }
                 }
             }
@@ -1593,13 +1757,13 @@ namespace luma {
         // A waiting mod by its info; `take` takes it off the waiting list.
         LumaMod* waitingMod(const LumaModInfo* pInfo, bool take) {
             for (u32 i = 0; i < sWaitingCount; i++) {
-                LumaMod* const pMod = sWaiting[i];
+                LumaMod* const pMod = sWaiting.at(i);
                 if (pMod->info != pInfo) {
                     continue;
                 }
                 if (take) {
                     for (u32 j = i + 1; j < sWaitingCount; j++) {
-                        sWaiting[j - 1] = sWaiting[j];
+                        sWaiting.at(j - 1) = sWaiting.at(j);
                     }
                     sWaitingCount--;
                     pMod->waiting = false;
@@ -1718,10 +1882,9 @@ namespace luma {
         } else if (pInfo->import_count != 0 && pInfo->imports == nullptr) {
             refuse.start(512);
             refuse.put("why", 'P', "Lib.ImportsUnreadable");
-        } else if (sModCount + sWaitingCount == cMaxMods) {
+        } else if (!roomForOneMore()) {
             refuse.start(500);
-            refuse.put("why", 'P', "Lib.TooManyMods");
-            refuse.number("count", LUMA_MAX_MODS);
+            refuse.put("why", 'P', "Lib.NoMemory");
         } else {
             refused = false;
         }
@@ -2022,15 +2185,15 @@ namespace luma {
             return nullptr;
         }
         pMod->waiting = true;
-        sWaiting[sWaitingCount++] = pMod;
+        sWaiting.at(sWaitingCount++) = pMod;
         return pMod;
     }
 
     const char* chosenLayers(const LumaModInfo* pInfo, u64* pBytes) {
         LumaMod* pMod = waitingMod(pInfo, false);
         for (u32 i = 0; i < sModCount && pMod == nullptr; i++) {
-            if (sMods[i]->info == pInfo) {
-                pMod = sMods[i];
+            if (sMods.at(i)->info == pInfo) {
+                pMod = sMods.at(i);
             }
         }
         *pBytes = pMod != nullptr ? pMod->chosenBytes : 0;
@@ -2107,29 +2270,28 @@ namespace luma {
                 // Pass 2 took every condition `hook` checks, on this thread, with no other mod between.
                 NEBULA_PANIC("LumaCore: %s's hook on %s was refused after it was checked (%d)", pMod->name, rImport.name, static_cast<int>(result));
             }
-            pMod->published = true;
         }
         pMod->startedAt = ++sStartedCount;
-        sMods[sModCount++] = pMod;
+        sMods.at(sModCount++) = pMod;
         return true;
     }
 
     void unloadMod(const LumaModInfo* pInfo) {
         for (u32 i = 0; i < sModCount; i++) {
-            if (sMods[i]->info != pInfo) {
+            if (sMods.at(i)->info != pInfo) {
                 continue;
             }
-            LumaMod* const pMod = sMods[i];
+            LumaMod* const pMod = sMods.at(i);
             // A mod another loaded mod imports from goes after it (the host stops the dependents first); taken
             // out before, the other would call into a closed library.
             for (u32 j = 0; j < sModCount; j++) {
-                for (u32 k = 0; k < sMods[j]->useCount; k++) {
-                    if (sMods[j]->uses[k] == pMod) {
-                        NEBULA_PANIC("LumaCore: %s was taken out while %s, which uses it, is on", pMod->name, sMods[j]->name);
+                for (u32 k = 0; k < sMods.at(j)->useCount; k++) {
+                    if (sMods.at(j)->uses[k] == pMod) {
+                        NEBULA_PANIC("LumaCore: %s was taken out while %s, which uses it, is on", pMod->name, sMods.at(j)->name);
                     }
                 }
             }
-            sMods[i] = sMods[--sModCount];
+            sMods.at(i) = sMods.at(--sModCount);
             // Unbind, its stop, the mods it imported from told, then after the grace its destructors, memory and
             // library.
             pMod->going = true;
@@ -2141,12 +2303,54 @@ namespace luma {
                 pMod->stopped = luma::guard::run(pMod, LUMA_GUARD_STOP, "stop", reinterpret_cast<const void*>(pInfo->stop), 0, 0, 0, 0, nullptr);
                 pMod->inStop = false;
             }
+            if (sQuitting) {
+                char key[cIdBytes + 16];
+                nebula_snprintf(key, sizeof(key), "quit.%s", pMod->name);
+                luma::modlog::fact(key, pMod->stopped ? "{\"stopped\": true}" : "{\"stopped\": false}");
+            }
             tellDependentGone(pMod);
             luma::services::modGone(pMod);
+            luma::text::modGone(pMod);  // after its stop, which may give the game texts
             endMod(pMod);
             frame();
             return;
         }
+    }
+
+    void quitMods() {
+        if (!onGameThread()) {
+            NEBULA_PANIC("LumaCore: the mods were stopped for the game's end off the game thread");
+        }
+        if (__atomic_load_n(&sQuitDone, __ATOMIC_ACQUIRE) != 0u) {
+            return;
+        }
+        sQuitting = true;
+        // The last started first: a mod starts after every mod it uses, so each goes before what it uses (unloadMod
+        // stops the game when one goes before a mod that uses it).
+        while (sModCount != 0) {
+            u32 last = 0;
+            for (u32 i = 1; i < sModCount; i++) {
+                if (sMods.at(i)->startedAt > sMods.at(last)->startedAt) {
+                    last = i;
+                }
+            }
+            nebula_log("[mod %s] stopped: the game is ending\n", sMods.at(last)->name);
+            unloadMod(sMods.at(last)->info);
+        }
+        sQuitting = false;
+        __atomic_store_n(&sQuitDone, 1u, __ATOMIC_RELEASE);
+    }
+
+    bool requestQuit() {
+        if (onGameThread()) {
+            quitMods();
+            return true;
+        }
+        if (__atomic_load_n(&sQuitDone, __ATOMIC_ACQUIRE) != 0u) {
+            return true;
+        }
+        __atomic_store_n(&sQuitAsked, 1u, __ATOMIC_RELEASE);
+        return false;
     }
 
     bool requestTakeOut(const char* pId) {
@@ -2166,10 +2370,16 @@ namespace luma {
                 return true;  // one request
             }
         }
-        if (count == cTakeQueue) {
-            unlockTakes();
-            nebula_log("[mod %s] take-out not queued: %u requests already wait for the next frame\n", pId, cTakeQueue);
-            return false;
+        if (count == sTakeRoom) {
+            const u32 room = sTakeRoom == 0u ? 16u : sTakeRoom * 2u;
+            TakeId* const pGrown = room > sTakeRoom ? static_cast<TakeId*>(::realloc(sTakeQueue, sizeof(TakeId) * room)) : nullptr;
+            if (pGrown == nullptr) {
+                unlockTakes();
+                nebula_log("[mod %s] take-out not queued: no memory for one more request\n", pId);
+                return false;
+            }
+            sTakeQueue = pGrown;
+            sTakeRoom = room;
         }
         copyText(sTakeQueue[count], cIdBytes, pId);
         __atomic_store_n(&sTakeCount, count + 1u, __ATOMIC_RELEASE);
@@ -2182,12 +2392,12 @@ namespace luma {
             return true;
         }
         for (u32 i = 0; i < sModCount; i++) {
-            if (sameText(sMods[i]->name, pId)) {
+            if (sameText(sMods.at(i)->name, pId)) {
                 return false;
             }
         }
         for (u32 i = 0; i < sWaitingCount; i++) {
-            if (sameText(sWaiting[i]->name, pId)) {
+            if (sameText(sWaiting.at(i)->name, pId)) {
                 return false;
             }
         }
@@ -2200,26 +2410,43 @@ namespace luma {
     }
 
     void takeOutRequested() {
+        if (__atomic_load_n(&sQuitAsked, __ATOMIC_ACQUIRE) != 0u) {
+            quitMods();
+            return;
+        }
         if (__atomic_load_n(&sTakeCount, __ATOMIC_ACQUIRE) == 0u) {
             return;
         }
         if (!onGameThread()) {
             NEBULA_PANIC("LumaCore: take-out requests were taken off the game thread");
         }
-        char (&ids)[cTakeQueue][cIdBytes] = sTakeIds;
         lockTakes();
-        const u32 count = __atomic_load_n(&sTakeCount, __ATOMIC_RELAXED);
-        for (u32 i = 0; i < count; i++) {
-            copyText(ids[i], cIdBytes, sTakeQueue[i]);
+        u32 count = __atomic_load_n(&sTakeCount, __ATOMIC_RELAXED);
+        if (count > sTakeIdsRoom) {
+            TakeId* const pGrown = static_cast<TakeId*>(::realloc(sTakeIds, sizeof(TakeId) * sTakeRoom));
+            if (pGrown != nullptr) {
+                sTakeIds = pGrown;
+                sTakeIdsRoom = sTakeRoom;
+            }
         }
-        __atomic_store_n(&sTakeCount, 0u, __ATOMIC_RELEASE);
+        // No memory to take them all: those that fit now, the rest at the next frame.
+        const u32 taken = count < sTakeIdsRoom ? count : sTakeIdsRoom;
+        for (u32 i = 0; i < taken; i++) {
+            copyText(sTakeIds[i], cIdBytes, sTakeQueue[i]);
+        }
+        for (u32 i = taken; i < count; i++) {
+            copyText(sTakeQueue[i - taken], cIdBytes, sTakeQueue[i]);
+        }
+        __atomic_store_n(&sTakeCount, count - taken, __ATOMIC_RELEASE);
         unlockTakes();
+        count = taken;
+        TakeId* const ids = sTakeIds;
 
         for (u32 r = 0; r < count; r++) {
             LumaMod* pMod = nullptr;
             for (u32 i = 0; i < sModCount && pMod == nullptr; i++) {
-                if (sameText(sMods[i]->name, ids[r])) {
-                    pMod = sMods[i];
+                if (sameText(sMods.at(i)->name, ids[r])) {
+                    pMod = sMods.at(i);
                 }
             }
             if (pMod == nullptr) {
@@ -2235,7 +2462,7 @@ namespace luma {
             for (bool grew = true; grew;) {
                 grew = false;
                 for (u32 j = 0; j < sModCount; j++) {
-                    LumaMod* const pOther = sMods[j];
+                    LumaMod* const pOther = sMods.at(j);
                     bool listed = false;
                     for (u32 k = 0; k < outCount && !listed; k++) {
                         listed = out[k] == pOther;
@@ -2265,7 +2492,7 @@ namespace luma {
                 out[j] = pAt;
             }
             for (u32 i = 0; i < outCount; i++) {
-                // unloadMod may end it at once (no hook of it was ever published): nothing of it is read after.
+                // unloadMod ends it (after the grace): nothing of it is read here after.
                 char name[cIdBytes];
                 copyText(name, sizeof(name), out[i]->name);
                 const LumaModInfo* const pInfo = out[i]->info;
@@ -2322,6 +2549,10 @@ NEBULA_GAME_API void luma_set_service_finder(LumaServiceFinder finder) {
 
 NEBULA_GAME_API int32_t luma_take_out_request(const char* mod_id) {
     return luma::requestTakeOut(mod_id) ? 1 : 0;
+}
+
+NEBULA_GAME_API int32_t luma_quit_request(void) {
+    return luma::requestQuit() ? 1 : 0;
 }
 
 NEBULA_GAME_API void luma_set_taken_out(LumaTakenOut taken_out) {

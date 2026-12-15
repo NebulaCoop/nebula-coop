@@ -30,6 +30,8 @@ public:
 
     Coin* takeDeadCoin();
     void createCoins();
+    // One coin made and started if none is dead (P-247).
+    void growSpare();
 
     MR::Vector< MR::AssignableArray< CoinHostInfo* > > mHostInfos;
 };

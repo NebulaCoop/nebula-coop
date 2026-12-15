@@ -203,13 +203,11 @@ const char* AstroMapObjFunction::getModelName(const char* pObjName, s32 domeId) 
     if (nameTable != nullptr && domeId >= 1 && domeId <= 6) {
         return nameTable[domeId - 1];
     }
-    // A dome past the game's six: its model is named by its number.
+    // A dome past the game's six: its model is named by its number. The name is kept for the process's life (the actor
+    // keeps it as its object name, MapObjActor::initialize), one copy each, not a buffer the next dome's name overwrote.
     if (nameTable != nullptr) {
-        static MR::GrowBuffer< char > sName;  // zero-initialised: the last name made
         const MR::FormattedName name("%s%d", pObjName, domeId);
-        const u32 size = strlen(name.c_str()) + 1;
-        memcpy(sName.room(size), name.c_str(), size);
-        return sName.mItems;
+        return MR::internName(name.c_str());
     }
 
     return pObjName;
@@ -253,7 +251,7 @@ bool AstroMapObjFunction::trySetAndShowNamePlate(GalaxyNamePlate* pNamePlate, co
 
     pNamePlate->setPos3D(pos);
 
-    const char16_t* msg;
+    TextRuns msg;
 
     if (MR::isEqualString(pObjName, "AstroDomeEntrance")) {
         msg = MR::getScenarioNameOnCurrentLanguage("AstroDome", domeId);
@@ -266,7 +264,7 @@ bool AstroMapObjFunction::trySetAndShowNamePlate(GalaxyNamePlate* pNamePlate, co
     } else if (MR::isEqualString(pObjName, "TridentPlanet")) {
         msg = MR::getGameMessageDirect("AstroName_Trident");
     } else {
-        msg = nullptr;
+        msg = TextRuns::none();
     }
 
     pNamePlate->show(msg, upperFlag);

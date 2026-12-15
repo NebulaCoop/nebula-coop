@@ -12,21 +12,69 @@ namespace {
     const u8 cHitPartByEdges[8] = {1, 2, 3, 5, 4, 7, 6, 1};
 }  // namespace
 
-KCollisionServer::KCollisionServer() : mFile(), mapInfo(new Table()), mMaxVertexDistance(1.0f), mModel() {
+KCollisionServer::KCollisionServer()
+    : mFile(), mapInfo(new Table()), mMaxVertexDistance(1.0f), mModel(), mCodes(nullptr), mCodeNum(0) {
+#if defined(NEBULA_PLAIN_MODULE)
+    mStamps = nullptr;
+    mStamp = 0;
+#endif
 }
+
+#if defined(NEBULA_PLAIN_MODULE)
+// A new stamp for a query's visits; false for a model the game built (its prisms may change), which takes the
+// search over its hits.
+bool KCollisionServer::beginVisits() {
+    if (mStamps == nullptr || mFile != &mModel) {
+        return false;
+    }
+    if (++mStamp == 0) {
+        const u32 count = static_cast< u32 >(mModel.mTriangleNum) + 1u;
+        for (u32 i = 0; i < count; i++) {
+            mStamps[i] = 0;
+        }
+        mStamp = 1;
+    }
+    return true;
+}
+#endif
 
 void KCollisionServer::init(void* pData, const void* pMapData) {
     setData(pData);
 
     if (pMapData != nullptr) {
         mapInfo->attach(pMapData);
+        makeCodes();
     }
+}
+
+void KCollisionServer::makeCodes() {
+    delete[] mCodes;
+    mCodeNum = static_cast< u32 >(mapInfo->getNumEntries());
+    mCodes = mCodeNum != 0 ? new CollisionCodes[mCodeNum] : nullptr;
+    if (mCodes != nullptr) {
+        MR::getCollisionDirector()->mCode->readCodes(*mapInfo, mCodes);
+    }
+}
+
+const CollisionCodes& KCollisionServer::getCodes(u32 index) const {
+    const u32 attribute = mFile->mPrisms[1 + index].mAttribute;
+    return attribute < mCodeNum ? mCodes[attribute] : CollisionCode::cNoCodes;
 }
 
 void KCollisionServer::setData(void* pData) {
     const NcolHeader* pHeader = static_cast< const NcolHeader* >(pData);
     if (pHeader->mMagic[0] != 'N' || pHeader->mMagic[1] != 'C' || pHeader->mMagic[2] != 'O' || pHeader->mMagic[3] != 'L') {
         NEBULA_PANIC("KCollisionServer: a collision file the importer did not cook");
+    }
+    // Each part where the cooked layout puts it (cook/kcl.rs Ncol::to_bytes), so no offset reads past the others (M-168);
+    // the cook proves the rest of what is read in place (Ncol::verify) before a model reaches the store.
+    const u64 posAt = pHeader->mPosOffset, normAt = pHeader->mNormOffset, prismAt = pHeader->mPrismOffset;
+    const u64 octreeAt = pHeader->mOctreeOffset, listAt = pHeader->mListOffset;
+    if (posAt != sizeof(NcolHeader) || normAt != posAt + 12u * static_cast< u64 >(pHeader->mPosNum) ||
+        prismAt != normAt + 12u * static_cast< u64 >(pHeader->mNormNum) ||
+        octreeAt != prismAt + sizeof(KC_PrismData) * (static_cast< u64 >(pHeader->mPrismNum) + 1u) || listAt < octreeAt ||
+        (listAt - octreeAt) % 4u != 0u) {
+        NEBULA_PANIC("KCollisionServer: a collision file of another layout");
     }
     u8* pBase = static_cast< u8* >(pData);
     mModel.mPos = reinterpret_cast< Vec3f* >(pBase + pHeader->mPosOffset);
@@ -55,6 +103,7 @@ void KCollisionServer::initModel(KCLFile* pModel, const void* pMapData) {
 
     if (pMapData != nullptr) {
         mapInfo->attach(pMapData);
+        makeCodes();
     }
 }
 
@@ -66,12 +115,11 @@ bool KCollisionServer::calcFarthestVertexDistance() {
 
     for (u32 i = 0; i < (u32)triCount; i++) {
         KC_PrismData* prism = &mFile->mPrisms[i + 1];
-        TableIter iter = getAttributes(i);
 
-        if (!iter.isValid()) {
+        if (prism->mAttribute >= mCodeNum) {
             isAllAttributed = false;
         } else {
-            MR::registerCameraCode(MR::getCollisionDirector()->mCode->getCameraID(iter));
+            MR::registerCameraCode(mCodes[prism->mAttribute].mCameraId);
         }
 
         if (isNearParallelNormal(prism)) {
@@ -89,6 +137,18 @@ bool KCollisionServer::calcFarthestVertexDistance() {
     }
 
     mMaxVertexDistance = MR::sqrt(maxDistanceSq);
+#if defined(NEBULA_PLAIN_MODULE)
+    // A stamp a prism of a cooked file, for a ball or area query's visits (P-133).
+    if (mFile == &mModel && mStamps == nullptr) {
+        const u32 count = static_cast< u32 >(triCount) + 1u;
+        u32* const pStamps = new u32[count];
+        for (u32 i = 0; i < count; i++) {
+            pStamps[i] = 0;
+        }
+        mStamps = pStamps;
+        mStamp = 0;
+    }
+#endif
     return isAllAttributed;
 }
 
@@ -260,12 +320,28 @@ u32 KCollisionServer::checkArea3D(const Vec3f* pMin, const Vec3f* pMax, KC_Prism
         return 0;
     }
 
+#if defined(NEBULA_PLAIN_MODULE)
+    const bool stamped = beginVisits();
+#endif
     visitPrismsInBlocks(pointMin, pointMax, [&](KC_PrismData* prism) {
         KC_PrismData** end = pOut + foundCount;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        // A prism visited before in this query was taken or missed then, and would be again (P-133).
+        if (stamped) {
+            u32& rStamp = mStamps[prism - mFile->mPrisms];
+            if (rStamp == mStamp) {
+                return false;
+            }
+            rStamp = mStamp;
+        } else if (std::find(pOut, end, (KC_PrismData* const&)prism) != end) {
+            return false;
+        }
+#else
         if (std::find(pOut, end, (KC_PrismData* const&)prism) != end) {
             return false;
         }
+#endif
 
         Vec3f verts[3];
         verts[0] = getPos(prism, 0);
@@ -318,12 +394,28 @@ u32 KCollisionServer::checkSpherePrisms(const Vec3f* pCenter, f32 radius, f32 th
 
     u32 foundCount = 0;
 
+#if defined(NEBULA_PLAIN_MODULE)
+    const bool stamped = beginVisits();
+#endif
     visitPrismsInBlocks(pointMin, pointMax, [&](KC_PrismData* prism) {
         KC_PrismData** end = pOut + foundCount;
 
+#if defined(NEBULA_PLAIN_MODULE)
+        // A prism visited before in this query was taken or missed then, and would be again (P-133).
+        if (stamped) {
+            u32& rStamp = mStamps[prism - mFile->mPrisms];
+            if (rStamp == mStamp) {
+                return false;
+            }
+            rStamp = mStamp;
+        } else if (std::find(pOut, end, (KC_PrismData* const&)prism) != end) {
+            return false;
+        }
+#else
         if (std::find(pOut, end, (KC_PrismData* const&)prism) != end) {
             return false;
         }
+#endif
 
         f32 dist;
         u8 hitPart;

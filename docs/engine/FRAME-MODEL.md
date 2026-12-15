@@ -79,10 +79,10 @@ Two frames are in flight (`kFramesInFlight`, `runtime/include/galaxy/render/rend
 
 | Renderer | Per frame | Inside a frame, the whole GPU |
 | --- | --- | --- |
-| Direct3D 12 | the slot about to be used again (`renderer_d3d12.cpp:3809-3817`); the oldest history ring segment when it is reused (:3966-3970); the frame latency waitable, 100 ms bound (:4356); the copy queue's slot before its staging is written again (`gpu_texture_backend_d3d12.cpp:513`, from `texture_store.cpp:666`) | `wait_for_gpu` (:916) in `reset_sampler_frame` (:1410), `prepare_temporal_upscaler` (:5019, :5052), `record_temporal_upscale` (:5214), and a capture's readback (:6889, :6892) |
-| Vulkan | the slot (`runtime/src/render/vk/renderer_vk.cpp:2012`); the history ring segment (:2110) | `vkDeviceWaitIdle` when a size no longer matches: the temporal upscaler's preparation and record (`runtime/src/render/vk/renderer_vk_frame.cpp:922`, :953, :1428) and frame generation's HUD-less targets (:1455, :1495, :1548); the sampler array's restart waits for the last submitted frame (:2710, :2729); the post-process's self-test, in the first frame it is built (`runtime/src/render/vk/post_process_vk.cpp:947`, 1.8) |
+| Direct3D 12 | the slot about to be used again (`renderer_d3d12.cpp:3809-3817`); the oldest history ring segment when it is reused (:3966-3970); the frame latency waitable, 100 ms bound (:4356); the copy queue's slot before its staging is written again (`gpu_texture_backend_d3d12.cpp:513`, from `texture_store.cpp:666`) | `prepare_temporal_upscaler` (:5019, :5052), `record_temporal_upscale` (:5214), and a capture's readback (:6889, :6892) |
+| Vulkan | the slot (`runtime/src/render/vk/renderer_vk.cpp:2012`); the history ring segment (:2110) | `vkDeviceWaitIdle` when a size no longer matches: the temporal upscaler's preparation and record (`runtime/src/render/vk/renderer_vk_frame.cpp:922`, :953, :1428) and frame generation's HUD-less targets (:1455, :1495, :1548); the post-process's self-test, in the first frame it is built (`runtime/src/render/vk/post_process_vk.cpp:947`, 1.8) |
 | Direct3D 11 | the slot (`runtime/src/render/d3d11/renderer_d3d11.cpp:530`); the frame latency waitable, 100 ms bound (:653) | none; a window size change waits for the GPU idle (`runtime/src/render/d3d11/renderer_d3d11_scene.cpp:246`) |
-| Metal | the slot (`runtime/src/render/mtl/renderer_mtl.mm:592`, `wait_for_fence_value`); the history ring segment (:679); a drawable (`nextDrawable`, :1183, in `present`) | `wait_for_gpu_idle` (:499) when the temporal upscaler's size no longer matches (`runtime/src/render/mtl/renderer_mtl_draw.mm:736`, :757); the sampler array restarts when nearly full and waits for the last submitted frame (:244-247, the wait :261; P-066); the post-process's self-test, in the first frame it is built (`runtime/src/render/mtl/post_process_mtl.mm:792`, 1.8) |
+| Metal | the slot (`runtime/src/render/mtl/renderer_mtl.mm:592`, `wait_for_fence_value`); the history ring segment (:679); a drawable (`nextDrawable`, :1183, in `present`) | `wait_for_gpu_idle` (:499) when the temporal upscaler's size no longer matches (`runtime/src/render/mtl/renderer_mtl_draw.mm:736`, :757); the post-process's self-test waits once at the renderer's start, before any frame (`PostProcessor::finish_build` in `runtime/src/render/mtl/post_process_mtl.mm`, 1.8; P-065, R1.4) |
 
 Outside a frame, `wait_for_gpu` drains the GPU at a window size change (:1955), a swap chain's re-creation or resize
 (:3371, :3419), an HDR switch (:4164), shutdown (:3114, :3141) and the pictures at exit (:6754). Those are allowed by the
@@ -111,7 +111,6 @@ The game thread runs the game module's loop; each wait below is a call it makes 
 | Suspended (minimised, or the system's suspend) | `wait_while_suspended` (:1027), from the step wait (:1181) | until resumed | by design |
 | Room in the render queue | `render_frame`'s wait (`render_core.cpp:595-626`, 1.2 item 3) | none of its own | every frame the render thread is behind |
 | The render thread idle | the output's shape latched (`svc_frame_begun`, :3224-3232, `wait_for_render_idle`) | none | a window or aspect change |
-| The last save request | `svc_save_wait` (:3491) to `StatusBoard::wait` (`runtime/src/save_files.cpp:179`) | none | the game's own `waitRequest` |
 | A file's bytes | `svc_asset_read` (:3144): a copy from the store's mapped view (`gPak.store.read`), so a page not in memory is read from the drive on this thread | the drive | loads |
 
 The start check's wait for each list's release (:2086-2094) and its final `wait_for_render_idle` (:2100) are the
@@ -119,7 +118,9 @@ The start check's wait for each list's release (:2086-2094) and its final `wait_
 
 Two of these hold the game for the whole render queue: the aspect latch (all queued frames, then the picture is fitted)
 and a render queue already at its depth. The asset read is the one wait on the drive inside a step; every other file the
-game touches goes through the save worker.
+game touches goes through the save worker, which the game never waits on (G8.2): a save request asked while another is
+with the worker is queued behind it (`SaveDataHandler::isDone`), and a write the worker keeps past 10 s is answered failed
+so the game says the save failed. The exit's wait for the worker is bounded too (`galaxy::saves::wait_at_exit`).
 
 ### 1.6 The other threads, and what of the frame each touches
 
@@ -127,7 +128,7 @@ game touches goes through the save worker.
 | --- | --- | --- |
 | Window owner (`window_owner.cpp:20`) | the window's size, focus, input | the size reaches the aspect latch (1.5) and the swap chain's resize (1.4, a whole-GPU wait) |
 | Display clock (`vblank_clock_win32.cpp:175`, started once by `vblank_grid`) | the vertical blank's time and period | under `g_mutex`, read by the step wait and the present slots |
-| Pipeline workers (`runtime/src/render/core/pipelines.cpp:104`, lowest priority) | compiling pipeline states | each published to an atomic cell (`cell` :145, `publish` :164); a draw whose pipeline is not there yet compiles it on the render thread (`create_now` :253; a quick link where pipelines link from parts, :271) |
+| Pipeline workers (`runtime/src/render/core/pipelines.cpp:104`, lowest priority) | compiling pipeline states | each published to an atomic cell (`cell` :145, `publish` :164); a draw whose pipeline is not there yet is left out of that picture and its job moved to the front of the queue, the worker at the normal priority (`missing`; a quick link where pipelines link from parts; with fixed steps the draw waits for that worker), and a scene's load waits for every pipeline registered so far, and for the forms left for a load, which no worker takes at another time, with the workers raised (`set_hurried`, the host's `NEBULA_OPTION_SCENE_PIPELINES`) |
 | Record workers (`runtime/src/render/core/draw_record.h`, `RecordPool`) | encoding a pass's chunks | fork and join inside the walk: the render thread takes a share and returns when all are done |
 | Texture pack workers (`texture_pack.cpp:176`) | reading and decoding replacements | decoded pixels picked up at `pump` once a frame; the upload is the render thread's |
 | Movie (`movie_playback.cpp:85`, :357, :903; :1200 prepares the decoder) | decoding a movie | pictures through the stager to the render thread |
@@ -189,20 +190,31 @@ Read for the rules (whole-GPU waits, compiles, file reads on the render thread):
 - Direct3D 12: the post-process programs are made at the renderer's start (`renderer_d3d12.cpp:2713`), where a
   self-test of the anti-aliasing waits for the GPU once (`post_process.cpp:296`, :794); allowed, it is before any frame.
   The temporal upscaler's preparation and record drain the whole GPU (1.4; P-028, written).
-- Vulkan: the bloom's pipelines are built in `begin_frame` the first time it runs (`runtime/src/render/vk/renderer_vk.cpp:1997`,
-  `runtime/src/render/vk/game_bloom_vk.cpp:52`) and the post-process's in `sync_post_process` the first frame that needs them
-  (`runtime/src/render/vk/renderer_vk.cpp:2821`, `runtime/src/render/vk/post_process_vk.cpp:441`): compiles inside a frame, and the post-process's
-  self-test then waits for the GPU in that frame (`runtime/src/render/vk/post_process_vk.cpp:947`). A swap chain made again builds
-  the present pipelines again (`runtime/src/render/vk/post_process_vk.cpp:152-170`, from `create_swapchain`), outside a frame's walk.
-- Metal: the post-process and bloom compile their MSL on a worker from the renderer's start
-  (`runtime/src/render/mtl/post_process_mtl.mm:112-130`, `runtime/src/render/mtl/game_bloom_mtl.mm:46-56`); the render thread makes their pipeline states
-  from it the first frame it is ready (`poll_ready`, `post_process_mtl.mm:272`, `game_bloom_mtl.mm:107`), and the
-  post-process's self-test waits for the GPU there (`post_process_mtl.mm:792`). Ambient occlusion compiles at the
-  renderer's start (`runtime/src/render/mtl/ambient_occlusion_mtl.mm:59`, from `runtime/src/render/mtl/renderer_mtl.mm:118`). The utility pipelines
-  (`runtime/src/render/mtl/renderer_mtl_scene.mm:56`, from `utility_pipeline` :67) and the scene camera's (`runtime/src/render/mtl/scene_camera_mtl.mm:45`,
-  from `pipeline` :108) compile from source on the render thread when a key is first asked for; SGSR 2
-  (`runtime/src/render/mtl/sgsr2_mtl.mm:58`) and the MetalFX depth copy (`runtime/src/render/mtl/metalfx_mtl.mm:244`) when their upscaler is made; the game's
-  programs from their text when their pipeline is made (`runtime/src/render/mtl/pipelines_mtl.mm:283`).
+- Vulkan: the bloom's and the post-process's pipelines are made at the renderer's start, each on a worker of its own, while
+  ambient occlusion's and the scene camera's are made on the render thread (`RendererVk::initialize` in
+  `runtime/src/render/vk/renderer_vk.cpp`; `GameBloomVk::initialize`, `PostProcessorVk::build`), and both are joined before the
+  first frame; the post-process's self-test then waits for the GPU once there (`PostProcessorVk::finish_build`), before
+  any frame, as Direct3D 12's does (P-052, R1.1). A swap chain made again builds the present pipelines again
+  (`PostProcessorVk::set_present_pass` in `runtime/src/render/vk/post_process_vk.cpp`, from `create_swapchain`), outside a
+  frame's walk.
+- Metal (P-065, R1.4): no shader text is compiled in a build made with Apple's Metal compiler. The renderer's own texts
+  (`runtime/include/galaxy/render/mtl/utility_msl.h` `renderer_msl_texts`: the utility shaders Metal uses, the
+  presentation programs at each SMAA quality, MetalFX's depth copy) are compiled at build into the app's `utility.metallib`
+  (`platform/apple/tools/utility_msl.cpp` files them, `platform/apple/tools/compile_metallib.py --utility` compiles them,
+  `platform/apple/tools/utility_msl_check.cpp` holds them to the runtime's list), each under the name of its text's hash;
+  `renderer_function` (`runtime/src/render/mtl/utility_library_mtl.mm`) takes a function from there, and compiles a text
+  only when the library lacks it, which it logs. At the renderer's start (`RendererMtl::initialize` in
+  `runtime/src/render/mtl/renderer_mtl.mm`) one worker takes every function and makes the renderer's own pipelines
+  (`RendererMtl::prepare_utility_pipelines`: the present's blit, the depth copy and resolve, the scene pass's clears and
+  copies for each scene pass), a second makes the bloom's passes (`GameBloom::initialize`, its composite for each scene
+  pass), a third the post-process's (`PostProcessor::build`, with the scene's anti-aliasing at each sample count and the
+  passes into the window's picture), while ambient occlusion's and the scene camera's are made on the render thread
+  (`prepare_pipelines` of each); all are joined before the first frame, and the post-process's self-test then waits for
+  the GPU there (`PostProcessor::finish_build`), before any frame, as Vulkan's does. A key beyond these (a picture's own
+  format, a texture target's pass, a pass with extra targets) and SGSR 2's and the MetalFX depth copy's pipelines (when
+  their upscaler is made) are made at first use from functions already taken: a pipeline state, no compile of a text.
+  The game's programs come from `programs_2_4.metallib` and `programs_3_0.metallib`; a build without the compiler
+  compiles their texts on the pipeline workers (`function_of` in `runtime/src/render/mtl/pipelines_mtl.mm`, logged once).
 - The upscalers' and frame generation's bodies (XeSS, FSR, the Vulkan temporal upscaler, SGSR 2) wait for no fence and
   read no file in a frame.
 
@@ -214,10 +226,10 @@ with no row has a new one.
 
 | Part | Where | Row |
 | --- | --- | --- |
-| A draw whose pipeline is not ready compiles it on the render thread | `runtime/src/render/core/pipelines.cpp:253` (`create_now`) | P-010, E3 step 1 (a form known at load) |
-| Utility pipelines compiled on the render thread at first use, outside the cache | `runtime/src/render/core/pipelines.cpp` | P-052 (written, engine/b) |
-| A present waits for every pipeline creation in flight (Direct3D 12) | `runtime/src/render/core/present_gate.h` | N-1067, E3 step 1 |
-| The sampler heap or array, full, waits for the whole GPU | `renderer_d3d12.cpp:1410`; `runtime/src/render/vk/renderer_vk_frame.cpp:2710`, :2729; `runtime/src/render/mtl/renderer_mtl_draw.mm:261` (each `reset_sampler_frame`) | P-048, P-056, P-066, E3 step 2 |
+| A draw whose pipeline is not ready compiles it on the render thread | `runtime/src/render/core/pipelines.cpp` (`create_now`) | P-010 (fixed at R1.2: `create_now` is gone; the load's gate waits for the pipelines, a miss in play is left out, counted and made at the queue's front) |
+| Utility pipelines compiled on the render thread at first use, outside the cache | `runtime/src/render/core/pipelines.cpp` | P-052 (fixed at R1.1: Direct3D 12's through the driver cache at the start since caa9ca1e7 and e68b6cd6c) |
+| A present waits for every pipeline creation in flight (Direct3D 12) | `runtime/src/render/core/present_gate.h` | N-1067 (fixed at R1.3: no creation is in flight in play unless a draw missed one or a setting changed; such a wait is a log line and a timeline event) |
+| The sampler heap or array, full, waits for the whole GPU: gone at R2.2 (a new one beside the old, the old to `core::RetireRing`, `runtime/src/render/core/sampler_renewal.h`) | each renderer's `reset_sampler_frame` | P-048, P-056, P-066, E3 step 2 |
 | Size changes drain the whole GPU inside a frame | `renderer_d3d12.cpp:5019`, :5052, :5214 (the temporal upscaler), :1955; Vulkan's at size changes inside a frame (1.4) | P-028 (written for Direct3D 12 on engine/b; Vulkan's side open) |
 | The game thread waits for the whole render queue at an aspect change | `host_main.cpp:3228` | N-1081 |
 | A capture's readback waits for the GPU inside a frame | `renderer_d3d12.cpp:6889`, :6892 | N-1082 |
@@ -230,8 +242,8 @@ with no row has a new one.
 | A copy before the list writes the frame reads the picture shown last, as the console's frame buffer held it | `draw_walker.cpp:1583` | E4 (the last picture asked for by name) |
 | The scene's camera found at its opaque end, as the game loads its projection after the scene begins | `draw_walker.cpp:1356` | E4 (`GameScene::draw3D` states its passes) |
 | A target's texture table rebuilt each frame; each draw names its textures again | `draw_walker.cpp:878`, :920 | E3 step 2 (each form's texture list) |
-| Vulkan's bloom and post-process pipelines built on the render thread in the first frame that needs them, and the post-process's self-test waiting for the GPU there | `runtime/src/render/vk/renderer_vk.cpp:1997`, :2821; `runtime/src/render/vk/post_process_vk.cpp:947` | P-052 (its Vulkan half: open) |
-| Metal's own pipelines made on the render thread in a frame: the utility and scene camera pipelines compiled from source there, the post-process's and bloom's states made from a worker's compile, and the post-process's self-test waiting for the GPU | `mtl/*_mtl.mm` (1.8) | P-065 (its text says every compile is on the render thread: the post-process's and bloom's are on a worker, ambient occlusion's at the start) |
+| Vulkan's bloom and post-process pipelines built on the render thread in the first frame that needs them, and the post-process's self-test waiting for the GPU there | `runtime/src/render/vk/renderer_vk.cpp:1997`, :2821; `runtime/src/render/vk/post_process_vk.cpp:947` | P-052 (fixed at R1.1: made at the start on workers, the self-test run before the first frame, `RendererVk::initialize`) |
+| Metal's own pipelines made on the render thread in a frame: the utility and scene camera pipelines compiled from source there, the post-process's and bloom's states made from a worker's compile, and the post-process's self-test waiting for the GPU | `mtl/*_mtl.mm` (1.8) | P-065 (fixed at R1.4: every text compiled at build into `utility.metallib` and taken from it at the start; the passes' pipelines made at the start on workers and joined before the first frame, the self-test run there) |
 
 This list covers the render path as read for this file: every file of 1.1 to 1.8, with the files stage 2 item 1
 names (draw_walker.cpp whole; the post-process, upscaler and frame-generation files for waits, compiles and file
@@ -330,7 +342,8 @@ it is 13); no code for them now, and ray tracing stays off main.
 What the removed tracer had to guess or rebuild, each a line here (its commits 7ecc72a4c, ca78c16cd, b6f26c82a; P-172
 is the first case):
 - a material's surface kind: alpha-tested by look rules, water from a hand table (`rt_water.tsv`) and five code-drawn
-  water classes by name: the form names its kind (opaque, alpha-tested, blended glass, water);
+  water classes by name: the form names its kind (opaque, alpha-tested, blended glass; no rule from a material's own
+  data tells water apart, 2.9);
 - which colour of a material carries its unlit look and which material of a model glows (`rt_glow.tsv`, glow_source),
   read from the draw's live row so it follows the animation: the form names its glow row (E3 step 1);
 - a glowing mesh's shape (wider than 6 m in two axes is no point light): emitters are records with their shape;
@@ -382,10 +395,10 @@ it. Pile A: the foundation does not touch its code; it comes after. Where this d
 | Row | Pile | Step | What | Note |
 | --- | --- | --- | --- | --- |
 | P-022 | B | F3 | The same per-renderer logic is written four times. |  |
-| P-010 | B | F4, E3 step 1 | A draw whose pipeline is not made yet compiles it on the render thread |  |
-| N-1067 | B | F4, E3 step 1 | a Present waits for every pipeline creation in flight (core/present_ga |  |
+| P-010 | B | F4, E3 step 1 | A draw whose pipeline is not made yet compiles it on the render thread | fixed at R1.2: a scene's load waits for its pipelines; a draw that misses one is left out, counted (timeline `PipelineMissed`) and its job made first |
+| N-1067 | B | F4, E3 step 1 | a Present waits for every pipeline creation in flight (core/present_ga | fixed at R1.3: the forms the start's set leaves out are made only while a load waits, which waits for them; a Present held in play is logged |
 | P-157 | B | F4, E3 step 1 | the imported material format still stores the console's register layou |  |
-| P-052 | B | F4, E3 step 1 | Utility pipelines are compiled on the render thread at first use, outs | pile A in the planner's reading: its Direct3D 12 half is written; Vulkan's first-frame bloom and post builds (1.8) are open |
+| P-052 | B | F4, E3 step 1 | Utility pipelines are compiled on the render thread at first use, outs | fixed at R1.1: Direct3D 12's half was on main (caa9ca1e7, e68b6cd6c); Vulkan's bloom and post-process pipelines are made at the start on workers and the self-test runs before the first frame |
 | P-065 | B | F4, E3 step 1 | performance (hitches; Metal): the renderer's own shaders are compiled  | planner: A; it breaks rule 1, so it ends where every pipeline is made at load |
 | P-155 | B | F4, E3 step 2 | a texture is still known by the address of its bytes and described by  |  |
 | P-048 | B | F4, E3 step 2 | The D3D12 sampler heap is drained with a full GPU wait when it fills.  |  |
@@ -532,7 +545,7 @@ this cooker keeps loading. A model of another version stops the load today witho
 | `JNTS`, `STEP`, `JMSH`, `DMTX`, `ENVL`, `MIXS`, `IBND`, `IMPT`, `MESH`, `TEXR`, `GEOM`, `NAME` | 12's arrays as they are, by name instead of by fixed offset | the first landing (step 1's) | kept |
 | `MATL` | per material: name, `same_as`, mesh, joint, state word, its forms' and slots' ranges | step 1 | kept |
 | `GXMT` | the console's material fields, apart: registers, constant and material colours, channels, alpha codes and references, coordinate generators by GX type and source, fog codes | step 1 (moved out of the material) | the last landing of step 3: no reader is left, and the cooker stops writing it |
-| `FORM` | per form: programs and inputs (the state word is the material's, 2.9); added with their first reader (2.9): its kind (opaque, alpha-tested, blended, water), the alpha cutoff as a float and its mode, the glow row and colour, the base map's slot, which texture or vertex colour is baked light, each coordinate's source (one that reads the eye is marked), reads a copy of the screen, two-sided; its ranges in `FTEX`, `CBLK`, `CROW` | step 1 | kept |
+| `FORM` | per form: programs and inputs (the state word is the material's, 2.9); added with their first reader (2.9): its kind (opaque, alpha-tested, blended; R3.2b, no water kind), the alpha cutoff as a float and its mode, the glow row and colour, the base map's slot, which texture or vertex colour is baked light, each coordinate's source (one that reads the eye is marked), reads a copy of the screen, two-sided; its ranges in `FTEX`, `CBLK`, `CROW` | step 1 | kept |
 | `SAMP` | samplers in final form: min, mag and mip filter, wrap, anisotropy, lod range and bias as floats | step 2 | kept |
 | `FTEX` | per form, its texture list: the material's map numbers; a texture names its sampler (`TEXR`, 2.10) | step 1 (2.9) | kept |
 | `CBLK` | per form, its constant rows in final floats (colours divided once, the alpha reference a float, fog per view, not per draw) | step 3 | kept |
@@ -559,11 +572,12 @@ moves one group.
 | 5 | a kind of block | one joint; many rigid joints; weighted (skinned); billboard and calc mode 1; calc mode 2; eye-space blocks |
 | 6 | a kind of light | the actor's lights (`loadActorLightInfo`); point lights; the player's light; the map's lights |
 
-- The switch is one table in the game module, a default per step and group (Game/Render/RenderPath.hpp, a file R3.2 makes). A landing
+- The switch is one table in the game module, a default per step and group (Game/Render/RenderPath.hpp, a file R3.2a makes). A landing
   changes one group's default. The writer reads it where it writes a record into the list (`Material::constantsOf`,
   `TypedDraw`, `LightFunction`, the block writer); the item or block it writes carries which path made it (a flag
   bit per step), so the walk serves both without a table of its own and two groups in one list draw side by side.
-- A test run can set every group (`old`, `new`) or ask for both (2.7.4) by a plan line. The settings screen has no
+- A test run can set the groups (`old`, `new [groups]`) by a plan line; the gate compares a run with `new` to the
+  normal run (2.7.4). The settings screen has no
   such choice, and a release ships each group as main's default has it.
 - The mod draw services (`draw.mesh`, `draw.inst`, `draw.native`, post programs) write their items by the default;
   the mod suites run on every landing.
@@ -576,28 +590,29 @@ No step needs a landing that cannot be split this way: steps 1 to 3 and 6 split 
 family that writes it, step 5 by the block. If a group turns out to need two paths in one draw, the board says so
 before that group's landing.
 
-#### 2.7.4 How the gate compares both paths in one run
+#### 2.7.4 How the gate compares both paths: two runs of one build
 
-- The plan line `paths both` makes each picture frame give two pictures of the same game frame: one with every group
-  on the old path, one with every group of the step on the new path (the others at their default).
-- For steps 1 to 4 and 6 the writer is the game thread: at a picture frame it writes the step's list twice from the
-  same state, once per path, and submits both. Writing a list reads the step's state and writes only the list and the
-  render caches; the step hash (`tools/verify/step_hash.py`) after a picture frame is the same with `paths both` as
-  without, and the gate checks that, so the second list changes no game state.
-- For step 5 the list is the same: the render thread walks it twice, once with the CPU's matrices, once with the GPU
-  pass. Because step 5 is about in-between pictures, its pictures include one at a fixed t between two frames, both
-  walks at that t.
-- The render thread walks the two lists at the same t into two pictures; the harness writes `<name>.old.png` and
-  `<name>.new.png` beside the picture it keeps (the default path's), on every renderer.
-- The gate compares the new picture with the old one, as `tools/verify/compare_snapshots.py` compares two renderers
-  (largest and mean difference of any channel, pixels past the tolerance of 1), and the kept picture with its
-  reference as before. A difference fails the landing, naming the stop, the picture, the renderer and the group, with
-  the difference picture kept in the run. Step 5's GPU sums may differ from the CPU's in the last bit; its tolerance
-  is the one Vulkan is held to against Direct3D 12, not wider.
-- The cost is only at picture frames, in test runs; a player's run writes one list per step.
+- The gate plays the tour's 12 stops twice with the same build on every renderer: the normal tour, and a second run
+  whose plan is the same but for the line `paths new [groups]`, the named groups of the step (none named: every group)
+  on the new path for the whole run, the others at their default. Each run writes one list per step, as a player's does.
+- Writing a list reads the step's state and writes only the list and the render caches, so the two runs play the same
+  game: the step hashes (`tools/verify/step_hash.py`) of the second run equal the normal run's at every step, a picture's
+  frame included, and both equal the recordings.
+- For step 5 the list is the same and the walk differs: the normal run walks with the CPU's matrices, the second with
+  the GPU pass. Because step 5 is about in-between pictures, its pictures include one at a fixed t between two frames,
+  the same t in both runs.
+- The gate's check `paths/<renderer>` holds each picture of the second run to the same stop's picture of the normal run
+  of the same gate run, never to a reference, as `tools/verify/compare_snapshots.py` compares two renderers (pixels past
+  the tolerance of 1; `tools/gate/both_paths.py`); the normal run's pictures are held to their references as before. A
+  difference fails the landing, naming the stop, the picture, the renderer and the group, with the difference picture
+  kept in the run; a picture in one run only fails too. Step 5's GPU sums may differ from the CPU's in the last bit; its
+  tolerance is the one Vulkan is held to against Direct3D 12, not wider.
+- The second run is a test run's only; it is played only for a landing whose changed paths touch the switched code
+  (`tools/gate/scope.py`).
 
-So each landing of E3 is proved on every tour stop and renderer by pictures of both paths from one run, not by two
-runs whose frames could differ.
+Both runs are fixed-step and seeded, so equal step hashes make their frames the same frames; a stop whose frames
+differ between the runs is a fault to fix, never a tolerance. Each picture is the first and only walk of its frame's
+list, as in play.
 
 ### 2.8 Step 1's first landing, to the file
 
@@ -725,7 +740,7 @@ landing.
 | Section | Entry | Stride | Kept |
 | --- | --- | --- | --- |
 | `MATL` | `name_at`, `name_hash`, `same_as`, `mesh`, `joint`; `flags`: translucent (12's `mode & 3` is 0, decided at the cook), normal scale (12's `has_scale`), on a billboard; `state`; `light_masks[4]` (a channel's mask, 0 when 12's `enable` is 0); `gx` (its `GXMT` entry); `first_slot`, `slot_count`; `first_form`, `form_count`; `normal_scale[3]` | 64 | kept |
-| `FORM` | `vertex`, `pixel` (the programs' hashes); `material`; `first_vertex_row`, `vertex_row_count`, `first_pixel_row`, `pixel_row_count` (in `FROW`); `first_texture`, `texture_count` (in `FTEX`); `first_input`, `input_count` (in `FINP`); `replace`, `flags`, `pass` as in 12 | 56 | kept |
+| `FORM` | `vertex`, `pixel` (the programs' hashes); `material`; `first_vertex_row`, `vertex_row_count`, `first_pixel_row`, `pixel_row_count` (in `FROW`); `first_texture`, `texture_count` (in `FTEX`); `first_input`, `input_count` (in `FINP`); `replace`, `flags`, `pass` as in 12; from R3.2b `kind` (`NEBULA_FORM_KIND_*`) and seven zero bytes | 64 (56 before R3.2b) | kept |
 | `FINP` | a form's vertex inputs, `NEBULA_INPUT_*` | 1 | kept |
 | `SLOT` | 12's `NebulaModelSlot` | 8 | kept: map n is what the game's texture animation changes (`Material::setTextureIndex`, from `BtpPlayer.cpp:17`); its texture column stays (2.10) |
 | `FTEX` | a form's material map numbers | 1 | kept (2.10: no `TXLS`) |
@@ -744,10 +759,53 @@ material's state (`model_write.rs:748-756`), so it is in `MATL`, not `FORM`. The
 alpha cutoff, the glow row, the base map, the baked light, the coordinate sources, the copy of the screen, two-sided)
 are not written in step 1: nothing on main reads them, and a field written with no reader cannot be proved. Each is
 added at `FORM`'s end by the landing that brings its first reader; `stride` makes that an added field, not a format.
+The kind's first reader is the switch's group choice (2.7.3), which every group landing of step 3 reads: it is added
+by R3.2b, after the switch (R3.2a) and before the engine's first group (R3.2d) (the planner's decisions of 11-30).
+R3.2b writes it as one byte at the end of the entry and seven zero bytes, so the stride stays a multiple of the
+hashes' 8 bytes (56 to 64); a reader of 64 refuses a `FORM` of 56 as short entries, and the store version goes up so
+every model is cooked again. The cook's rule (`model_write::form_kind`): blended when the material is translucent
+(`MATL`'s flag, 12's `mode & 3` is 0), alpha-tested when the form's programs test alpha (`NEBULA_FORM_ALPHA_TEST`) and
+it is not blended, else opaque. `RenderPath::materialGroup` reads the kind for the blended and alpha-tested groups.
+No kind is water. The removed tracer's hand table (`rt_water.tsv`, 39 materials of the US disc, read from b6f26c82a's
+parent) was read beside each material's own data in the three discs' stores of store 52: every one is translucent,
+blended by source alpha over one minus source alpha, 38 of 39 without depth writes, and only 15 have a warp matrix;
+124 materials outside the table that have a warp matrix or a water-like name have that same data (waterfalls, glass,
+barriers, wings). No field of a material holds water apart, so the forms keep opaque, alpha-tested or blended, and
+R3.6's group (water and indirect) is chosen by the warp matrix, as R3.2a's group function does.
 2.4's row 1 lists them as step 1's: they are not. The pipelines a model needs are already written at the cook
-(NebulaData/Pipelines.bin, `pipeline_list.rs:1-5`, `:102-114`) and registered at boot; what is left of P-010 is that a
-draw whose pipeline is not made yet builds it on the render thread, which is E5's code and needs nothing more from the
-file.
+(NebulaData/Pipelines.bin, `pipeline_list.rs:1-5`, `:102-114`) and registered at boot; what was left of P-010 was that a
+draw whose pipeline is not made yet built it on the render thread, which is E5's code and needed nothing more from the
+file. Fixed at R1.2 (`runtime/src/render/core/pipelines.cpp`, `missing`): no draw builds. A form left out of the start's set
+(`defer`: a texture target form no run has drawn, the narrow scene's motion forms while the wide one is drawn) waits in
+`left_jobs_` behind the queue, taken once a scene has been shown or while a load waits (`set_hurried`); a draw that needs
+one first finds its cell empty, is left out of that picture, and its form goes to the front of the queue as an urgent job
+at the normal priority; the deferred job later finds the cell filled. A scene's load (`GameSystemSceneController::exeInitializeScene`)
+asks the host `NEBULA_OPTION_SCENE_PIPELINES` each step: 1 while the queue and the registered-but-not-queued pipelines
+are not empty (`pipeline_progress`), at most 60 s. With fixed steps the game never waits (the frames waited would be the
+machine's): the render thread makes the queue before its next picture (`drain_pipelines`), and a draw that still misses
+waits for its worker, so two runs draw alike. Before play (no picture with a scene yet: the start's set is being made, on a
+new driver cache for a third of a second and more) a draw that misses waits for its worker in the same way: the start
+waits for that set anyway, and no picture of the start leaves a draw out (R1.2's first landing: on a new driver cache the
+first draw of the system setup was left out; `engine/save-slow-exit` counted one lost draw, the tablet's `android/walk`
+three and its speed route thirteen). A form the game registers only at its first draw (a site, a per-object state) is
+made before play only when the cook's list names it (`crates/nebula-import/data/site_pipelines.txt`): the line
+"registered after the first picture, not in the cook's list" (`Pipelines::note_registered`) and the line "missed by a draw
+in play" end with the record to add there (P-371).
+
+The present gate (R1.3, N-1067; `runtime/src/render/core/present_gate.h`). It is Direct3D 12's guard alone: a creation
+takes it only in `runtime/src/render/core/pipelines_d3d12.cpp` (`CreationScope`), and Direct3D 12's Present only
+(`PresentScope` in `renderer_d3d12.cpp`); Vulkan, Direct3D 11 and Metal take none, so on them a creation in play costs a
+worker's time and never a picture's (R1.2's proof covers them: no build on a draw's thread, no miss in play). After R1.2
+two kinds of creation were still made in play: the forms the start's set leaves out (`left_jobs_`: the narrow scene's
+motion forms while the wide variant is listed, texture target forms no run has drawn on a warm cache, a build retried
+after the memory ran out), released at the first picture with a scene; and those a draw missed or a setting changed. From
+R1.3 a worker takes a left form only while a load waits for its pipelines (`set_hurried`), and the load waits for them
+too (`PipelineProgress::later`; with fixed steps `Pipelines::drain`): play begins with none in flight. What is left is a
+draw's miss (counted, P-371) and a settings change, whose pipelines the settings view shows as preparing. A Present that
+waits in play (after the first picture with a scene, no load waiting) writes "a Present in play waited N us for M
+pipeline creations in flight" (the first 100) beside its timeline events `GateWaitBegin` and `GateWaitEnd`. In a test run
+the title does not wait for the start's set, so its first pictures can wait on the gate: those are before play and are
+not counted.
 
 **Readers.** `ModelData` resolves the sections once at load (2.8's lookup) and keeps the arrays. `Material` keeps its
 `MATL` and `GXMT` entries in place of 12's record; every form reader takes the form's ranges in place of `*_at`;
@@ -767,6 +825,22 @@ tests read `SLOT` through `MATL`'s `first_slot`.
 - The gate's pictures on every stop and renderer are unchanged and the replay is identical; the store version goes up
   by one.
 - No switch: no path draws differently.
+
+**As built (R3.13).** Format 14: the console's sections are gone (`FROW`, `GXMT`, `GXTG`, `GXTM`, `GXWP`) and the
+store version is 55. `MATL`'s `gx` is `sources`, the material's entry in `MSRC` (252 bytes): its flags
+(`NEBULA_SOURCES_AMBIENT`, `_STAGE_COLORS`, `_INDIRECT`, `_FOG`), the material and ambient colours, four registers and
+four constants (floats), the fog (its curve `NEBULA_FOG_*`, an orthographic flag, start, end, near, far, its colour as
+floats), the range of its coordinates in `COOR` and of its matrices in `CMTX`, and its number of warp matrices. `COOR`
+(8 bytes) names a coordinate's input (`NEBULA_COORD_INPUT_*`: position, normal, tangent, binormal, colour, or the mesh's
+coordinate set n as `_UV0 + n`), its rows (2, or 3 for a projection) and its matrix place (`NEBULA_COORD_IDENTITY`
+none). `CMTX` (104 bytes) holds the slot, the mode (`NEBULA_COORD_MODE_*`, the game's `CoordMatrixMode_*` numbers),
+the order scale, rotation and translation are applied in (`NEBULA_COORD_ORDER_BASIC` or `_MAYA`), the projection, the
+centre, scale, rotation, translation and the effect matrix. The game's `CoordMatrixInfo` keeps mode and order as two
+fields, and `BtkPlayer` sets the order. A form's `first_vertex_row` and `first_pixel_row` index `CBLK` and `CROW`
+directly (they numbered the same entries as `FROW`); a warp matrix's rows and the alpha references are `CBLK`'s alone.
+The cook's row numbers (`programs.rs`) end in `constant_rows.rs`: the model file holds none. The layout material still
+names its rows by them (`Game/Render/LayoutRows.hpp`, read by `Game/Ui/Material.cpp`) until the layouts (step 6) give it
+a record of its own.
 
 ### 2.10 Step 2: samplers decided at the cook, a texture list made once
 
@@ -794,7 +868,8 @@ Read at c8222595e.
      target.
 4. A sampler's key holds the texture's levels, generated levels and a replacement's shift (`draw_walker.cpp:801-813`)
    and the render settings (`make_sampler_slot_key(key, cfg)`, `renderer_d3d12.cpp:2918-2920`). P-048, P-056 and P-066
-   are the heaps' waits when they fill.
+   were the heaps' waits when they fill; since R2.2 a full heap or array, or one for new settings, is made beside the
+   old one between frames and the old one goes to the retire ring (`core::renew_samplers`), with no wait.
 
 **The file.**
 
@@ -812,7 +887,9 @@ Read at c8222595e.
   sampler, in a record of its own in place of `ResTIMG` for a model's textures. `tableOf` takes ids and samplers from
   it: no search by address and no decode at a draw.
 - The player's swapped images (`PlayerModel.cpp:136`): its list is registered once per distinct list and kept by the
-  model, not at every draw. How it is kept is decided when the caller is read whole, in the step's code.
+  model, not at every draw. Kept since R2.4 in the material's form state (`SwapTables`, 
+  `native/petari/include/Game/Render/SwapTables.hpp`): the last four distinct swaps of one map, forgotten when the texture
+  stamps move (decision R2.4#1).
 - The render thread writes a table's pairs once, into a table buffer that lives as long as the table, and again only
   when one of its textures' slots or its samplers' slots changes (the texture store's revision, the heap's generation).
   A target, whose picture changes every frame, is read by the program through the target's own slot, which the frame
@@ -822,8 +899,23 @@ Read at c8222595e.
   texture in use for the video-memory budget and what gives a movie's texture its current frame; skipped when the
   store's revision stands, the budget would shrink textures on screen and a movie would stop. Only the copy of the pairs
   is skipped (`core::TextureLists`, `texture_lists.h`).
-- In between until the step's last landing: a table holding a target is still written each walk, until the program
-  reads a target through its own slot (a program change).
+- A target through its own slot (R2.1; read at 599592a98). Every program reads a map through `program.hlsli`'s `MAP_AT`
+  (the generated programs' `TEX(n)` and the written ones' alike; no program reads `draw_tables` or `gTextures` by
+  itself): with the arrays, `gTextures[draw_tables[draw_table + n].x]`, the list in a chunk of `core::TextureLists`
+  bound at t18. A target's picture moves from image to image (a frame copy or a take publishes it in a new view,
+  `publish_picture`), and it can move inside one walk (`NEBULA_PASS_COPY_FRAME` and `NEBULA_PASS_TAKE_FRAME` in
+  `walk_pass`), with draws on both sides reading it: so its slot is set once for each state of the pictures, not once a
+  frame. A list names a target by a number that stands while the target lives (`core::TargetSlots`, freed with the
+  target, after the tables naming it were dropped), as `kTargetMap | number`; `MAP_AT` reads such an entry's place
+  from the target slots, at `draw_maps + number` of the same buffer (`gpu::DrawRoot::maps`, which a bound table uses
+  for its maps' bias kinds), where the walk writes each target's current slot once per state (a walk, a picture view
+  made or given up (`TextureStore::views_changed`: a copy, a take, a target pass or the scene publishing a picture in
+  another image), a generated frame's copy written, the renderers' sampler generation), in the chunk of the lists that read them. A
+  table holding a target is written once; its samplers are those of a one-level picture, made with the table. The
+  walk's part is `core::walk_list` (`texture_lists.h`), which the counting test drives (`galaxy_texture_lists_tests`).
+- A bound table (Direct3D 11; Vulkan and Metal without descriptor indexing, `walk_bound_tables`) holds the views
+  themselves, which shader model 5.0 and those devices index only by constants: a bound table holding a target is
+  still made again once per state of the pictures.
 - The game's own uses of a model's texture take the `ModelTexture` too (`f4/e3-2a`): Mario's eyelid pictures, the
   normal-map objects and fur (`MR::getModelTexture`, a `GameTexture` made from a `ModelTexture`). A draw site keeps the
   filter numbers (`SiteTexture`, `NEBULA_FILTER_*`) until step 4, so `SiteTextures::setSampler` writes a cooked sampler
@@ -891,8 +983,13 @@ writes.
 **The file.**
 
 - `CBLK`: per form, every row in final floats, as `fillRow` gives it at load for the material's cooked values (colours
-  divided once, the alpha reference a float, the scale rows from the cooked texture sizes, a coordinate's rows from its
-  cooked matrix). The `PLAYER_OPACITY` form's alpha reference is written 0, the pass's edit (`Material.cpp:551-553`).
+  divided once, the alpha reference a float, the scale rows from the cooked texture sizes, a coordinate without a matrix
+  its identity rows). The `PLAYER_OPACITY` form's alpha reference is written 0, the pass's edit (`Material.cpp:551-553`).
+  Three kinds of row are only named, with zeros in `CBLK` and no `AT_LOAD` mark in `CROW`: the ambient pair (global,
+  set at run time); a coordinate's three matrix rows where it has a matrix (they come from `CoordMatrix::calc`, whose
+  sine and cosine are the game's own and which clips rewrite every step; R3.2d builds them from the source); and a scale
+  row whose texture is not the model's (a material table's, known when the table is joined). `--diagnostics
+  material-rows` checks every row marked `AT_LOAD` against `fillRow` as each model loads (corrected at R3.1).
 - `CROW`: per form, per row, its source and how it is written: a coordinate matrix n (three rows, or two for a warp),
   register n, constant n, material colour n, ambient n, fog, fog colour, the replacing pass's values, map n's size (a
   scale row: map n and its scale map, `:350-371`), or none (a row nothing writes, the warp rows when the material has
@@ -901,15 +998,17 @@ writes.
 - 2.7.2's `CROW` held only rows that change. Since game code and mods write any register of any material, which rows
   change is not known at the cook; every row names its source, and what changes is decided at run time by which
   sources were written. 2.7.2 is corrected by this.
-- `FROW` and `GXMT`, `GXTG`, `GXTM`, `GXWP` go with this step's last landing. The cook keeps the console's codes only
-  as its input.
+- `FROW` and `GXMT`, `GXTG`, `GXTM`, `GXWP` go with this step's last landing (done at R3.13, below). The cook keeps the
+  console's codes only as its input.
 
 **The engine.**
 
 - The game holds, per material it draws, the sources' values (a few float4s), and no rows. A clip, a game call or a
   mod writes a source; the write marks it changed for the step. The game's setters take floats: the colour getters
   that hand out a writable pointer and touch to read go; `Material::calc`'s before-and-after compare goes, a matrix's
-  calc reports whether it changed.
+  calc reports whether it changed. This part lands first, as R3.2c (`MaterialSources`): a setter marks only a value
+  that differs from the one held, a getter is const and marks nothing, and until R3.2d the stamp it moves still sends
+  the material to the per-frame fill (the planner's split of 11-30). The rest of this list is R3.2d's.
 - At load the game registers each form's `CBLK` once (`material_register`, as the plain path today) and its `CROW` with
   it. A material written since its load (its own copy, `Model::ownMaterial`) has an instance: one record of its
   sources' values on the render thread, made at the first write. Per step the list carries only the sources written
@@ -923,6 +1022,67 @@ writes.
 - The ambient pair: in this step the ambient in effect is a source of the list, written when the global pair changes,
   and an item names the entry in effect at its draw, as a light set is named; the picture of a draw that reads another
   material's ambient is unchanged. Step 6 moves it into the item's light set and removes `MaterialAmbient`.
+- As built (R3.2d): `material_form_register` takes a form's `CBLK` rows and `CROW` sources (`NebulaModelRowSource`)
+  and returns a content-addressed slot. A record of the new path (`NEBULA_CONSTANTS_PATH_MATERIAL`) names that slot,
+  its `instance` (`NEBULA_NONE32` for a material never written since load), its `ambient` entry (an index into the
+  list's `ambients` pairs, a pair listed only when `MaterialAmbient`'s generation moved) and its own `sources`. The
+  list's `sources` are the instances' values that changed since they were last sent (`fillRow` per `CROW` key,
+  compared with what was sent); `NEBULA_FRAME_SOURCE_FIRST` starts an instance over, sent at its first write and
+  after `NEBULA_INSTANCE_RESEND_LISTS` lists unnamed; the render thread forgets an instance after
+  `NEBULA_INSTANCE_FORGET_LISTS`. The render thread keeps each instance's values by list serial
+  (`core/material_block.h`): a block is the slot's rows with the instance's values, the ambient pair and the record's
+  own sources over them, in that order. A record with nothing paired before and nothing moving draws the slot itself;
+  an instance whose values are the same at both ends of a walk's mix draws a block written once into persistent
+  upload memory (`core/instance_blocks.h`, freed by fence); a block that changes is built and mixed into the ring for
+  the walk, only its differing rows mixed, a coordinate's rows through `tex_matrix_at`. The player opacity pass's
+  form stays on the old path until R3.8. `--diagnostics gpu-passes` adds `material-list-bytes` (per list),
+  `material-ring-blocks` (per walk), `material-instance-writes` and `material-instances` to `[draw-counts]`.
+- As built (R3.7): a billboard's coordinate that reads the eye is sent as its matrix is (`Material::fillRow` without
+  the step's view); the record names the camera the game drew it under (`NebulaFrameConstants.camera`) and the render
+  thread turns the rows CROW marks `NEBULA_SOURCE_EYE_ON_BILLBOARD` by that camera as the picture has it
+  (`core::turn_eye_rows`), with the translation where the game marked the coordinate a position
+  (`NEBULA_SOURCE_EYE_POSITION`, set in the block it registers). At a step the products are the game's; between steps
+  the picture's eye places it.
+- As built (R3.8): the four replacing passes are on the new path; the player opacity form's alpha reference is its
+  `CBLK` row (0), so no edit is made at draw. A model has the passes' forms when its content declares them
+  (`extras.nebula.passes`: player, flexible, search_light) or a game draw site draws it under them
+  (`programs::passes_of`); a draw under a pass the model has no form for is not drawn and is recorded
+  (`Frame::notDrawn`).
+- As built (R3.9): the cooked programs (`programs.rs`) fold constant terms and sample a texture once per coordinate.
+  Stage compares are float compares (the 16- and 24-bit ones channel by channel, blue first); the alpha test compares
+  alpha with the two references in float, not rounded to 255 steps. The 8-bit wrap of a stage's result and of a register
+  read as an operand is kept only where the cook cannot show the value stays in 0 to 1. A three-row coordinate is a
+  projection, divided per pixel without a guard (a texture projected from a position, a highlight sprite from a
+  normal); the q = 0 clamp is gone. The warp is read in float: the map's offsets less
+  their bias, through the warp's two matrix rows over the sampled map's size, added once to the coordinate; the console's
+  other warp forms (3- to 5-bit offsets, a wrapped coordinate, a warp added to the previous stage's) are drawn by no
+  material and are refused by name. `FORM` is 80 bytes: the alpha mode and one float cutoff (`NEBULA_FORM_ALPHA_*`; a
+  band, an equality or two references is the program's own test), the base map's slot, the glow row, and each
+  coordinate's source and kind (`NEBULA_FORM_COORD_*`, `NEBULA_FORM_COORD_KIND_*`). Fog is still resolved per draw (R5.6).
+- As built (R3.10): the hand-written material programs compare alpha and read warp offsets in float, level lines in 0
+  to 1 units; `image_effect` takes Rec.709 luminance without the console's offset. `ocean_sphere` keeps its register wrap.
+- As built (R3.11): `Clip::getColor`, `getRegister` and `getConstant` give the clips' values as floats (255ths), not
+  rounded to the console's byte and 11-bit forms nor held to their ranges; `content.model.set_param` keeps the floats it
+  is given.
+- As built (R3.12): Direct3D 11 counts its uploads per walk (`--diagnostics gpu-passes`, `[d3d11-uploads]`): upload
+  calls, write-watch calls, pages written, copies and their bytes, and video-memory buffers made after the upload
+  memory's creation. Measured on the play route (HoneyBee, OceanRing; old and new path): 4.0 to 4.6 upload calls,
+  32 to 41 write-watch calls, 74 to 119 pages and 8 to 13 copies a walk, no buffer made late and no per-draw discard
+  (P-060 closed). The write-watch call per buffer per upload and the copy of a page to each of its uses stay (P-064).
+- As built (R3.13): the old path is deleted. `MaterialDraw::constantsOf` is the new path alone (the form's block
+  registered once from `CBLK` and `CROW`, the instance, the ambient pair and the draw's own sources over it);
+  `Material::fillRow`, `fillRows`, `MaterialDraw::applyEdits`, the per-frame fill, a form's `mSlot` block and the stamps
+  that chose between them are gone, and `NEBULA_CONSTANTS_PATH_MATERIAL` with them (the render thread takes a record with
+  a slot and no rows as a material form's). `Material::fillSource` makes each source's rows from the material's own
+  sources: a register, constant or material colour as held, the fog's two rows, a map's size and its scale map's from
+  the textures, a coordinate's three matrix rows from its `CoordMatrix` (a billboard's eye rows unturned, R3.7), the
+  identity for one without. The cook decides what a material has: a register or constant row of a material without
+  stage colours, and a fog row of one without fog (but for a form whose fog is the draw's), name no source and hold
+  their value in `CBLK`. `RenderPath` holds no group (R4 adds its own); its table, `Frame::paths` and a test's `paths`
+  line stay. `--diagnostics material-rows` compares `CBLK` with `fillSource` for each row marked `AT_LOAD`.
+  Model materials no longer use `NebulaColor16`: the registers are floats in the sources, in `NormalMapBase` and in
+  `LumaDrawInst` (a draw instance rounds a register to its step as before). The type stays in `nebula_color.h` for the
+  layouts. Materials on a per-frame fill: none by construction (no code makes one).
 - Clip colours: the first landing keeps the clips' and the mod call's rounding, so its pictures are unchanged. A
   later landing of the step gives sources the clips' floats and the mod's floats as given, with its pictures looked at
   and approved and the mod call's text updated (LumaCore's `content.model.set_param`).
@@ -1038,6 +1198,152 @@ times at scales 1, 0.9 and 0.81 (`ShadowSurfaceOval.cpp:59-65`). Every renderer'
 and points; the three sites that choose their primitive as they run; 2-D gauges and glows. A group's landing moves
 its sites, by the table, to their kind.
 
+**The band sites (decided at R4.0).** The 22 sites that draw a band along a list of points (2.12.1's sites 1-4, 23,
+25, 37-39, 43, 54-55, 59-65, 67, 75-76) keep their points: each site holds a buffer of point records (the position and
+the two axes the actor already keeps for the point, side and front or up, and a thickness where it has one), and the
+vertex program makes each band corner from its record, a small table of corner constants per band and v from the
+point's index. The actor writes only the points that changed, in place: the whirl pool's points (sites 25, 43) once
+at its start, a grown plant stalk's (62-64) no more once grown, the ring beam's (1-4) once a step. At 20 of the 22 the
+side comes from the point's own axes; at site 23 (the water plant) it is the right axis of the view the picture is
+drawn for, and at sites 54-55 (the head edge of the trail) the view's z axis, so no turn to one camera is made on the
+CPU (2.3). A corner is `position + side * x + front * y`, linear in the position and the axes, so the render thread's
+blend between game frames is exact on a record that names its position and both axes as what is blended. The pictures
+stay as today's within the tolerance of 1 but where four sites compute differently, each looked at in its group's
+landing: the whirl pool's spiral in a closed form, not a repeated product; the water plant turned to the picture's
+view, not the step's; the trail head's search along its ring in the program; the trail's alpha from the index with
+the same cut to 8 bits. Of the nine files P-154 names as turning a tube or band to the camera on the CPU, none does at
+d9cd21119 (`AstroDomeOrbit`, `BigBubbleDrawer`, `ElectricRail`, `ElectricRailMoving`, `GCaptureRibbon`,
+`SpiderThreadPart`, `SpinDriverPathDrawer`, `TrampleStar`, `WhirlPool`: each names the camera only as its draw's view);
+the turns to the camera made on the CPU are `WaterPlant.cpp:318-320` (site 23), `MarioFoo.cpp:706-722` (sites 54-55)
+and `WarpPod.cpp:61-78` (site 42, R4.1).
+
+- As built (R4.0): the switch holds step 4 and its seven groups (`RenderPath.hpp`: `site-quads`, `site-strips`,
+  `site-shadows`, `site-particles`, `site-wide`, `site-chosen`, `site-2d`). A site's fixed index pattern follows its
+  primitive's group (quads and fans, strips); a family's own records follow its family's. The patterns
+  (`IndexPatterns.hpp`) are one registered index list each, made by the game's thread through `mesh_register` at the
+  first draw that needs it and made again with twice the room when a longer run comes (no cap): the host places it on
+  every renderer and keeps it over a lost device as any site mesh, and a list made again leaves the one before
+  registered for the lists in flight. An item drawn by one is `NEBULA_ITEM_RING | NEBULA_ITEM_PATTERN` with the list's
+  mesh in `first` and its index count in `count`; the walk joins a run of them as it joins ring draws and draws each
+  from the list at its own first vertex (a base vertex), so no index is written by the game or the render thread. A
+  site material is listed once per list while its values stay (`SiteMaterial::listed`: the rows, coordinate rows and
+  texture list compared with what it last listed in that list; a draw of the same values names the same constants
+  record and texture table). A registered slot for good waits for a way to free one: `material_register` has none, and
+  a site's values change from step to step. A site under the game's camera names it by role (`TypedDraw::cGameCamera`:
+  the scene's camera while the scene's view is loaded, else the game's camera listed as another), not by comparing its
+  matrix with the view's. A `GameTexture` decides its sampler once, when it is set, and keeps its host id while
+  `RenderTexture::generation()` stays (it moves at every rewrite, forget, release and hand-over), so a site naming a
+  `GameTexture` decodes no console code and searches no address at its draw; the screen's copy is named as its target
+  (`MR::getScreenTexture`), not through a texture header (`WhirlPool`). `SiteMeshData::stripData` grows its room past
+  what `initData` made (P-255's site-mesh part). The effect cook's section table goes with its first reader, R4.4's
+  particle material record (as 2.9 adds `FORM`'s fields with their first reader).
+- As built (R4.3, its first landing; `site-shadows` on the new path by default): a shadow volume is one draw with no
+  face culled and the stencil operation `NEBULA_STENCIL_VOLUME` (`nebula_game_api.h`; state bit 26): where the depth
+  test passes, back faces add and front faces take (the faces of the two passes it stands for), both wrapping; the
+  count is the passes' wherever the camera is outside every volume and at most 255 overlap a pixel
+  (`native_stencil_volume_tests`). Counting where the depth test fails (front faces adding, back faces taking) was
+  tried: it differed from the passes at the tour's EggStarGalaxy 1 (18 pixels at a rock's edge newly in shadow), so
+  the card's form stands, with the same limit as the passes: a volume whose near face the near plane cuts counts wrong
+  where the camera is inside it (the passes read 0 there, the wrapping draw 255 on surfaces beyond the volume).
+  The surface shadows' circle and box are unit meshes made once with the scene
+  (`ShadowSurfaceDrawInit::circle`, `box`: the box's eight arrangements, three faces each), drawn under the matrix the
+  site already made. The punch box recomputes its shadow when it moves or its gravity turns. Left for R4.3's later
+  landing: the oval's one draw with its fade in the program (its pictures change), the volume box's and line's shapes
+  as numbers (kind 2), the ring beam's band sites (2.12's band decision), `MarioShadow.cpp:331`'s choice of corners,
+  the stencil's screen quads.
+- As built (R4.1, its second landing): `TDDraw`'s shapes (`DirectDraw.cpp`: the two filled circles, the fan, the facing
+  fan and disc, the textured quad, the filled box, the box's six faces; with the strips' cylinder and part of a sphere)
+  are drawn on their group's new path by one written vertex stage, `shape_instances.hlsl`, from a shape's numbers
+  (`NebulaShapeInstance`: six rows in the list's instance rows) and the vertex's number, with the site's own pixel
+  stage: no vertex is written for them, and the unit mesh per segment count the card names is the vertex stage's
+  arithmetic, so no mesh is registered or kept for a count. The fixed and numbers kinds are the same draw here: a
+  fixed shape's numbers are its matrix's. The box sums the same values in the same order as the old path, so its
+  corners are the same bits; a fan's rim is `cos` and `sin` of its angle in place of a repeated turn, within a unit in
+  the last place of the old. The fans that faced the step's camera (`BigBubbleGoalArea`, `WarpCube`'s disc) face the
+  view of the picture drawn (`NEBULA_SHAPE_FACING_Y`, `_AXIS`), the turn made in the vertex stage (2.3). WarpPod's tube
+  is a mesh made with its path (four corners a point, two quads a segment) drawn by `warp_tube.hlsl`, which moves each
+  corner out square to the picture's view as `calcTubeCross` did for the step's camera; a draw names the first
+  segments the opening shows (a site mesh's draw takes its item's first index and count). Mario's wall shade is a fan
+  of the shape program, `MarioFoo`'s two beams its quads. Kind 3 is `SiteStateMesh`: the site writes its shape whole at
+  each draw into memory the mesh keeps, and `send` hands it to the renderer only when it differs from what it handed
+  last, as a new mesh with the one before freed; the renderer keeps a freed mesh until the last list naming it has
+  walked for good, so each list in flight draws its own step's shape (the copy per frame in flight), and a shape that
+  stays is handed once. The snow floor's twelve layers are one such mesh (their quads stay while the floor stays: the
+  footprints are in its texture), each layer drawing its run. Left for R4.1's later landing: `MarioFoo`'s trail
+  (sites 54 and 55, band sites: with R4.2's band program).
+- As built (R4.2, its first landing; `site-strips` on the new path by default): the band program. A band site's
+  record is a corner's (`VertexBand`, `VertexBand2` with two coordinate pairs): its point's position, side and front
+  (the normal, tangent and binormal streams) and the corner's two numbers, its colour and coordinates; the draw's band
+  flag (`NEBULA_ITEM_BAND`, draw flag 4) has the vertex stage place the corner as `position + side x + front y`,
+  summed in the order the old draws summed it (`precise`), so the corners are the same bits. A record per corner, not
+  per point with a table of corner constants per band: the sites give each corner its own colour and coordinates, so
+  the table would be per site and the saving a few bytes a corner. The records are a kept mesh (kind 3,
+  `SiteStateMesh`), written whole at each draw through `BandStrips` and handed only when they differ from the last;
+  a shape that changed names the mesh it replaces as its motion (`NEBULA_ITEM_BEFORE_MESH`, the previous positions
+  where the vertex count is the same: the corner's offset from the point a list before), one that stayed has none.
+  The ropes and vines (`Creeper`, `PlantStalk`, `SwingRope`, `Trapeze`, `SpaceCocoon`) and the spider web
+  (`SpiderThread`'s parts, one mesh for the web) are on it; `Creeper` and `SpaceCocoon` make their material once with
+  their texture (P-194). A strip site's own vertices are kept the same way (`KeptStrips`): the flag's cloth and stick
+  (its colour and coordinate index a full word, no longer a byte that wraps past 255 entries), `AstroDomeOrbit`'s two
+  bands, `GCaptureRibbon`'s two quads, `SpinDriverPathDrawer`'s path (made with its points and handed once; its mask and
+  fade are its material's values), and `TrampleStar`'s surface as a kept triangle list (`SiteStateMesh::list`, handed
+  when it is trampled or springs back). The fur's shell values reach the program as floats and its strands sit at their
+  own texels (P-239's fur part: a picture change, the strands' places; the shells' look the same). The water plant
+  (site 23, the view's right axis), the whirl pools (sites 25, 43), the trail (54, 55), the ring beam (1-4) and the 2-D
+  sites (75, 76) follow with their groups' landings.
+- As built (R4.1's, R4.2's and R4.3's later landings): the rest of the band sites. A record's binormal z says where
+  its side and front come from: 1 its own; 0 the side is the right axis of the view the picture is drawn for, flat on
+  the ground (`native_view_side`: the water plant, site 23); 2 the front is a way along the band turned square to that
+  view (`native_turned_front`: the trail's head, sites 54-55, MR::getCamZdir's turn). A material with its own offset
+  (`NATIVE_BAND_OFFSET`) reads the z as the point's number: the whirl pools (sites 25, 43) hand their points' records
+  once (`SiteStateData::held`) and give the spiral's turn and radius and their coordinates' scrolls as values, the
+  spiral in a closed form (`turn + 25 degrees a point`) in place of the repeated turn. The trail is one kept mesh of
+  band quads, its head's way the first trail point apart from it (found without a camera; where that way runs along
+  the view the head has no width, where the old search went on to the next point), a segment's alpha its corners'
+  colour, cut to 8 bits as the old per-quad colour was
+  (`tex_alpha_lerp.hlsl` multiplies it in on band draws). The ring beam's volume (sites 1-4) is band records with the
+  same sums as the strips. Pictures change at the water plant, the whirl pools and the trail (each looked at in the
+  landing): the turn is the picture's view's, the spiral and scrolls closed forms.
+  P-195: no water or rail site writes its shape into the ring. The ocean bowl and its bloom, the ocean ring's near parts
+  and their bloom and the ocean sphere's live face and back are kept meshes handed when the waves move them (the
+  sphere's face written once a draw, drawn at both its cullings); the waves stay the step's and the far meshes stay
+  (moving the waves into a vertex program at every distance, the card's other choice, would change the far ocean's
+  pictures and is not taken). The water road's growing demo draws the rows
+  passed as a range of its kept mesh (`SiteMesh::drawRange`: each loop's strip cut after its last row passed) and
+  writes only the end, from that row to the one mixed toward the next, as a kept mesh handed as it grows. The rails
+  vanishing are a kept mesh handed as they narrow: their program is the model material's generated one, which places
+  a vertex by its position alone, so a narrowing as a value over the mesh would need a band form of the generated
+  programs; the narrowing lasts the vanish. The big bubble's patches (`BezierSurface`, sites 86-87) are kept strips
+  handed when the bubble moves.
+  R4.3: the volume box's and line's shapes are kept meshes written when they change (`SiteStateMesh::fan` with its
+  strips and quads); Mario's collision polygons are one kept mesh a pass's order, each polygon a run of its own
+  pattern (four corners a quad, three a triangle: the choice per polygon carried by the run, one mesh), drawn as its
+  range under its own part; the edge polygons a kept triangle list drawn with no motion (`drawStill`: they have no
+  identity from one step to the next). The stencil's two screen quads are the shape program's quad. The oval is one
+  draw (`shadow_oval.hlsl`): a fragment's place on the oval is its point on the sphere with the direction the
+  flattening collapses taken out, over the sphere's radius, and the layers the old draw stacked (three inside 0.81 of
+  the rim, two to 0.9, one to the rim) fall smoothly from three to one, the alpha `1 - (1 - a)^layers`: its pictures
+  change, looked at in the landing.
+- As built (R4.4, R4.5): every particle is a shape (`NebulaParticleShape`, five rows: its place in the world now and a
+  game frame ago, its colours, three values its kind reads, the coordinates' frame), half the old instance's bytes; the
+  vertex program `particle_shapes.hlsl` builds it from the camera of the picture drawn. A billboard's corner is its
+  place plus the view's axes times the old eye-space matrix's corner (the view's rotation turned back: the camera's
+  inverse is gone); the Y-billboard's turn about the view's x and the D-billboard's way crossed with the view's z come
+  from the same rows. The world shapes (rotation, direction) hand their matrix's columns, made with no camera. Points and
+  lines (sites 45, 46's corner batches) are shapes widened by their own size in lines of the 456-line picture, as
+  `TypedDraw::widen`'s corners were; a stripe is one shape a particle, joined to the next as the strip's two triangles.
+  The coordinates' animated rows come from the shape's values at the instance's frame and the projection from the
+  emitter's rows applied to the corner's place in the view, both in the material. The particle material is a record made
+  once a resource and shape (P-150: constants 48-93 and the animation), each emitter's draw taking it and its textures;
+  each emitter's colours start from its own (`ParticleRegistPrmEnv`), none carried from the emitter drawn before. The
+  emitter's draw rotation and direction are made at its first draw of a game frame (P-149); its owner is a
+  `SingleEmitter*`. P-262: the base axis is rebuilt once a step by `ParticleRebuildAxes` (the direction shapes and
+  stripes as their draws did), and the draws only read it. Tests: `native_particle_shape_tests` (every corner of the
+  material's quads equal to the old matrices' within the renderers' tolerance for random cameras; a planted unturned
+  view refused; the stripe's triangles the strip's). R4.5: TDDraw's lines and circles are line shapes
+  (`NEBULA_SHAPE_LINE`, `native_widen_line_tests`); the marine snow's flakes are band quads facing the view (binormal
+  z 3: the view's right and up), a kept mesh a stride.
+
 **Proof.**
 
 - The gate's pictures of both paths on every stop and renderer equal (2.7.4), the replay identical; the oval's are
@@ -1055,7 +1361,8 @@ its sites, by the table, to their kind.
 #### 2.12.1 The 109 sites
 
 Read at cfc2e368e, each site with its lines before and after and, where the shape's points come from elsewhere in the
-file, the code that makes them. The kinds are 2.12's: **fixed**, a shape that is the same at every draw under a
+file, the code that makes them. Checked at d9cd21119 (R4.0): every row's site is where it was but nine, moved only
+(rows 78-84 and 86-87, their lines as given now); no site is new or gone, and the counts hold. The kinds are 2.12's: **fixed**, a shape that is the same at every draw under a
 matrix (made once, or once at the actor's start); **numbers**, a shape made from a few values at each draw;
 **state**, a shape from a list of points the actor keeps, read at each draw (which of those lists change at every
 step is read with each family). The primitives agree with 2.12's count: 56 strips,
@@ -1144,16 +1451,16 @@ step is read with each family). The primitives agree with 2.12's count: 56 strip
 | 75 | `native/petari/src/Game/Screen/StarPointerBlur.cpp:157` | strip | state | 2-D | pointer trail points, runs of the trail |
 | 76 | `native/petari/src/Game/Screen/StarPointerBlur.cpp:178` | strip | state | 2-D | as 75 |
 | 77 | `native/petari/src/Game/Screen/WaterCameraFilter.cpp:141` | strip | numbers | 2-D | screen quad, texture centred on the player's screen position |
-| 78 | `native/petari/src/Game/System/LumaDraw.cpp:353` | quad | numbers | mods | 2-D rect |
-| 79 | `native/petari/src/Game/System/LumaDraw.cpp:745` | quad | numbers | mods | 2-D thick line |
-| 80 | `native/petari/src/Game/System/LumaDraw.cpp:780` | list | numbers | mods | 2-D triangle |
-| 81 | `native/petari/src/Game/System/LumaDraw.cpp:837` | quad | numbers | mods | 2-D image |
-| 82 | `native/petari/src/Game/System/LumaDraw.cpp:1372` | quad | numbers | mods | 3-D line, thickness |
-| 83 | `native/petari/src/Game/System/LumaDraw.cpp:1398` | list | numbers | mods | 3-D triangle |
-| 84 | `native/petari/src/Game/System/LumaDraw.cpp:1621` | quad | numbers | mods | 3-D camera-facing image |
+| 78 | `native/petari/src/Game/System/LumaDraw.cpp:354` | quad | numbers | mods | 2-D rect |
+| 79 | `native/petari/src/Game/System/LumaDraw.cpp:746` | quad | numbers | mods | 2-D thick line |
+| 80 | `native/petari/src/Game/System/LumaDraw.cpp:781` | list | numbers | mods | 2-D triangle |
+| 81 | `native/petari/src/Game/System/LumaDraw.cpp:838` | quad | numbers | mods | 2-D image |
+| 82 | `native/petari/src/Game/System/LumaDraw.cpp:1377` | quad | numbers | mods | 3-D line, thickness |
+| 83 | `native/petari/src/Game/System/LumaDraw.cpp:1403` | list | numbers | mods | 3-D triangle |
+| 84 | `native/petari/src/Game/System/LumaDraw.cpp:1637` | quad | numbers | mods | 3-D camera-facing image |
 | 85 | `native/petari/src/Game/Ui/UiCommon.cpp:51` | quad | numbers | 2-D | layout pane quad: base, size, colours, coords |
-| 86 | `native/petari/src/Game/Util/BezierSurface.cpp:716` | strip | numbers | strips | patch from its control points, by a table per divide level |
-| 87 | `native/petari/src/Game/Util/BezierSurface.cpp:746` | strip | numbers | strips | as 86 with normals and coords |
+| 86 | `native/petari/src/Game/Util/BezierSurface.cpp:735` | strip | numbers | strips | patch from its control points, by a table per divide level |
+| 87 | `native/petari/src/Game/Util/BezierSurface.cpp:765` | strip | numbers | strips | as 86 with normals and coords |
 | 88 | `native/petari/src/Game/Util/DirectDraw.cpp:50` | line list | numbers | lines | TDDraw::drawLine |
 | 89 | `native/petari/src/Game/Util/DirectDraw.cpp:75` | line strip | numbers | lines | TDDraw::drawCircle outline, segments |
 | 90 | `native/petari/src/Game/Util/DirectDraw.cpp:86` | fan | numbers | fans | TDDraw::drawFillCircle (2-D), segments |
@@ -1239,7 +1546,8 @@ eye-space blocks.
 
 **Proof.**
 
-- 2.7.4's step-5 compare: one list walked twice, by the CPU and by the pass, at a step and at a fixed t between two,
+- 2.7.4's step-5 compare: the normal run walking by the CPU and the second run by the pass, at a step and at the
+  same fixed t between two,
   pictures equal within the tolerance Vulkan is held to against Direct3D 12, on every stop and renderer.
 - A test of the pass against `compose_rows` for every block kind of the tours' models (rows equal within the same
   tolerance), and of the cull bound: no item culled by the new test that today's keeps, on the play route's lists.
@@ -1294,6 +1602,14 @@ Read at cfc2e368e.
   was added, removed or switched (a change count on the keeper) (P-140).
 
 **Groups.** As 2.7.3: the actors' lights (`loadActorLightInfo`); point lights; the player's light; the map's lights.
+
+**Landed (R6.1-R6.7).** No group was switched: each moved whole with its pictures. The coin's shine, the white eye
+lights and the Mii icon's light are records (the icon is drawn in its own camera's eye, its head's matrix already
+there, so its light is a record at that eye). The ambient pair is the light state's (`Frame::useAmbient`); a material
+record that reads it names the pair in force (`Frame::currentAmbient`), and a layout draw no longer writes it. A scene
+draw starts the lights with `Frame::startLights` (numbers 0 to 7 the old white light at the eye). A channel's light
+mask is the data's byte (lights 0 to 7); light 4's term sums every point light past it, so the material shaders loop
+to 8, not 24. A channel's sum over its ambient stays the game's (the look).
 
 **Proof.**
 
@@ -1461,6 +1777,32 @@ both paths' pictures in one run:
 - After the last landing: `git grep -n -E "plan_early_targets|plan_late_depth_clears|swap_target_set|discard_color_passes" runtime`: 0.
 - The game step's and the walk's time on the PC and the tablet, before and after (file 08 7.4: never slower).
 
+**Landed (R7.1-R7.2).** No path was switched: each part moved whole with its pictures. Each pass states its keys
+(`NebulaFramePass.first_key`), written by `Frame::end` from the pipelines' state words and the texture tables; the host
+derives its own and `--diagnostics frame-plans` names a pass whose stated keys differ. The planner (`frame_plan.h`)
+makes the runs, their versions, the runs dropped and the order, and the walker draws its runs; the late depth clears
+and the depth plan stay until landing 3, where a clear is a load action. The mirror draws into the capture's target
+when the capture would take the frame at its place, and is not drawn otherwise; the frame is not filled after it.
+Draws ordered at a camera are a list record (`NebulaFrameSortRun`): the bubbles' far-to-near order is the one there
+is (no model buffer was ever set to the depth order, which is deleted), ordered again at each in-between picture's
+camera; a real frame draws the game's order.
+
+**Landed (R7.3-R7.4).** A clear is the target's whole colour or its depth with the stencil (`NebulaClearChannels`), and
+the stencil alone is a clear too: Vulkan and Metal open the pass with it where it is closed, Direct3D clears the view.
+The planner gives each pass what the frame's depth and stencil are to it (`plan_depth_needs`): a pass where nothing
+needs them neither loads nor stores them, and the HUD's depth clear nothing reads is dropped. Vulkan makes a render
+pass per load and store at first use; Metal sets its store actions as the encoder ends; `--diagnostics store-check`
+clears what a Vulkan pass left unstored, so a read the plan missed changes the pictures. A copy keeps its target's
+format and is read through a swizzle; with MSAA the resolved scene is read where it lies. A pass names its
+attachments (`live_`): the scene's set stays in place and no set trades with another for a target pass.
+
+**Landed (P-006, 12-05).** Vulkan stores the multisampled colour only where a later pass loads it. Where the list
+writes the frame's colour whole before anything reads it (`written_whole_first`, given to the renderer each walk by
+`set_scene_color_fresh`), MSAA scene passes are held, and the one the output scene ends is begun with the samples
+`DONT_CARE` and the resolve stored: from there on the frame reads only the resolve. A pass that would load samples
+left unstored names itself (`[msaa-store]`) and the samples are stored from then on; `--diagnostics store-check` opens
+them magenta (`tests/engine/msaa-scene`). Opening a pass at its first draw is P-053's.
+
 ### 2.16 E6b: how a picture reaches the display, and what it costs
 
 Read at 241395b49 and, for the schedule, at I-016's commit on `rows/i016` (697535a86, built, not landed), on 11-19.
@@ -1505,7 +1847,11 @@ file 00 4.3 holds on the PC and the tablet.
      the mode less mode² / 3600 (:175-179).
 5. What is measured. The pacing recorder is on in every run on every renderer and writes the `[pace]` measures of
    file 00 4.3 every ten seconds (`pacing_recorder.h:4-24`). The timeline is Windows only (I-012). A pointer's
-   latency from its sample to its picture is counted (`render_core.cpp:476-487`).
+   latency from its sample to its picture is counted (`render_core.cpp:476-487`). Of the missed refreshes,
+   `missed_still` counts those while the screen held one picture (`list_still.h`: during a closed wipe or a scene load,
+   the late picture, the one before it and every picture between them from lists that draw the same, with no image
+   written again, no movie frame, no pipeline newly made and no draw by a program of its own); a miss while the picture
+   changes is counted as before, and `tools/gate/pace.py` reads `missed` without `missed_still`.
 6. Waits. A wait to a slot sleeps and then spins the last margin, which follows the timer's lateness between 100 µs
    and 2 ms (`precise_wait.h:38-50`, :72-86); M4 measured the render thread at 163 ms of CPU a second at 120 pictures
    a second on the PC, and it has not been measured on a phone. With VSync off and a cap, `PresentPacer` sleeps up to
@@ -1540,10 +1886,54 @@ at the picture's moment; every platform does the same or says on screen why not.
    the sequence before at its own `t`, as N-1084's row says, never the frame before early. The step clock keeps its due
    times (P-274's form: missed steps run back to back up to a bound, the rest dropped with a log line), so the
    reference never slips against the wall clock.
+   Answered at G2.1 (11-24, from the code at 4b1f6ec2a):
+   - The list's mark. The host marks a list shown in `svc_submit_frame` when the frame running shows the game's
+     picture (`svc_frame_begun`'s `black` is 0: `NebulaFrameClock::show`, committed at a frame's start) and the start
+     does not skip frames (`gBootFast` off). A marked list's sequence starts as the render thread takes it
+     (`RenderCore::start_interp_sequence`), from the time the game handed it over and its own step's moment
+     (`FrameChunk::list_asked_qpc`, `list_step_qpc`). A list not marked is not held: it is walked as it comes, as
+     with in-between pictures off, after the sequences end, and the present the next step asks for shows it (or black).
+     The held list (`interp_list_waiting_`) and the present-only gate (`interp_start_pending_`) are gone; a present
+     request while a marked list's sequence plays only feeds the cadence count (`FrameSchedule::note_step`).
+   - The waiting sequence. A list that arrives while a sequence plays waits (`FrameSchedule::waiting`) until a slot
+     passes its reference; the slots before it show the playing sequence at their own `t`. A slot at or before a
+     sequence's reference with no sequence before it to show waits (`waited_slots`) for the first slot past it: the
+     display shows the picture before at its own moment (a picture at `t` = 0 would only show it again).
+   - The delay's bound. The step clock's delay now covers a list's whole lateness after its step's moment (the game's
+     update and the list's making), so its bound is one step, where it was half a step when it covered only the time
+     from the next step's moment to its present request: at one step the reference is where the present request put
+     it before.
+   - The bound for missed steps (P-274): 250 ms, 15 steps (`FrameDue::kCatchUpNs`). A step clock up to that far
+     behind keeps its due moments and runs the missed steps back to back; further behind (a load, a stall) it drops
+     them all, says so in one line, and starts again from now. The same holds for the host's clock on Windows
+     (`next_frame_start`'s caller), elsewhere (`FrameDue::waited`) and on the vsync grid of Android and Apple
+     (`VsyncGrid::next_slot`, which returns a slot already past while it catches up).
+   - The step's work (I-013). The render thread records, keyed by a step's moment, when that step's list was done
+     (its sequence started, or its picture walked and handed to the display: `present_clock.h` `StepWork`, written
+     beside the timeline's `RenderSubmitted`); `next_frame_start` reads the entry of the step that started at
+     `previous_ns`. `g_last_present_ns` is gone.
+   - The `[pace]` line's delay. A sequence's frame counts its delay from its list's own step's moment (`pacing.h`:
+     the step it shows); before G2.1 it counted from the next step's moment, one step later, whose present request
+     began the sequence. A before figure taken then is one step short of the same measure now.
 2. The phase at whole multiples. On vblanks at a rate that is a whole multiple of 60 with the step locked to the
    display (`step_lock.h`, exact multiples only with in-between pictures on), the sequence takes the lead that puts
    `t = 1` on a refresh: the real frame is shown and no walk is thrown away at 120, 240 and 360 Hz. At other rates the
    unseen walk goes with E4's named last real frame (2.15, the engine's item 5).
+   Answered at G2.2 (11-24, on G2.1's 428c84f7d):
+   - The rule reads the slot clock (`FrameSchedule::begin_waiting`). A slot clock of k times 60 within 0.2 %
+     (`slots_per_step`) gives lead 1/k: on the display's vblanks when every vblank is a slot and the step locks to
+     them (`step_lock_refreshes` with in-between pictures on, 0.02 %), the reference then moved to the first vblank at
+     or after it; on the pacer's own clock (a swap chain that tears, a variable refresh) with the slots spaced from the
+     reference itself. A sequence with no generated pictures takes none. Other rates keep lead 0.
+   - The first vblank at or after the reference, not the nearest: the reference lies about 1.3 ms before a vblank
+     under the frame phase, over half a vblank at 480 Hz (and at 360 Hz with a slightly longer delay), where the
+     nearest would lie before the list came.
+   - A waiting sequence on a locked clock begins at the first slot at or after its reference (`next`), so the slot
+     before shows the playing sequence's own frame at `t` = 1 and none is walked unseen.
+   - `ScheduleDisplay::variable_refresh` says the pacer's clock is in use, with the cap the display is held under;
+     the vblanks are then never the clock, and the rate is the player's limit at or under the cap, else the cap.
+     RenderCore answers it from the renderer's own finding (`g_variable_refresh`, `variable_refresh_cap`); G2.3
+     changes the answer, not the rule.
 3. A display model. `ScheduleDisplay` answers two more questions, through each platform: when will a picture presented
    now be shown, and when was the last one shown. The schedule then picks each picture's `t` from its predicted
    display time and corrects the lead from the actual one.
@@ -1564,10 +1954,193 @@ at the picture's moment; every platform does the same or says on screen why not.
    - Variable refresh: told by the system where it says so; otherwise measured on the display clock's own vblank
      waits with no in-between picture in flight, so its pictures cannot hide it. Its own path: presents spaced evenly
      by the precise wait under the cap, each drawn for its own moment; any target rate is then even.
+   Answered at G2.3.1 (11-24, on main's cda9d57c1):
+   - The two questions are `ScheduleDisplay::display_time` (when a picture presented at a moment will be shown) and
+     `ScheduleDisplay::last_shown` (the newest picture shown: the refresh it was drawn for, the first it could have
+     reached, the one that showed it, its margin). A platform without them answers false and keeps lead 0: its slots
+     are the moments its pictures start, as before.
+   - With answers, on the display's vblanks only (a clock of the pacer's own has no refresh to ask for), a slot is the
+     refresh its picture is drawn for: its `t` is that refresh's, and the picture starts the display lead before it
+     (`FrameSchedule::slot_due`). The lead follows the pictures shown by Android's rule, taken out of `PresentSlots` into
+     `PresentDepth` (present_slots.h) so both use the same code. Its least is the time from a present made at once to
+     the refresh that shows it (`display_time`), in whole refreshes; its first value a refresh more.
+     Replaced by G10.5 (11-27, brief AD: the depth is fixed in play): the margin rule (two late in a second add the
+     refreshes missed; a calm stretch of 5 s, doubling to 80 s, whose pictures were ready a refresh and 2 ms before their
+     last moment takes a refresh off) read the margin, which depends on the depth asked: on the tablet one burst held 60
+     Hz at three refreshes for good, and the depth plant (`--diagnostics pace-depth`) was taken back by the calm step.
+     Now each present tells its need, the depth it needed apart from the one it asked: on the PC the lead it was drawn
+     with less its margin (`DisplayModel`'s held refreshes and its work), on Android `earliestPresentTime` less
+     `presentMargin` less the picture's moment (`PresentSlots::need_of`: Android's loader counts the margin against the
+     earliest refresh). A second's window (by shown times) gives the need all its presents but one were within. The
+     target is the least whole refresh at or above the largest of the last 8 windows, the load in progress and the last
+     4 loads, plus 1 ms. The depth goes to it only while it may move (`lead_covered`, present_clock.h: a closed wipe or a
+     scene loading, the boot's title to galaxy load included, or a game that does not tell), at each window's end. In
+     play it holds, but for one step up after a window with two late pictures, once a stretch of play (counted, the
+     `[present-timing]` line's "steps in play"; the `[display-lead]` line says `covered=0`). The 2 s after a refresh-rate
+     change (Android's Choreographer callback, the PC's vblank period) or a stage load (`svc_game_stage`) count no late
+     picture and size nothing (`PresentDepth::quiet`). A need more than two game steps above the depth is a stall's and
+     sizes nothing. A depth above two game steps is the fault state, each second counted. Pause and camera cuts are not
+     yet moments: the game tells neither to the renderer (G2.7). The depth is at most what its bound allows, the target
+     and a step in play as well (a step at the bound is no step): on Vulkan with presentation times four frame periods
+     and no more than the swap chain's images less one, in present periods (`PresentClock::images`). A deeper one has a picture
+     drawn while more wait than the images hold: its render thread waits for the display, the wait counts in its need
+     and asks the same depth again (G10.5's first landing, 11-28: the tablet at 120 Hz with 5 images and a picture each
+     refresh held 6 refreshes for its last minute, a fifth of the pictures never shown, refreshes from step 4.33 a
+     picture against the baseline's bound of 4.19; the bound there is 4 refreshes).
+   - The references hold the lead (`display_delay_qpc`): it moves toward the lead by the step delay's bounds (2 % of a
+     step a frame up, 1 % down), at once where none was held, so a sequence's first picture starts after its list came
+     and the content keeps to the wall clock when the lead moves.
+   - Windows: `DisplayModel` (frame_schedule.h) is fed by every present (`report_dxgi_present`, dxgi_pacing.h): the
+     present count with the refresh the picture was drawn for, when it was ready (before the frame latency object's
+     wait) and when the Present call was made; and the frame statistics' newest present shown. `held` is the refreshes
+     a present was shown past the first after its call (the flip queue's and the compositor's), its least over each
+     second of reports; a present at p is predicted at the first refresh after p and `held` more. Answers stop a second
+     after the last report (a hidden window, a swap chain of frame generation's). The swap chain asks no time: its own
+     queue paces the presents (`ScheduleDisplay::present_queue`, the frame latency object's maximum, 1). A picture is
+     presented as soon as it is ready and the object lets it go, and is shown at the refresh after the one the picture
+     before it is due at or at the first a present made at its start reaches, whichever is later
+     (`DisplayModel::queue_time`); `FrameSchedule::next` draws it for that refresh, moving the slot clock to it where a
+     stall or a late picture put it past the next slot. The lead is at most the queue's depth above its least (`held` +
+     2 refreshes at frame latency 1): a picture started earlier would wait for the queue past the next picture's start.
+     Corrected by R-007 (11-25): G2.3.1 held each picture on the render thread before its Present until `held` + 1
+     refreshes before its slot (`present_from`). The render thread is serial, so with the lead above the least and a
+     refresh that hold ran into the next picture's start; that picture started late, the lead's rule counted it late
+     and raised the lead, which lengthened the hold, up to the cap of four game steps. At 240 Hz with VSync on Direct3D
+     12 and 11 then showed a picture every 12 to 16 refreshes and ran the game at 17 steps a second
+     (bisect-d3d-20261125.md). The hold and `present_from` are deleted. Where the queue holds no picture before it, a
+     start before its slot waits on the render thread's own wait for its start (`slot_due`) until a present reaches the
+     slot: with no hold a picture presented to an empty queue shows at the first refresh it reaches, and one shown
+     early keeps every later one early. Measured 11-25 at 240 Hz, shown window, pace.py: game speed 60.00 steps a
+     second on Direct3D 12, 11 and Vulkan in every test; "match" with no missed or doubled refresh on all three, every
+     Direct3D 12 present shown at the refresh it was drawn for (11,972 of 11,972 in a timeline run). Not passing:
+     Direct3D's "match" animation error (78 to 81 % within 1 ms) and delay (p99 26.5 ms, average 24.5 to 25.0, against
+     22.7; Vulkan 19.2): the lead stays at the queue's two refreshes, and the locked sequences' references, snapped to
+     a vblank, flip by a refresh as the step's phase against the vblanks wanders (frame_phase.cpp aims the step at the
+     vblank less its work budget; it was 91.9 % on Direct3D 12 before G2.3.1). rate-60 and rate-120 miss 1 to 5
+     refreshes on Direct3D and 26 at rate-60 on Vulkan, as before this repair.
+   - M2 read from the code (the statistics on a shown window are the planner's owed measure): with frame latency 1 the
+     latency object lets a present go only once the one before is shown. Slots started on a vblank, so after one
+     present missed its refresh every later one waited a whole refresh on the object (P-312's 4 ms a picture) and
+     showed two refreshes after its slot, with no way back: the flip queue held one picture for good. The compositor
+     can add a refresh of its own; the model measures it (`held`) whichever it is. The change: each picture starts its
+     lead before its refresh and is drawn for that refresh, so the object's wait is empty at the least lead and the
+     picture shows on the refresh it was drawn for. The timeline shows each part: the object's wait as `AcquireBegin`
+     and `AcquireEnd` on Direct3D, the refresh asked as `DisplayModel` (event 39) beside `DisplayStats`.
+   - The PC's monitor (read 11-24): 3840x2160, at 240 Hz, lists 29, 30, 59, 60, 119, 120 and 240 Hz; 144 and 165 Hz
+     are not listed there and are proven by the simulated displays of `frame_schedule_tests.cpp`.
+   Answered at G2.3.2 (11-24, on main's c403072d3):
+   - The timeline half of I-012 is on main (71e31e86e): `frame_timeline.h` records on every platform, on
+     `galaxy::qpc_now()`'s clock (QueryPerformanceCounter, CLOCK_MONOTONIC on Linux and Android, CLOCK_UPTIME_RAW on
+     Apple's), and `frame_timeline_tests.cpp` runs on every desktop system. Only presenting at a requested time was left.
+   - Vulkan, on every system where it runs (Windows, Linux, Android): a swap chain made for present timing whose device
+     and surface take a present at an absolute time (`presentAtAbsoluteTime` in the device's features and the surface's
+     `VkPresentTimingSurfaceCapabilitiesEXT`, `Swapchain::ask_time`) asks each picture with a slot for that refresh:
+     `targetTime` half a refresh before the slot, in the swap chain's time domain (the runtime's clock, or its own mapped
+     by the calibration), so the slot's own refresh whatever the reporting stage's offset from the vblank. Such a
+     present waits for no earlier one and the renderer holds nothing: the display holds it, and the schedule starts it
+     the display lead before its refresh. Present wait stays for every present that asks no time.
+   - The model is `DisplayModel`, fed by those presents (the refresh asked, when the picture was ready, the call) and
+     by present timing's results (`report_present_times`), and reset with each new swap chain. A present held to its
+     asked refresh tells only that it was in time, so the hold is learnt from presents whose asked refresh was no later
+     than the model's for their call (the least lead) and from those shown later than asked; a window with none keeps
+     the hold it had. A hold that grows shows in late pictures; one that shrinks is not seen while every picture asks a
+     later refresh, and is learnt again with the next swap chain. With no present timing, or one that cannot ask a time,
+     the model gives no answers and the slots are those of before (lead 0, present wait).
+   - Android: present timing, where the device offers it as above, is picked at the swap chain's start; there
+     `VK_GOOGLE_display_timing` is not used. Elsewhere display timing stays the path, with its own depth
+     (`PresentSlots`, which shares `PresentDepth` with the model): the schedule's lead and that depth are never stacked.
+     The game's own frames at 60 Hz have no schedule and stay on `PresentSlots` with display timing; on a swap chain
+     that asks times with present timing they go with present wait, as on the PC. The tablet's offer is read from the
+     run log's `[vulkan] swapchain ... pictures ask their time:` line.
+   - P-317 (the tablet's three refreshes at 60 Hz) is the depth's rule meeting a GPU at its low clock; the rule is the
+     shared one, and the figure is taken again at G2.5, where the clock is held.
+   Answered at G2.3.3 (11-24, on G2.3.2):
+   - Linux (I-005): the display clock comes from the presents. The Vulkan renderer tells the host each present it saw
+     reach the display (`host_window::note_present_shown`): present timing's own times where the swap chain reports
+     them (exact), else the moment a present wait that blocked returned. A picture paced by the clock is queued once
+     the one before it is shown, so that wait seldom blocks: with none seen for eight refreshes or 100 ms, the render
+     thread waits for the present it just queued (it has nothing to draw before the next slot, the refresh that
+     present reaches), four refreshes at most. Present wait is never left to a waiter thread: its swap chain is
+     externally synchronized with the present (`vkWaitForPresentKHR`'s `swapchain`, `externsync` in the registry).
+   - `PresentStampFit` (vsync_grid.h) fits the stamps to the display mode's period (SDL's mode of the window's
+     display): each gap a whole number of periods, the period the least-squares slope of the last 32 stamps on their
+     refresh numbers within 2 % of the mode's, the latest refresh taken from a stamp earlier than predicted at once and
+     an eighth of the way toward a later one; a stamp a quarter period off the grid is a late wake, a gap over 16
+     refreshes a pause. The VsyncGrid takes the fit with its period stated, so `wait_display_frame` gives the slots as
+     the Choreographer's give Android's, and `vblank_grid` answers the schedule. A present shown out of its turn (FIFO
+     relaxed) is off the vblanks and gives no stamp.
+   - No present seen for 250 ms (out of sight, a renderer with neither present wait nor present timing): no grid, the
+     host's own clock runs the frames (the old path), and the INTERPOLATION row says NATIVE (NOT SYNCHRONIZED)
+     (`FrameRateCaps::display_clock_missing`, the text `S.NOT_SYNCHRONIZED` in its 14 languages).
+   - Presenting at a requested time on Linux is G2.3.2's: the same Vulkan code asks each picture's time where present
+     timing offers it.
+   - Proven by `vsync_grid_tests.cpp` (`test_present_stamps`: every sample rate, stamps on most refreshes and at the
+     probe's spacing, wake jitter, missed refreshes, slow wakes, a pause) and `settings_graphics_page_tests.cpp`; the
+     run on a Linux display at 144 Hz is owed (PLAN owed).
+   Answered at G2.3.4 (11-24, written on G2.3.3; no Mac here, every Apple proof owed):
+   - Apple's Metal display link (`CAMetalDisplayLink`, macOS 14 and iOS 17; Apple's documentation: `initWithMetalLayer:`,
+     the delegate's `metalDisplayLink:needsUpdate:`, `preferredFrameRateRange`, `paused`, `addToRunLoop:forMode:`,
+     `invalidate`; the update's `drawable`, `targetTimestamp` and `targetPresentationTimestamp`) runs on the Metal
+     renderer's layer while VSync is on (`host_window::metal_link_layer`), on a thread of its own with its own run loop.
+     It replaces the older link (CVDisplayLink, CADisplayLink), which stops while it runs: the refreshes its updates
+     will show become the grid's vsyncs once they have come, and its drawable goes to the render thread
+     (`metal_link_drawable`, a newer update's taking the place of one not taken), which waits for it (50 ms at most;
+     a link that gives none in that time lets the layer go before the layer's own drawables are taken, as the layer's
+     `nextDrawable` never returns while a link is on it) and presents it with `presentDrawable:`: the link shows it
+     at its update's `targetPresentationTimestamp` (I-012's Apple half; a timed present of a link's drawable is
+     refused by Core Animation). Without the
+     link (an older system, VSync off) the layer's own drawables go up when ready, as before.
+   - I-006: the drop on a slow drawable wait is gone; the drawables handed over and not yet presented are counted and a
+     picture is held back only when two are in the line as its drawable comes.
+   - P-034: the links ask the display's fastest rate only while in-between pictures fill it, else 60 with a range up
+     to it (`set_display_fills`); the hold stops or pauses whichever link runs; the Mac start check counts vsyncs held
+     and let go (`check_display_clock_hold`).
+   Answered at G2.3.5 (11-24, written on G2.3.4; the real variable-display runs owed):
+   - I-007: `next_variable_refresh`'s 0.8 test and `variable_refresh_cap` are deleted on all four renderers. The answer
+     (`runtime/include/galaxy/render/variable_refresh.h`, kept per renderer by `RefreshAnswer` in `renderer_common.h`) is the system's where it
+     says: Vulkan present timing's `refreshInterval` (`UINT64_MAX` variable, equal to `refreshDuration` fixed, 0 not
+     known), Android's `Display.hasArrSupport()` at API 36 and up (fixed below it, never asked; GameActivity
+     `nativeDisplayVaries`), a Mac screen's `minimumRefreshInterval` and `maximumRefreshInterval` (differing: variable),
+     iOS fixed. Elsewhere (Windows, Linux) the presents prove it: with VSync on, the game's own chain and no answer held,
+     the pacer holds presents at 1.25 mode periods (`g_refresh_probe_hz`: the slots follow its clock, as under variable
+     refresh at the cap, in-between pictures included, since the game's 60 real pictures come under the probe rate on
+     any display above 75 Hz); DXGI's frame statistics (a sample at the refresh that showed it needs no period) or
+     Vulkan's present-completion stamps (present timing's results, else a present wait on the probe's present) say when
+     each was shown. 120 counted presents, 90 % on whole mode periods is fixed, 90 % on their own spacing variable; a
+     present counts only when held between one and two mode periods with its spacing within 5 % and its time up fits one
+     kind and not the other. A probe runs 600 presents at most (a window whose presents are never reported goes free,
+     fixed, until asked again). No tearing support answers fixed. Asked again at full screen entered or left, focus lost or
+     gained, another display, the mode (each host sets `g_display_recheck`; Windows' `monitor_changed` as before), and
+     when 120 counted presents no longer fit the answer (point 5 (e)); a fixed answer with VSync on holds no present, so
+     there only (a) to (d) ask again.
+   - The cap (point 2): one over (the shortest interval + the margin); the shortest interval is the system's where it
+     gives one (Vulkan's `refreshDuration` under variable, the Mac's `minimumRefreshInterval`), else the mode's period
+     (Windows reads the mode's own rate, `host_window::display_mode_hz`, never the vblanks', which follow the presents).
+     The margin is the 99.9th percentile of the render thread's precise-wait lateness (`WaitLateness`, 10 us steps),
+     measured again after each display change; 1/3600 s until 1000 waits are in. Under variable refresh with VSync on the
+     pacer holds every present whole at the cap (`PresentPacer::pace` with `hold`), the next slot counted from the
+     present's own moment.
+   - Point 4: `step_lock_refreshes` takes the answer; under variable the step is never locked (the frame phase's
+     `DisplayRefresh::variable`, `VsyncGrid::next_slot`'s `variable` for Android, Linux and Apple).
+   - Point 9: the REFRESH RATE row reads `144 HZ (VARIABLE)` with the help THE DISPLAY REFRESHES AS EACH PICTURE COMES.
+   - Proven by `frame_schedule_tests.cpp` (`test_refresh_proof`, `test_below_range`, `test_refresh_cap`,
+     `test_variable_step_unlocked`), `vsync_grid_tests.cpp` (`test_android_any_rate`) and
+     `settings_display_page_tests.cpp`; the runs on a real variable display, the tablet, a Mac and Linux are owed.
 4. The spin. Where a display time is asked (Vulkan present timing, Android display timing, Metal's display link), the
    render thread starts a picture its lead ahead and the display holds it to its time; the closing spin of
    `PreciseWait` stays only where no time can be asked. The render thread's CPU time a second is measured on the tablet
    before and after.
+   - Done at G2.4: the renderer says whether the display holds its next picture to the time the present asks
+     (`present_held_to_moment`): Vulkan where present timing asks the refresh (`present_timing_open`) or
+     VK_GOOGLE_display_timing places it on the vsyncs (`display_timing_open`, the timed vsyncs, a step no shorter than
+     one), Metal while the display link gives the drawables (`host_window::metal_link_runs`), Direct3D never. There the
+     render thread's wait to the slot is `PreciseWait::until_held`: the timer alone, its lateness taken in by the
+     display lead as it follows the pictures shown. The spin stays on Direct3D (its wait to the slot; the display
+     model's `present_from` wait it also had is gone since R-007), for the HOME Menu's repeated picture (no moment), the pacer with VSync off (`PresentPacer`) and the game
+     step's wait (`host_main.cpp`). The old path stays beside it behind `--diagnostics slot-spin` until the measures
+     hold. Read first, answered: the tablet's "before" was not measured; it is taken on the same build with
+     `--diagnostics slot-spin` against the run without, with `thread-cpu`, at 120 Hz with in-between pictures on (at 60
+     no slot wait runs; owed with the planner's pacing measures).
 5. Holding the target (6.4). One arbiter in the schedule, pure and under its tests, replaces the GPU governor's
    picture cap and feeds dynamic resolution. Its inputs: the share of pictures on time and the late moments (the
    pacing recorder's counts), the wall time from picture to picture against the slot, the GPU time, and the device's
@@ -1578,6 +2151,51 @@ at the picture's moment; every platform does the same or says on screen why not.
    acts its pictures are placed on every n-th refresh by the display clock (T5). A target missed for a sustained time
    is said in the settings with what to change; nothing switches by itself. The first start's measure picks a target
    the device holds.
+   - Done at G2.5: `FrameSchedule::arbiter` owns k and dynamic resolution's budget against the slot in use. Every half
+     second it judges a window: the share of slots late, the render thread's time a generated picture against the
+     slot, the GPU time and the thermal headroom. Dynamic resolution's budget is the slot times the pressure
+     (`g_resolution_budget_ms`, read by `DynamicResolution::update`), so the two read one budget (I-010). k falls only
+     where the generated pictures' GPU time scaled to the resolution floor does not fit the step, two windows in a row
+     and never within the settle after a change (P-315); a higher k is tried, kept when its slots and its own reading
+     fit, with back-off from 2 s to 64 s. Late pictures, a render thread over the slot (P-318) and headroom at 0.9 or
+     above (P-019) lower the pressure to no less than one half: they act by resolution, never by k. Ten seconds late
+     with the resolution at its floor sets the missed target; the TARGET FRAME RATE row's help says what to change.
+     Under variable refresh k is at most cap / 60 - 1 (at least one) with the slots still at the cap. With no
+     generated pictures on a display at n x 60 Hz the frames keep their own clock, every n-th refresh from the frame
+     before, at the first such refresh from the list (P-316; the slot clock runs at 61 and above, every refresh, so a
+     frame at the next slot took either phase). The hint's target is the
+     slot where the slot is shorter than the step, its work scaled to it, and Android 15's
+     `reportActualWorkDuration2` takes the CPU and GPU time. The cadence guard stays; the old governors stay behind
+     `--diagnostics old-governors` until the measures hold. The first start's measure is the resolution calibration
+     (`calibrate_first_start`): with the default of 60 it picks the internal height the device holds. Read first,
+     answered: the heat input is Android's `AThermal_getThermalHeadroom`, read once a second off the frame threads;
+     Apple, Linux and Windows give none to the arbiter (0, never hot). The tablet and PC measures are owed.
+   - Done at G10.4 and G10.4m (the hint's target; `perf_hint.h` `HintSession`): the session is told each
+     cycle's work once, where the cycle is the slot when it is shorter than the step, else the step: the step's end
+     closes one, and the first frame thread's mark after each further slot's end in the step closes another (two a step
+     at 120 Hz, four at 240; a mark late past several slot ends closes them as one). A cycle's work is the busier frame
+     thread's busy wall time in it, unscaled. The target is a share of the cycle, `--diagnostics hint-share-N` (10 to
+     100). The default is 100, the whole slot: G10.4m's A/B on the tablet (five runs of five minutes each of 100, 90, 80
+     and 67 per cent at 120 and at 60 Hz, alternated in one session) found no share that beat 100 by more than the
+     larger range of the runs, and no share that moved the CPU clocks, the GPU clock or the heat beyond the range of the
+     baseline's; Google's pages give no margin and the tablet does not need one (decisions G10.4m). The session holds
+     every frame thread; a thread added later joins through `setThreads` (API 34), else the session is made again
+     with every thread (G3.1's workers join this way once they exist). A stage load (the game names another stage) and a
+     scene start are told as `notifyWorkloadSpike` (API 36, CPU and GPU). `setPreferPowerEfficiency` is never called.
+     G10.4m deleted the two variants of the A/B: the one report a step of before (worse in the median at both rates,
+     inside the range of the runs) and the graphics-pipeline session (the tablet's `isFeatureSupported` answers no for
+     it; the calls exist on Android 16 and the answer, not the call, decides).
+   - Done at G10.6 (the arbiter acts before a miss): two inputs beside the lates and the headroom of 0.9, each by
+     resolution, a step (the pressure times 0.9) a window. The ready times: a window in which more than a tenth of the
+     pictures used more than three quarters of their room (`FrameSchedule::kTightPictures`, `PresentDepth::kTightShare`:
+     the render thread's time against the slot, and where a display lead or the presents' own depth holds the pictures,
+     each present's need against the depth, `PresentDepth::ready_tight`). The heat forecast: Android's headroom ten
+     seconds on (`thermal_headroom_ahead`, read on the seconds between the one-second reads, one call a second in all)
+     above the headroom now by 0.02, from the device's light threshold on (`AThermal_getThermalHeadroomThresholds`,
+     API 35; 0.7 where the device names none). The share comes back by the same trials with back-off, only from a calm
+     window with neither input. At the floor with nothing left to lower the missed target is set as before; no rate is
+     voted. The arbiter of lates alone stays behind `--diagnostics arbiter-late` until G10.5m's session decides; the
+     planted rising cost is `--diagnostics gpu-ramp` (the render thread's time a picture at the resolution's area).
 6. Fresh input (6.5). The pointer and the menu's cursor are drawn from the newest device sample at the picture's
    moment; the game's logic keeps its per-step value. A mod's free-look camera: the host applies the newest look
    rotation to the picture's view through one call; LumaKit's mark for it waits for the mods' work (parked 11-18).
@@ -1591,8 +2209,8 @@ at the picture's moment; every platform does the same or says on screen why not.
    versions say this exactly) is kept from the real frame, not drawn again. Each is measured per pass on the tablet
    first.
 9. Defaults (6.7). Decided 11-22 (the owner: "should be 60fps."): the default stays 60 on every system and a player
-   chooses a higher rate (P-042); the Android fall-back and the surface vote read the step rate and not the literal 61;
-   every setting on these pages shows only where it acts. The earlier recommendation, a 120 Hz display starting at 120,
+   chooses a higher rate (P-042); the Android fall-back and the surface vote read the step rate and not the literal 61
+   (done in landing 3 with the Android display model, 11-23); every setting on these pages shows only where it acts. The earlier recommendation, a 120 Hz display starting at 120,
    is withdrawn.
 
 **Rows.**
@@ -1609,7 +2227,7 @@ at the picture's moment; every platform does the same or says on screen why not.
 | P-078, P-163 | the pointer, the cursor and a mod's look read at the picture | 6 |
 | I-014 | every cut and warp stated; `camera_epoch` read by the host | 7 |
 | I-003 | the cost of a picture (with E3 step 5 and E4) | 8 |
-| P-042 | the default stays 60 (decided 11-22); the Android fall-back and the vote on the step rate | 9 |
+| P-042 | the default stays 60 (decided 11-22); the Android fall-back and the vote on the step rate are done in landing 3 (11-23) | 9 |
 | P-311 (M1), P-034 | the after-measure of aba64e331 on the PC; P-034's start check in the Mac job | 3 |
 | P-313 (M3) | traced with the timeline at a scene restart on Vulkan; fixed where it lies | 3 |
 | P-319 (T7) | the bloom's share on the tablet: E4's after-scene instance and the phone setting (2.15, landing 6) | E4 |
@@ -1693,7 +2311,7 @@ sensors found by position, P-129 to P-141) are faster single-threaded work and a
 4. Animation without callbacks.
 5. Particles without callbacks.
 6. The frame list's recorders.
-7. Loads read ahead.
+7. Loads read ahead (moved ahead of the pool, with the stage load on the load worker, to plan step G10.13 on 11-29).
 
 **Proof.** The replay's step hash identical with workers off, on, and at one, two and every core, over the tour and
 the replay suite; the frame list's hash identical the same way; the thread sanitizer clean over the tour (the SDL
@@ -1754,6 +2372,9 @@ whole in the landing that changes it.
 4. The actors' own skips (ocean bowl, view groups and their hold, the effects' far distances).
 5. The measure (file 00 4.3, every renderer and the tablet, each offered rate; no step over budget): (c) kept, or (b)
    built with the same "seen" volume as its run volume. The replay's reference changes once; said on the board.
+   Taken 12-03 after the step went on the cores (G3.6, G3.7): (c) costs the tablet's step 3.5 -> 7.6 ms at 120 Hz, over
+   the budget, so neither is kept by default: the switch stays, off, and on only for tests (the owner's word of 12-03;
+   decisions.tsv G5.5). The game still runs by the judge, and its run still follows the screen (P-191, P-243 open).
 
 **Proof.** One test plays the same inputs at 4:3, 16:9, 21:9, 48:9 and the tablet's and a tall phone's shape and gets
 the same step hash at every step; every tour stop green and the `soak/long` check passes; the 42 reads above each checked under the new

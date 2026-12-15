@@ -3,6 +3,7 @@
 
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace {
 using galaxy::render::CardRenderers;
@@ -46,10 +47,14 @@ void test_rules() {
     check(d3d12_refusal({true, 2u, 0x60u}) == RendererRefusal::kNone, "d3d12: tier 2 and 6.0 run");
 
     check(d3d11_refusal({}) == RendererRefusal::kNoDevice, "d3d11: no device");
-    check(d3d11_refusal({true, 0xa100u, true, true}) == RendererRefusal::kFeatureLevel, "d3d11: 10_1");
-    check(d3d11_refusal({true, 0xb000u, false, true}) == RendererRefusal::kNoD3D11_1, "d3d11: no 11.1 runtime");
-    check(d3d11_refusal({true, 0xb100u, true, false}) == RendererRefusal::kConstantBufferOffsets, "d3d11: no offsets");
-    check(d3d11_refusal({true, 0xb000u, true, true}) == RendererRefusal::kNone, "d3d11: 11_0 runs");
+    check(d3d11_refusal({true, 0xa100u, true, true, true}) == RendererRefusal::kFeatureLevel, "d3d11: 10_1");
+    // Windows 7's systems run: the plain path without the 11.1 runtime or offsets, a bit-block-transfer swap chain
+    // without DXGI 1.4.
+    check(d3d11_refusal({true, 0xb000u, false, false, false}) == RendererRefusal::kNone, "d3d11: an 11.0 runtime runs");
+    check(d3d11_refusal({true, 0xb100u, true, false, true}) == RendererRefusal::kNone, "d3d11: no offsets runs");
+    check(d3d11_refusal({true, 0xb000u, true, true, false}) == RendererRefusal::kNone, "d3d11: no DXGI 1.4 runs");
+    check(d3d11_refusal({false, 0xb000u, true, true, true}) == RendererRefusal::kNoDevice, "d3d11: the device first");
+    check(d3d11_refusal({true, 0xb000u, true, true, true}) == RendererRefusal::kNone, "d3d11: 11_0 runs");
 
     constexpr std::uint32_t v10 = 1u << 22u;
     constexpr std::uint32_t v11 = (1u << 22u) | (1u << 12u);
@@ -83,6 +88,10 @@ void test_choice() {
     check(fallback_renderer(RendererKind::kVulkan, modern) == RendererKind::kD3D11, "Vulkan falls to Direct3D 11");
     check(fallback_renderer(RendererKind::kD3D11, modern) == RendererKind::kAuto, "Direct3D 11 is the end");
     check(fallback_renderer(RendererKind::kVulkan, kepler) == RendererKind::kD3D11, "never back up the order");
+    check(fallback_renderer(RendererKind::kD3D11, modern, true) == RendererKind::kD3D12, "a chosen renderer: the first one run");
+    check(fallback_renderer(RendererKind::kD3D12, modern, true) == RendererKind::kVulkan, "a chosen renderer is not taken again");
+    check(fallback_renderer(RendererKind::kD3D11, kepler, true) == RendererKind::kVulkan, "a chosen renderer: what the card runs");
+    check(fallback_renderer(RendererKind::kD3D11, old, true) == RendererKind::kAuto, "a chosen renderer, nothing else run");
 
     const std::vector<CardRenderers> laptop{kepler, old};
     const CardRenderers automatic = renderers_for(laptop, "");

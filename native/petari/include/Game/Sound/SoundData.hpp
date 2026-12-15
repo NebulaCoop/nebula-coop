@@ -4,12 +4,14 @@
 
 // The store's cooked sound data (crates/nebula-import/src/cook/sound.rs writes it): host order, fixed records, read in place.
 
-// A sequence program: the authored program's bytes (its tables, envelopes and filters are read from them as authored, big-endian)
-// and its operations decoded, in byte order, branch targets as operation indices. A file holds one program with one or more
-// entry points (a sound effect collection: groups of entries).
+// A sequence program: its operations decoded, in the authored byte order of the program, branch targets as operation
+// indices, a send as its SoundSend's fields, filter coefficients as floats; then the authored program's bytes (read only by
+// the byte tables) and what the operations read besides, in host order: FIR sets as eight floats, envelope points, branch
+// tables of operation indices and register tables of 32-bit values. A file holds one program with one or more entry points
+// (a sound effect collection: groups of entries).
 struct SeqFile {
     static const u32 cMagic = 0x5145534e;  // "NSEQ"
-    static const u32 cVersion = 2;
+    static const u32 cVersion = 5;
 
     u32 mMagic;
     u32 mVersion;
@@ -24,20 +26,23 @@ struct SeqFile {
     u32 mStackBound;
     u32 mEnvelopePoints;
     u32 mReserved[2];
-    // Then: u32 groupFirst[mGroupCount + 1] (into the entries), u32 entries[mEntryCount] (operation indices), u32 offsets[mOpCount]
-    // (each operation's byte offset, ascending), SeqOp ops[mOpCount], u8 data[mDataBytes].
+    // Then: u32 groupFirst[mGroupCount + 1] (into the entries), u32 entries[mEntryCount] (operation indices), SeqOp
+    // ops[mOpCount], u8 data[mDataBytes] (the authored bytes, then the FIR sets, the tables and the envelope points at
+    // 4-byte boundaries).
 };
 static_assert(sizeof(SeqFile) == 48, "NSEQ header");
 
+// An envelope point: its curve (0 to 3) to mValue over mTime, or the end (0xE hold, 0xF stop) or a loop (0xD) back to
+// point mValue.
 struct SeqPoint {
     s16 mMode;
     s16 mTime;
-    s16 mValue;
+    f32 mValue;
 };
-static_assert(sizeof(SeqPoint) == 6, "NSEQ point");
+static_assert(sizeof(SeqPoint) == 8, "NSEQ point");
 
-// Bit i of mRegisters: argument i names a register to read when the operation runs. A branch target read from a register is a
-// byte offset; an immediate one an operation index.
+// Bit i of mRegisters: argument i names a register to read when the operation runs. A branch target is an operation index (the
+// cook refuses one read from a register).
 struct SeqOp {
     static const u16 cRegisterForm = 0x8000;  // written with the register prefix
 
@@ -52,18 +57,18 @@ enum SeqCode : u16 {
     SEQ_NOTE_GATE,      // flags (0x40 hold for the next, 0x80 sweep), key, velocity, length (0: until the note ends)
     SEQ_NOTE_OFF,       // slot
     SEQ_LAST_NOTE,      // key
-    SEQ_PARAM_RAW,      // param, s16 value over 32767, time
-    SEQ_PARAM_BYTE,     // param, byte value, time
+    SEQ_PARAM_RAW,      // param, level (a float's bits; from a register, its s16 value over 32767), time
+    SEQ_PARAM_BYTE,     // param, level (a float's bits), time
     SEQ_OPEN_TRACK,     // child, target
     SEQ_CLOSE_TRACK,    // child
     SEQ_CALL,           // target
     SEQ_CALL_IF,        // condition, target
-    SEQ_RETURN,
+    SEQ_RETURN,         // where a return with no call goes on: an operation index (0xffffffff: none)
     SEQ_RETURN_IF,      // condition
     SEQ_JUMP,           // target
     SEQ_JUMP_IF,        // condition, target
-    SEQ_JUMP_TABLE,     // index, table (byte offset of 24-bit byte offsets)
-    SEQ_CALL_TABLE,     // index, table
+    SEQ_JUMP_TABLE,     // index, table (byte offset of u32 operation indices), entries
+    SEQ_CALL_TABLE,     // index, table, entries
     SEQ_LOOP_START,     // count
     SEQ_LOOP_END,
     SEQ_READ_PORT,      // port, register
@@ -77,25 +82,26 @@ enum SeqCode : u16 {
     SEQ_REG_LOAD,       // register, value
     SEQ_REG,            // operation, register, value
     SEQ_REG_UNARY,      // operation, register
-    SEQ_REG_TABLE,      // mode, register, table, index
+    SEQ_REG_TABLE,      // mode, register, table (byte offset; modes above 0xc: u32 values), index, entries (those modes)
     SEQ_TEMPO,          // tempo
     SEQ_BANK_PROGRAM,   // bank << 8 | program
     SEQ_BANK,           // bank
     SEQ_PROGRAM,        // program
-    SEQ_ENV_SCALE,      // oscillator, scale (over 16383)
-    SEQ_ENV_SET,        // oscillator, points (byte offset)
-    SEQ_SIMPLE_ADSR,    // attack, decay, sustain, release time, direct release
-    SEQ_BUS_CONNECT,    // send, bus
+    SEQ_ENV_SCALE,      // oscillator, scale (a float's bits)
+    SEQ_ENV_SET,        // oscillator, points (byte offset of SeqPoint records)
+    SEQ_SIMPLE_ADSR,    // attack, decay and sustain times, sustain level (a float's bits), direct release
+    SEQ_BUS_CONNECT,    // send, bus, first curve, second curve, panner (SoundSend)
     SEQ_IIR_CUTOFF,     // cutoff
-    SEQ_IIR_SET,        // four coefficients
-    SEQ_FIR_SET,        // coefficients (byte offset)
+    SEQ_IIR_SET,        // four coefficients (each a float's bits)
+    SEQ_FIR_SET,        // coefficients (byte offset of eight floats)
     SEQ_WAIT,           // ticks
-    SEQ_INTERRUPT_TABLE,    // table (byte offset)
-    SEQ_INTERRUPT_ON,   // mask
-    SEQ_INTERRUPT_OFF,  // mask
+    // The interrupt operations: the cook refuses a table and an interrupt turned on, so the others do nothing.
+    SEQ_INTERRUPT_TABLE,
+    SEQ_INTERRUPT_ON,
+    SEQ_INTERRUPT_OFF,
     SEQ_INTERRUPT_RETURN,
     SEQ_INTERRUPT_CLEAR,
-    SEQ_INTERRUPT_TIMER,    // count, period
+    SEQ_INTERRUPT_TIMER,
     SEQ_SYNC,           // value
     SEQ_NOP,
     SEQ_FINISH,
@@ -113,7 +119,7 @@ enum SeqRegister : s32 {
 // An instrument bank: instruments by program, each with key and velocity regions naming waves of its wave bank.
 struct BankFile {
     static const u32 cMagic = 0x4b4e424e;  // "NBNK"
-    static const u32 cVersion = 1;
+    static const u32 cVersion = 2;
 
     u32 mMagic;
     u32 mVersion;
@@ -195,7 +201,7 @@ struct BankOsc {
 // highest active group holds it.
 struct WaveBankFile {
     static const u32 cMagic = 0x4b42574e;  // "NWBK"
-    static const u32 cVersion = 1;
+    static const u32 cVersion = 3;
 
     u32 mMagic;
     u32 mVersion;
@@ -217,9 +223,10 @@ struct WaveGroup {
 
 struct WaveEntry {
     u32 mId;
-    u8 mFormat;
+    u8 mPlayable;       // 0: its disc format is not a sampled one, and it plays silence
     u8 mBaseKey;
-    u16 mReserved;
+    u8 mCategory;       // NEBULA_SOUND_MUSIC (PCM16 on the disc) or NEBULA_SOUND_EFFECT, until a sound names its voice
+    u8 mReserved;
     f32 mSampleRate;
     u32 mOffset;        // bytes into the group's file
     u32 mBytes;
@@ -227,15 +234,16 @@ struct WaveEntry {
     u32 mLoopStart;
     u32 mLoopEnd;
     u32 mSampleCount;
+    u32 mGroup;         // the group whose waves it is among
 };
-static_assert(sizeof(WaveEntry) == 36, "NWBK wave");
+static_assert(sizeof(WaveEntry) == 40, "NWBK wave");
 
 // The sound archive (AudioRes/SMR): the sound table with its names, the effect programs, the banks and the wave banks.
 // The table and the name table were two trees of the same numbering that need not agree: each level keeps both counts, and
 // an entry says which of the two hold it.
 struct SoundArchiveFile {
     static const u32 cMagic = 0x444e534e;  // "NSND"
-    static const u32 cVersion = 1;
+    static const u32 cVersion = 3;
 
     u32 mMagic;
     u32 mVersion;
@@ -272,23 +280,63 @@ struct SoundGroup {
     u32 mNameCount;
 };
 
-// The fields of the item's type: an effect (0x50) has its audible and sound switches, a sequence (0x60) its resource, chord
-// resource and sound switch, a stream (0x70) its channel control and file path.
+// A sound's switches (an effect's or a sequence's).
+struct SoundSwitches {
+    enum Flag : u8 {
+        RHYTHM = 1,     // music: the rhythm follows its beat
+        FANFARE = 2,    // an effect: a fanfare
+        FX_MIX = 4,     // an effect: sent to the effect lines
+        LOW_PASS = 8,   // an effect: through the low-pass filter
+    };
+    u8 mFlags;
+    u8 mMostPlaying;    // a new start is refused while this many play (0: no limit)
+    u8 mStartGap;       // a new start is refused while one playing has counted fewer (0: no limit)
+    u8 mReserved;
+};
+static_assert(sizeof(SoundSwitches) == 4, "NSND switches");
+
+// An effect's audible switch: which of its values the distance and position change.
+struct SoundAudibleSwitches {
+    enum Flag : u8 {
+        VOLUME = 1,
+        FX_MIX = 2,
+        PAN = 4,
+        DOLBY = 8,
+        DISTANCE_PRIORITY = 16,  // its priority falls with the distance (else it keeps the highest)
+        FAR_DROPS = 32,          // past the far distance it has no priority at all
+    };
+    u8 mFlags;
+    u8 mReserved[3];
+    f32 mDopplerPower;  // 0: no doppler
+    f32 mFarScale;      // the far distance's scale: 1, 2, 4 or 0.5
+};
+static_assert(sizeof(SoundAudibleSwitches) == 12, "NSND audible switches");
+
+// Where a stream's channel plays.
+enum StreamChannelPlace : u8 {
+    CHANNEL_KEPT,       // as the stream set it
+    CHANNEL_CENTRE,
+    CHANNEL_LEFT,
+    CHANNEL_RIGHT,
+};
+
+// The fields of the item's type: an effect (0x50) has its audible switches and switches, a sequence (0x60) its resource,
+// chord resource and switches, a stream (0x70) its channels' places and file path.
 struct SoundItem {
     u8 mType;           // the table's type byte, kept for an entry the table leaves out too
     u8 mIn;
     u8 mPriority;
     u8 mVolume;
-    u16 mResource;
-    u16 mChordResource;
-    u16 mAudibleSw;
-    u16 mSoundSw;
-    u16 mChannelCtrl;
-    u16 mReserved;
+    // A sequence's file and chord table in their archives, ~0 none (P-192: once 16 bits, 0xffff none).
+    u32 mResource;
+    u32 mChordResource;
+    SoundSwitches mSwitches;
+    SoundAudibleSwitches mAudible;
+    u8 mChannelPlace[8];  // StreamChannelPlace of each of the first eight channels
     u32 mStreamPath;    // in the names, ~0 none
     u32 mName;          // in the names, ~0 none (the name table's entry was 0)
 };
-static_assert(sizeof(SoundItem) == 24, "NSND item");
+static_assert(sizeof(SoundItem) == 44, "NSND item");
 
 static const u32 cInTable = 1;
 static const u32 cInNames = 2;
@@ -304,3 +352,19 @@ struct SoundPart {
     u32 mFile;          // byte offset, 0 none
     u32 mBytes;
 };
+
+// A cooked stream (crates/nebula-import/src/cook/audio_data.rs ast): this, then each channel's PCM16 samples in turn.
+struct StreamFile {
+    static const u32 cTag = 0x4e535452;  // the character constant 'NSTR' (audio_data.rs ast: u32::from_be_bytes(*b"NSTR"))
+    static const u32 cChannels = 6;      // the most the importer writes (StreamSound's children name them)
+
+    u32 tag;
+    u32 channels;
+    u32 rate;
+    u32 samples;
+    u32 loop;
+    u32 loop_start;
+    u32 loop_end;
+    u32 volume;
+};
+static_assert(sizeof(StreamFile) == 32, "NSTR header");

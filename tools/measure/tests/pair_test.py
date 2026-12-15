@@ -58,7 +58,7 @@ PACE = "[pace] seconds=10 steps=600 pictures=1200 refresh_ms=8.333 missed=0 step
 
 
 def plant(folder, cpu_us=3000.0, render_ms=2.0, gpu_ms=1.0, gap_ms=10.0, mem_mb=300, windows=11, short=False, no_presents=False,
-          game_us=None, render_us=None, whole_us=None, work=True):
+          game_us=None, render_us=None, whole_us=None, work=True, loads=(), video_mb=700):
     """One side's run folder under `folder` (runs/measure-pair/<renderer>/ is added by the caller's path). cpu_us is the frame
     threads' work per step, split 70 / 30 between the game and the render thread unless game_us and render_us say; whole_us is the
     whole process's figure (the work and the waiting: cpu_us + 500 unless given); work=False: a game that writes no work fields."""
@@ -70,15 +70,24 @@ def plant(folder, cpu_us=3000.0, render_ms=2.0, gpu_ms=1.0, gap_ms=10.0, mem_mb=
     if work and cpu_us is not None:
         extra += " cpu_work_us_per_step=%.1f cpu_game_us_per_step=%.1f cpu_render_us_per_step=%.1f" % (
             game_us + render_us, game_us, render_us)
+    # `loads`: (length ms, work ms) of each scene load, laid after the pair's span, one step of that work inside it. The log's
+    # seconds are the timeline's: the harness's line stands at 0.100 s, frame 10's marker at 100 ms.
+    scenes = "".join("[%9.3f] game: scene: [initialize Scene: Game]\n[%9.3f] game: scene: [scene ready]\n" % (
+        101.0 + 10.0 * i, 101.0 + 10.0 * i + length / 1000.0) for i, (length, _worked) in enumerate(loads))
     (folder / "run.log").write_text('[gpu] adapter="Card A" vram-mb=1\n[Renderer] internal resolution 1280x720 -> 3840x2160\n'
-                                    "harness: frame 0 is game frame 10\n" + (PACE % extra) * windows, encoding="utf-8")
+                                    + scenes + "[    0.100] extension: harness: frame 0 is game frame 10\n"
+                                    + (PACE % extra) * windows, encoding="utf-8")
     (folder / "test.json").write_text(json.dumps({"name": "measure-pair", "stage": {"name": "HoneyBeeKingdomGalaxy", "scenario": 1}}),
                                       encoding="utf-8")
-    (folder / "facts.jsonl").write_text("".join(json.dumps({"key": "process.memory", "value": {"seconds": s, "bytes": mem_mb << 20}}) + "\n"
+    memory = {"bytes": mem_mb << 20} if video_mb is None else {"bytes": mem_mb << 20, "video": video_mb << 20}
+    (folder / "facts.jsonl").write_text("".join(json.dumps({"key": "process.memory", "value": dict(memory, seconds=s)}) + "\n"
                                                 for s in (0, 30, 60, 90)), encoding="utf-8")
     records = stage_timeline(render_ms, gpu_ms, gap_ms, frames=3000 if short else 5700)
     if no_presents:
         records = [r for r in records if r[1] not in (m.PRESENT_END, m.GPU_BEGIN, m.GPU_END)]
+    for i, (_length, worked) in enumerate(loads):
+        began = 101000 + 10000 * i + 1
+        records += [(began, m.WAIT_END, 0, 0), (began + worked, m.WAIT_BEGIN, 0, 0)]
     timeline(folder / "timeline.bin", records)
 
 
@@ -142,7 +151,7 @@ def go(script, runs="d3d12", bands=None, accepted=None, **more):
     return code, said, fake, result, out.getvalue(), folder
 
 
-BANDS = {"cpu_work_ms": 0.04, "cpu_game_ms": 0.04, "cpu_render_ms": 0.04, "render_ms": 0.05, "gpu_ms": 0.05, "memory_mb": 0.02, "gap_p99_ms": 0.25, "late_per_min": 0.5}
+BANDS = {"cpu_work_ms": 0.04, "cpu_game_ms": 0.04, "cpu_render_ms": 0.04, "render_ms": 0.05, "gpu_ms": 0.05, "memory_mb": 0.02, "gap_p99_ms": 0.25, "late_per_min": 0.5, "video_mb": 0.02}
 
 # ================= The ratio, with the floor =================
 check(band.pair_ratio(0.0, 0.0, "cpu_work_ms") == 1.0, "0 against 0 is 1")
@@ -161,7 +170,7 @@ check(abs(band.pair_band([1.0, 1.01, 0.99, 1.02, 1.0], "cpu_work_ms") - 0.04) < 
 check(band.pair_band([1.0, 1.001, 1.0, 1.0, 1.0], "cpu_work_ms") == 0.03, "band = the least (cpu_ms 0.03) when 2 x the spread is less")
 check({f: band.PAIR_LEAST[f] for f in band.JUDGED} == {"cpu_work_ms": 0.03, "cpu_game_ms": 0.03, "cpu_render_ms": 0.03,
                                                       "render_ms": 0.05, "gpu_ms": 0.05, "memory_mb": 0.02, "gap_p99_ms": 0.25,
-                                                      "late_per_min": 0.50}, "the least band of each figure")
+                                                      "late_per_min": 0.50, "video_mb": 0.02}, "the least band of each figure")
 check("cpu_ms" not in band.JUDGED and "cpu_ms" in band.FIGURES, "the whole process's processor time is shown, not judged")
 
 # ================= One round: ok, and the order of starting =================
@@ -243,6 +252,296 @@ check(code == 1 and figs["cpu_work_ms"]["verdict"] == "worse" and figs["render_m
 code, said, fake, result, out, folder = go(lambda side, r, n, a: {"cpu_us": 2000.0} if side == "cand" else {}, bands={"d3d12": BANDS})
 check(code == 0 and result["runs"]["d3d12"]["state"] == "better" and result["runs"]["d3d12"]["rounds"] == 1 and len(fake.starts) == 2,
       "better from round 1 alone: %s %s" % (result["runs"]["d3d12"]["state"], fake.starts))
+
+# ================= speed/anchor: the median of three rounds against the band (the planner's order of 11-30) =================
+ANCHOR_BANDS = dict(BANDS, cpu_work_ms=0.5, cpu_game_ms=0.055)
+
+
+def game_by_round(*percents):
+    """A candidate whose game thread's work reads `percents[n]` more than the base's in round n + 1, as the pair's ratio sees it."""
+    return lambda side, r, n, a: {"game_us": ((2.1 + 0.02) * (1 + percents[n - 1] / 100.0) - 0.02) * 1000.0} if side == "cand" else {}
+
+
+# A planted rise of 8 % with one noisy round inside the band is refused, wherever the noisy round falls; the verdict of a landing's
+# pair (every round) lets each of the three through.
+for rounds_read, made_by_every in (((1.0, 8.0, 8.0), 1), ((8.0, 1.0, 8.0), 2), ((8.0, 8.0, 1.0), 3)):
+    code, said, fake, result, out, folder = go(game_by_round(*rounds_read), bands={"d3d12": ANCHOR_BANDS}, verdict="median")
+    run_ = result["runs"]["d3d12"]
+    check(code == 1 and result["verdict"] == "WORSE" and run_["state"] == "worse" and run_["rounds"] == 3 and
+          run_["figures"]["cpu_game_ms"]["verdict"] == "worse",
+          "median: 8 %% with a round inside the band is worse %s: %s %s" % (rounds_read, code, run_["figures"]["cpu_game_ms"]))
+    line = next(r for r in band.read_cells(folder / "pending.tsv", m.PENDING_COLUMNS) if r["figure"] == "cpu_game_ms")
+    check(line["state"] == "worse" and "in three rounds, median +8.0%; the band is 5.5%)" in line["line"], "and the line says the median: %s" % line)
+    code, said, fake, result, out, folder = go(game_by_round(*rounds_read), bands={"d3d12": ANCHOR_BANDS})
+    run_ = result["runs"]["d3d12"]
+    check(code == 0 and run_["figures"]["cpu_game_ms"]["verdict"] == "ok" and run_["rounds"] == made_by_every,
+          "every round (a landing's pair): the same plant passes, as before %s: %s %s" % (rounds_read, code, run_["rounds"]))
+# One noisy round outside the band does not make the check worse, and equal builds still get three rounds.
+code, said, fake, result, out, folder = go(game_by_round(8.0, 1.0, 1.0), bands={"d3d12": ANCHOR_BANDS}, verdict="median")
+check(code == 0 and result["runs"]["d3d12"]["figures"]["cpu_game_ms"]["verdict"] == "ok" and result["runs"]["d3d12"]["rounds"] == 3,
+      "median: one round of three outside the band is ok: %s" % result["runs"]["d3d12"]["figures"]["cpu_game_ms"])
+code, said, fake, result, out, folder = go(lambda side, r, n, a: {}, bands={"d3d12": BANDS}, verdict="median")
+check(code == 0 and result["runs"]["d3d12"]["state"] == "ok" and result["runs"]["d3d12"]["rounds"] == 3 and
+      [s[0] for s in fake.starts] == ["base", "cand", "cand", "base", "base", "cand"],
+      "median: three rounds always, the second with the order swapped: %s %s" % (result["runs"]["d3d12"]["rounds"], fake.starts))
+# The three rounds main read against the anchor on 11-30 (93a43de34, Direct3D 12 and 11), which passed then.
+for rounds_read, limit in (((7.4, 11.7, 3.7), 0.055), ((8.2, 15.3, 1.2), 0.03)):
+    code, said, fake, result, out, folder = go(game_by_round(*rounds_read), bands={"d3d12": dict(ANCHOR_BANDS, cpu_game_ms=limit)},
+                                               verdict="median")
+    check(code == 1 and result["runs"]["d3d12"]["figures"]["cpu_game_ms"]["verdict"] == "worse",
+          "median: the rounds of 11-30 %s against a band of %s are worse" % (rounds_read, limit))
+# An accepted line still accepts a worse median (no floor given here).
+code, said, fake, result, out, folder = go(game_by_round(8.0, 1.0, 8.0), bands={"d3d12": ANCHOR_BANDS}, verdict="median", accepted={
+    "commit": "bbbbbbbbb", "renderer": "d3d12", "figure": "cpu_game_ms", "reason": "the owner accepted it", "date": "2026-11-30"})
+check(code == 0 and result["runs"]["d3d12"]["figures"]["cpu_game_ms"]["verdict"] == "accepted", "median: the owner's accepted line")
+
+# ================= speed/anchor's floor: past the band AND over 0.1 ms =================
+def game_by_ms(rise):
+    return lambda side, r, n, a: {"game_us": 2100.0 + rise * 1000.0} if side == "cand" else {}
+
+
+for rise, want in ((0.08, "ok"), (0.099, "ok"), (0.101, "worse"), (0.3, "worse")):
+    code, said, fake, result, out, folder = go(game_by_ms(rise), bands={"d3d12": dict(ANCHOR_BANDS, cpu_game_ms=0.03)},
+                                               verdict="median", floor_ms=0.1)
+    figure_ = result["runs"]["d3d12"]["figures"]["cpu_game_ms"]
+    check(figure_["verdict"] == want and (code == 1) == (want == "worse") and abs(figure_["rise_ms"] - rise) < 1e-9,
+          "floor 0.1 ms: %+.3f ms, %.0f %% over a band of 3 %%, is %s: %s %s" % (rise, rise / 2.12 * 100, want, code, figure_))
+line = next(r["line"] for r in band.read_cells(folder / "pending.tsv", m.PENDING_COLUMNS) if r["figure"] == "cpu_game_ms")
+check("+0.300 ms where more than 0.100 ms is needed; the band is 3.0%)" in line, "the line says the rise and the floor: %s" % line)
+# Over the floor and inside the band: not worse (both are needed).
+code, said, fake, result, out, folder = go(game_by_ms(0.3), bands={"d3d12": dict(ANCHOR_BANDS, cpu_game_ms=0.5)}, verdict="median",
+                                           floor_ms=0.1)
+check(code == 0 and result["runs"]["d3d12"]["figures"]["cpu_game_ms"]["verdict"] == "ok", "over the floor, inside the band: ok")
+# The floor is for the times of a step or a picture: memory is judged by its band alone.
+code, said, fake, result, out, folder = go(lambda side, r, n, a: {"mem_mb": 340} if side == "cand" else {},
+                                           bands={"d3d12": ANCHOR_BANDS}, verdict="median", floor_ms=0.1)
+check(code == 1 and result["runs"]["d3d12"]["figures"]["memory_mb"]["verdict"] == "worse" and
+      result["runs"]["d3d12"]["figures"]["memory_mb"]["rise_ms"] is None, "memory has no floor in ms: worse past its band")
+check(set(m.PER_FRAME) == {f for f in band.JUDGED if f.endswith("_ms")}, "the floored figures are the judged times: %s" % (m.PER_FRAME,))
+# The owner's bar lets the planted 8 % (0.17 ms here, about 0.03 ms in the game) through when it is under 0.1 ms, and refuses it
+# over: 8 % of a step's time of 2.1 ms is 0.17 ms.
+code, said, fake, result, out, folder = go(game_by_round(1.0, 8.0, 8.0), bands={"d3d12": ANCHOR_BANDS}, verdict="median", floor_ms=0.1)
+check(code == 1 and result["runs"]["d3d12"]["figures"]["cpu_game_ms"]["verdict"] == "worse",
+      "floor 0.1 ms: 8 % that is 0.17 ms, with one noisy round inside the band, is refused")
+code, said, fake, result, out, folder = go(game_by_round(1.0, 8.0, 8.0), bands={"d3d12": ANCHOR_BANDS}, verdict="median", floor_ms=0.2)
+check(code == 0, "and the same under a floor above it passes")
+
+# ================= measure/step/pc: the same bar for a step's or a picture's time (the planner's order of 11-30) =================
+PC_BANDS = dict(ANCHOR_BANDS, cpu_game_ms=0.03)
+
+
+def game_ms_by_round(*rises):
+    """A candidate whose game thread's work reads `rises[n]` ms more than the base's in round n + 1."""
+    return lambda side, r, n, a: {"game_us": 2100.0 + rises[n - 1] * 1000.0} if side == "cand" else {}
+
+
+def pc(script, bands=PC_BANDS):
+    return go(script, bands={"d3d12": bands}, verdict="median-times", floor_ms=0.1)
+
+
+for rise, want in ((0.08, "ok"), (0.099, "ok"), (0.101, "worse"), (0.3, "worse")):
+    code, said, fake, result, out, folder = pc(game_ms_by_round(rise, rise, rise))
+    figure_ = result["runs"]["d3d12"]["figures"]["cpu_game_ms"]
+    check(figure_["verdict"] == want and (code == 1) == (want == "worse") and result["runs"]["d3d12"]["rounds"] == 3,
+          "the landing's pair: %+.3f ms past a band of 3 %% is %s: %s %s" % (rise, want, code, figure_))
+for rises, want in (((0.3, 0.0, 0.3), "worse"), ((0.3, 0.3, 0.0), "worse"), ((0.3, 0.0, 0.0), "ok"), ((0.3, 0.08, 0.08), "ok"),
+                    ((0.08, 0.3, 0.3), "worse")):
+    code, said, fake, result, out, folder = pc(game_ms_by_round(*rises))
+    figure_ = result["runs"]["d3d12"]["figures"]["cpu_game_ms"]
+    check(figure_["verdict"] == want and (code == 1) == (want == "worse") and result["runs"]["d3d12"]["rounds"] == 3,
+          "the landing's pair, rounds %s: the median decides, %s: %s %s" % (rises, want, code, figure_))
+# P-338: this PC's render thread drifts 533 to 622 microseconds a step between rounds of one build (B13 part A2, 17 % on the
+# calibrated band of 6 %): +0.089 ms past the band is under the owner's bar (11-30) and passes; without the floor it is refused, and
+# the same 17 % on a render thread four times as busy (+0.36 ms) is refused with it.
+def render_ms_by_round(base_us, rise_ms):
+    return lambda side, r, n, a: {"render_us": base_us + (rise_ms * 1000.0 if side == "cand" else 0.0)}
+
+
+DRIFT_BANDS = dict(PC_BANDS, cpu_render_ms=0.06)
+code, said, fake, result, out, folder = pc(render_ms_by_round(533.0, 0.089), DRIFT_BANDS)
+figure_ = result["runs"]["d3d12"]["figures"]["cpu_render_ms"]
+check(code == 0 and figure_["verdict"] == "ok" and abs(figure_["rise_ms"] - 0.089) < 1e-6 and min(figure_["ratios"]) > 1.06,
+      "P-338: the render thread's drift (+0.089 ms, %.0f %% past a band of 6 %%) passes under the 0.1 ms floor: %s %s"
+      % ((min(figure_["ratios"]) - 1.0) * 100.0, code, figure_))
+code, said, fake, result, out, folder = go(render_ms_by_round(533.0, 0.089), bands={"d3d12": DRIFT_BANDS}, verdict="median-times")
+check(code == 1 and result["runs"]["d3d12"]["figures"]["cpu_render_ms"]["verdict"] == "worse",
+      "P-338: the same drift without the floor is refused: %s" % result["runs"]["d3d12"]["figures"]["cpu_render_ms"])
+code, said, fake, result, out, folder = pc(render_ms_by_round(2132.0, 0.356), DRIFT_BANDS)
+check(code == 1 and result["runs"]["d3d12"]["figures"]["cpu_render_ms"]["verdict"] == "worse",
+      "P-338: 17 %% of a render thread of 2.1 ms (+0.36 ms) is refused under the floor: %s" % result["runs"]["d3d12"]["figures"]["cpu_render_ms"])
+code, said, fake, result, out, folder = pc(lambda side, r, n, a: {})
+check(code == 0 and result["runs"]["d3d12"]["rounds"] == 1 and len(fake.starts) == 2,
+      "the landing's pair with nothing past its band is one round, as before: %s" % fake.starts)
+line = next(r for r in band.read_cells(folder / "pending.tsv", m.PENDING_COLUMNS) if r["figure"] == "cpu_game_ms")
+check("median" not in line["line"], "one round's line names no median: %s" % line["line"])
+# The memory is judged by the median of the rounds (the planner's order of 11-30) and has no floor.
+for rounds_of, want in (((True, False, True), "worse"), ((True, True, False), "worse"), ((True, False, False), "ok"),
+                        ((True, True, True), "worse")):
+    code, said, fake, result, out, folder = pc(lambda side, r, n, a: {"mem_mb": 340} if side == "cand" and rounds_of[n - 1] else {}, BANDS)
+    check(result["runs"]["d3d12"]["figures"]["memory_mb"]["verdict"] == want and (code == 1) == (want == "worse"),
+          "the landing's pair: memory by the median %s: %s %s" % (rounds_of, code, result["runs"]["d3d12"]["figures"]["memory_mb"]))
+
+# ---- The ceiling of the memory's rise (the planner's order of 11-30: a planted +60 MB is refused by the step pair) ----------
+# This PC's Direct3D 12 band, 6.28 %, at a base of 960 MB: +60 MB is inside it.
+MEMORY_BANDS = dict(PC_BANDS, memory_mb=0.0628)
+
+
+def memory_by_round(*rises, base=960):
+    return lambda side, r, n, a: {"mem_mb": base + (rises[n - 1] if side == "cand" else 0)}
+
+
+def step_pair(script, bands=MEMORY_BANDS, **more):
+    return go(script, bands={"d3d12": bands}, verdict="median-times", floor_ms=0.1, **more)
+
+
+code, said, fake, result, out, folder = step_pair(memory_by_round(60, 60, 60))
+check(code == 0, "without the ceiling the band lets a planted +60 MB through: %s" % result["runs"]["d3d12"]["figures"]["memory_mb"])
+code, said, fake, result, out, folder = step_pair(memory_by_round(60, 60, 60), memory_rise_mb=48)
+figure_ = result["runs"]["d3d12"]["figures"]["memory_mb"]
+check(code == 1 and figure_["verdict"] == "worse" and result["runs"]["d3d12"]["rounds"] == 3 and abs(figure_["rise_mb"] - 60) < 1e-9,
+      "a planted +60 MB is refused by the step pair: %s %s" % (code, figure_))
+line = next(r["line"] for r in band.read_cells(folder / "pending.tsv", m.PENDING_COLUMNS) if r["figure"] == "memory_mb")
+check("memory_mb worse: base 960.000, candidate 1020.000" in line and
+      "+60.0 MB where more than 48 MB is refused whatever the band; the band is 6.3%)" in line, "the line says the rise and the ceiling: %s" % line)
+for rises, want, made in (((40, 40, 40), "ok", 3), ((48, 48, 48), "ok", 3), ((49, 49, 49), "worse", 3), ((30, 70, 70), "worse", 3),
+                          ((60, 10, 10), "ok", 3), ((60, 10, 55), "worse", 3), ((24, 90, 90), "ok", 1), ((0, 90, 90), "ok", 1)):
+    code, said, fake, result, out, folder = step_pair(memory_by_round(*rises), memory_rise_mb=48)
+    figure_ = result["runs"]["d3d12"]["figures"]["memory_mb"]
+    check((figure_["verdict"], result["runs"]["d3d12"]["rounds"], code) == (want, made, 1 if want == "worse" else 0),
+          "the ceiling, rounds %s: %s after %d: %s %s %s" % (rises, want, made, code, result["runs"]["d3d12"]["rounds"], figure_))
+code, said, fake, result, out, folder = step_pair(memory_by_round(60, 60, 60), bands={"cpu_game_ms": 0.03}, memory_rise_mb=48)
+check(code == 1 and result["runs"]["d3d12"]["figures"]["memory_mb"]["verdict"] == "worse",
+      "the ceiling holds where the memory has no band: %s" % result["runs"]["d3d12"]["figures"]["memory_mb"])
+# ---- The video memory (P-376): the display driver's charge, which private bytes do not see, under the same ceiling ----------
+def video_by_round(*rises, base=960):
+    return lambda side, r, n, a: {"video_mb": base + (rises[n - 1] if side == "cand" else 0)}
+
+
+# A band as wide as the memory's above, at the same base of 960 MB: +60 MB is inside it.
+VIDEO_BANDS = dict(MEMORY_BANDS, video_mb=0.0628)
+code, said, fake, result, out, folder = step_pair(video_by_round(60, 60, 60), bands=VIDEO_BANDS)
+check(code == 0, "without the ceiling the band lets a planted +60 MB of video memory through: %s" % result["runs"]["d3d12"]["figures"].get("video_mb"))
+code, said, fake, result, out, folder = step_pair(video_by_round(60, 60, 60), bands=VIDEO_BANDS, memory_rise_mb=48)
+figure_ = result["runs"]["d3d12"]["figures"].get("video_mb", {})
+check(code == 1 and figure_.get("verdict") == "worse" and result["runs"]["d3d12"]["rounds"] == 3 and
+      abs(figure_.get("rise_mb", 0) - 60) < 1e-9 and result["runs"]["d3d12"]["figures"]["memory_mb"]["verdict"] == "ok",
+      "a planted +60 MB of video memory, private bytes the same, is refused by the step pair: %s %s" % (code, figure_))
+for rises, want, made in (((40, 40, 40), "ok", 3), ((49, 49, 49), "worse", 3), ((0, 90, 90), "ok", 1)):
+    code, said, fake, result, out, folder = step_pair(video_by_round(*rises), bands=VIDEO_BANDS, memory_rise_mb=48)
+    figure_ = result["runs"]["d3d12"]["figures"].get("video_mb", {})
+    check((figure_.get("verdict"), result["runs"]["d3d12"]["rounds"], code) == (want, made, 1 if want == "worse" else 0),
+          "the video memory's ceiling, rounds %s: %s after %d: %s %s %s" % (rises, want, made, code,
+                                                                          result["runs"]["d3d12"]["rounds"], figure_))
+code, said, fake, result, out, folder = step_pair(lambda side, r, n, a: {"video_mb": None}, memory_rise_mb=48)
+check("video_mb" not in result["runs"]["d3d12"]["figures"] and code == 0,
+      "a run with no video memory figure (off Windows, an older build) is judged without it: %s" % sorted(result["runs"]["d3d12"]["figures"]))
+# ---- The loads' own work over the route (the planner's orders of 11-30), judged by the long run against the anchor ----------
+sys.path.insert(0, str(HERE.parent / "gate"))
+import gate  # noqa: E402
+import long_results  # noqa: E402
+
+
+def loads_pair(base_loads, cand_loads, renderer="d3d12"):
+    """`base_loads`, `cand_loads`: for each round that side's loads, (length ms, work ms) each."""
+    code_, said_, fake_, result_, out_, folder_ = go(
+        lambda side, r, n, a: {"loads": base_loads[n - 1] if side == "base" else cand_loads[n - 1]},
+        bands={"d3d12": ANCHOR_BANDS}, verdict="median", floor_ms=0.1)
+    return code_, result_["runs"]["d3d12"], gate.anchor_loads(folder_ / "work", "d3d12")
+
+
+def whole(ms):
+    """A side's loads for three rounds: one load that is work all but its first millisecond."""
+    return [((ms + 1, ms),)] * 3
+
+
+two = ("[    1.000] game: scene: [initialize Scene: Boot]\n[    1.100] game: scene: [scene ready]\n"
+       "[    2.000] game: scene: [destroy Scene: Game]\n[    2.000] game: scene: [initialize Scene: Game]\n"
+       "[    2.300] game: scene: [scene ready]\n[    9.000] game: scene: [initialize Scene: Game]\n")
+check(m.load_ms("[    1.126] game: scene: [initialize Scene: Game]\n[    1.442] game: scene: [scene ready]\n") == 316.0,
+      "one load of 316 ms, as the game's lines say it")
+check(m.load_ms(two) == 400.0, "loads are added; one that did not end is not counted")
+check(m.load_ms("boot: first game frame at 262 ms\n") is None, "no scene line: no load time, never 0")
+# The work: only the parts of the steps that lie inside a load, the log's seconds laid on the timeline by the harness's line.
+work_file = pathlib.Path(tempfile.mkdtemp()) / "timeline.bin"
+timeline(work_file, [(500, m.GAME_FRAME, 7, 0),                              # the harness's line: 1.000 s
+                     (590, m.WAIT_END, 0, 0), (610, m.WAIT_BEGIN, 0, 0),     # 1.090 to 1.110 s: 10 ms inside the first load
+                     (1600, m.WAIT_END, 0, 0), (1604, m.WAIT_BEGIN, 0, 0),   # 2.100 s: 4 ms inside the second
+                     (1616, m.WAIT_END, 0, 0), (1619, m.WAIT_BEGIN, 0, 0),   # 2.116 s: 3 ms inside it
+                     (1900, m.WAIT_END, 0, 0), (1950, m.WAIT_BEGIN, 0, 0)])  # 2.400 s: after it
+lined = "[    1.000] extension: harness: frame 0 is game frame 7\n" + two
+check(m.load_work_ms(work_file, lined) == 17.0, "17 ms of work in 400 ms of loads: %s" % m.load_work_ms(work_file, lined))
+check(m.load_work_ms(work_file, two) is None, "no harness line: the work cannot be placed, never 0")
+check(m.load_work_ms(work_file, lined.replace("game frame 7", "game frame 9")) is None, "no marker of that frame: never 0")
+code_, run_, rows_ = loads_pair(whole(15), whole(415))
+check(code_ == 0 and run_["loads"]["median"] == 15 and run_["loads"]["value"] == 415 and abs(run_["loads"]["rise_ms"] - 400) < 1e-6
+      and run_["loads"]["wall"] == [16, 416], "the pair holds the loads' work and judges none of it: %s %s" % (code_, run_.get("loads")))
+check(rows_ == [("worse", "d3d12.loads drifted +400 ms over the anchor (15 to 415 ms of the game thread's work in the loads over the "
+                 "route), more than 250 ms and 25 %; with the steps waited they took 16 to 416 ms, shown only")],
+      "a planted +400 ms of work opens the row: %s" % rows_)
+check(long_results.classify({"state": "worse", "check": "speed/anchor", "detail": rows_[0][1] if rows_ else ""}) == "worse",
+      "which the long run's results open a repair for")
+# The steps waited are shown and judge nothing: S0.2.1's load takes 316 ms where 49 ms stood, with the same 15 ms of work.
+check(loads_pair([((49, 15),)] * 3, [((2316, 15),)] * 3)[2] == [], "a longer load of the same work: nothing")
+check(loads_pair(whole(316), whole(366))[2] == [], "+50 ms does not")
+check(loads_pair(whole(316), whole(560))[2] == [], "+244 ms, 77 %: under 250 ms, nothing")
+check(loads_pair(whole(2000), whole(2400))[2] == [], "+400 ms on 2000 ms, 20 %: under 25 %, nothing")
+check(loads_pair([((1001, 1000), (1001, 1000))] * 3, [((1301, 1300), (1301, 1300))] * 3)[2] != [],
+      "two loads a run are added: +600 ms of 2000, 30 %")
+check(loads_pair(whole(15), [((716, 715),), ((16, 15),), ((16, 15),)])[2] == [], "one slow round of three does not: the median")
+check(loads_pair(whole(15), [((716, 715),), ((716, 715),), ((16, 15),)])[2] != [], "two of three do")
+code_, run_, rows_ = loads_pair([()] * 3, whole(715))
+check(run_["loads"] is None and rows_ and rows_[0][0] == "owed" and "not judged" in rows_[0][1],
+      "no load on a side is said, never a pass: %s" % rows_)
+
+seen_memory = []
+with contextlib.redirect_stdout(io.StringIO()):
+    real_locked = m.pair_locked
+    try:
+        m.pair_locked = lambda a, label, body: seen_memory.append(a.memory_rise_mb) or 0
+        m.main(["pair", "--base", "B", "--cand", "C", "--work", "W", "--memory-rise-mb", "48"])
+    except SystemExit:
+        pass  # refused by the command line: the check below says so
+    finally:
+        m.pair_locked = real_locked
+check(seen_memory == [48.0], "the command line takes the ceiling: %s" % seen_memory)
+
+
+# So do the late pictures (a count): worse only in all three rounds.
+def late(rounds_of):
+    fake_ = Fake(lambda side, r, n, a: {})
+
+    def starter_(command, env, log_path):
+        started = fake_(command, env, log_path)
+        run_folder = pathlib.Path(command[command.index("--work") + 1])
+        number = int(re.search(r"r(\d+)-a", str(run_folder)).group(1))
+        if command[command.index("--bin") + 1] == "CAND" and rounds_of[number - 1]:
+            log = next(run_folder.rglob("run.log"))
+            log.write_text(log.read_text(encoding="utf-8").replace("missed=0", "missed=3"), encoding="utf-8")
+        return started
+    folder_ = pathlib.Path(tempfile.mkdtemp())
+    calibrate(folder_ / "gate-runs" / "pair-bands.tsv", **BANDS)
+    args_ = args_for(folder_ / "work", folder_ / "gate-runs" / "pair-bands.tsv", verdict="median-times", floor_ms=0.1)
+    with contextlib.redirect_stdout(io.StringIO()):
+        code_, _ = m.pair_body(args_, starter_, TABLES, lambda: datetime.datetime(2026, 11, 30, 12, 0))
+    return code_, json.loads((folder_ / "work" / "result.json").read_text(encoding="utf-8"))["runs"]["d3d12"]["figures"]["late_per_min"]
+
+
+for rounds_of, want in (((True, True, False), "ok"), ((True, True, True), "worse")):
+    code, figure_ = late(rounds_of)
+    check(figure_["verdict"] == want and (code == 1) == (want == "worse"),
+          "the landing's pair: late pictures keep their rule %s: %s %s" % (rounds_of, code, figure_))
+with contextlib.redirect_stdout(io.StringIO()):
+    seen_pair = []
+    real_pair = m.pair_locked
+    try:
+        m.pair_locked = lambda a, label, body: seen_pair.append(a) or 0
+        m.main(["pair", "--base", "B", "--cand", "C", "--runs", "d3d12", "--work", "W", "--pending", "P", "--verdict", "median-times",
+                "--floor-ms", "0.1"])
+    except SystemExit:
+        pass  # refused by the command line: the check below says so
+    finally:
+        m.pair_locked = real_pair
+check([(a.verdict, a.floor_ms) for a in seen_pair] == [("median-times", 0.1)], "the command line takes median-times: %s" % seen_pair)
 
 # ================= No calibration line: no-baseline, it passes =================
 code, said, fake, result, out, folder = go(slow_always)
@@ -561,6 +860,15 @@ try:
 finally:
     m.pair_body = real
 check(code == 0 and seen == [True] and not free.exists(), "the lock is held while the pair runs and freed after: %s %s" % (seen, free.exists()))
+given = []
+try:
+    m.pair_body = lambda a, *rest: (given.append(a.verdict) or (0, "ran"))
+    with contextlib.redirect_stdout(io.StringIO()):
+        for more in ([], ["--verdict", "median"]):
+            m.main(["pair", "--base", "B", "--cand", "C", "--work", str(pathlib.Path(tempfile.mkdtemp()) / "w"), "--lock", str(free)] + more)
+finally:
+    m.pair_body = real
+check(given == ["every", "median"], "--verdict: every unless it is given as median: %s" % given)
 
 if failures:
     print("pair_test.py: FAILED:\n  " + "\n  ".join(failures))

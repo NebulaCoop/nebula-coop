@@ -13,6 +13,8 @@
 #include "Game/Util/SoundUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
 #include "Game/Util/SystemUtil.hpp"
+#include "Game/Util/MessageTag.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include "Game/Util/TextString.hpp"
 #include <cstring>
 #include <Game/Ui/Layout.hpp>
@@ -51,29 +53,12 @@ namespace {
     const s32 cHoldFrames = 270;
     const s32 cHoldFramesQueued = 180;  // when another one waits
 
-    // The game's message tags, as MessageData holds them natively: 0x1A, the tag's byte length and group as two
-    // bytes, the tag id, then 16-bit parameters (an 8-bit one in the high byte).
-    char16_t* addFontSizeTag(char16_t* pDst, u16 size) {
-        pDst[0] = 0x1A;
-        pDst[1] = static_cast< char16_t >(6 | (4 << 8));
-        pDst[2] = size;  // 0: three quarters, 1: the box's size
-        return pDst + 3;
-    }
-
-    char16_t* addColorTag(char16_t* pDst, u8 color) {
-        pDst[0] = 0x1A;
-        pDst[1] = static_cast< char16_t >(8 | (0xFF << 8));
-        pDst[2] = 0;
-        pDst[3] = static_cast< char16_t >(color << 8);  // the game's text colours: 0 white, 4 gold
-        return pDst + 4;
-    }
-
-    char16_t* addString(char16_t* pDst, const char16_t* pSrc) {
-        while (*pSrc != 0) {
-            *pDst++ = *pSrc++;
-        }
-        *pDst = 0;
-        return pDst;
+    // The game's size and colour tags as records: the size is the tag (0: three quarters, 1: the box's size), the colour
+    // the system group's tag 0 with the colour in its parameter's high byte (the game's text colours: 0 white, 4 gold).
+    void addSizeAndColor(TextRunBuffer& rText, u16 size, u8 color) {
+        rText.addTag(MessageTagGroup_FontSize, size, nullptr, 0);
+        const u16 param = static_cast< u16 >(color << 8);
+        rText.addTag(MessageTagGroup_System, 0, &param, 1);
     }
 
     Ui::TextBox* asTextBox(Ui::Pane* pPane) {
@@ -194,8 +179,8 @@ void NebulaAchievementToast::init(const TableIter& /*rIter*/) {
         }
         for (u32 i = 0; i < materialNum; i++) {
             if (pMaterials[i] != nullptr) {
-                NebulaColor16 color = pMaterials[i]->GetStageColor(1);
-                color.a = 235;
+                Ui::StageColor color = pMaterials[i]->GetStageColor(1);
+                color.a = 235.0f / 255.0f;
                 pMaterials[i]->SetStageColor(1, color);
             }
         }
@@ -215,10 +200,11 @@ void NebulaAchievementToast::loadTextures() {
         const NebulaAchievementIcon* pIcon = NebulaAchievements::getIconTexture(i);
         if (pIcon->mLayoutArchive) {
             LayoutHolder* pHolder = MR::createAndAddLayoutHolder(pIcon->mArchive);
-            void* pTpl = pHolder != nullptr ? pHolder->GetResource('timg', pIcon->mTexture, nullptr) : nullptr;
-            if (pTpl != nullptr) {
+            u32 bytes = 0;
+            void* pTpl = pHolder != nullptr ? pHolder->GetResource('timg', pIcon->mTexture, &bytes) : nullptr;
+            if (const void* pChecked = pTpl != nullptr ? Ui::TexMap::CheckFile(pTpl, bytes, pIcon->mTexture) : nullptr) {
                 mTextures[i] = new Ui::TexMap();
-                mTextures[i]->ReplaceImage(pTpl, 0);
+                mTextures[i]->ReplaceImage(pChecked, 0);
             }
         } else if (MR::isExistResourceInArc(pIcon->mArchive, pIcon->mTexture)) {
             mTextures[i] = MR::createLytTexMap(pIcon->mArchive, pIcon->mTexture);
@@ -325,10 +311,11 @@ void NebulaAchievementToast::setIcon(const NebulaAchievementIcon* pIcon, f32* pW
         return;
     }
 
-    // A glyph (or a texture that is missing: the Power Star).
-    char16_t picture[8];  // one picture font tag (3 units) and the terminator
-    MR::addPictureFontTag(picture, pIcon != nullptr && pIcon->mGlyph != 0 ? pIcon->mGlyph : '7');
-    MR::setTextBoxMessageRecursive(this, "ConfirmU", picture);
+    // A glyph (or a texture that is missing: the Power Star): the picture font's tag, its number the code less '0'.
+    const s32 code = pIcon != nullptr && pIcon->mGlyph != 0 ? pIcon->mGlyph : '7';
+    TextRunBuffer picture;
+    picture.addTag(MessageTagGroup_Picture, static_cast< u16 >(code - '0'), nullptr, 0);
+    MR::setTextBoxMessageRecursive(this, "ConfirmU", picture.view());
     fitText(mGlyph, cIconSize, 0.0f, pWidth, pHeight);
     mGlyph->mTranslate = Vec3f(-*pWidth * 0.5f, *pHeight * 0.5f, 0.0f);
     mGlyph->SetVisible(true);
@@ -337,20 +324,25 @@ void NebulaAchievementToast::setIcon(const NebulaAchievementIcon* pIcon, f32* pW
     }
 }
 
+void NebulaAchievementToast::makeText(TextRunBuffer* pText, const TextRuns& rHeading, const TextRuns& rName) {
+    pText->clear();
+    addSizeAndColor(*pText, 0, 4);
+    pText->addRuns(rHeading);
+    pText->addCode(u'\n');
+    addSizeAndColor(*pText, 1, 0);
+    pText->addRuns(rName);
+}
+
 void NebulaAchievementToast::start(const char16_t* pName, const NebulaAchievementIcon* pIcon) {
-    // The heading and the name, each after its size and colour tags, with the line break between and the terminator.
-    MR::Text16 heading;
-    const u32 headingLength = static_cast< u32 >(NebulaUi::getText(heading, "AchievementGet"));
-    MR::Text16 text;
-    char16_t* const pBegin = text.room(3 + 4 + headingLength + 1 + 3 + 4 + static_cast< u32 >(MR::textLength(pName)) + 1);
-    char16_t* pText = addFontSizeTag(pBegin, 0);
-    pText = addColorTag(pText, 4);
-    pText = addString(pText, heading.c_str());
-    pText = addString(pText, u"\n");
-    pText = addFontSizeTag(pText, 1);
-    pText = addColorTag(pText, 0);
-    addString(pText, pName);
-    MR::setTextBoxMessageRecursive(this, "ConfirmC", pBegin);
+    MR::Text16 headingText;
+    NebulaUi::getText(headingText, "AchievementGet");
+    TextRunBuffer heading;
+    heading.addUnits(headingText.c_str());
+    TextRunBuffer name;
+    name.addUnits(pName);
+    TextRunBuffer text;
+    makeText(&text, heading.view(), name.view());
+    MR::setTextBoxMessageRecursive(this, "ConfirmC", text.view());
 
     f32 textWidth, textHeight, iconWidth, iconHeight;
     setIcon(pIcon, &iconWidth, &iconHeight);
@@ -380,17 +372,17 @@ void NebulaAchievementToast::start(const char16_t* pName, const NebulaAchievemen
 }
 
 // `rise` 0: just below the screen's bottom edge; 1: `cMargin` above it, as far in from the right edge. The canvas
-// rules move the branch to the real edges at any aspect ratio. The game draws its 2D for a 16:9 picture: a pane that
-// adjusts its location (this window, as the HUD's) is drawn three quarters as wide as its units, so its width and its
-// horizontal margin count in those units.
+// rules move the branch to the real edges at any aspect ratio. The window is placed in the root's units, the layout's
+// authored ones; a pane that adjusts its location (this window, as the HUD's) is square, so its width and its
+// horizontal margin, which are square, count three quarters as much there.
 void NebulaAchievementToast::place(f32 rise, f32 alpha, f32 iconScale) {
     Ui::Pane* pRoot = getLayoutManager()->mLayout->mpRootPane;
-    const f32 adjust = mToast->IsLocationAdjust() && MR::isScreen16Per9() ? 0.75f : 1.0f;
+    const f32 adjust = mToast->IsLocationAdjust() ? Ui::cSquareToAuthored : 1.0f;
     const f32 width = mWidth * cScale * adjust;
     const f32 height = mHeight * cScale;
     const f32 bottom = -pRoot->mSize.height * 0.5f;
     mToast->mTranslate.x = pRoot->mSize.width * 0.5f - cMargin * adjust - width * 0.5f;
     mToast->mTranslate.y = bottom - height * 0.5f + rise * (height + cMargin);
-    mToast->mAlpha = static_cast< u8 >(255.0f * clamp01(alpha) + 0.5f);
+    mToast->SetAlpha(clamp01(alpha));
     mIcon->mScale = Vec2f(iconScale, iconScale);
 }

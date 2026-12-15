@@ -35,7 +35,8 @@ public:
     // 1 the motion, 2 the reactive mask, 3 the reactive mask and the effects layer, 4 the motion target there but not
     // written (a draw sharing the motion draws' pass).
     // A texture target's form is noted the first time a run draws it (note_target_drawn): the forms a target pass has drawn
-    // are the ones prepared ahead (the targets file).
+    // are the ones prepared ahead (the targets file). A pipeline not made yet is never built here (missing): null, and the
+    // draw is left out of this picture.
     gpu::Pipeline* get(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux) {
         const std::uint32_t key = key_of(variant, aux);
         const bool target = target_form(variant, aux);
@@ -49,7 +50,7 @@ public:
                 return found;
             }
         }
-        gpu::Pipeline* made = create_now(id, entry, variant, aux);
+        gpu::Pipeline* made = missing(id, entry, variant, aux);
         if (made != nullptr && target) {
             note_target_drawn(id, entry, variant, aux);
         }
@@ -63,27 +64,43 @@ public:
     };
     // Queues each entry for every target kind and aux set of the settings, for the background threads: with `motion`, the
     // aux a scene draw of its state can take (scene_aux; 4 for every other with `one_pass`, 3 only with `layer`), and while
-    // the wide variant is listed the narrow variant's left for after the first scene (defer). The jobs are made before
+    // the wide variant is listed the narrow variant's left for a load's wait (defer). The jobs are made before
     // the queue's lock is taken, and the queue takes them all at once.
     void prepare(const std::vector<Prepared>& entries, const std::vector<unsigned>& variants, bool motion, bool layer,
                  bool one_pass);
     [[nodiscard]] std::uint32_t pending() const noexcept { return pending_.load(std::memory_order_relaxed); }
+    // The forms left for a load's wait (left_jobs_): queued, and taken by a worker that has not finished them yet.
+    [[nodiscard]] std::uint32_t later() const noexcept { return later_.load(std::memory_order_acquire); }
     // Whether the cache the driver took holds the start's whole set, made by an earlier run of these programs at these
     // settings (the targets file, decide_warm): each of its pipelines is then a load from the cache, not a compile, and
     // nothing need wait for the workers. False until the first worker has looked, and where the renderer keeps no cache
     // file of its own (Direct3D 11, Metal: the driver's or the system's own cache, which no file here describes).
     [[nodiscard]] bool warm() const noexcept { return warm_.load(std::memory_order_acquire); }
     [[nodiscard]] std::uint64_t created() const noexcept { return created_.load(std::memory_order_relaxed); }
-    // Pipelines a draw wanted before the background had them: the cook's list missed them.
-    [[nodiscard]] std::uint64_t misses() const noexcept { return misses_; }
+    // Pipelines a draw wanted before the workers had made them (missing): each form once, a timeline event each.
+    [[nodiscard]] std::uint64_t misses() const noexcept { return misses_.load(std::memory_order_relaxed); }
+    // While the game's load waits for its pipelines (the host's NEBULA_OPTION_SCENE_PIPELINES): the workers at the normal
+    // priority, not the lowest, and the forms left for a load (left_jobs_) taken, behind the queue; at no other time. Any
+    // thread. A worker that took a left form before the flag fell finishes it: the load waits for later() too.
+    void set_hurried(bool hurried) noexcept;
+    // Runs of fixed steps (NEBULA_EXT_FIXED_STEPS): a draw whose pipeline is missing waits for the worker that makes it, so a
+    // picture holds every draw whatever the workers' pace and two runs draw alike. The render thread, each frame.
+    void set_wait_for_missing(bool wait) noexcept { wait_for_missing_.store(wait, std::memory_order_relaxed); }
+    // The workers hurried until every queued job (pending()) and every left form (later()) is made, or the workers stop
+    // (the render thread, drain_pipelines).
+    void drain();
+    // A pipeline the game registered, handed over once when the render thread first queues it. The cook's list
+    // (NebulaData/Pipelines.bin) is registered at boot: one registered after the first picture with a scene is not in it, and
+    // its record is logged for crates/nebula-import/data/site_pipelines.txt.
+    void note_registered(const PipelineEntry& entry);
     [[nodiscard]] std::uint64_t failures() const noexcept { return failures_.load(std::memory_order_relaxed); }
-    // The texture target forms left to the cache at the start (left_to_cache) are made after the first picture with a scene in
-    // it is shown, behind every other job, so the first target pass that draws one finds it made: scene_drawn from the walk
-    // that draws a scene, picture_shown from each present.
+    // Play begins at the first picture with a scene in it (scene_drawn from the walk that draws a scene, picture_shown from
+    // each present): from then a registration or a miss is logged (note_registered, missing), and a Present that waits for a
+    // creation (present_gate.h) while no load waits.
     void scene_drawn() noexcept { scene_drawn_.store(true, std::memory_order_relaxed); }
     void picture_shown() noexcept {
         if (scene_drawn_.load(std::memory_order_relaxed) && !scene_shown_.load(std::memory_order_relaxed)) {
-            release_left();
+            enter_play();
         }
     }
 
@@ -101,6 +118,8 @@ private:
     struct Page {
         std::array<std::array<std::atomic<gpu::Pipeline*>, kKeys>, 1u << kPageBits> rows{};
         std::array<std::atomic<std::uint8_t>, 1u << kPageBits> drawn{};  // the id's texture target form has been drawn this run
+        // A draw has found the cell empty (missing): one bit for each key, so a form is counted and queued once.
+        std::array<std::array<std::atomic<std::uint32_t>, kKeys / 32u>, 1u << kPageBits> missed{};
     };
     // A texture target's form: the one kind of pipeline prepared ahead only when the targets file says it is used.
     [[nodiscard]] static constexpr bool target_form(unsigned variant, unsigned aux) noexcept {
@@ -122,14 +141,25 @@ private:
         std::shared_ptr<const PipelineEntry> entry;  // shared by the entry's jobs
         unsigned variant, aux;
         bool optimize = false;  // a draw's quickly linked pipeline, to be replaced by the optimised link
-        bool deferred = false;  // a form left out of the start's set, made after the first scene is shown (defer)
+        bool deferred = false;  // a form left out of the start's set, made while a load waits (defer)
+        bool urgent = false;    // a draw's miss: at the queue's front, built at the normal priority (missing)
     };
     // A form the start's set leaves out (a texture target form no run has drawn; any other kind a caller decides the same way):
-    // queued in left_jobs_, made by a worker once jobs_ is empty and a scene has been shown, or by the draw that first needs it if
-    // that comes sooner (the deferred job then finds its cell filled). A deferred job is not deferred again.
+    // queued in left_jobs_, made by a worker while a load waits (hurried) once jobs_ is empty, or at the queue's front when a
+    // draw needs it first (missing; the deferred job then finds its cell filled). A deferred job is not deferred again.
     void defer(const Job& job) noexcept;
-    void release_left() noexcept;
-    gpu::Pipeline* create_now(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux);
+    // The first picture with a scene (picture_shown): scene_shown_, and the present gate's play (present_gate.h).
+    void enter_play() noexcept;
+    // A draw's pipeline that is not made: never built on the draw's thread. The first time a form is missed it is counted and
+    // recorded (timeline PipelineMissed), and either linked at once from parts (build_fast: Vulkan with graphics pipeline
+    // libraries, the optimised link queued behind) or queued at the front of the workers' queue as an urgent job. Null then,
+    // and the draw is left out until a later picture finds the cell filled; with wait_for_missing_, and before play (no
+    // picture with a scene yet), the draw waits for the urgent job instead. Refused forms are null at once.
+    gpu::Pipeline* missing(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux);
+    // The first draw that missed `form` (its urgent_ entry made under lock_ with the bit): counted, recorded, logged once a
+    // scene has been shown, then linked and published, or queued at the front. Erases the urgent_ entry when nothing is queued.
+    void note_missed(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux, std::uint64_t form,
+                     std::atomic<gpu::Pipeline*>& at);
     std::atomic<gpu::Pipeline*>* cell(std::uint64_t id, unsigned variant, unsigned aux);
     void refuse(std::uint64_t id, const PipelineEntry& entry, unsigned variant, unsigned aux);
     // Why a build returned null: the driver refused the pipeline, the device ran out of memory, or the device was lost.
@@ -164,8 +194,8 @@ private:
     void worker();
 
     // The texture targets' forms (target_form). Every one prepared and published is in the driver cache, which a later run
-    // loads; a form no target pass has drawn is then left out of the start's set and made after the first scene is shown
-    // (left_jobs_), or by the draw that first needs it if that comes sooner, a load from the cache, not a compile. The file beside the cache keeps both sets and the hash of the cache data they go with: a cache
+    // loads; a form no target pass has drawn is then left out of the start's set and made while a load waits
+    // (left_jobs_), or at the front of the queue when a draw needs it first, a load from the cache, not a compile. The file beside the cache keeps both sets and the hash of the cache data they go with: a cache
     // the driver refused, written by another run, or holding other programs names nothing, and every form is prepared.
     bool targets_open();
     // warm(): the targets file names the cache data the driver took, was written after the start's set of a run drained,
@@ -202,10 +232,16 @@ private:
     std::mutex lock_;
     std::condition_variable wake_;
     std::deque<Job> jobs_;
-    // The forms left to the cache, taken by a worker only when jobs_ is empty and scene_shown_ is set (under lock_). Not counted
-    // in pending_: the first drain (drained) is the start's set alone.
+    // The forms left for a load, taken by a worker only when jobs_ is empty and hurried_ is set (under lock_). Not counted
+    // in pending_: the first drain (drained) is the start's set alone. later_: queued there or taken and not finished (raised
+    // under lock_ with each push, lowered when a deferred job ends).
     std::deque<Job> left_jobs_;
+    std::atomic<std::uint32_t> later_{0u};
     std::atomic<bool> scene_drawn_{false}, scene_shown_{false};
+    std::atomic<bool> hurried_{false}, wait_for_missing_{false};
+    // The forms (id << 9 | key) of the urgent jobs queued and not finished (under lock_); made_ is told when one finishes.
+    std::unordered_set<std::uint64_t> urgent_;
+    std::condition_variable made_;
     std::unordered_set<std::uint64_t> refused_;  // the driver said no: asked once
     // Program pairs (vertex and pixel ids mixed) the driver refused, and how often: a compiler that cannot take a pair's
     // code refuses it in every state, and each try is a whole compile (hundreds of milliseconds on a phone's draw).
@@ -219,12 +255,14 @@ private:
     std::vector<gpu::PipelineRef> owned_;
     std::atomic<std::uint32_t> pending_{0u};
     std::atomic<std::uint64_t> created_{0u}, failures_{0u};
-    std::atomic<std::uint64_t> misses_{0u};  // the render thread counts, a worker reports
+    std::atomic<std::uint64_t> misses_{0u};  // the draw's thread counts (missing), a worker reports (drained)
     unsigned workers_ = 0u;
     std::atomic<bool> unsaved_{false};  // a pipeline was made since the cache was last written
     std::atomic<bool> reported_{false};
     std::chrono::steady_clock::time_point started_{};
     bool quit_ = false;
+    // From the start of a stop to its end: every worker is raised (shutdown), and none lowers itself again (worker).
+    std::atomic<bool> stopping_{false};
 };
 
 

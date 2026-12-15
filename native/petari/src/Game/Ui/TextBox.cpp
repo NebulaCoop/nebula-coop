@@ -8,6 +8,7 @@
 #include "Game/Ui/ResFont.hpp"
 #include "Game/Ui/WideTextWriter.hpp"
 #include "Game/System/NebulaArena.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include <cstdio>
 
 extern "C" {
@@ -15,33 +16,34 @@ extern "C" {
 
 namespace {
 
-    inline u8 ClampColor(s16 colVal) {
+    inline u8 ClampColor(s32 colVal) {
         return u8(colVal < 0 ? 0 : (colVal > 255 ? 255 : colVal));
     }
 
-    Color8 GetColor(const NebulaColor16& src) {
+    Color8 GetColor(const Ui::StageColor& src) {
         NebulaColor8 dst;
-        dst.r = ClampColor(src.r);
-        dst.g = ClampColor(src.g);
-        dst.b = ClampColor(src.b);
-        dst.a = ClampColor(src.a);
+        dst.r = ClampColor(Ui::StageColorInt(src.r));
+        dst.g = ClampColor(Ui::StageColorInt(src.g));
+        dst.b = ClampColor(Ui::StageColorInt(src.b));
+        dst.a = ClampColor(Ui::StageColorInt(src.a));
         return Color8(dst);
     }
 };  // namespace
 namespace Ui {
     TextBox::TextBox(Layout& rLayout, const UiPaneData* pRes, const ResBlockSet& resBlockSet) : Pane(rLayout, pRes, resBlockSet) {
         const UiTextBoxData* const pBlock = resBlockSet.At< UiTextBoxData >(pRes->mPayload);
-        u32 allocStrBufLen = pBlock->mBufferBytes / sizeof(char16_t);
-        if (allocStrBufLen > 0) {
-            allocStrBufLen -= 1;
+        // The layout's room in bytes holds the text's units and a terminator.
+        u32 room = pBlock->mBufferBytes / sizeof(char16_t);
+        if (room > 0) {
+            room -= 1;
         }
 
-        Init(allocStrBufLen);
+        Init(room);
 
-        if (pBlock->mTextBytes >= sizeof(char16_t) && mTextBuf) {
+        // The layout's own text is plain (the cook refuses a message tag there, ui_layout.rs).
+        if (pBlock->mTextBytes >= sizeof(char16_t)) {
             const char16_t* const pBlockText = resBlockSet.At< char16_t >(pBlock->mText);
-            const u32 resStrLen = static_cast< u32 >(pBlock->mTextBytes / sizeof(char16_t) - 1);
-            SetString(pBlockText, 0, resStrLen);
+            SetString(pBlockText, static_cast< u32 >(pBlock->mTextBytes / sizeof(char16_t) - 1));
         }
 
         for (int i = 0; i < 2; ++i) {
@@ -73,10 +75,10 @@ namespace Ui {
         mpMaterial = rLayout.NewInArena< Material >(resBlockSet.MaterialAt(pBlock->mMaterial), resBlockSet);
     }
 
-    void TextBox::Init(u32 allocStrLen) {
-        mTextBuf = 0;
-        mTextBufBytes = 0;
-        mTextLen = 0;
+    void TextBox::Init(u32 room) {
+        mTextRoom = room;
+        mRuns = nullptr;
+        mRunsView = TextRuns::none();
         mpFont = 0;
         mFontSize = Size(0, 0);
         SetTextPositionH(1);
@@ -85,15 +87,11 @@ namespace Ui {
         mCharSpace = 0;
         mpTagProcessor = 0;
         memset(&mBits, 0, sizeof(mBits));
-
-        if (allocStrLen > 0) {
-            AllocStringBuffer(allocStrLen);
-        }
     }
 
     TextBox::~TextBox() {
         SetFont(nullptr);
-        FreeStringBuffer();
+        delete mRuns;
     }
 
     const Color8 TextBox::GetVtxColor(u32 idx) const {
@@ -133,7 +131,7 @@ namespace Ui {
     }
 
     void TextBox::DrawSelf(const DrawInfo& drawInfo) {
-        if (!mTextBuf || !mpFont || !mpMaterial) {
+        if (mTextRoom == 0 || !mpFont || !mpMaterial) {
             return;
         }
 
@@ -143,21 +141,25 @@ namespace Ui {
 
         Rect textRect = GetTextDrawRect(&writer);
 
-        Color8 topCol = detail::MultipleAlpha(mTextColors[0], mGlbAlpha);
-        Color8 btmCol = detail::MultipleAlpha(mTextColors[1], mGlbAlpha);
-        writer.SetGradationMode(topCol != btmCol ? CharWriter::GRADMODE_V : CharWriter::GRADMODE_NONE);
-        writer.SetTextColor(topCol, btmCol);
-        Color8 minCol = GetColor(mpMaterial->GetStageColor(0));
-        Color8 maxCol = GetColor(mpMaterial->GetStageColor(1));
-        writer.SetColorMapping(minCol, maxCol);
-        writer.Setup();
+        SetupTextColors(&writer);
 
         writer.SetCursor(textRect.left, textRect.top);
-        writer.Print(mTextBuf, mTextLen);
+        writer.PrintRuns(mRunsView, TextRunReader::begin(), TextRunReader::end(mRunsView));
+    }
+
+    void TextBox::SetupTextColors(WideTextWriter* pWriter) const {
+        Color8 topCol = detail::MultipleAlpha(mTextColors[0], mGlbAlpha);
+        Color8 btmCol = detail::MultipleAlpha(mTextColors[1], mGlbAlpha);
+        pWriter->SetGradationMode(topCol != btmCol ? CharWriter::GRADMODE_V : CharWriter::GRADMODE_NONE);
+        pWriter->SetTextColor(topCol, btmCol);
+        Color8 minCol = GetColor(mpMaterial->GetStageColor(0));
+        Color8 maxCol = GetColor(mpMaterial->GetStageColor(1));
+        pWriter->SetColorMapping(minCol, maxCol);
+        pWriter->Setup();
     }
 
     void TextBox::PrintSilent() {
-        if (!mTextBuf || !mpFont || !mpMaterial) {
+        if (mTextRoom == 0 || !mpFont || !mpMaterial) {
             return;
         }
 
@@ -167,67 +169,50 @@ namespace Ui {
         Rect textRect = GetTextDrawRect(&writer);
 
         writer.SetCursor(textRect.left, textRect.top);
-        writer.Print(mTextBuf, mTextLen);
+        writer.PrintRuns(mRunsView, TextRunReader::begin(), TextRunReader::end(mRunsView));
     }
 
-    u32 TextBox::GetStringBufferLength() const {
-        if (mTextBufBytes == 0) {
+    void TextBox::GrowTextRoom(u32 units) {
+        if (units > mTextRoom) {
+            mTextRoom = units;
+        }
+    }
+
+    u32 TextBox::SetString(const char16_t* pText) {
+        return SetString(pText, MR::textLength(pText));
+    }
+
+    u32 TextBox::SetString(const char16_t* pText, u32 length) {
+        if (mTextRoom == 0) {
             return 0;
         }
 
-        return mTextBufBytes / sizeof(char16_t) - 1;
+        const u32 units = Min< u32 >(length, mTextRoom);
+        // In the arena that holds the box: the text lives as long as the box.
+        if (mRuns == nullptr) {
+            mRuns = new (NebulaArena::findFromRoot(this), 0) TextRunBuffer();
+        }
+        mRuns->clear();
+        mRuns->addUnits(pText, units);
+        UpdateTextRuns();
+
+        return units;
     }
 
-    void TextBox::AllocStringBuffer(u32 len) {
-        if (len == 0) {
+    void TextBox::SetText(const TextRunBuffer& rText) {
+        if (mTextRoom == 0) {
             return;
         }
 
-        u32 chars = len + 1;
-        u32 bytes = chars * sizeof(char16_t);
-
-        if (bytes > mTextBufBytes) {
-            FreeStringBuffer();
-            // In the arena that holds the box: a box grown later (a longer text) keeps its text as long as the box.
-            mTextBuf = new (NebulaArena::findFromRoot(this), 0) char16_t[chars];
-
-            if (mTextBuf != NULL) {
-                mTextBufBytes = bytes;
-            }
+        if (mRuns == nullptr) {
+            mRuns = new (NebulaArena::findFromRoot(this), 0) TextRunBuffer();
         }
+        mRuns->assign(rText);
+        UpdateTextRuns();
     }
 
-    void TextBox::FreeStringBuffer() {
-        if (mTextBuf == NULL) {
-            return;
-        }
-
-        Layout::FreeMemory(mTextBuf);
-        mTextBuf = NULL;
-        mTextBufBytes = 0;
-    }
-
-    u32 TextBox::SetString(const char16_t* pStr, u32 pos) {
-        return SetString(pStr, pos, MR::textLength(pStr));
-    }
-
-    u32 TextBox::SetString(const char16_t* pStr, u32 pos, u32 len) {
-        if (mTextBuf == NULL) {
-            return 0;
-        }
-
-        const u32 maxlen = GetStringBufferLength();
-        if (pos >= maxlen) {
-            return 0;
-        }
-
-        const u32 chars = Min< u32 >(len, maxlen - pos);
-        memcpy(&mTextBuf[pos], pStr, chars * sizeof(char16_t));
-
-        mTextLen = pos + chars;
-        mTextBuf[mTextLen] = u'\0';
-
-        return chars;
+    void TextBox::UpdateTextRuns() {
+        mRunsView = mRuns != nullptr ? mRuns->view() : TextRuns::none();
     }
 
     void TextBox::SetFont(const Font* pFont) {
@@ -249,6 +234,15 @@ namespace Ui {
     const Rect TextBox::GetTextDrawRect(WideTextWriter* pWriter) const {
         Rect rect;
 
+        // A number stays on one line, however many digits a mod's counters reach.
+        SetupTextWriter(pWriter, MR::isRunsNumber(mRunsView));
+
+        pWriter->CalcRunsRect(&rect, mRunsView, TextRunReader::begin(), TextRunReader::end(mRunsView));
+
+        return PlaceTextRect(rect);
+    }
+
+    void TextBox::SetupTextWriter(WideTextWriter* pWriter, bool isNumber) const {
         pWriter->SetCursor(0.0f, 0.0f);
 
         pWriter->SetFont(*mpFont);
@@ -257,23 +251,17 @@ namespace Ui {
         pWriter->SetLineSpace(mLineSpace);
         pWriter->SetCharSpace(mCharSpace);
 
-        // A number stays on one line, however many digits a mod's counters reach.
-        bool isNumber = mTextLen > 0;
-        for (u32 i = 0; i < mTextLen && isNumber; i++) {
-            isNumber = mTextBuf[i] >= L'0' && mTextBuf[i] <= L'9';
-        }
         pWriter->SetWidthLimit(isNumber ? cWidthUnlimited : GetDrawSize().width);
         pWriter->SetDrawFlag(MakeDrawFlag());
 
         if (mpTagProcessor != NULL) {
             pWriter->SetTagProcessor(mpTagProcessor);
         }
+    }
 
-        pWriter->CalcStringRect(&rect, mTextBuf, mTextLen);
-
+    Rect TextBox::PlaceTextRect(Rect rect) const {
         const Vec2f base = GetVtxPos();
         rect.MoveTo(base.x + (GetDrawSize().width - rect.GetWidth()) * GetTextMagH(), base.y + (GetDrawSize().height - rect.GetHeight()) * GetTextMagV());
-
         return rect;
     }
 

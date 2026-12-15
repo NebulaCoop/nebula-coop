@@ -15,6 +15,9 @@ tour runs on that disc's game.pak, whose data (text, layouts, fonts) is its own.
 With a window size, every stop plays in a window of that size: the game runs the actors the picture shows (its
 clipping follows the picture's shape), so the PC's steps can match a device's only at the device's screen size.
 
+With paths (the harness's "paths", FRAME-MODEL 2.7.4), every stop carries it, the plan otherwise the same: "new <groups>"
+is the gate's second run of the stops, whose pictures paths/<renderer> holds to the normal run's (tools/gate/both_paths.py).
+
     python -X utf8 -I tools/gate/gate_tour.py OUT [--disc DISC] [STAGE SCENARIO ...]
 """
 import json
@@ -51,7 +54,12 @@ def stops_with_save():
     return out
 
 
-def test_for(index, stage, scenario, disc=None, window=None):
+def test_names():
+    """The US tour's test names NNN-Stage-N, in the list's order (a disc's tests carry its prefix besides)."""
+    return ["%03d-%s-%d" % (i + 1, stage, scenario) for i, stage, scenario in stops()]
+
+
+def test_for(index, stage, scenario, disc=None, window=None, paths=None):
     r = random.Random(20261116 + index)
     steps = [{"at": 30, "picture": "arrive"}]
     at = 40
@@ -83,10 +91,12 @@ def test_for(index, stage, scenario, disc=None, window=None):
         test["disc"] = disc
     if window:
         test["window"] = [int(window[0]), int(window[1])]
+    if paths:
+        test["paths"] = paths
     return name, test
 
 
-def write(out, only=None, disc=None, window=None):
+def write(out, only=None, disc=None, window=None, paths=None):
     """Writes the tour (or the stops named in only, as "Stage scenario") under out, for disc when given (else the
     run's own pak), in a window of that size when given; returns its suite.json."""
     out = pathlib.Path(out)
@@ -95,7 +105,7 @@ def write(out, only=None, disc=None, window=None):
     for index, stage, scenario in stops():
         if want is not None and (stage, str(scenario)) not in want:
             continue
-        name, test = test_for(index, stage, scenario, disc, window)
+        name, test = test_for(index, stage, scenario, disc, window, paths)
         folder = out / name
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "test.json").write_text(json.dumps(test, indent=2) + "\n", encoding="utf-8")

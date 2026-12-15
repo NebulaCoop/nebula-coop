@@ -18,6 +18,7 @@ extern const unsigned char galaxy_post_ffx_fsr1_h[];
 extern const unsigned char galaxy_post_game_bloom_hlsl[];
 extern const unsigned char galaxy_post_ambient_occlusion_hlsl[];
 extern const unsigned char galaxy_post_scene_camera_hlsl[];
+extern const unsigned char galaxy_post_compose_rows_hlsl[];
 extern const unsigned char galaxy_post_sgsr2_hlsl[];
 }  // namespace galaxy::render
 
@@ -42,6 +43,30 @@ V main(uint id : SV_VertexID) {
          : transform == 8u ? float2(1 - t.y, t.x)
          : t;
     return o;
+}
+)HLSL";
+
+// The platform overlay over the picture (render/touch_overlay.h, G10.12: the touch controls), drawn with PresentVs into each
+// piece's rectangle and blended source-over: straight-alpha RGBA8 in sRGB, read from the piece's place in the sheet (`view`:
+// the view's size in its pixels; `shift`: the place less the piece's place in the view; `lo`, `hi`: the piece's first and
+// last texel centres in the sheet, so filtering never reads a neighbour; `texel`: 1 over the sheet's size). On an HDR10
+// swap chain (`paper_white` above 0, in nits) its colour is taken to linear light, BT.2020 and PQ at the paper white, the
+// picture's own encoding there.
+constexpr char kOverlayPs[] = R"HLSL(
+cbuffer C : register(b0) { uint transform; float paper_white; float2 view; float2 shift; float2 lo; float2 hi; float2 texel; };
+Texture2D t : register(t0);
+SamplerState s : register(s0);
+struct V { float4 pos:SV_Position; float2 uv:TEXCOORD0; };
+float4 main(V v) : SV_Target {
+    float4 c = t.Sample(s, clamp(v.uv * view + shift, lo, hi) * texel);
+    if (paper_white > 0.0) {
+        float3 lin = lerp(c.rgb / 12.92, pow((c.rgb + 0.055) / 1.055, 2.4), step(0.04045, c.rgb));
+        float3 wide = float3(dot(float3(0.6274, 0.3293, 0.0433), lin), dot(float3(0.0691, 0.9195, 0.0114), lin),
+                             dot(float3(0.0164, 0.0880, 0.8956), lin));
+        float3 p = pow(max(wide * (paper_white / 10000.0), 0.0), 0.1593017578125);
+        c.rgb = pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    }
+    return c;
 }
 )HLSL";
 
@@ -113,6 +138,13 @@ constexpr RegisterBinding kCameraBindings[] = {{"b0", 0, 0, true}, {"t0", 0, 0},
 
 inline std::string camera_source() {
     return "#define CAMERA_STORAGE_FORMAT 1\n" + annotate(reinterpret_cast<const char*>(galaxy_post_scene_camera_hlsl), kCameraBindings);
+}
+
+// compose_rows.hlsl's registers: u0, the rows ring, a storage buffer in set 0; the constants pushed.
+constexpr RegisterBinding kComposeBindings[] = {{"b0", 0, 0, true}, {"u0", 0, 0}};
+
+inline std::string compose_source() {
+    return annotate(reinterpret_cast<const char*>(galaxy_post_compose_rows_hlsl), kComposeBindings);
 }
 
 inline std::string bloom_source() {

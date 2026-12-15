@@ -105,7 +105,7 @@ void PlayerModel::drawIn(Material* pMaterial, u32 index) {
         const u32 pass = 1u << i;
         if ((mDrawPasses & pass) != 0) {
             if (pass == Pass_ScreenCoordinates) {
-                draw.overrideCoordinate(RenderTexture::idOf(MR::getScreenResTIMG()->image()), MR::getScreenWidth(), NebulaFrameClock::cScreenLines);
+                draw.overrideCoordinate(MR::getScreenTexture().frameTexture().texture, MR::getScreenWidth(), NebulaFrameClock::cScreenLines);
                 continue;
             }
             sendPassState(pass, draw);
@@ -298,6 +298,7 @@ void MarioModelTint::send(MaterialDraw& rDraw) const {
         rDraw.setMaterialColor(0, color1);
         if (hasFog) {
             rDraw.setFog(fogStart, fogEnd, fogNear, fogFar, fogColor);
+            rDraw.setFogAnchor(fogAnchor[0], fogAnchor[1], fogAnchor[2], fogStrength);
         }
         rDraw.applyPass(NEBULA_FORM_PASS_PLAYER_LIGHT);
         break;

@@ -108,8 +108,13 @@ namespace GameAssets {
             const NebulaHostServices* const host = nebula_host();
             void* pData = host->asset_map_private(host->user, entry);
             if (pData != nullptr && sMappedCount == sMappedMax) {
-                sMappedMax = sMappedMax != 0 ? sMappedMax * 2 : 512;
-                sMapped = static_cast< Mapped* >(realloc(sMapped, sizeof(Mapped) * sMappedMax));
+                const u32 max = sMappedMax != 0 ? sMappedMax * 2 : 512;
+                Mapped* const pGrown = static_cast< Mapped* >(realloc(sMapped, sizeof(Mapped) * max));
+                if (pGrown == nullptr) {
+                    NEBULA_PANIC("out of memory for the list of mapped files (%u)", max);
+                }
+                sMapped = pGrown;
+                sMappedMax = max;
             }
             if (pData != nullptr) {
                 Mapped& rMapped = sMapped[sMappedCount++];
@@ -246,13 +251,52 @@ namespace GameAssets {
 
     void holdArchive(const char* pPath, AssetFolder* pFolder, NebulaArena* pArena, bool game) {
         if (sHeldCount == sHeldMax) {
-            sHeldMax = sHeldMax != 0 ? sHeldMax * 2 : 256;
-            sHeld = static_cast< Held* >(realloc(sHeld, sizeof(Held) * sHeldMax));
+            const u32 max = sHeldMax != 0 ? sHeldMax * 2 : 256;
+            Held* const pGrown = static_cast< Held* >(realloc(sHeld, sizeof(Held) * max));
+            if (pGrown == nullptr) {
+                NEBULA_PANIC("out of memory for the list of held archives (%u)", max);
+            }
+            sHeld = pGrown;
+            sHeldMax = max;
         }
         const u32 length = static_cast< u32 >(strlen(pPath));
         char* const pCopy = static_cast< char* >(NebulaArena::alloc(length + 1, 4, pArena));
         memcpy(pCopy, pPath, length + 1);
         sHeld[sHeldCount++] = {hashPath(pPath), pCopy, pFolder, pArena, game};
+    }
+
+    void replaceArchive(const char* pPath, AssetFolder* pFolder, NebulaArena* pArena) {
+        const u32 hash = hashPath(pPath);
+        for (u32 i = 0; i < sHeldCount; i++) {
+            if (sHeld[i].mHash == hash && !sHeld[i].mGame && isSamePath(sHeld[i].mPath, pPath)) {
+                // The path too goes with pArena: the old one's arena may go first.
+                const u32 length = static_cast< u32 >(strlen(pPath));
+                char* const pCopy = static_cast< char* >(NebulaArena::alloc(length + 1, 4, pArena));
+                memcpy(pCopy, pPath, length + 1);
+                sHeld[i] = {hash, pCopy, pFolder, pArena, false};
+                return;
+            }
+        }
+        holdArchive(pPath, pFolder, pArena, false);
+    }
+
+    namespace {
+        u32 sLoadedFiles;
+        u64 sLoadedBytes;
+    }  // namespace
+
+    void loadCounts(u32* pFiles, u64* pBytes) {
+        *pFiles = sLoadedFiles;
+        *pBytes = sLoadedBytes;
+    }
+
+    void readAhead(const char* pPath) {
+        // An archive is one folder whose files lie side by side in the store: the host reads it as one block.
+        const NebulaHostServices* const host = nebula_host();
+        NebulaAssetEntry entry;
+        if (host->asset_read_ahead != nullptr && host->asset_find(host->user, pPath, &entry) != 0) {
+            host->asset_read_ahead(host->user, entry.index);
+        }
     }
 
     void* load(s32 entry, u8* pDst, u32 maxLength, NebulaArena* pArena, u32* pSize) {
@@ -264,6 +308,8 @@ namespace GameAssets {
         if (pDst == nullptr && maxLength == 0 && file.mLength >= cMappedFrom) {
             void* const pMapped = loadMapped(entry, file.mLength, pArena);
             if (pMapped != nullptr) {
+                ++sLoadedFiles;
+                sLoadedBytes += file.mLength;
                 if (pSize != nullptr) {
                     *pSize = file.mLength;
                 }
@@ -284,6 +330,8 @@ namespace GameAssets {
         if (read(&file, pDst, static_cast< s32 >(size), 0) < 0) {
             nebula_fatal("file %d cannot be read: the game's content is damaged", entry);
         }
+        ++sLoadedFiles;
+        sLoadedBytes += size;
 
         if (pSize != nullptr) {
             *pSize = size;

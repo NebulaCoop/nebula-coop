@@ -1,17 +1,22 @@
 """plan.py: the step tool of the native plan (package T13). The coding agent reads, codes and proves; this says what is next.
 
     python -X utf8 -I tools/plan/plan.py next | status | page | card ID | rows [ID] | start ID | land ID [--github-again] | blocked ID "WHY"
-                                         | ahead
+                                         | ahead | stack [--list] | wait ID [--minutes N] [--log FILE] | handoff ID | handin ID
+                                         | hard ID "LINE"
+                                         | batch ID [ID ...]
                                          | owed ID "TEXT" | commands | note "TEXT" | note --clear
                                          | claim PACKAGE [--take-stale] | tool "TEXT" | toolfault --last --could-not "TEXT"
-                                         | mend open|land|close|failed|drop|list ... | decide ID "WHAT" --because "WHY" | alive | check
+                                         | mend open|land|close|failed|drop|list ... | decide ID "WHAT" --because "WHY" [--replaces N] | decide ID --list
+                                         | alive | check [--no-units] [--no-build]
                                          | repair add --source S --kind K --check C ... | repair list | repair end R-00N --mend M-00N
-    (next, ahead, start, land, blocked, claim, tool, toolfault, status and commands take --agent 1|2; 1 is the default; ID is a step, or for
+    (next, ahead, start, land, blocked, claim, tool, toolfault, status and commands take --agent 1|2|3; 1 is the default; ID is a step, or for
      start, land and blocked a repair such as R-003)
-    (--no-push, before the command, or NEBULA_PLAN_NO_PUSH=1 in the environment: the progress branch is not pushed)
+    (--no-push, before the command, or NEBULA_PLAN_NO_PUSH=1 in the environment: the progress branch is not pushed; --build-root FOLDER, before the
+     command: where the build folders are, for the self-tests and the plants)
     Each agent runs the copy in its own work folder: `D:/NebulaWork/MarioGalaxyRecomp/Nebula-native/tools/plan/plan.py` for agent 1,
-    `.../Nebula-native-2/tools/plan/plan.py` for agent 2. A command with an --agent that does not match the folder its file is in
-    (when that folder is one of those two) is refused with one line that names the right file. From any other tree (the tests, a
+    `.../Nebula-native-2/tools/plan/plan.py` for agent 2, `.../Nebula-native-3/tools/plan/plan.py` for agent 3. A command with an
+    --agent that does not match the folder its file is in (when that folder is one of those three) is refused with one line that names
+    the right file. From any other tree (the tests, a
     planner's look) it works as it does without this rule.
 
 The plan is `docs/plan/native/`: `steps.tsv` (order, step, package, title, package_needs, card_file, state, commit),
@@ -33,7 +38,10 @@ next     The first step in file order whose state is `open`, whose needs are lan
          that order, and is never given anything else; a package that is landed or claimed by agent 1 is skipped; when
          the list is done or nothing on it can start, `next --agent 2` says so and the helper stops. Neither agent is
          given a package whose needs are not landed, nor G2.1 to G2.7 while R7 is in work (or R7 while they are):
-         both change the frame and present code. A claim with no commit on its branch for 48 hours is reported as stale.
+         both change the frame and present code. Agent 3, the second helper (the planner's order of 11-30: a writer of mechanical
+         rows), has no list: it works in its own package, the one it claims (`claim PACKAGE --agent 3`, the planner names it), one at a
+         time until every step of it is landed; agents 1 and 2 pass over it. `next --agent 3` gives its first step that can start, or
+         says why none can. A claim with no commit on its branch for 48 hours is reported as stale.
          `next`, `status` and `land` first read GitHub's jobs of the landings that moved main before they ended (live folder,
          github-pending.tsv; one question for each line, no waiting): green is one line, a red job opens a repair (source
          github, check github/<job>) that `next` gives before any step, even when a step is in work: it says the step is kept on
@@ -42,15 +50,19 @@ next     The first step in file order whose state is `open`, whose needs are lan
          `--github first` (main moves only after GitHub's jobs are green); once the repair has landed `next` offers the kept step
          and `start <step>` puts its branch on top of the new main (a rebase; a conflict leaves the branch as it was).
 start    One work folder for each agent, kept: agent 1 works in `D:/NebulaWork/MarioGalaxyRecomp/Nebula-native`, agent 2 in
-         `Nebula-native-2`. `start` makes the folder the first time (git worktree add) and uses it every later time, so the
+         `Nebula-native-2`, agent 3 in `Nebula-native-3`. `start` makes the folder the first time (git worktree add) and uses it every later time, so the
          build beside it is kept and only changed files are compiled again. It refuses, with one line saying what to do,
          when the folder has uncommitted changes or when the agent has something in work (a step or a repair that is
-         `started`: one thing at a time); then it fetches, makes the branch `native/<id>` from `origin/main` in that
+         `started` and not handed in: one thing in writing at a time); then it fetches, makes the branch `native/<id>` from `origin/main` in that
          folder, sets the step `started` and claims its package for the agent. Also refuses a step whose needs are not
-         landed, a package another agent holds, and for agent 2 a package that is not on its list.
+         landed, a package another agent holds, for agent 2 a package that is not on its list, and for agent 3 a package it has not
+         claimed. Agent 3's folder may have been made by hand: when it is on the branch `native/<id>` already, `start` takes it as it
+         is (nothing is checked out or moved, its commits and its uncommitted work stay), and `claim` records that branch.
 land     Can be run again at any time and never resets the work folder. The tool's own commit (`Plan: step X landed`, only
-         steps.tsv) is made once: a tip that already is it is handed over as it is, and fix commits on top of one get a second
-         that names the newer code commit. A landing record (live folder, `landing-<agent>.tsv`) stands while the gate has the
+         steps.tsv) is made for the landing, and taken off the branch again when the landing does not pass (failed, stopped or not
+         judged: only a landing not judged while the folder is on a step written ahead keeps it, to be handed over again from there),
+         so that no commit says `landed` for a step that is not on main. One left by a landing that was cut off: a tip that already is it is
+         handed over as it is, and fix commits on top of one get it taken off and a new one made, naming the newer code commit. A landing record (live folder, `landing-<agent>.tsv`) stands while the gate has the
          branch: `land` then joins ("joined the landing of X, in the queue since HH:MM"), `status` and `next` begin with
          "LANDING RUNNING: ...", `start` refuses. When origin/main already holds the step: "LANDED (found on main)". A branch that
          changes tests/replays/ lands only if the card says the replay changes, and a commit message says "replay reference".
@@ -68,7 +80,30 @@ land     Can be run again at any time and never resets the work folder. The tool
          landing. The gate stores a failure by signature (failures.py) and writes a TOOL or ENV result, at once, as a line
          of tool-faults.tsv (live.py); it prints the command that adds the agent's "could not" sentence. A `main` line is
          information, not a failure.
-blocked  Refuses while the agent's work folder has uncommitted changes (commit the unfinished work first); pushes the
+batch    `batch ID [ID ...]`: written steps of either agent land with ONE call of the gate, each from its branch native/<ID>, which is
+         only read: no work folder is checked out or written, and what a folder on another branch holds does not matter. At most 4
+         steps; the steps of a pacing package (G10) only in a batch of their own package, at most 6. Refused as a whole, every
+         reason printed, nothing queued: a step that is blocked, has no branch or no commit of its own, has uncommitted changes in
+         the folder that is on its branch, has no complete hand-off sheet, is held by an open mend, needs a step that is neither
+         landed nor in the batch, holds a commit of another step its branch does not hold; a queue that is not idle; a batch already
+         going; anything `land` refuses of its own commits. Each step gets the branch batch/<ID> in the folder Nebula-batch
+         (origin/main, the batch's steps it needs, its own commits, its state commit). One run with the union of the checks and of
+         step-checks.tsv's extra checks, the section's full check when landing them one by one would have had one. A batch that
+         fails is halved: what passes lands, the failed one is named, a step that needs it is held. Each landed step is recorded with
+         its own code commit. Given again while it plays it joins; `wait ID` waits for it; `land`, `start`, `blocked` of its steps
+         are refused meanwhile. Exit codes as `land`'s. A step the gate has refused and that has not landed since never shares a
+         batch (mend M-053): named with others, it and what stands on it are set aside with a line and the ready ones are queued
+         (when none is ready, the first refused one is queued alone); the exit code is then 1 at best.
+handin   `handin ID`: the writer gives a written step away, and its next step is its own to start (mend M-053). From then on the
+         step is not in the agent's way: `next` and `start` give the next step whose needs are landed (from main; a step that
+         needs this one is written on it with `stack`), and `land ID` lands it from its branch as a batch of one, whatever the
+         work folder holds. Refused unless the step is started, its hand-off sheet is complete, the work folder on `native/<ID>`
+         has no uncommitted change and nothing that `land` checks before it queues refuses it. A step in a batch the gate has
+         counts the same. After `hard` the fixer, in a folder of its own on `native/<ID>`, commits its fix and runs `handin`:
+         the step is started and handed in again (refused while the branch still ends at the refused commit, while a step it
+         needs is not landed, or while its pair is in work).
+blocked  Refuses while the agent's work folder has uncommitted changes (commit the unfinished work first; for a step handed in
+         only a work folder that is on its branch counts); pushes the
          branch to origin so nothing is lost; sets `blocked`; writes the reason and the failure's first line into
          BLOCKED.md. The folder is free for the next `start`; `next` skips to independent work. For a repair it sets
          `set-aside` and writes the same into BLOCKED.md under "repairs".
@@ -79,25 +114,37 @@ ahead    While the landing of the item N in work (a step or a repair) is in the 
          new tip (`git rebase --onto`; a conflict is aborted, the branch is as it was and the command to do by hand is printed). One step
          ahead at a time. While M is written ahead, `land N` joins or hands over from M's branch (its own commits stay, the working tree
          is not written to when the landing ends), `next` and `status` name M, and `start M` puts M's branch on top of main: nothing
-         moves when origin/main is in it, else M's own commits are moved onto origin/main. Nothing ever deletes a branch.
+         moves when origin/main is in it and the commit M was written on is on main or no longer in M's branch (rebased by hand),
+         else M's own commits are moved onto origin/main. Nothing ever deletes a branch.
 claim    Claims a package for the agent; a stale claim of the other agent is taken over with --take-stale (its branch is
          left as it is).
 tool     Writes a tool fault into BLOCKED.md under "tools" and into tool-faults.tsv. The step is not blocked.
 toolfault --last --could-not "TEXT": the sentence on what the agent's last tool fault stopped it from doing.
 mend     A tool at fault is mended by one helper while the agent waits (docs/plan/native/TOOL-MEND.md, AGENT.md section 9). `mend open
          [ID] "TITLE" [--last] [--check C]` writes the fault sheet (live folder, mends/M-00N.md) and puts the step in work into the
-         state `waits for M-00N` (still started, never blocked); one mend is open at a time, and while it is, `next`, `start`, `ahead` and
-         `land` answer `WAIT: mend M-00N is open`. `mend land M-00N` is the helper's: from its own folder on the branch mend/M-00N, the
+         state `waits for M-00N` (still started, never blocked); one mend is open at a time, and while it is, `next`, `start`, `stack` and `land`
+         answer `WAIT: mend M-00N is open` for a step whose card's Where or commits touch a file of the mend (its sheet's list and its branch
+         mend/M-00N; the same file, a folder, a bare name, one tools/<folder>/, the self-test of a tool file) and for every step when the sheet
+         names no file; the other steps go on; `ahead` writes the step after the one in work on top of its branch (it refuses when the mend's
+         sheet or its branch mend/M-00N names a file that step's card names, or when the mend waits for no step). The helper's prompt is
+         four lines: the last asks for one report, at its end. `mend land M-00N` is the helper's: from its own folder on the branch mend/M-00N, the
          references check, the code checks and the strictness check, then the gate with `--who "mend M-00N"` (its landing record is
-         landing-mend.tsv). `mend close M-00N COMMIT`: the commit is on origin/main and touches tools/, docs/ or .github/; the step goes on,
+         landing-mend.tsv). When it has landed it writes the note `landed as COMMIT` and never the state: a mend closed meanwhile stays
+         closed. `mend close M-00N COMMIT`: the commit is on origin/main and touches tools/, docs/ or .github/; the step goes on,
          the steps blocked `tool: M-00N` are open again. `mend failed M-00N "WHY"` counts the attempts on the sheet (the helper, a second
          helper, the agent itself) and prints what comes next; the third blocks the step `tool: M-00N`. `mend drop M-00N "FILES"`: the
          fault needs game code, no tool fault, the step is the agent's again. `mend open ... --landed COMMIT` records a mend landed by
          hand (plan.py itself was at fault). `mend list`. State: mends.tsv in the live folder.
-decide   `decide ID "WHAT" --because "WHY" [--doc "FILE, SECTION"]` appends a row to docs/plan/native/decisions.tsv of the plan tree.
+decide   `decide ID "WHAT" --because "WHY" [--doc "FILE, SECTION"] [--replaces N]` appends a row to docs/plan/native/decisions.tsv of the plan
+         tree; `--replaces N` names an earlier decision of the step (`ID#N`, as `decide ID --list` prints them) that this one corrects: the file
+         keeps both, the page and `--list` show the newest.
 alive    One word: `working` (a command in the last three hours, or a landing or mend landing in the gate's line), `ended` (a note that
          begins Done or Stopped, or every step landed) or `stale`. Every other command writes the time into heartbeat.txt (live folder).
 check    What `land` checks before it queues, on the agent's work folder as it is, every refusal at once; nothing is committed or queued.
+         Whole, it also builds (the agent's own build command) and runs the unit tests GitHub's Check runs that can run on this PC: ctest over
+         the Windows build and the game's, and the Rust tests (units.py); a failing one is refused by name with its own lines, and what only
+         GitHub's other jobs run is named as `not proven here`. `--no-units` skips all of it, `--no-build` skips the build.
+         On a step written ahead it counts that step's own commits, not those of the step below it.
 status   Writes STATUS.md and prints it: steps landed, started, blocked, claims, the last five landings, the next step.
          The agent runs it at every start and after every context compaction; it is the only memory it needs.
 page     Writes the progress files into the live folder (page.py), from steps.tsv, the live state, the tool faults and
@@ -110,7 +157,8 @@ page     Writes the progress files into the live folder (page.py), from steps.ts
          Then, when STATUS.md changed, one commit that holds exactly STATUS.md goes to origin as `progress` (a branch
          with no history in common with main; plumbing commands in the main repository, no work folder touched;
          message `Progress: N of M steps landed`). A failed push is one warning line. Nothing else is ever pushed.
-commands The agent's five commands filled in for its folder (agent 1: Nebula-native, agent 2: Nebula-native-2) and its build folder
+commands The agent's five commands filled in for its folder (agent 1: Nebula-native, agent 2: Nebula-native-2, agent 3:
+         Nebula-native-3) and its build folder
          (D:/NebulaWork/build/<the folder's name>): build the game for Windows, run one unit-test program by name, run one engine
          test by name on Direct3D 12, play the tour's 12 stops (tools/gate/agent_tour.py), record the replay references. Each is the
          form the gate uses, with the game data, the hidden window and the quiet sound carried by the command. `start` prints the same
@@ -126,7 +174,8 @@ repair   `repair add --source nightly|stress|measure|github --kind fail|stress|w
          --commit SHA] --evidence FOLDER [--row ROW] --note "TEXT"` writes a line of repairs.tsv (the live folder) and prints
          its id; the same check and renderer already `open`, `started` or `set-aside` is not written twice: its `seen` count
          goes up and the date is added to its note. `repair list` prints them, open ones first. `next` gives the oldest
-         open repair of kind `fail` before any step (stress and worse repairs never come first and never block);
+         open repair of kind `fail` before any step (stress and worse repairs never come first and never block), and before
+         it an open repair of the nightly speed drift (`speed/anchor`, kind worse; it blocks nothing either);
          `start R-003` makes the branch `native/repair-003` in the agent's folder; `land R-003` hands it to
          `gate.py land --also <its check>` and on a pass sets the repair `landed` with the commit; `blocked R-003 "WHY"`
          sets it `set-aside` and `next` goes on with the steps. Agent 1's work only. A repair whose cause was a test tool is ended by its
@@ -172,6 +221,7 @@ import page  # noqa: E402
 import noprompt  # noqa: E402
 import scope  # noqa: E402
 import strictness  # noqa: E402
+import units  # noqa: E402
 
 GIT = "C:/Program Files/Git/cmd/git.exe"
 NATIVE = "docs/plan/native"
@@ -180,7 +230,7 @@ FAILURES = "D:/NebulaWork/plan/landing-failures.tsv"
 TABLET = "R52WA0FXE5J"
 TABLET_WAIT = 30
 # One work folder for each agent, kept between steps (made by `start` the first time).
-AGENT_FOLDERS = {"1": "Nebula-native", "2": "Nebula-native-2"}
+AGENT_FOLDERS = {"1": "Nebula-native", "2": "Nebula-native-2", "3": "Nebula-native-3"}
 LIVE = "D:/NebulaWork/plan/native"       # the live state: claims, started and blocked steps, tool faults, the page
 LIVE_REAL = LIVE                          # the live folder as the machine has it (LIVE is replaced by a test: only the real one shows the gate's record)
 GATE_RUNS = "D:/NebulaWork/build/gate-runs"   # the gate's record of its runs (history.tsv): `status` shows the newest long run from it
@@ -198,13 +248,18 @@ STATE_COMMIT = "Plan: step %s landed"    # the subject of the tool's own commit:
 
 # The extra checks a step's proof asks for (docs/plan/native/step-checks.tsv): the nightly's parts, which `gate.py land --also` takes.
 STEP_CHECKS_FILE = "step-checks.tsv"
-ALSO_CHECKS = ("stress", "sanitizer/tour", "soak", "soak/long", "replays/software", "speed/anchor", "replays/rates")
+ALSO_CHECKS = ("stress", "sanitizer/tour", "soak", "soak/long", "replays/software", "speed/anchor", "replays/rates", "pace/tablet", "fuzz")
 
 # A replay reference (tests/replays/*.tsv) changes only where the card says so (T14 item 5).
 REPLAY_DIR = "tests/replays/"
 REPLAY_ALLOWED = re.compile(r"re-?record|recorded again|replay changes|new reference", re.I)
 REPLAY_REFUSAL = "the replay differs and this step's card does not say it may: the change altered the game; find why"
 REPLAY_WORDS = "replay reference"
+# What `start` tells the agent about the words is what `replay_problems` refuses, and nothing more: it refuses a branch that changes a file
+# under tests/replays/ when no commit message of the landing has the words. A step whose card allows the change and that records nothing is
+# not asked for them.
+REPLAY_WORDS_RULE = ("A branch that changes a file under %s needs a commit message with the words \"%s\"; `check` and `land` refuse it "
+                     "without them. A step that records no replay reference needs no such words." % (REPLAY_DIR, REPLAY_WORDS))
 # How a replay reference is recorded: step_hash.py's `record` takes the work folder of a luma_test.py run in which the tour played
 # every recorded stop with the hash on, and writes one tests/replays/<stop>.tsv for each. T10 proves this command by a real run.
 REPLAY_RECORD = "python -X utf8 -I tools/verify/step_hash.py record <work folder of the tour run> --out tests/replays"
@@ -495,6 +550,40 @@ def choose_helper(steps, claims=(), stale=frozenset()):
             continue
         return Choice(s, []), report
     return None, report
+
+
+def own_packages(steps, claims, agent):
+    """The packages `agent` holds that still have a step that is not landed, in the claims' order."""
+    return [c["package"] for c in claims if c["agent"] == agent
+            and any(s["package"] == c["package"] and s["state"] != "landed" for s in steps)]
+
+
+def choose_second(steps, claims=(), stale=frozenset()):
+    """What agent 3 (the second helper) is offered: (Choice or None, [(package, why not)]). Only its own package, the one it claimed:
+    the package's first step that is not landed, when it can start. [] and None: it holds no package with a step left."""
+    report = []
+    for pkg in own_packages(steps, claims, "3"):
+        s = next(x for x in steps if x["package"] == pkg and x["state"] != "landed")
+        if s["state"] == "started":
+            report.append((pkg, "has step %s started%s: land it first" % (s["step"], " by agent %s" % s["agent"] if s["agent"] else "")))
+        elif s["state"] == "blocked":
+            report.append((pkg, "has step %s blocked: %s" % (s["step"], s["reason"] or "(no reason written)")))
+        elif unmet(s, steps):
+            report.append((pkg, "waits for %s" % ", ".join(sid for sid, _state in unmet(s, steps)[:4])))
+        elif pair_conflict(s, steps):
+            report.append((pkg, "waits: " + pair_conflict(s, steps)))
+        else:
+            return Choice(s, []), report
+    return None, report
+
+
+def choose_for(agent, steps, claims, stale):
+    """The step `agent` is offered (a Choice or None)."""
+    if agent == "2":
+        return choose_helper(steps, claims, stale)[0]
+    if agent == "3":
+        return choose_second(steps, claims, stale)[0]
+    return choose_next(steps, claims, stale)
 
 
 def branch_time(tree, branch):
@@ -949,12 +1038,17 @@ def land_with_gate(folder, branch, tablet=TABLET, tablet_wait=TABLET_WAIT, extra
     # --force-with-lease: the branch is this step's own, and a try that went before may have left origin's copy of it behind.
     pushed = git(folder, "push", "--force-with-lease", "origin", branch) if push else None
     if pushed is not None and pushed.returncode != 0:
-        said = (pushed.stderr.strip().splitlines() or ["push refused"])[-1]
-        if any(k in pushed.stderr.lower() for k in SIGN_IN_TEXTS):
-            # GitHub wants a sign-in nobody can give: the environment, not the step. Nothing is landed; the page says so.
-            return Verdict(False, [], [("github/sign-in", "ENV", "%s: %s" % (SIGN_IN, said))])
-        return Verdict(False, [], [("git/push", "FAIL", said)])
+        return push_refused(pushed)
     return run_gate(folder, ["land", branch, "--tablet", tablet, "--tablet-wait", str(tablet_wait), *extra], out, branch)
+
+
+def push_refused(pushed):
+    """The Verdict of a landing whose push was refused."""
+    said = (pushed.stderr.strip().splitlines() or ["push refused"])[-1]
+    if any(k in pushed.stderr.lower() for k in SIGN_IN_TEXTS):
+        # GitHub wants a sign-in nobody can give: the environment, not the step. Nothing is landed; the page says so.
+        return Verdict(False, [], [("github/sign-in", "ENV", "%s: %s" % (SIGN_IN, said))])
+    return Verdict(False, [], [("git/push", "FAIL", said)])
 
 
 LAND = land_with_gate            # tests put their own in here
@@ -1049,10 +1143,15 @@ def game_pak(tree):
 PAK_OF = game_pak                        # tests put their own in here
 
 
+def build_folder(a, agent):
+    """The agent's build folder: <the build root>/<the work folder's name> (`--build-root`, default BUILD_ROOT)."""
+    return "%s/%s" % (getattr(a, "build_root", None) or BUILD_ROOT, AGENT_FOLDERS[str(agent)])
+
+
 def commands_text(a, agent):
     """The block of the agent's commands filled in for its folder (one text, the same for `start` and `commands`)."""
     folder = work_folder(a.work_root, agent).as_posix()
-    build = "%s/%s" % (BUILD_ROOT, AGENT_FOLDERS[str(agent)])
+    build = build_folder(a, agent)
     pak = PAK_OF(a.tree)
     if pak is None:
         pak = ("<the US game.pak is not made: python -X utf8 -I %s/tools/gate/gamedata.py make %s --importer %s/bins/nebula-import.exe>"
@@ -1141,6 +1240,9 @@ def status_text(tree, work_root=WORK_ROOT, at=None, live=None, agent="1", queue_
     running = active_landing(live, agent, queue_file)
     if running:
         out += [landing_running_line(running, agent), ""]
+    batched = batch_active(live, queue_file)
+    if batched:
+        out += ["BATCH RUNNING: %s." % batch_line(batched), ""]
     out += ["Written %s by plan.py status. Run it at every start and after every context compaction." % at.isoformat(timespec="minutes"),
             "", "Steps landed: %d of %d." % (len(by["landed"]), len(steps)), ""]
     note = read_note(live)
@@ -1151,8 +1253,11 @@ def status_text(tree, work_root=WORK_ROOT, at=None, live=None, agent="1", queue_
     working = [r for r in repairs if r["state"] == "started"]
     out.append("## In work (%d, one thing for each agent)" % (len(by["started"]) + len(working)))
     out.append("")
-    out += ["- %s %s: agent %s, branch native/%s in %s" % (s["step"], s["title"], s["agent"] or "1", s["step"],
-                                                          work_folder(work_root, s["agent"] or "1").as_posix()) for s in by["started"]]
+    handed = {k: r for k, r in lv.read_handed(live_dir(live)).items() if r["state"] == lv.HANDED}
+    out += ["- %s %s: agent %s, branch native/%s in %s%s" % (
+        s["step"], s["title"], s["agent"] or "1", s["step"], work_folder(work_root, s["agent"] or "1").as_posix(),
+        (", handed in at %s: with the lander, not in the agent's way" % handed[s["step"]]["tip"][:9]) if s["step"] in handed else "")
+        for s in by["started"]]
     out += ["- %s repair of %s: agent %s, branch native/repair-%s in %s" % (
         r["id"], lv.repair_what(r), (state.get(r["id"]) or {}).get("agent", "1"), r["id"][2:],
         work_folder(work_root, (state.get(r["id"]) or {}).get("agent", "1")).as_posix()) for r in working]
@@ -1170,6 +1275,11 @@ def status_text(tree, work_root=WORK_ROOT, at=None, live=None, agent="1", queue_
                 "- %s %s: branch native/%s, %s, on top of %s (base %s); plan.py start %s takes it up once %s has landed" % (
                     held["step"], held["title"], held["step"], commits_word(count), written["after"], written["base"][:9],
                     held["step"], written["after"])]
+    stacked = landing_order(lv.read_stack(live_dir(live), agent), steps)
+    if stacked:
+        out += ["", "## Stack (%d)" % len(stacked), ""]
+        out += ["- %s: branch native/%s on native/%s (base %s); plan.py start %s takes it up once %s has landed" % (
+            r["step"], r["step"], r["after"], r["base"][:9], r["step"], r["after"]) for r in stacked]
     out += ["", "## Blocked (%d)" % len(by["blocked"]), ""]
     out += ["- %s %s: %s" % (s["step"], s["title"], s["reason"] or reasons.get(s["step"], "(no reason written)"))
             for s in by["blocked"]] or ["- none"]
@@ -1223,6 +1333,13 @@ def status_text(tree, work_root=WORK_ROOT, at=None, live=None, agent="1", queue_
         helper, report = choose_helper(steps, claims, stale)
         out += ["", "## Next (agent 2)", ""]
         out.append("- %s %s" % (helper.step["step"], helper.step["title"]) if helper else "- nothing on agent 2's list can start now")
+    # The second helper's section the same way: only where there is an agent 3.
+    if (agent == "3" or any(c["agent"] == "3" for c in claims) or any(e["agent"] == "3" for e in state.values())
+            or any(l["agent"] == "3" for l in lv.read_landings(live_dir(live)))):
+        second, report = choose_second(steps, claims, stale)
+        out += ["", "## Next (agent 3)", ""]
+        out.append("- %s %s" % (second.step["step"], second.step["title"]) if second else
+                   "- nothing of agent 3's package can start now")
     return "\n".join(out) + "\n"
 
 
@@ -1341,7 +1458,7 @@ def write_page(tree, live=None, at=None):
     status, landed, total = page.make_status(static, data, landings, events, data["generated"])
     with lv.locked(live_dir(live)):
         paths.publish.mkdir(parents=True, exist_ok=True)
-        write_if_changed(paths.index, page.render(static))
+        write_if_changed(paths.index, page.render(static, live_url=live_data_url(tree)))
         write_if_changed(paths.data, page.data_json(data))
         write_if_changed(paths.html, page.render(static, data))
         write_if_changed(paths.status, status)
@@ -1353,6 +1470,10 @@ def write_page(tree, live=None, at=None):
 # ---- the progress branch ---------------------------------------------------------------------------------------
 
 PROGRESS_BRANCH = "refs/heads/progress"
+# The live data the published page fetches first (mend M-007): progress-data.json on the progress branch, read through GitHub's raw
+# file host, which a claude.ai page may fetch (tried by the owner on 11-23). Its answers may be up to five minutes old (its cache).
+LIVE_DATA = "https://raw.githubusercontent.com/%s/%s/progress/progress-data.json"
+GITHUB_ORIGIN = re.compile(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 PUSH_OFF = "NEBULA_PLAN_NO_PUSH"
 GIT_WAIT = 60
 
@@ -1389,29 +1510,47 @@ def progress_git(repo, *args, stdin=None):
     return out
 
 
-def publish_progress(repo, text, landed, total, remote="origin"):
-    """Puts STATUS.md's `text` on the branch `progress` of `remote`, as one commit holding that one file, made with git's
-    plumbing commands in `repo` (no work tree, no index, no checkout is touched). The branch shares no history with main:
-    its first commit has no parent, a later one has the branch's previous tip. Text the tip already has: nothing is made
-    or pushed. Returns what was done, in words; raises RuntimeError when git fails (a push that is refused too)."""
+def live_data_url(tree):
+    """The address of the live progress data (LIVE_DATA) for the plan tree's origin when that is on GitHub; "" when it is not."""
+    r = git(tree, "remote", "get-url", "origin")
+    m = GITHUB_ORIGIN.match(r.stdout.strip()) if r.returncode == 0 else None
+    return LIVE_DATA % (m.group(1), m.group(2)) if m else ""
+
+
+def publish_progress(repo, text, landed, total, remote="origin", data=None):
+    """Puts STATUS.md's `text` (and `data`, progress-data.json's text, when given) on the branch `progress` of `remote`, as one
+    commit holding those files, made with git's plumbing commands in `repo` (no work tree, no index, no checkout is touched). The
+    branch shares no history with main: its first commit has no parent, a later one has the branch's previous tip. Files the tip
+    already has as they are: nothing is made or pushed. Returns what was done, in words; raises RuntimeError when git fails (a
+    push that is refused too)."""
     listed = progress_git(repo, "ls-remote", "--heads", remote, PROGRESS_BRANCH)
     tip = listed.split()[0] if listed else ""
     blob = progress_git(repo, "hash-object", "-w", "--no-filters", "--stdin", stdin=text)
+    data_blob = progress_git(repo, "hash-object", "-w", "--no-filters", "--stdin", stdin=data) if data is not None else ""
     if tip:
         have = subprocess.run([GIT if pathlib.Path(GIT).exists() else "git", "-C", str(repo), "cat-file", "-e", tip + "^{commit}"],
                               capture_output=True, text=True, timeout=GIT_WAIT).returncode == 0
         if not have:
             progress_git(repo, "fetch", "--quiet", remote, PROGRESS_BRANCH)       # FETCH_HEAD only: no ref, no work tree
         try:
-            if progress_git(repo, "rev-parse", "%s:STATUS.md" % tip) == blob:
-                return "STATUS.md is what %s has: nothing pushed" % PROGRESS_BRANCH
+            if progress_git(repo, "rev-parse", "%s:STATUS.md" % tip) == blob and (
+                    not data_blob or progress_git(repo, "rev-parse", "%s:progress-data.json" % tip) == data_blob):
+                return "%s is what %s has: nothing pushed" % ("STATUS.md and progress-data.json" if data_blob else "STATUS.md",
+                                                             PROGRESS_BRANCH)
         except RuntimeError:
-            pass                                                                # the tip has no STATUS.md: it is new
-    tree = progress_git(repo, "mktree", stdin="100644 blob %s\tSTATUS.md\n" % blob)
+            pass                                                                # the tip lacks a file: it is new
+    tree = progress_git(repo, "mktree", stdin="100644 blob %s\tSTATUS.md\n" % blob + (
+        "100644 blob %s\tprogress-data.json\n" % data_blob if data_blob else ""))
     commit = progress_git(repo, "commit-tree", tree, *(["-p", tip] if tip else []), "-m",
                           "Progress: %d of %d steps landed" % (landed, total))
     progress_git(repo, "push", "--quiet", remote, "%s:%s" % (commit, PROGRESS_BRANCH))
     return "%s %s on %s (%s)" % ("pushed" if tip else "pushed the first commit", commit[:9], PROGRESS_BRANCH, "after " + tip[:9] if tip else "no parent")
+
+
+def push_progress(repo, written):
+    """publish_progress with what write_page made: STATUS.md and the live data, the page's data with a person's home folder
+    written ~/ as in STATUS.md (the branch is public)."""
+    return publish_progress(repo, written.text, written.landed, written.total, data=page.home_short(page.data_json(written.data)))
 
 
 def regenerate(a, say_result=False):
@@ -1428,7 +1567,7 @@ def regenerate(a, say_result=False):
             repo = main_repo(a.tree)
             if repo is None:
                 raise RuntimeError("%s is no git tree" % a.tree)
-            result = publish_progress(repo, written.text, written.landed, written.total)
+            result = push_progress(repo, written)
             if say_result:
                 say("progress branch: " + result)
         except Exception as e:  # noqa: BLE001
@@ -1601,14 +1740,29 @@ def plan_path(a):
 
 
 def agent_flag(agent):
-    return " --agent 2" if agent == "2" else ""
+    return " --agent %s" % agent if agent != "1" else ""
+
+
+def handed_in(a, steps):
+    """{step: its row} of the steps handed in (plan.py handin) that are still started: they wait to land, or land."""
+    rows = lv.read_handed(live_dir(a.live))
+    return {k: r for k, r in rows.items() if r["state"] == lv.HANDED and (find(steps, k) or {}).get("state") == "started"}
+
+
+def given_away(a, steps):
+    """The ids of the started steps that are no longer being written: handed in, or in the batch the gate has now."""
+    out = set(handed_in(a, steps))
+    out |= {r["step"] for r in batch_active(a.live, getattr(a, "queue_file", None))}
+    return out
 
 
 def in_work(a, steps):
-    """What the agent has in work: [("step", row) or ("repair", row)], the steps and repairs that are `started` by it. One
-    thing at a time: `start` gives nothing new while this is not empty."""
+    """What the agent has in work, that is in writing: [("step", row) or ("repair", row)], the steps and repairs that are
+    `started` by it, but not a step it has given away (given_away: handed in, or in the gate's batch). One thing at a time:
+    `start` gives nothing new while this is not empty."""
     agent = agent_of(a)
-    out = [("step", s) for s in steps if s["state"] == "started" and (s["agent"] or "1") == agent]
+    away = given_away(a, steps)
+    out = [("step", s) for s in steps if s["state"] == "started" and (s["agent"] or "1") == agent and s["step"] not in away]
     state = lv.read_state(live_dir(a.live))
     out += [("repair", r) for r in lv.read_repairs(live_dir(a.live))
             if r["state"] == "started" and ((state.get(r["id"]) or {}).get("agent") or "1") == agent]
@@ -1804,16 +1958,151 @@ def say_ahead_in_next(a, steps, rec):
         say("AHEAD POSSIBLE: %s %s; plan.py ahead%s" % (nxt["step"], nxt["title"], agent_flag(agent_of(a))))
 
 
+MEND_FILES_HEADING = "## The files I believe are at fault"
+FILE_WORD = re.compile(r"[\w.@+-]+(?:/[\w.@+-]+)+/?|[\w+-]+\.[A-Za-z][\w]*")
+
+
+def mend_record(a, steps, mend, folder):
+    """The landing record `ahead` works from while a mend is open: the item the mend waits for (a step or a repair in work) and the tip of its
+    branch. None when the mend waits for no item or the branch is not there."""
+    ident = mend["step"]
+    if ident in ("", "-"):
+        return None
+    tip = commit_of(folder, "refs/heads/" + item_branch(ident)) if folder.is_dir() else ""
+    return {"step": ident, "tip": tip, "branch": item_branch(ident), "time": mend["opened"]} if tip else None
+
+
+def mend_files(a, mend, folder):
+    """The files a mend touches, as far as is known: the paths its fault sheet lists under `The files I believe are at fault`, and the files
+    its branch mend/M-00N changes against origin/main once the helper has committed on it."""
+    found = []
+    sheet = lv.sheet_path(live_dir(a.live), mend["id"])
+    if sheet.is_file():
+        text = sheet.read_text(encoding="utf-8", errors="replace")
+        if MEND_FILES_HEADING in text:
+            part = text.split(MEND_FILES_HEADING, 1)[1].split("\n## ", 1)[0]
+            part = "\n".join(l for l in part.splitlines() if not l.strip().startswith("(path and function"))
+            found += [m.group(0).rstrip("/") for m in FILE_WORD.finditer(part)]
+    branch = "refs/heads/mend/" + mend["id"]
+    for repo in (folder, pathlib.Path(a.tree)):
+        if repo.is_dir() and commit_of(repo, branch):
+            found += git(repo, "diff", "--name-only", "origin/main...%s" % branch).stdout.split()
+            break
+    return sorted(set(found))
+
+
+def touches(mend_path, card_path):
+    """Whether a path a mend touches and a path a card names are the same file, one holds the other (a folder), or the mend names the card's file by
+    its name alone."""
+    a, b = mend_path.strip("/"), card_path.strip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/") or ("/" not in a and b.rsplit("/", 1)[-1] == a)
+
+
+def tool_area(path):
+    """`tools/<dir>` for a path inside one tool's folder (`tools/gate/pace.py`, `tools/gate/tests/x_test.py`, `tools/gate`), else ""."""
+    parts = path.strip("/").split("/")
+    return "/".join(parts[:2]) if len(parts) >= 2 and parts[0] == "tools" and not (len(parts) == 2 and "." in parts[1]) else ""
+
+
+def is_test_of(test_path, tool_path):
+    """Whether `test_path` is a self-test of the tool file `tool_path`: in a `tests` folder, named `<stem>_...` after it (`pace.py`: `pace_test.py`)."""
+    parts = test_path.strip("/").split("/")
+    stem = tool_path.strip("/").rsplit("/", 1)[-1].split(".")[0]
+    return "tests" in parts[:-1] and "." in tool_path.rsplit("/", 1)[-1] and parts[-1].startswith(stem + "_")
+
+
+def mend_clash(mine, theirs):
+    """The paths of the mend (`mine`) that meet a path of a step (`theirs`): the same file, a folder that holds the other, the mend's bare file
+    name, two paths in the same tool's folder (`tools/gate/`: its files and its tests), or the self-test of the mend's tool file. Paths and
+    prefixes only: which steps a mend is meant to stop is written on its sheet."""
+    out = set()
+    for m in mine:
+        for c in theirs:
+            area = tool_area(m)
+            if touches(m, c) or (area and area == tool_area(c)) or is_test_of(c, m):
+                out.add(m)
+    return sorted(out)
+
+
+def step_files(a, steps, ident, folder):
+    """(the paths its card's Where names, the files its branch changes against origin/main) of step `ident`; the second is None when the
+    branch is there and its changes could not be read."""
+    s = find(steps, ident)
+    named = card_paths(card_text(a.tree, s), a.tree) if s else []
+    branch = "refs/heads/" + item_branch(ident)
+    if not (folder.is_dir() and commit_of(folder, branch)):
+        return named, []
+    diff = git(folder, "diff", "--name-only", "origin/main...%s" % branch)
+    return named, (diff.stdout.split() if diff.returncode == 0 else None)
+
+
+def mend_empty_why(a, mend):
+    return "the mend names no file yet (the heading `The files I believe are at fault` of %s is empty), so it holds every step" % (
+        lv.sheet_path(live_dir(a.live), mend["id"]).as_posix())
+
+
+def mend_hold(a, mend, ident, steps=None):
+    """Why the open mend `mend` holds item `ident` (a step ID, or a repair): "" when it does not (owner's order of 11-28, mend M-016). A step is
+    held when a file named in its card's Where, or one its commits change, meets a file the mend touches (`mend_clash`). The mend's list
+    empty, a repair (its files are not known) and a step whose changed files cannot be read hold: the mend is fail-closed."""
+    folder = work_folder(a.work_root, agent_of(a))
+    mine = mend_files(a, mend, folder)
+    if not mine:
+        return mend_empty_why(a, mend)
+    if is_repair(ident):
+        return "%s is a repair: its files are not known, so a mend that is open holds it" % ident
+    steps = steps if steps is not None else read_steps(a.tree, a.live)
+    if find(steps, ident) is None:
+        return ""                                          # the command says there is no such step
+    named, changed = step_files(a, steps, ident, folder)
+    if changed is None:
+        return "the files that native/%s changes could not be read, so the mend holds it" % ident
+    clash = mend_clash(mine, named + changed)
+    if clash:
+        return "the mend touches %s, which step %s touches (its card's Where or its commits)" % (", ".join(clash[:6]), ident)
+    return ""
+
+
+def mend_ahead_refusal(a, steps, mend, rec):
+    """Why `ahead` may not write while mend `mend` is open ("" when it may): the mend waits for no item, or it touches a file that the step to be
+    written touches."""
+    if rec is None:
+        return ("The mend waits for no step in work, so there is nothing to write the next step on top of: nothing is written, started or landed "
+                "while it is open. `python -X utf8 -I %s next` says what to do." % plan_path(a))
+    folder = work_folder(a.work_root, agent_of(a))
+    item = ahead_item(a, steps, rec)
+    done = item[1] if item and item[0] == "step" else None
+    nxt = following(a, steps, done)
+    if nxt is None:
+        return ""
+    mine = mend_files(a, mend, folder)
+    theirs = card_paths(card_text(a.tree, nxt), a.tree)
+    clash = mend_clash(mine, theirs)
+    if clash:
+        return ("The mend touches %s, which step %s touches (its card's Where): nothing is written for it until main holds the mend. "
+                "`python -X utf8 -I %s next` says what to do." % (", ".join(clash[:6]), nxt["step"], plan_path(a)))
+    return ""
+
+
 def cmd_ahead(a):
     """`ahead`: while the landing of N plays, the branch native/<M> of the step that follows N, on top of the tip the landing was given
     (made at the first call; at a later one moved onto the new tip of N when N was mended and landed again), and what `next` prints
     for a step. It changes no step's state, makes no claim and pushes nothing."""
-    if mend_blocks(a):
-        return 1
     fetch_main_landed(a)
     agent = agent_of(a)
     steps = read_steps(a.tree, a.live)
+    folder = work_folder(a.work_root, agent)
     rec = landing_of(a)
+    mend = lv.open_mend(live_dir(a.live))
+    if mend is not None:
+        # A helper mends a tool: the step in work waits and nothing is landed, but the step after it is written meanwhile, on top of the
+        # tip of the step in work, unless the mend touches a file that step touches (AGENT.md section 9).
+        rec = rec or mend_record(a, steps, mend, folder)
+        why = mend_ahead_refusal(a, steps, mend, rec)
+        if why:
+            say("WAIT: mend %s is open: %s" % (mend["id"], mend["title"]))
+            say(why)
+            return 1
     item = ahead_item(a, steps, rec)
     if item is None:
         say(AHEAD_REFUSAL)
@@ -1821,7 +2110,6 @@ def cmd_ahead(a):
         return 1
     kind, row, n_id = item
     done = row if kind == "step" else None
-    folder = work_folder(a.work_root, agent)
     n_branch = item_branch(n_id)
     live = live_dir(a.live)
     entry = ahead_entry(a)
@@ -1838,6 +2126,13 @@ def cmd_ahead(a):
             say("nothing can be prepared ahead: step %s is kept on its branch and comes first after the repair" % kept["step"])
             return 1
     nxt = following(a, steps, done)
+    if nxt is not None and done is not None and nxt["package"] != done["package"] and is_section_check(a, steps, done):
+        # The section's barrier (mend M-006): the next package is not written before its section's full check has passed.
+        say("nothing can be prepared ahead: the landing of %s is the full check of package %s, and the next step, %s, is of "
+            "package %s: it is written when the check has passed" % (done["step"], done["package"], nxt["step"], nxt["package"]))
+        if entry:
+            say("native/%s, written ahead, is kept as it is." % entry["step"])
+        return 1
     if nxt is None:
         say("nothing can be prepared ahead: " + ahead_why_none(steps, done))
         if entry:
@@ -1889,7 +2184,11 @@ def cmd_ahead(a):
                 return 1
         n_tip = commit_of(folder, "refs/heads/" + n_branch) or commit_of(folder, rec["tip"])
         base = entry["base"]
-        if n_tip != base and not is_ancestor(folder, n_tip, "refs/heads/" + branch):
+        # N's tip is where M's commits must stand; they stand on `base`. They move when N's tip is not under M, and also when the commit
+        # between N's tip and `base` was taken off N (a landing that did not pass takes its state commit off): then N's tip is under `base`.
+        dropped = (n_tip != base and commit_of(folder, base) and is_ancestor(folder, n_tip, base)
+                   and is_ancestor(folder, base, "refs/heads/" + branch))
+        if n_tip != base and (dropped or not is_ancestor(folder, n_tip, "refs/heads/" + branch)):
             if not commit_of(folder, base):
                 say("plan.py: the commit %s that %s was written on is no longer in this repository, so its commits cannot be moved. "
                     "%s is kept as it is; nothing is deleted." % (base[:9], branch, branch))
@@ -1912,10 +2211,469 @@ def cmd_ahead(a):
     print_step_body(a, nxt)
     say()
     say(commands_text(a, agent))
+    if mend is not None:
+        say("Mend %s is open: nothing is landed and nothing is handed in until main holds it. `python -X utf8 -I %s next` says when." % (mend["id"], plan_path(a)))
     say("Do not land it. When %s has landed: plan.py start %s%s" % (n_id, m_id, agent_flag(agent)))
     if moved:
         say("moved the %d commits of %s onto %s" % (moved, branch, base[:9]))
     return 0
+
+
+# ---- a section written ahead, the hand-off sheet, a hard failure, waiting for a landing (mend M-007) -----------------------
+# The usage design (docs/plan/native/AGENT.md): a writer writes every step of a section before any lands, each on the one before;
+# a lander lands them in order and waits with one call per landing; a failure it may not fix goes to a fixer with a report. `stack`
+# makes the branch of the step after the last one written on that one's tip; the live folder keeps a row for it (live.py
+# stack-<agent>.tsv: the step, the one before it, the commit its own commits stand on). `start <ID>` takes a stacked step up once
+# the one it stands on has landed: its own commits are moved onto origin/main (take_up_prepared). Nothing here deletes a branch,
+# a commit or a file.
+
+HANDOFF_HEADINGS = ("Changes", "Pictures declared", "Expected test effects", "Hard if")
+HANDOFF_REQUIRED = True       # `land` refuses a step without a complete sheet; plan_fixture turns it off for the other rules' tests
+HARD_PREFIX = "hard: "
+HARD_HEADINGS = ("Check", "Test", "First error line", "Run folder", "What was tried")
+WAIT_POLL = 20.0              # seconds between two looks of `wait`
+WAIT_APPEAR = 120.0           # seconds a landing begun in the background has to reach the gate (its pre-checks run first)
+WAIT_MAX = 9                  # minutes of one `wait` call at most
+
+
+def stack_rows(a, steps=None):
+    """The agent's stack rows in the order written; the rows of steps that are landed or not in the plan are dropped (their
+    branches are left as they are)."""
+    live = live_dir(a.live)
+    agent = agent_of(a)
+    steps = steps if steps is not None else read_steps(a.tree, a.live)
+    rows = []
+    for r in lv.read_stack(live, agent):
+        s = find(steps, r["step"])
+        if s is None or s["state"] == "landed":
+            lv.drop_stack(live, agent, r["step"])
+        else:
+            rows.append(r)
+    return rows
+
+
+def stack_row(a, step_id, steps=None):
+    return next((r for r in stack_rows(a, steps) if r["step"] == step_id), None)
+
+
+# The fill rule (mend M-014, docs/plan/native/AGENT.md section 8, owner's plan of 11-27 section B1). A measuring step (its card says
+# "This is a measuring step": a helper measures on the tablet once the step before it has landed) is not written by a writer. While
+# the next step in plan order is one, `stack` offers the next steps in plan order whose package needs are met (a fill step), at most
+# FILL_MAX of them in one stack. The order inside a package is kept (`need_ids`), a blocked step still holds what needs it, and a
+# step of a pacing package (PACING_PACKAGES) lands before a fill step that waits behind it.
+MEASURING_WORDS = re.compile(r"This is a measuring step")
+FILL_MAX = 8                  # fill steps (steps of a package other than the first step's) in one stack
+PACING_PACKAGES = ("G10",)
+
+
+def is_measuring(a, s):
+    """Whether the card of step `s` says it is a measuring step."""
+    return bool(MEASURING_WORDS.search(card_text(a.tree, s) or ""))
+
+
+def fill_after(a, steps):
+    """The fill step: the first step in plan order that is open, has its needs landed (`steps` has the written ones as landed),
+    is not a measuring step and is not held by a pair or another agent's claim; None when there is none. A measuring step stays
+    not landed, so it still holds every step that needs it."""
+    copy = [dict(x) for x in steps]
+    for x in copy:
+        if x["state"] == "open" and is_measuring(a, x):
+            x["state"] = "blocked"
+    claims = lv.read_claims(live_dir(a.live))
+    choice = choose_next(copy, claims, stale_of(a.tree, claims))
+    return choice.step if choice else None
+
+
+def landing_order(rows, steps):
+    """The stack rows in the order they land: the rows of a pacing package first (the gate is theirs first), each group in the
+    order written."""
+    def key(r):
+        s = find(steps, r["step"])
+        return 0 if s is not None and s["package"] in PACING_PACKAGES else 1
+    return sorted(rows, key=key)
+
+
+def stack_hold(a, s, steps):
+    """Why the stacked step `s` may not start now ("" when it may). A step that is not of a pacing package starts only when the
+    step it stands on has landed, and while no stacked step of a pacing package has its needs landed: that one has the gate first."""
+    row = stack_row(a, s["step"], steps)
+    if row is None or s["package"] in PACING_PACKAGES:
+        return ""
+    before = find(steps, row["after"])
+    if before is not None and before["state"] != "landed":
+        return "it stands on %s, which is not landed" % before["step"]
+    for r in stack_rows(a, steps):
+        other = find(steps, r["step"])
+        if other is not None and other["package"] in PACING_PACKAGES and not unmet(other, steps):
+            return "%s, a step of package %s, is written in the stack and has the gate first: start and land it before this one" % (
+                other["step"], other["package"])
+    return ""
+
+
+def say_stack(a, steps, rows):
+    work = [r["step"] for k, r in in_work(a, steps) if k == "step"]
+    if not rows:
+        say("the stack is empty%s" % ("; in work: " + ", ".join(work) if work else ""))
+        return
+    folder = work_folder(a.work_root, agent_of(a))
+    say("the stack (start takes each up in this order once the one it stands on has landed; a pacing step goes first):")
+    for r in landing_order(rows, steps):
+        n = git(folder, "rev-list", "--count", "%s..refs/heads/native/%s" % (r["base"], r["step"]))
+        count = int(n.stdout.strip()) if n.returncode == 0 and n.stdout.strip().isdigit() else None
+        say("  %s on native/%s (%s), %s of its own" % (r["step"], r["after"], r["base"][:9], commits_word(count)))
+
+
+def cmd_stack(a):
+    """`stack`: the writer of a section writes every step of it before any lands. The step that follows the last one written (the
+    step in work, then each stacked one) gets its branch native/<ID> on the tip of that one, in the agent's work folder, and a row in
+    the live folder. Refused while a landing of the agent plays, while a step written ahead waits, when nothing is in work, when the
+    folder is not on the last step's branch or has uncommitted changes, and for a step of another package (the section's barrier:
+    the next package is written after this one's landings, the last of them its full check). `stack --list` changes nothing."""
+    if mend_blocks(a):
+        return 1
+    fetch_main_landed(a)
+    agent = agent_of(a)
+    live = live_dir(a.live)
+    steps = read_steps(a.tree, a.live)
+    rows = stack_rows(a, steps)
+    if getattr(a, "list", False):
+        say_stack(a, steps, rows)
+        return 0
+    rec = landing_of(a)
+    if rec:
+        say("plan.py: %s is in the gate's hands. stack writes a section before its landings; while a landing plays, `plan.py ahead` "
+            "writes the step after it." % rec["step"])
+        return 1
+    entry = ahead_entry(a)
+    if entry:
+        say("plan.py: native/%s was written ahead of the landing of %s and waits for `plan.py start %s%s`: stack begins after it." % (
+            entry["step"], entry["after"], entry["step"], agent_flag(agent)))
+        return 1
+    work = in_work(a, steps)
+    if not work:
+        # The step it stands on may be handed in: the one the stack begins after, else the one the work folder is on.
+        mine = {k for k, r in handed_in(a, steps).items() if r["agent"] == agent}
+        on_now = head_branch(work_folder(a.work_root, agent)) if (work_folder(a.work_root, agent) / ".git").exists() else ""
+        base_id = rows[0]["after"] if rows and rows[0]["after"] in mine else next((k for k in mine if on_now == "native/" + k), None)
+        if base_id:
+            work = [("step", find(steps, base_id))]
+        elif rows and on_now == "native/" + rows[-1]["step"] and (find(steps, rows[0]["after"]) or {}).get("state") == "landed":
+            # The step under the stack has landed while its writer wrote on: the stack goes on from its first row.
+            work, rows = [("step", find(steps, rows[0]["step"]))], rows[1:]
+    if len(work) != 1 or work[0][0] != "step":
+        say("plan.py: stack writes the steps after the one in work, and %s. Start the section's first step (plan.py start <ID>%s), "
+            "commit its work, then run stack." % ("nothing is in work" if not work else "a repair is in work", agent_flag(agent)))
+        return 1
+    first = work[0][1]
+    chain = [first["step"]] + [r["step"] for r in rows]
+    last = chain[-1]
+    folder = work_folder(a.work_root, agent)
+    if not (folder / ".git").exists():
+        say("plan.py: the work folder %s is missing" % folder.as_posix())
+        return 1
+    last_branch = "native/" + last
+    tip = commit_of(folder, "refs/heads/" + last_branch)
+    if not tip:
+        say("plan.py: the branch %s of the last step written is missing; nothing is changed." % last_branch)
+        return 1
+    on = head_branch(folder)
+    if on != last_branch:
+        say("plan.py: the work folder %s is on %s, not %s: stack makes the next step on top of the last one written. git checkout "
+            "%s first." % (folder.as_posix(), on or "no branch", last_branch, last_branch))
+        return 1
+    if folder_changes(folder):
+        say("plan.py: " + dirty_line(folder, "stack"))
+        return 1
+    marked = [dict(x, state="landed") if x["step"] in chain else dict(x) for x in steps]
+    nxt = following(a, marked, None)
+    if nxt is None:
+        say("STACK END: %s is the last step written: %s." % (last, ahead_why_none(marked, None)))
+        return 1
+    filling = None
+    if is_measuring(a, nxt):
+        filling = nxt
+        used = sum(1 for i in chain[1:] if (find(steps, i) or {}).get("package") != first["package"])
+        if used >= FILL_MAX:
+            say("STACK END: the next step, %s, is a measuring step and %d fill steps are written already (the most in one stack): "
+                "they land first." % (nxt["step"], used))
+            return 1
+        nxt = fill_after(a, marked)
+        if nxt is None:
+            say("STACK END: the next step, %s, is a measuring step and no later step has its needs met." % filling["step"])
+            return 1
+    elif nxt["package"] != first["package"]:
+        say("STACK END: package %s is written up to %s. The next step, %s, is of package %s: it is written after the landings of "
+            "package %s, the last of them its full check, have passed." % (first["package"], last, nxt["step"], nxt["package"],
+                                                                           first["package"]))
+        return 1
+    if mend_blocks(a, nxt["step"]):                  # an open mend holds only the steps that touch its files
+        return 1
+    branch = "native/" + nxt["step"]
+    if branch_exists(folder, "refs/heads/" + branch):
+        say("plan.py: the branch %s exists already and the stack has no row for it. Nothing is changed and nothing is deleted." % branch)
+        return 1
+    made = git(folder, "checkout", "--no-track", "-b", branch, tip)
+    if made.returncode != 0:
+        say("plan.py: git checkout failed: %s" % (made.stderr or made.stdout).strip())
+        return 1
+    lv.push_stack(live, agent, nxt["step"], last, tip)
+    say("STACKED: %s  %s" % (nxt["step"], nxt["title"]))
+    say("on %s, the tip of native/%s. Written after %s (in work): %s" % (tip[:9], last, first["step"],
+                                                                         ", ".join(chain[1:] + [nxt["step"]])))
+    if filling is not None:
+        say("FILL: the next step in order, %s, is a measuring step (a helper measures it once the step before it has landed), so %s, "
+            "the first later step whose needs are met, is written now. It lands when the gate is free; a step of package %s lands "
+            "before it." % (filling["step"], nxt["step"], "/".join(PACING_PACKAGES)))
+    print_step_body(a, nxt)
+    say()
+    say(commands_text(a, agent))
+    say("Write it and commit it on %s, fill its hand-off sheet (plan.py handoff %s), then run stack again. Land none of them: the "
+        "lander lands %s, then takes each stacked step up in order with plan.py start <ID>." % (branch, nxt["step"], first["step"]))
+    return 0
+
+
+def handoff_path(live, step_id):
+    return live_dir(live) / "handoff" / ("%s.md" % step_id)
+
+
+def handoff_template(step_id):
+    lines = ["# Hand-off sheet of %s" % step_id, "",
+             "Written by the step's writer for its lander and its fixer (docs/plan/native/WRITER.md). Each heading needs at least one line.", ""]
+    for h in HANDOFF_HEADINGS:
+        lines += ["## " + h, "", ""]
+    return "\n".join(lines)
+
+
+def sheet_parts(text):
+    """{heading: [its non-empty lines]} of the `## ` headings of a sheet (a `### ` line is text under the heading before it)."""
+    parts, current = {}, None
+    for line in text.splitlines():
+        m = re.match(r"## +(\S.*?)\s*$", line)
+        if m:
+            current = m.group(1)
+            parts.setdefault(current, [])
+        elif current is not None and line.strip():
+            parts[current].append(line)
+    return parts
+
+
+def handoff_problems(live, step_id):
+    """[] when the step's hand-off sheet is there with text under each of its headings; else one line for each thing missing."""
+    path = handoff_path(live, step_id)
+    if not path.exists():
+        return ["the sheet %s is missing (plan.py handoff %s makes it with its headings)" % (path.as_posix(), step_id)]
+    parts = sheet_parts(path.read_text(encoding="utf-8", errors="replace"))
+    out = []
+    for h in HANDOFF_HEADINGS:
+        if h not in parts:
+            out.append("the heading '## %s' is missing in %s" % (h, path.as_posix()))
+        elif not parts[h]:
+            out.append("nothing is written under '## %s' in %s" % (h, path.as_posix()))
+    return out
+
+
+def cmd_handin(a):
+    """`handin <ID>`: the writer gives a written step to the lander (mend M-053): the step stays started, is no longer in the
+    agent's work, and lands from its branch. For a step blocked `hard: `, its fixer's way back: started and handed in."""
+    if mend_blocks(a, a.id):
+        return 1
+    fetch_main_landed(a)
+    steps = read_steps(a.tree, a.live)
+    s = find(steps, a.id)
+    if s is None:
+        say("plan.py: no step %s" % a.id)
+        return 1
+    if say_in_batch(a, a.id):
+        return 1
+    fixed = is_hard(s)
+    if s["state"] != "started" and not fixed:
+        say("plan.py: step %s is %s; handin is for a started step, or one blocked `%s...` after its fix" % (
+            a.id, s["state"], HARD_PREFIX))
+        return 1
+    live = live_dir(a.live)
+    claims = lv.read_claims(live)
+    held = lv.read_handed(live).get(a.id)
+    if fixed:
+        claim = lv.claim_of(claims, s["package"])
+        owner = (held or {}).get("agent") or (claim or {}).get("agent") or s["agent"] or "1"
+        waiting = unmet(s, steps)
+        if waiting:
+            say("plan.py: step %s needs first: %s" % (a.id, ", ".join("%s (%s)" % w for w in waiting)))
+            return 1
+        why = pair_conflict(s, steps)
+        if why:
+            say("plan.py: step %s waits: %s" % (a.id, why))
+            return 1
+    else:
+        owner = s["agent"] or "1"
+        if owner != agent_of(a):
+            say("plan.py: step %s was started by agent %s, not agent %s" % (a.id, owner, agent_of(a)))
+            return 1
+    rec = active_landing(a.live, owner, getattr(a, "queue_file", None))
+    if rec and rec["step"] == a.id:
+        say("plan.py: " + landing_running_line(rec, owner))
+        return 1
+    if HANDOFF_REQUIRED:
+        bad = handoff_problems(a.live, a.id)
+        if bad:
+            say("plan.py: step %s has no complete hand-off sheet, which its lander and its fixer read (docs/plan/native/WRITER.md):" % a.id)
+            for b in bad:
+                say("  " + b)
+            return 1
+    branch = "native/" + a.id
+    folder = branch_folders(a.tree).get(branch)
+    if folder is None or not folder.is_dir():
+        say("plan.py: no work folder is on %s: hand the step in from the folder it was written in, on that branch" % branch)
+        return 1
+    if folder_changes(folder):
+        say("plan.py: " + dirty_line(folder, "handin"))
+        return 1
+    tip = commit_of(folder, "refs/heads/" + branch)
+    if held and held["state"] == lv.REFUSED and held["tip"] == tip:
+        say("plan.py: native/%s still ends at %s, the commit that was refused: commit the fix first" % (a.id, tip[:9]))
+        return 1
+    groups = prechecks(a, s, folder, branch, first_only=False)
+    if groups:
+        say("plan.py: step %s is not handed in: what `land` checks before it queues refuses it:" % a.id)
+        for g in groups:
+            for line in g:
+                say(line)
+        return 1
+    if fixed:
+        set_state(a.tree, a.id, "started", agent=owner, live=a.live)
+        lv.put_claim(live, s["package"], owner, branch)
+    lv.put_handed(live, a.id, owner, tip)
+    refresh_page(a)
+    say("handed in %s: native/%s at %s, for the lander (plan.py land %s%s lands it from its branch)." % (
+        a.id, a.id, tip[:9], a.id, agent_flag(owner)))
+    say("Your work folder is yours: `plan.py next%s` gives your next step; a step that needs %s is written on it with `plan.py "
+        "stack%s`." % (agent_flag(owner), a.id, agent_flag(owner)))
+    return 0
+
+
+def cmd_handoff(a):
+    """`handoff <ID>`: the path of the step's hand-off sheet (made with its headings when it is not there) and what it still lacks.
+    0 when it is complete."""
+    if find(read_steps(a.tree, a.live), a.id) is None:
+        say("plan.py: no step %s" % a.id)
+        return 1
+    path = handoff_path(a.live, a.id)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(handoff_template(a.id), encoding="utf-8")
+    say(path.as_posix())
+    bad = handoff_problems(a.live, a.id)
+    for b in bad:
+        say("to fill: " + b)
+    if not bad:
+        say("the sheet is complete")
+    return 1 if bad else 0
+
+
+def hard_path(live, step_id):
+    return live_dir(live) / "hard" / ("%s.md" % step_id)
+
+
+def is_hard(s):
+    return s["state"] == "blocked" and (s["reason"] or "").startswith(HARD_PREFIX)
+
+
+def cmd_hard(a):
+    """`hard <ID> "<line>"`: the lander met a failure it may not fix (docs/plan/native/LANDER.md). The step in work, or a written
+    step (stacked, or with its branch: one a batch failed, or whose commits do not apply on main), is blocked with the reason
+    `hard: <line>` (as `blocked` does: a branch in work kept and pushed, the page lists it), and the report file for the fixer is
+    made with its headings when it is not there (one that is there is never written over); its path is printed. `start <ID>` takes
+    the step up again after the fixer, on top of main (a stacked one from its stack row)."""
+    steps = read_steps(a.tree, a.live)
+    s = find(steps, a.id)
+    if s is None:
+        say("plan.py: no step %s" % a.id)
+        return 1
+    written = s["state"] == "open" and (stack_row(a, a.id, steps) or branch_exists(a.tree, "refs/heads/native/" + a.id))
+    if s["state"] != "started" and not written:
+        say("plan.py: step %s is %s; hard is for the step in work whose landing failed, or a stacked step that `start` could not "
+            "move onto main" % (a.id, s["state"]))
+        return 1
+    line = " ".join((a.line or "").split())
+    if not line:
+        say("plan.py: hard needs one line: what failed")
+        return 1
+    path = hard_path(a.live, a.id)
+    a.why = "%s%s (report: %s)" % (HARD_PREFIX, line, path.as_posix())
+    code = cmd_blocked(a)
+    if code != 0:
+        return code
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        body = ["# Hard failure of %s" % a.id, "", "The lander's line: %s" % line, "",
+                "Written by the lander for the fixer (docs/plan/native/LANDER.md): at most 30 lines in all.", ""]
+        for h in HARD_HEADINGS:
+            body += ["## " + h, "", ""]
+        path.write_text("\n".join(body), encoding="utf-8")
+    say("HARD: %s is blocked for the fixer. Fill the report: %s" % (a.id, path.as_posix()))
+    return 0
+
+
+def last_text_line(path):
+    try:
+        lines = [l for l in pathlib.Path(path).read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+    except OSError:
+        return ""
+    return lines[-1].strip()[:300] if lines else ""
+
+
+def item_state(a, item_id):
+    """The state of a step or a repair, or None when there is no such item."""
+    if is_repair(item_id):
+        rep = next((r for r in lv.read_repairs(live_dir(a.live)) if r["id"] == item_id), None)
+        return rep["state"] if rep else None
+    s = find(read_steps(a.tree, a.live), item_id)
+    return s["state"] if s else None
+
+
+def cmd_wait(a):
+    """`wait <ID> [--minutes N] [--log FILE]`: for the lander, which runs `plan.py land <ID>` in the background: blocks until the
+    landing of ID is out of the gate's hands or N minutes (at most 9) pass, then prints one line. Exit 0 LANDED; 1 ENDED (not
+    landed: read the land command's output); 3 STILL PLAYING (call wait again). FILE is the land command's output: its last line is
+    shown. A landing begun a moment ago has WAIT_APPEAR seconds to reach the gate."""
+    minutes = a.minutes
+    if not 0 <= minutes <= WAIT_MAX:
+        say("plan.py: --minutes is 0 to %d: one wait call for %d minutes at most" % (WAIT_MAX, WAIT_MAX))
+        return 2
+    if item_state(a, a.id) is None:
+        say("plan.py: no step or repair %s" % a.id)
+        return 1
+    log = getattr(a, "log", None)
+
+    def tail():
+        last = last_text_line(log) if log else ""
+        return "; the last line of %s: %s" % (pathlib.Path(log).name, last) if last else ""
+
+    began = time.monotonic()
+    deadline, appear_by = began + minutes * 60, began + WAIT_APPEAR
+    seen = False
+    while True:
+        batched = batch_row(a, a.id)
+        rec = {"step": a.id, "time": batched["time"]} if batched else landing_of(a)
+        now = time.monotonic()
+        if rec is not None and rec["step"] != a.id:
+            say("ENDED: %s is not in the gate's hands; %s is%s" % (a.id, rec["step"], tail()))
+            return 1
+        if rec is not None:
+            seen = True
+            if now >= deadline:
+                say("STILL PLAYING: %s, in the gate's hands since %s%s" % (a.id, hhmm(rec.get("queue_time") or rec["time"]), tail()))
+                return 3
+        else:
+            fetch_main_landed(a, say_failure=False)
+            state = item_state(a, a.id)
+            if state == "landed":
+                say("LANDED: %s%s" % (a.id, tail()))
+                return 0
+            if seen or now >= appear_by or now >= deadline:
+                say("ENDED: %s is not landed (it is %s)%s" % (a.id, state, tail()))
+                return 1
+        time.sleep(WAIT_POLL)
 
 
 def print_step_body(a, s):
@@ -1959,7 +2717,7 @@ def following(a, steps, done):
             x["state"] = "landed"
     claims = lv.read_claims(live_dir(a.live))
     stale = stale_of(a.tree, claims)
-    choice = choose_helper(copy, claims, stale)[0] if agent_of(a) == "2" else choose_next(copy, claims, stale)
+    choice = choose_for(agent_of(a), copy, claims, stale)
     return choice.step if choice else None
 
 
@@ -1967,6 +2725,9 @@ def say_after(a, steps, done):
     nxt = following(a, steps, done)
     if nxt is not None:
         say("after it: %s %s; read it with `plan.py card %s`" % (nxt["step"], nxt["title"], nxt["step"]))
+        if is_measuring(a, nxt):
+            say("%s is a measuring step: a writer does not write it, and `plan.py stack` offers the next later step whose needs are met "
+                "(the fill rule)." % nxt["step"])
 
 
 def print_step(a, steps, s, notes=(), blocked_before=(), working=False):
@@ -1979,6 +2740,10 @@ def print_step(a, steps, s, notes=(), blocked_before=(), working=False):
     if entry and entry["step"] == s["step"]:
         say("PREPARED AHEAD: branch native/%s, %s; plan.py start %s%s takes it up" % (
             s["step"], commits_word(ahead_count(a, entry)), s["step"], agent_flag(agent)))
+    row = None if working else stack_row(a, s["step"], steps)
+    if row:
+        say("STACKED: branch native/%s, written on native/%s; plan.py start %s%s takes it up" % (
+            s["step"], row["after"], s["step"], agent_flag(agent)))
     say("Package %s; step %s of %d; %d landed so far." % (s["package"], s["order"], len(steps), landed))
     if working:
         say("This is in work: go on with it, then land it or block it. Nothing new is given while it is.")
@@ -2042,10 +2807,22 @@ def cmd_next(a):
     fetch_main_landed(a)
     settle_github(a)
     waiting = lv.open_mend(live_dir(a.live))
-    if waiting:                                      # a helper mends a tool: nothing else is given until it has ended (AGENT.md section 9)
-        say_mend_wait(a, waiting)
+    if waiting and not mend_files(a, waiting, work_folder(a.work_root, agent_of(a))):
+        say_mend_wait(a, waiting, mend_empty_why(a, waiting))      # a helper mends a tool and its sheet names no file: nothing is given (AGENT.md section 9)
         return 0
     steps = read_steps(a.tree, a.live)
+
+    def held(ident):
+        """True, after saying why, when the open mend holds the item `next` would give; else (one line) says the item goes on."""
+        if waiting is None:
+            return False
+        why = mend_hold(a, waiting, ident, steps)
+        if why:
+            say_mend_wait(a, waiting, why)
+            return True
+        say("Mend %s is open: %s touches none of its files, so it goes on and lands after the mend (AGENT.md section 9)." % (waiting["id"], ident))
+        return False
+
     claims = lv.read_claims(live_dir(a.live))
     stale = stale_of(a.tree, claims)
     landed = sum(1 for s in steps if s["state"] == "landed")
@@ -2053,11 +2830,16 @@ def cmd_next(a):
     running = say_landing_running(a)
     if running:
         say_ahead_in_next(a, steps, running)
+    away = [s["step"] for s in steps if s["step"] in given_away(a, steps) and (s["agent"] or "1") == agent]
     say_stale(a, claims, stale)
     work = in_work(a, steps)
+    if away and work:
+        say("HANDED IN: %s (with the lander)" % ", ".join(away))
     if work and agent == "1" and all(k == "step" for k, _ in work):
         repair = github_repair_open(a)
         if repair:                                   # a red job of GitHub on a landed commit comes before the step in work
+            if held(repair["id"]):
+                return 0
             print_repair(a, repair)
             say()
             for _, s in work:
@@ -2067,6 +2849,8 @@ def cmd_next(a):
             return 0
     if work:                                         # one thing at a time: it is shown again, nothing new is given
         first_kind, first = work[0]
+        if held(first["step"] if first_kind == "step" else first["id"]):
+            return 0
         if first_kind == "step":
             print_step(a, steps, first, working=True)
         else:
@@ -2076,14 +2860,18 @@ def cmd_next(a):
         say_after(a, steps, first if first_kind == "step" else None)
         return 0
     if agent == "1":
-        repair = lv.oldest_open_fail(lv.read_repairs(live_dir(a.live)))
+        repair = lv.repair_given_first(lv.read_repairs(live_dir(a.live)))
         if repair:                                   # a fault found after a landing comes before any step
+            if held(repair["id"]):
+                return 0
             print_repair(a, repair)
             say_after(a, steps, None)
             return 0
     if agent == "1":
         kept = next((s for s in steps if is_kept(s)), None)
         if kept:                                     # its repair has landed (or been set aside): it goes on first
+            if held(kept["step"]):
+                return 0
             print_step(a, steps, kept, ["it is kept on its branch native/%s (%s); `start` puts the branch on top of main's newest "
                                         "commit and goes on with it" % (kept["step"], kept["reason"])])
             say_after(a, steps, kept)
@@ -2099,6 +2887,17 @@ def cmd_next(a):
                 for pkg, why in report:
                     say("  %s %s" % (pkg, why))
             return 1
+    elif agent == "3":
+        choice, report = choose_second(steps, claims, stale)
+        if choice is None:
+            if not report:
+                say("Agent 3 holds no package with a step left. Stop and report to agent 1: the planner names your package, and "
+                    "`plan.py claim <PACKAGE> --agent 3` takes it. Do not take any other work.")
+            else:
+                say("Nothing of agent 3's package can start now. Stop and report to agent 1; do not take any other package.")
+                for pkg, why in report:
+                    say("  %s %s" % (pkg, why))
+            return 1
     else:
         choice = choose_next(steps, claims, stale)
     if choice is None:
@@ -2111,6 +2910,10 @@ def cmd_next(a):
                 say("  %s %s: %s" % (s["step"], s["state"], s["title"]))
         say("Land the started steps (plan.py land <id>) or take a blocked step up again (plan.py start <id>).")
         return 1
+    if held(choice.step["step"]):
+        return 0
+    if away:
+        choice.notes.append("%s %s handed in and with the lander: not in your way" % (", ".join(away), "is" if len(away) == 1 else "are"))
     print_step(a, steps, choice.step, choice.notes, choice.blocked_before)
     say_after(a, steps, choice.step)
     return 0
@@ -2187,6 +2990,9 @@ def holds_refusal(a, package, claims, stale):
     if c and c["agent"] != agent:
         return "package %s is held by agent %s%s" % (package, c["agent"], (
             " (the claim is stale: plan.py claim %s --take-stale --agent %s)" % (package, agent)) if package in stale else "")
+    if agent == "3" and not c:
+        return ("package %s is not claimed by agent 3, which works in its own package alone (the planner names it: plan.py claim %s "
+                "--agent 3)" % (package, package))
     return ""
 
 
@@ -2215,14 +3021,19 @@ def begin_work(a, branch, on_main=False):
     work = in_work(a, read_steps(a.tree, a.live))
     if work:
         return in_work_line(a, work)
+    adopt = False
     if folder.exists():
         if not (folder / ".git").exists():
             return "%s exists and is not a work folder of this repository. Move it away, then run start again." % folder.as_posix()
-        if folder_changes(folder):
+        # The third writer began by hand (the planner's order of 11-30): its folder, on the step's branch already, is taken as it is.
+        adopt = agent == "3" and not on_main and head_branch(folder) == branch
+        if folder_changes(folder) and not adopt:
             return dirty_line(folder, "start")
     fetched = git(folder if folder.exists() else a.tree, "fetch", "origin")
     if fetched.returncode != 0:
         return "git fetch origin failed: %s" % fetched.stderr.strip()
+    if adopt:
+        return None
     here = folder if folder.exists() else a.tree
     if branch_exists(here, "refs/heads/" + branch):
         local, base = True, ""
@@ -2255,8 +3066,9 @@ def take_up_prepared(a, entry):
     """What `start` does for a step written ahead (its branch native/<id> stands on the tip of the item that was being landed):
     the folder goes onto the branch; when origin/main is not in it yet the step's own commits (the ones after the entry's base) are
     moved onto origin/main (`git rebase --onto origin/main <base> native/<id>`, a clean folder; a conflict is aborted and the
-    branch is as it was). When origin/main is in the branch nothing moves and uncommitted changes stay. Returns the refusal text, or
-    None when the folder is on the branch, on top of main."""
+    branch is as it was). Nothing moves, and uncommitted changes stay, when origin/main is in the branch and either that commit is
+    on main or the branch does not hold it (the branch was put on main by hand). Returns the refusal text, or None when the folder is
+    on the branch, on top of main."""
     agent = agent_of(a)
     folder = work_folder(a.work_root, agent)
     branch = "native/" + entry["step"]
@@ -2276,9 +3088,12 @@ def take_up_prepared(a, entry):
             return "git checkout failed: %s" % (made.stderr or made.stdout).strip()
     base = entry["base"]
     have = commit_of(folder, base)
-    # Nothing moves when main is in the branch and the commit the step stands on is in main (N is on main as it was written). When N
-    # is not on main (given up), or main has it under other ids, or main has gone further, the step's own commits are moved.
-    if have and is_ancestor(folder, "origin/main", "refs/heads/" + branch) and is_ancestor(folder, base, "origin/main"):
+    # Nothing moves when main is in the branch and the commit the step stands on is in main (N is on main as it was written), or
+    # is not in the branch: the branch was rebased onto main without this tool, the entry's commit marks nothing in it, and a
+    # replay from it would take main's own commits again. When the branch still holds a commit of N that main does not have (N
+    # given up, or main has it under other ids), or main has gone further, the step's own commits are moved.
+    if is_ancestor(folder, "origin/main", "refs/heads/" + branch) and (
+            not (have and is_ancestor(folder, base, "refs/heads/" + branch)) or is_ancestor(folder, base, "origin/main")):
         return None
     if not have:
         return ("the commit %s that %s was written on is no longer in this repository, so its commits cannot be moved onto main. %s "
@@ -2294,7 +3109,7 @@ def take_up_prepared(a, entry):
 
 
 def cmd_start(a):
-    if mend_blocks(a):
+    if mend_blocks(a, a.id):
         return 1
     fetch_main_landed(a)
     rec = landing_of(a)
@@ -2303,6 +3118,8 @@ def cmd_start(a):
         return 1
     if is_repair(a.id):
         return start_repair(a)
+    if say_in_batch(a, a.id):
+        return 1
     steps = read_steps(a.tree, a.live)
     s = find(steps, a.id)
     agent = agent_of(a)
@@ -2326,26 +3143,39 @@ def cmd_start(a):
     if why:
         say("plan.py: step %s waits: %s" % (a.id, why))
         return 1
+    why = stack_hold(a, s, steps)
+    if why:
+        say("plan.py: step %s waits: %s" % (a.id, why))
+        return 1
     folder = work_folder(a.work_root, agent)
     branch = "native/" + a.id
     entry = ahead_entry(a)
     prepared = entry if entry and entry["step"] == a.id and folder.is_dir() and branch_exists(folder, "refs/heads/" + branch) else None
-    why = take_up_prepared(a, prepared) if prepared else begin_work(a, branch, on_main=is_kept(s))
+    stacked = None
+    if prepared is None:
+        row = stack_row(a, a.id, steps)
+        if row and folder.is_dir() and branch_exists(folder, "refs/heads/" + branch):
+            prepared = stacked = row          # the step it stands on is of its package, so `unmet` above held it until that landed
+    why = take_up_prepared(a, prepared) if prepared else begin_work(a, branch, on_main=is_kept(s) or is_hard(s))
     if why:
         say("plan.py: " + why)
         return 1
+    lv.drop_handed(live_dir(a.live), a.id)
     set_state(a.tree, a.id, "started", agent=agent, live=a.live)
     lv.put_claim(live_dir(a.live), s["package"], agent, branch)
     refresh_page(a)
     say("started %s: branch %s in %s (package %s is claimed by agent %s)" % (a.id, branch, folder.as_posix(), s["package"], agent))
     if prepared:
         count = git(folder, "rev-list", "--count", "origin/main..refs/heads/" + branch).stdout.strip()
-        say("prepared ahead: %s commits of %s are on top of main" % (count, a.id))
-        lv.drop_ahead(live_dir(a.live), agent, a.id)
+        say("%s: %s commits of %s are on top of main" % ("from the stack" if stacked else "prepared ahead", count, a.id))
+        if stacked:
+            lv.drop_stack(live_dir(a.live), agent, a.id)
+        else:
+            lv.drop_ahead(live_dir(a.live), agent, a.id)
     if replay_allowed(card_text(a.tree, s)):
         say("This step's card says its replay reference may change. Once the change is made and the tour has played every recorded "
             "stop, record the reference with: %s" % REPLAY_RECORD)
-        say("A commit message of the landing must contain the words \"%s\"." % REPLAY_WORDS)
+        say(REPLAY_WORDS_RULE)
     say()
     say(commands_text(a, agent))
     return 0
@@ -2403,6 +3233,10 @@ def cmd_claim(a):
     d = live_dir(a.live)
     claims = lv.read_claims(d)
     stale = stale_of(a.tree, claims)
+    others = [p for p in own_packages(steps, claims, "3") if p != a.package] if agent == "3" else []
+    if others:
+        say("plan.py: agent 3 holds package %s, which has steps left: it works in one package at a time (land them first)" % others[0])
+        return 1
     c = lv.claim_of(claims, a.package)
     if c and c["agent"] != agent:
         if a.package not in stale:
@@ -2414,9 +3248,16 @@ def cmd_claim(a):
         for s in steps:                      # the stale branch is left as it is; the steps started on it become this agent's
             if s["package"] == a.package and s["state"] == "started":
                 set_state(a.tree, s["step"], "started", agent=agent, live=a.live)
-    lv.put_claim(d, a.package, agent)
+    branch = ""
+    folder = work_folder(a.work_root, agent)
+    if agent == "3" and (folder / ".git").exists():
+        # A folder made by hand, on a step of the package: the claim records its branch (nothing there is touched).
+        on = head_branch(folder)
+        if any(on == "native/" + s["step"] for s in steps if s["package"] == a.package):
+            branch = on
+    lv.put_claim(d, a.package, agent, branch)
     refresh_page(a)
-    say("package %s is claimed by agent %s" % (a.package, agent))
+    say("package %s is claimed by agent %s%s" % (a.package, agent, (" (its folder %s is on %s)" % (folder.as_posix(), branch)) if branch else ""))
     return 0
 
 
@@ -2456,11 +3297,11 @@ def work_folder_problem(a, folder, branch):
     return ""
 
 
-def refs_problems(folder):
-    """The invented file and line references of the changed documents and the commit messages: [line]."""
+def refs_problems(folder, base="origin/main"):
+    """The invented file and line references of the changed documents and the commit messages after `base`: [line]."""
     allow = doc_refs.read_allow(folder / "tools" / "verify" / "doc_refs_allow.txt")
-    bad = doc_refs.check_files([folder / d for d in changed_documents(folder)], folder, allow)
-    bad += doc_refs.check_text("the commit messages", commit_messages(folder), folder, allow, message=True)
+    bad = doc_refs.check_files([folder / d for d in changed_documents(folder, base)], folder, allow)
+    bad += doc_refs.check_text("the commit messages", commit_messages(folder, base), folder, allow, message=True)
     return bad
 
 
@@ -2491,7 +3332,8 @@ def code_check_problems(folder):
 def hand_to_gate(a, folder, branch, label, agent, extra, on_pass, join=False, tip=None):
     """ONE call of the gate (LAND) for a step or a repair, and what follows: a pass calls `on_pass(verdict, seconds, summary)`
     and returns its exit code; anything else prints the verdict and returns 1 (a failure), 3 (the same failure three times) or
-    4 (a tool or the machine: not judged). Nothing is undone: a state commit made before stays on the branch.
+    4 (a tool or the machine: not judged). The callers take the tool's own state commit off the branch again when the landing did not
+    pass (state_commit_after): no commit says `landed` for a step that is not on main.
 
     The landing record (live.write_record) is written just before the gate is called and removed when it has answered. `join`:
     the gate already has this branch in its queue (an earlier call, cut): its record is left as it is, nothing is pushed, and the
@@ -2569,20 +3411,93 @@ def later_commits(folder, tip, ref="HEAD"):
     return git(folder, "log", "--format=%h %s", "%s..%s" % (tip, ref)).stdout.strip().splitlines()
 
 
+def take_state_commit_off(folder, branch, tip):
+    """The tool's own commit `Plan: step X landed` (`tip`) off `branch`, after a landing that did not pass: no commit says `landed` for a
+    step that is not on main. Returns (done, line). When the commit is the branch's tip the branch ref moves to its parent (`update-ref`, only
+    while the branch still is `tip`: nothing is reset, no file of the folder is written but steps.tsv, which the commit changed and nothing
+    else, and which is put back from the new HEAD when the folder is on the branch; uncommitted changes of other files stay as they are).
+    Commits after it (made while the landing played): the folder on the branch with no uncommitted change moves them onto the parent;
+    else the commit stays, and the line says so (the next `land` takes it off, drop_state_commits)."""
+    parent = commit_of(folder, tip + "^")
+    here = commit_of(folder, "refs/heads/" + branch)
+    if not parent or not here:
+        return False, ""
+    on = head_branch(folder) == branch
+    if here == tip:
+        moved = git(folder, "update-ref", "refs/heads/" + branch, parent, tip).returncode == 0
+        if moved and on:
+            git(folder, "checkout", "HEAD", "--", "%s/steps.tsv" % NATIVE)
+        return moved, ""
+    if on and not tracked_changes(folder) and not move_commits(folder, parent, tip, branch):
+        return True, ""
+    return False, ("the commit `%s` (%s) is still on %s under later commits; the next `land` takes it off" % (
+        git_out(folder, "log", "-1", "--format=%s", tip), tip[:9], branch))
+
+
+
+def state_commit_after(a, folder, branch, step_id, tip, code):
+    """What follows a landing that did not pass (`code` is not 0): the tool's own state commit that was handed to the gate (`tip`) goes
+    off the branch, so that no commit says `landed` for a step that is not on main (the next landing makes it again). One case keeps it:
+    not judged (4) while the folder is on the step written ahead, where `land` hands the same tip over again from there (land_from_ahead)."""
+    if code == 0 or not tip or not is_state_commit(folder, tip, step_id):
+        return
+    if code == 4 and ahead_here(a):
+        return
+    parent = commit_of(folder, tip + "^")
+    done, line = take_state_commit_off(folder, branch, tip)
+    if done:
+        say("The commit `%s` is off %s: %s is not on main." % (STATE_COMMIT % step_id, branch, step_id))
+        move_ahead_off(a, folder, step_id, tip, parent)
+    elif line:
+        say("NOTE: " + line)
+
+
+def move_ahead_off(a, folder, step_id, tip, parent):
+    """The step M written ahead of `step_id` was cut from `tip`, the commit just taken off: its own commits move onto `parent` (the folder is on
+    M with no uncommitted change; else a line says `ahead` does it), so that no branch of the agent holds a commit that says `landed` for a step
+    that is not on main."""
+    entry = ahead_entry(a)
+    if not entry or entry["after"] != step_id or entry["base"] != tip:
+        return
+    branch = "native/" + entry["step"]
+    if not branch_exists(folder, "refs/heads/" + branch) or not is_ancestor(folder, tip, "refs/heads/" + branch):
+        return
+    if head_branch(folder) != branch or tracked_changes(folder):
+        say("NOTE: %s stands on the commit that was taken off; `plan.py ahead` moves it onto %s's tip once your changes are committed." % (branch, step_id))
+        return
+    why = move_commits(folder, parent, tip, branch)
+    if why:
+        say("NOTE: the commits of %s could not be moved off it (%s); `plan.py ahead` says what to do." % (branch, why))
+        return
+    lv.write_ahead(live_dir(a.live), agent_of(a), entry["step"], step_id, parent, entry["handed"])
+    say("The commits of %s stand on %s's tip again." % (branch, step_id))
+
+
 def replay_allowed(card):
     return bool(card and REPLAY_ALLOWED.search(card))
 
 
-def replay_problems(folder, allowed):
+def own_base(a, folder, s):
+    """Where the commits of step `s` begin on the folder's HEAD: `origin/main`, or for a step written ahead (ahead's entry names this step)
+    the commit it was written on, so that the commits of the step below it, which are on that branch until it has landed, are not counted
+    as this step's (`check` on native/<M> while N plays)."""
+    entry = ahead_entry(a)
+    if entry and entry["step"] == s["step"] and commit_of(folder, entry["base"]) and is_ancestor(folder, entry["base"], "HEAD"):
+        return entry["base"]
+    return "origin/main"
+
+
+def replay_problems(folder, allowed, base="origin/main"):
     """Why a branch that changes a reference under tests/replays/ may not land ([text], empty when it may): the card must say the
-    replay changes (`allowed`), and a commit message of the landing must contain the words "replay reference"."""
-    names = git(folder, "diff", "--name-only", "origin/main...HEAD").stdout.splitlines()
+    replay changes (`allowed`), and a commit message of the landing must contain the words "replay reference". Only the branch's own
+    commits count: those after `base` (origin/main, or the step below a step written ahead: own_base)."""
+    names = git(folder, "diff", "--name-only", "%s...HEAD" % base).stdout.splitlines()
     files = [n for n in names if n.startswith(REPLAY_DIR)]
     if not files:
         return []
     if not allowed:
         return [REPLAY_REFUSAL] + ["  changed: " + f for f in files]
-    if REPLAY_WORDS not in commit_messages(folder).lower():
+    if REPLAY_WORDS not in commit_messages(folder, base).lower():
         return ["the branch changes the replay reference (%s), and no commit message of the landing contains the words \"%s\"" % (
             ", ".join(files), REPLAY_WORDS)]
     return []
@@ -2604,6 +3519,7 @@ def found_on_main(a, steps, s):
     lv.set_state_entry(live_dir(a.live), a.id, "landed", agent)
     lv.add_landing(live_dir(a.live), a.id, code_commit, 0, agent)
     lv.drop_record(live_dir(a.live), agent, a.id)
+    lv.drop_handed(live_dir(a.live), a.id)
     settle_claim(a, steps, s, agent, renew=False)
     refresh_page(a)
     say("LANDED (found on main): %s as %s. The gate finished without this tool; what follows a pass is done now." % (a.id, code_commit))
@@ -2623,7 +3539,7 @@ def wait_for_process(pid, limit=1800.0):
 
 def cmd_land(a):
     """`land` with the pending GitHub results read at its start and again after its landing ended (settle_github)."""
-    if mend_blocks(a):
+    if mend_blocks(a, a.id):
         return 1
     settle_github(a)
     code = land_item(a)
@@ -2643,10 +3559,21 @@ def land_item(a):
         return 1
     if s["state"] == "landed" and a.id in MAIN_LANDED:
         return found_on_main(a, steps, s)
+    if a.id in handed_in(a, steps):
+        # Its writer has gone on in the work folder: it lands from its branch, which is only read (a landing that was cut is joined).
+        if batch_row(a, a.id) is None:
+            say("%s was handed in: it lands from its branch native/%s as a batch of one; no work folder is touched." % (a.id, a.id))
+        a.ids = [a.id]
+        return cmd_batch(a)
+    if say_in_batch(a, a.id):
+        return 1
     if s["state"] != "started":
         held = ahead_entry(a)
         if held and held["step"] == a.id:
             say("step %s is prepared ahead, not started: plan.py start %s%s" % (a.id, a.id, agent_flag(agent)))
+            return 1
+        if stack_row(a, a.id, steps):
+            say("step %s is written in the stack, not started: plan.py start %s%s" % (a.id, a.id, agent_flag(agent)))
             return 1
         say("plan.py: step %s is %s; only a started step lands (plan.py start %s)" % (a.id, s["state"], a.id))
         return 1
@@ -2666,12 +3593,21 @@ def land_item(a):
         return 1
     if rec:
         return join_landing(a, s, folder, branch, rec)
+    if HANDOFF_REQUIRED:
+        bad = handoff_problems(a.live, a.id)
+        if bad:
+            say("plan.py: step %s has no complete hand-off sheet, which its lander and its fixer read (docs/plan/native/WRITER.md):" % a.id)
+            for b in bad:
+                say("  " + b)
+            return 1
     here = ahead_here(a)
     if here and here["after"] == a.id and head_branch(folder) != branch:
         return land_from_ahead(a, s, folder, branch, here)
     why = work_folder_problem(a, folder, branch)
     if why:
         say("plan.py: " + why)
+        if folder.is_dir() and head_branch(folder) != branch:
+            say("A step also lands from its branch, whatever branch the folder is on: plan.py batch %s" % a.id)
         return 1
     return begin_landing(a, s, folder, branch)
 
@@ -2691,7 +3627,9 @@ def land_from_ahead(a, s, folder, branch, entry):
         def passed(verdict, seconds, summary):
             return finish_landing(a, s, code_commit, verdict, seconds, summary)
 
-        return hand_to_gate(a, folder, branch, a.id, agent, also_options(a, a.id), passed, tip=tip)
+        code = hand_to_gate(a, folder, branch, a.id, agent, also_options(a, a.id), passed, tip=tip)
+        state_commit_after(a, folder, branch, a.id, tip, code)
+        return code
     say("plan.py: " + ahead_branch_line(folder, entry, branch, a.id))
     return 1
 
@@ -2738,6 +3676,8 @@ def join_landing(a, s, folder, branch, rec):
 
     code = hand_to_gate(a, folder, branch, a.id, agent, also_options(a, a.id), passed, join=True)
     here = commit_of(folder, "refs/heads/" + branch) or git_out(folder, "rev-parse", "HEAD")
+    if not (code in (1, 4) and here != tip):
+        state_commit_after(a, folder, branch, a.id, tip, code)
     if code in (1, 4) and here != tip:
         say("the landing that was running judged an older commit (%s); landing the present one (%s) now" % (tip[:9], here[:9]))
         on_ahead = ahead_here(a)
@@ -2753,9 +3693,48 @@ def join_landing(a, s, folder, branch, rec):
 
 
 def also_options(a, step_id):
-    """`--also` for the extra checks the step's proof asks for (docs/plan/native/step-checks.tsv): none, or two words."""
+    """`--also` for the extra checks the step's proof asks for (docs/plan/native/step-checks.tsv): none, or two words; and `--section`
+    when the landing is its section's full check (is_section_check)."""
     names = also_names(a.tree, step_id)
-    return ["--also", ",".join(names)] if names else []
+    steps = read_steps(a.tree, a.live)
+    s = find(steps, step_id)
+    section = ["--section"] if s is not None and is_section_check(a, steps, s) else []
+    return (["--also", ",".join(names)] if names else []) + section
+
+
+# The two tiers of a landing (mend M-006, docs/plan/04-GATE-AND-MAIN.md "Two tiers"): a step's landing plays the 12 quick stops on
+# the three renderers and the tablet; the section's full check (gate.py land --section: every picture the main level compares, the
+# debug layers, both speed measures) is the landing of a package's last step, or of the SECTION_EVERY-th step landed since the last
+# one. The count is kept in the live folder (SECTION_SINCE), written at each pass of a step.
+SECTION_EVERY = 4
+SECTION_SINCE = "section-since.txt"
+
+
+def section_since(a):
+    """The steps landed since the last section's full check (0 when nothing is written)."""
+    try:
+        return max(0, int((live_dir(a.live) / SECTION_SINCE).read_text(encoding="utf-8").split()[0]))
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def is_section_check(a, steps, s):
+    """Whether the landing of step `s` is its section's full check: every other step of its package is landed, or SECTION_EVERY - 1
+    steps have landed since the last check."""
+    if all(x["state"] == "landed" for x in steps if x["package"] == s["package"] and x["step"] != s["step"]):
+        return True
+    return section_since(a) + 1 >= SECTION_EVERY
+
+
+def section_after_pass(a, section, lines=()):
+    """The count after a step's pass: 0 after a section's full check, one more after a step's landing. A check the gate's output
+    (`lines`) says it left out (landing.SECTION_LEFT_OUT: no changed file was render or game code) is not done (mend M-033): the
+    count stays high enough that the next step's landing is the full check."""
+    if section and any(landing.SECTION_LEFT_OUT in line for line in lines):
+        n = max(section_since(a) + 1, SECTION_EVERY - 1)
+    else:
+        n = 0 if section else section_since(a) + 1
+    lv.atomic_write(live_dir(a.live) / SECTION_SINCE, "%d\n" % n)
 
 
 SPEED_CHECKS = ("measure/", "speed/")
@@ -2788,16 +3767,24 @@ def end_aside(a, rep):
         say("The test set aside by repair %s counts again (its line is out of %s)." % (rep["id"], path.as_posix()))
 
 
-def finish_landing(a, s, code_commit, verdict, seconds, summary):
+def finish_landing(a, s, code_commit, verdict, seconds, summary, section=None, write_file=None, renew=True):
     """What follows a pass: the step is landed in the plan tree's file and in what the tool reads, the landings list, the claim and
-    the page. The landings list takes a step id once, so whoever does this second adds nothing."""
+    the page. The landings list takes a step id once, so whoever does this second adds nothing. A batch says itself whether its run was
+    a section's full check (`section`), that no file of a work folder is written (`write_file` False) and whether the claim is
+    renewed (`renew`)."""
     agent = agent_of(a)
+    if section is None:
+        section = is_section_check(a, read_steps(a.tree, a.live), s)   # before the step is written landed
+    if write_file is None:
+        write_file = ahead_here(a) is None
     MAIN_LANDED[a.id] = code_commit
     # A landing that ends while the work folder is on a step written ahead writes no file of the working tree (steps.tsv there is
     # that step's own); what is landed is read from origin/main, and the live folder has the rest.
-    set_state(a.tree, a.id, "landed", code_commit, live=a.live, write_file=ahead_here(a) is None)
+    set_state(a.tree, a.id, "landed", code_commit, live=a.live, write_file=write_file)
+    lv.drop_handed(live_dir(a.live), a.id)
     lv.add_landing(live_dir(a.live), a.id, code_commit, seconds, agent, main=verdict.commit or "-", figures=figures_line(verdict))
-    settle_claim(a, read_steps(a.tree, a.live), s, agent, renew=True)
+    section_after_pass(a, section, verdict.lines)
+    settle_claim(a, read_steps(a.tree, a.live), s, agent, renew=renew)
     refresh_page(a)
     say("LANDED %s as %s%s in %d s. Verdict by kind: %s." % (
         a.id, code_commit, (" (main has it as %s)" % verdict.commit) if verdict.commit else "", seconds,
@@ -2814,10 +3801,10 @@ PROTECTED_TOOLS = ("tools/gate/", "tools/plan/", "tools/measure/", "tools/verify
 # step list and extra checks) unless the step's card names the file.
 
 
-def branch_changes(folder, step_id=None):
-    """[path] changed by the commits of the folder's HEAD that are not on origin/main, without the tool's own state commit of a step
-    (it changes steps.tsv and nothing else)."""
-    out = git(folder, "log", "--no-merges", "--format=%x01%s", "--name-only", "origin/main..HEAD")
+def branch_changes(folder, step_id=None, base="origin/main"):
+    """[path] changed by the commits of the folder's HEAD that are not on `base` (origin/main), without the tool's own state commit of a
+    step (it changes steps.tsv and nothing else)."""
+    out = git(folder, "log", "--no-merges", "--format=%x01%s", "--name-only", "%s..HEAD" % base)
     paths, skip = [], False
     for line in out.stdout.splitlines():
         if line.startswith("\x01"):
@@ -2827,10 +3814,11 @@ def branch_changes(folder, step_id=None):
     return paths
 
 
-def protected_problems(folder, card, what):
-    """[line] for the files of PROTECTED_TOOLS the branch changes and the card does not name ("" card: no card names anything)."""
+def protected_problems(folder, card, what, base="origin/main"):
+    """[line] for the files of PROTECTED_TOOLS the branch changes after `base` and the card does not name ("" card: no card names
+    anything)."""
     out = []
-    for path in branch_changes(folder):
+    for path in branch_changes(folder, base=base):
         if not any(path == p or (p.endswith("/") and path.startswith(p)) for p in PROTECTED_TOOLS):
             continue
         if card and (path in card or path.rsplit("/", 1)[-1] in card):
@@ -2844,10 +3832,10 @@ def protected_problems(folder, card, what):
             "name the file in the card if the card is wrong."]
 
 
-def strictness_problems(folder, branch, what):
-    """[line] of what the strictness check refuses on the folder's branch (tools/gate/strictness.py): empty when nothing."""
+def strictness_problems(folder, branch, what, base="origin/main"):
+    """[line] of what the strictness check refuses on the folder's branch after `base` (tools/gate/strictness.py): empty when nothing."""
     try:
-        lines = strictness.problems_for(folder, "origin/main", "HEAD", branch)
+        lines = strictness.problems_for(folder, base, "HEAD", branch)
     except strictness.StrictnessError as error:
         return ["plan.py: strictness.py could not judge %s: %s" % (what, error)]
     if not lines:
@@ -2856,9 +3844,10 @@ def strictness_problems(folder, branch, what):
             "refuses the same). Nothing was committed or queued:" % what] + ["  " + l for l in lines]
 
 
-def prechecks(a, s, folder, branch, first_only=True):
+def prechecks(a, s, folder, branch, first_only=True, base=None):
     """What `land` checks before it commits or queues anything, in order: [[line, ...]], one list of lines for each thing that refuses
-    the step (only the first when `first_only`; `plan.py check` asks for all). Nothing is written, committed or queued."""
+    the step (only the first when `first_only`; `plan.py check` asks for all). Nothing is written, committed or queued. `base`: the
+    commit the step's own commits begin after, where the caller knows it (a batch)."""
     groups = []
 
     def refused(lines):
@@ -2874,17 +3863,18 @@ def prechecks(a, s, folder, branch, first_only=True):
     else:
         git(folder, "fetch", "origin")
         ledger = read_ledger((folder / LEDGER).read_bytes().decode("utf-8"))
-        base = git(folder, "show", "origin/main:" + LEDGER)
-        base_ledger = read_ledger(base.stdout) if base.returncode == 0 else None
+        before = git(folder, "show", "%s:%s" % (base or "origin/main", LEDGER))
+        base_ledger = read_ledger(before.stdout) if before.returncode == 0 else None
         problems = ledger_problems(reading, ledger, base_ledger)
         if problems and refused(["plan.py: step %s does not land yet. The ledger (%s) must say:" % (s["step"], LEDGER)] + ["  " + p for p in problems]):
             return groups
     # 2. Invented references in the changed documents and the commit messages.
-    bad = refs_problems(folder)
+    base = base or own_base(a, folder, s)
+    bad = refs_problems(folder, base)
     if bad and refused(["plan.py: a file or line named in the documents or the commit messages does not exist:"] + ["  " + l for l in bad]):
         return groups
     # 3. A replay reference changes only where the card says so.
-    bad = replay_problems(folder, replay_allowed(card_text(folder, s)))
+    bad = replay_problems(folder, replay_allowed(card_text(folder, s)), base)
     if bad and refused(["plan.py: " + bad[0]] + list(bad[1:])):
         return groups
     # 3b. The repository's code checks (the console census, the cast check, the byte-order check) on the folder's tree: a refusal here is
@@ -2894,11 +3884,11 @@ def prechecks(a, s, folder, branch, first_only=True):
                         "checks). Nothing was committed or queued. Change the code, commit, and land again:" % s["step"]] + list(bad)):
         return groups
     # 3c. A place that can make a check see less changes only with its line in the strictness log.
-    bad = strictness_problems(folder, branch, "step %s" % s["step"])
+    bad = strictness_problems(folder, branch, "step %s" % s["step"], base)
     if bad and refused(bad):
         return groups
     # 3d. The test tools, GitHub's jobs and the plan's lists change only where the card names the file.
-    bad = protected_problems(folder, card_text(folder, s), "step %s" % s["step"])
+    bad = protected_problems(folder, card_text(folder, s), "step %s" % s["step"], base)
     if bad and refused(bad):
         return groups
     return groups
@@ -2964,7 +3954,10 @@ def begin_landing(a, s, folder, branch):
     def passed(verdict, seconds, summary):
         return finish_landing(a, s, code_commit, verdict, seconds, summary)
 
-    return hand_to_gate(a, folder, branch, a.id, agent, also_options(a, a.id), passed)
+    handed = git_out(folder, "rev-parse", "HEAD")
+    code = hand_to_gate(a, folder, branch, a.id, agent, also_options(a, a.id), passed)
+    state_commit_after(a, folder, branch, a.id, handed, code)
+    return code
 
 
 def repair_ledger_problem(row_id, ledger):
@@ -3073,6 +4066,558 @@ def land_repair(a):
     return hand_to_gate(a, folder, branch, a.id, agent, extra, passed, join=bool(rec))
 
 
+# ---- a batch of written steps (mend M-018) ------------------------------------------------------------------------------
+# `batch` lands several written steps with ONE call of the gate, each from its branch native/<ID>, which is only read: no work
+# folder is checked out, written or asked to be clean for a step it is not on. In a folder of the tool's own (BATCH_FOLDER) each
+# step gets the branch batch/<ID>: origin/main, the commits of the steps of the batch it needs, its own commits, what `land` checks,
+# and the state commit `Plan: step <ID> landed`, whose message names where its own commits begin and the branches it needs
+# (tools/gate/landing.py reads both). The gate runs the union of the checks once, halves a batch that fails, lands the passing
+# part and names what failed.
+
+BATCH_MAX = 4                  # written steps in one batch at most
+PACING_BATCH_MAX = 6           # a pacing package's steps in a batch of their own: G10.6 to G10.9s and G10.5m are six
+BATCH_FOLDER = "Nebula-batch"  # the tool's own work folder, made at the first batch and reset at every one
+STEP_ID_AT_START = re.compile(r"^([A-Z]+-?\d*(?:\.\d+[a-z]*)*)(?=[:\s]|$)")
+STATE_SUBJECT = re.compile(r"^Plan: step (\S+) landed")
+
+
+def batch_with_gate(folder, branches, backups, tablet=TABLET, tablet_wait=TABLET_WAIT, extra=(), out=None, push=True):
+    """THE LANDING STEP of a batch: the batch branches and the steps' own branches pushed (the backups on origin), then ONE call of
+    `gate.py land` with every batch branch, from the batch folder (on origin/main). `push` False: a batch that is joined."""
+    out = out or sys.stdout
+    if push:
+        pushed = git(folder, "push", "--force-with-lease", "origin", *branches, *backups)
+        if pushed.returncode != 0:
+            return push_refused(pushed)
+    return run_gate(folder, ["land", *branches, "--tablet", tablet, "--tablet-wait", str(tablet_wait), *extra], out)
+
+
+BATCH_LAND = batch_with_gate     # tests put their own in here
+
+
+def batch_active(live, queue_file=None):
+    """The lines of the batch in the gate's hands (live.read_batch), or []: a branch of it waits or runs in the queue, or the process
+    that gave it still runs. A record of neither is dropped."""
+    rows = lv.read_batch(live_dir(live))
+    if not rows:
+        return []
+    for r in rows:
+        if r["branch"]:
+            try:
+                queued = landing.Queue(queue_file or QUEUE_FILE).row(r["branch"])
+            except (OSError, RuntimeError):
+                queued = None
+            if queued is not None and not landing.ended(queued):
+                return rows
+    if rows[0]["pid"].isdigit() and alive(int(rows[0]["pid"])):
+        return rows
+    lv.drop_batch(live_dir(live))
+    return []
+
+
+def batch_line(rows):
+    return "a batch is in the gate's hands since %s: %s" % (hhmm(rows[0]["time"]), ", ".join(r["step"] for r in rows))
+
+
+def batch_row(a, step_id):
+    """The line of `step_id` in the batch that is in the gate's hands, or None."""
+    return next((r for r in batch_active(a.live, getattr(a, "queue_file", None)) if r["step"] == step_id), None)
+
+
+def say_in_batch(a, step_id):
+    """True, after saying so, when the step is in the batch that is in the gate's hands: nothing else is done with it meanwhile."""
+    rows = batch_active(a.live, getattr(a, "queue_file", None))
+    if not any(r["step"] == step_id for r in rows):
+        return False
+    say("plan.py: step %s: %s. `plan.py wait %s` waits for its end." % (step_id, batch_line(rows), step_id))
+    return True
+
+
+def queue_busy(a):
+    """Why a batch may not be queued now ("" when it may): another landing waits or runs, or a queue runner is alive. A batch is one
+    run of its own: it is never mixed with another caller's branch, nor taken by a runner of older tools."""
+    queue_file = pathlib.Path(a.queue_file)
+    going = [r["branch"] for r in landing.Queue(queue_file).read() if not landing.ended(r)]
+    holder = landing.FolderLock(queue_file.with_name("landing-runner.lock"), alive).holder()[1]
+    if not going and not (holder and alive(holder)):
+        return ""
+    return ("the landing queue is not idle (%s): a batch is queued alone. Give the command again when that has ended (rows left by a "
+            "runner that is gone: gate.py land --queue)." % (", ".join(going) or "its runner, process %s, is alive" % holder))
+
+
+def step_agent(a, s, claims):
+    """Whose step `s` is: the live state's agent, else the agent whose stack or ahead entry names it, else who holds its package."""
+    if s["agent"]:
+        return s["agent"]
+    for n in sorted(AGENT_FOLDERS):
+        entry = lv.read_ahead(live_dir(a.live), n)
+        if any(r["step"] == s["step"] for r in lv.read_stack(live_dir(a.live), n)) or (entry and entry["step"] == s["step"]):
+            return n
+    claim = lv.claim_of(claims, s["package"])
+    return claim["agent"] if claim else "1"
+
+
+def written_row(a, step_id):
+    """The stack row or ahead entry of the step, of either agent (`after` and `base`), or None."""
+    for n in sorted(AGENT_FOLDERS):
+        for r in lv.read_stack(live_dir(a.live), n):
+            if r["step"] == step_id:
+                return r
+        entry = lv.read_ahead(live_dir(a.live), n)
+        if entry and entry["step"] == step_id:
+            return entry
+    return None
+
+
+def branch_folders(tree):
+    """{branch: work folder} of the repository's work folders."""
+    out, folder = {}, None
+    for line in git(tree, "worktree", "list", "--porcelain").stdout.splitlines():
+        if line.startswith("worktree "):
+            folder = pathlib.Path(line[len("worktree "):])
+        elif line.startswith("branch refs/heads/") and folder is not None:
+            out[line[len("branch refs/heads/"):]] = folder
+    return out
+
+
+def batch_order(a, steps, members):
+    """(the members in landing order, {id: the members it stands on or needs}). A step comes after the members it needs by the plan,
+    the member whose tip its branch holds and the member it was stacked on; else the plan's order. The order is [] when no order
+    does that."""
+    tips = {s["step"]: commit_of(a.tree, "refs/heads/native/" + s["step"]) for s in members}
+    before = {}
+    for s in members:
+        k = s["step"]
+        row = written_row(a, k)
+        needed = set(need_ids(s, steps))
+        before[k] = [j for j in tips if j != k and (j in needed or (row and row["after"] == j) or (
+            tips[j] != tips[k] and not is_ancestor(a.tree, tips[j], "origin/main") and is_ancestor(a.tree, tips[j], tips[k])))]
+    order = landing.needs_first([s["step"] for s in members], before)
+    at = {k: i for i, k in enumerate(order)}
+    if any(at[j] > at[k] for k in order for j in before[k]):
+        return [], before
+    return order, before
+
+
+def native_branches(tree, containing=""):
+    """{step: tip} of the branches native/<step>, all of them or those that hold the commit `containing`."""
+    args = ["for-each-ref", "--format=%(refname) %(objectname)"] + (["--contains", containing] if containing else [])
+    lines = git(tree, *args, "refs/heads/native", check=True).stdout.splitlines()
+    return {l.split()[0][len("refs/heads/native/"):]: l.split()[1] for l in lines if l.strip()}
+
+
+def commits_there(tree, names):
+    """The full ids of those of `names` that are commits of the repository (one call of git)."""
+    exe = GIT if pathlib.Path(GIT).exists() else "git"
+    r = subprocess.run([exe, "-C", str(tree), "cat-file", "--batch-check"], input="".join(n + "^{commit}\n" for n in names),
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return [l.split()[0] for l in r.stdout.splitlines() if l.split()[1:2] == ["commit"]]
+
+
+def batch_own(a, steps, s, earlier, done):
+    """(the step's own commits, oldest first, "") or ([], why not). Its own: the commits of native/<ID> that are not on origin/main
+    (also not as the same change under another id), not on the branch or the code commit of a step landed or earlier in the batch
+    (`earlier`), and not under the commit it was stacked on; the tool's state commit of the step is left out. A commit that is another step's and not on that step's branch as it
+    stands is refused, as are commits of a step that is neither landed nor in the batch. `done`: {id: own commits} of the earlier."""
+    k = s["step"]
+    branches = native_branches(a.tree)
+    tip = branches[k]
+    order = [x["step"] for x in steps]
+    # a branch that stands on this step's tip takes nothing from it (an earlier step's branch with the very same tip does: nothing
+    # is written on this one yet)
+    above = {j for j, at in native_branches(a.tree, tip).items() if at != tip or j not in order or order.index(j) >= order.index(k)}
+    under = [x for x in steps if x["step"] != k and (x["state"] == "landed" or x["step"] in earlier) and x["step"] not in above]
+    exclude = ["origin/main"] + [branches[x["step"]] for x in under if x["step"] in branches]
+    exclude += commits_there(a.tree, [x["commit"] for x in under if x["commit"]])
+    row = written_row(a, k)
+    if row and commit_of(a.tree, row["base"]) and is_ancestor(a.tree, row["base"], tip):
+        exclude.append(row["base"])
+
+    def subjects_of(*args):
+        lines = git(a.tree, "log", "--no-merges", "--format=%H %s", *args, check=True).stdout.splitlines()
+        return [(l.partition(" ")[0], l.partition(" ")[2]) for l in lines]
+    # a commit whose change main holds under another id (the step under this one landed from a rebased copy) is not replayed
+    on_main = {l[2:] for l in git(a.tree, "cherry", "origin/main", tip, check=True).stdout.splitlines() if l.startswith("- ")}
+    own = [(c, subject) for c, subject in subjects_of("--reverse", tip, "--not", *exclude)
+           if c not in on_main and not is_state_commit(a.tree, c, k)]
+    commits = [c for c, _ in own]
+    for sha, subject in subjects_of("origin/main..%s" % tip):
+        m = STEP_ID_AT_START.match(subject)
+        if m and m.group(1) == k and sha not in commits:
+            return [], ("native/%s holds the commit %s \"%s\", which is also on another step's branch or under the commit the step was "
+                        "stacked on, so it cannot be told as this step's alone: put native/%s on the newest tip of the step under it" % (
+                            k, sha[:9], subject[:60], k))
+    if not commits:
+        return [], "native/%s has no commit of its own that main lacks: nothing is written there for step %s" % (k, k)
+    state = {x["step"]: x["state"] for x in steps}
+    holders = set()
+    for c in commits:
+        holders |= set(native_branches(a.tree, c))
+    for j in order[:order.index(k)]:
+        if j in holders and j not in above and j not in earlier and state[j] != "landed":
+            return [], "native/%s holds commits of native/%s, and step %s is neither landed nor earlier in this batch" % (k, j, j)
+    theirs = {j: {git_out(a.tree, "log", "-1", "--format=%s", c) for c in done[j]} for j in done}
+    for c, subject in own:
+        stated = STATE_SUBJECT.match(subject)
+        m = stated or STEP_ID_AT_START.match(subject)
+        j = m.group(1) if m else ""
+        if j != k and j in state and (stated or j not in earlier or subject in theirs.get(j, ())):
+            return [], ("native/%s holds the commit %s \"%s\" of step %s, which native/%s as it stands does not hold: put native/%s on "
+                        "the newer one (git rebase --onto native/%s <the old tip> native/%s), or, when the commit is this step's, begin "
+                        "its message with %s" % (k, c[:9], subject[:60], j, j, k, j, k, k))
+    return commits, ""
+
+
+def batch_refusals(a, steps, members):
+    """[line]: what refuses these steps as a batch before anything is made: nothing is written, queued or changed."""
+    out = []
+    packages = sorted({s["package"] for s in members})
+    pacing = any(p in PACING_PACKAGES for p in packages)
+    if pacing and len(packages) > 1:
+        out.append("a step of package %s (pacing) lands in a batch of its own package only, never mixed: these are of %s" % (
+            "/".join(PACING_PACKAGES), ", ".join(packages)))
+    limit = PACING_BATCH_MAX if pacing and len(packages) == 1 else BATCH_MAX
+    if len(members) > limit:
+        out.append("%d steps are more than one batch holds (%d; a pacing package's own batch %d)" % (len(members), BATCH_MAX, PACING_BATCH_MAX))
+    folders = branch_folders(a.tree)
+    running = [r for r in (active_landing(a.live, n, a.queue_file) for n in sorted(AGENT_FOLDERS)) if r]
+    for s in members:
+        k = s["step"]
+        branch = "native/" + k
+        if s["state"] == "blocked":
+            out.append("step %s is blocked (%s): `plan.py start %s` takes it up first" % (k, s["reason"][:100], k))
+        if not commit_of(a.tree, "refs/heads/" + branch):
+            out.append("the branch %s is not there: step %s is not written" % (branch, k))
+        folder = folders.get(branch)
+        if folder is not None and folder.is_dir() and folder_changes(folder):
+            out.append("step %s: the work folder %s is on %s with uncommitted changes; commit them first" % (k, folder.as_posix(), branch))
+        if any(r["step"] == k for r in running):
+            out.append("step %s is in the gate's hands already: `plan.py wait %s`" % (k, k))
+        if HANDOFF_REQUIRED:
+            out += ["step %s has no complete hand-off sheet: %s" % (k, line) for line in handoff_problems(a.live, k)]
+    return out
+
+
+def ready_batch_folder(a):
+    """(the batch folder, clean and the tool's to change, "") or (it, why not)."""
+    folder = pathlib.Path(a.work_root) / BATCH_FOLDER
+    if not folder.exists():
+        made = git(a.tree, "worktree", "add", "--detach", str(folder), "origin/main")
+        return folder, "" if made.returncode == 0 else "git worktree add %s failed: %s" % (folder.as_posix(), made.stderr.strip()[-300:])
+    if not (folder / ".git").exists():
+        return folder, "%s exists and is not a work folder of this repository. Move it away." % folder.as_posix()
+    if head_branch(folder) != "HEAD":
+        return folder, "%s is on a branch: the batch folder is the tool's own, kept on no branch. Move it away." % folder.as_posix()
+    git(folder, "cherry-pick", "--abort")        # what a cut batch left half made goes: the folder holds nothing of anyone's
+    git(folder, "clean", "-fdq")
+    return folder, ""
+
+
+def batch_replay(folder, groups):
+    """The batch folder on origin/main with the commits of `groups` ([[commit]]) on it, in order: (the commit under the last group,
+    "") or ("", the files that do not apply)."""
+    moved = git(folder, "checkout", "-q", "-f", "--detach", "origin/main")
+    if moved.returncode != 0:
+        return "", "git checkout: %s" % moved.stderr.strip()[-200:]
+    base = ""
+    for commits in groups:
+        base = commit_of(folder, "HEAD")
+        for c in commits:
+            r = git(folder, "cherry-pick", "--allow-empty", "--keep-redundant-commits", c)
+            if r.returncode != 0:
+                files = git(folder, "diff", "--name-only", "--diff-filter=U").stdout.split()
+                git(folder, "cherry-pick", "--abort")
+                return "", ", ".join(files) or (r.stderr or r.stdout).strip()[-200:]
+    return base, ""
+
+
+def build_batch(a, steps, order, before):
+    """The batch branches of the steps `order`: ([{step, branch, code}], []) or ([], the lines that refuse the batch: every step's)."""
+    folder, why = ready_batch_folder(a)
+    if why:
+        return [], [why]
+    own, needs, built, refused = {}, {}, [], []
+    for i, k in enumerate(order):
+        s = find(steps, k)
+        earlier = order[:i]
+        commits, why = batch_own(a, steps, s, earlier, own)
+        if why:
+            return [], refused + [why]
+        own[k] = commits
+        wanted = set(before[k])
+        for j in before[k]:
+            wanted |= needs[j]
+        needed = [j for j in earlier if j in wanted]
+        base, why = batch_replay(folder, [own[j] for j in needed] + [commits])
+        if why and needed != earlier:                        # its text stands on an earlier step of the batch: it needs them
+            needed = earlier
+            base, why = batch_replay(folder, [own[j] for j in needed] + [commits])
+        needs[k] = set(needed)
+        if why:
+            return [], refused + ["native/%s does not apply on origin/main%s: %s" % (
+                k, " with %s under it" % ", ".join(needed) if needed else "", why)]
+        problems = prechecks(a, s, folder, "native/" + k, first_only=False, base=base)
+        if problems:
+            refused += ["%s: %s" % (k, line) for group in problems for line in group]
+            continue
+        code = commits[-1][:9]
+        set_state(folder, k, "landed", code, track=False)
+        words = [STATE_COMMIT % k, "", "The step's code is %s." % code, "%s %s" % (landing.OWN_BASE, base)]
+        if needed:
+            words.append("%s %s" % (landing.NEEDS_BRANCH, " ".join(landing.BATCH_PREFIX + j for j in needed)))
+        with tempfile.TemporaryDirectory() as t:
+            msg = pathlib.Path(t) / "message.txt"
+            msg.write_text("\n".join(words) + "\n", encoding="utf-8")
+            git(folder, "add", "%s/steps.tsv" % NATIVE, check=True)
+            committed = git(folder, "commit", "-F", str(msg))
+        if committed.returncode != 0:
+            return [], refused + ["%s: the state commit failed (a hook?): %s" % (k, (committed.stdout + committed.stderr).strip())]
+        branch = landing.BATCH_PREFIX + k
+        git(folder, "update-ref", "refs/heads/" + branch, "HEAD", check=True)
+        built.append({"step": k, "branch": branch, "code": code})
+    if refused:
+        return [], refused
+    git(folder, "checkout", "-q", "-f", "--detach", "origin/main", check=True)      # the gate is called with main's own tools
+    return built, []
+
+
+def batch_is_section(a, steps, order):
+    """Whether landing these steps one after another would have run a section's full check at one of them (is_section_check)."""
+    copy = [dict(x) for x in steps]
+    since = section_since(a)
+    for k in order:
+        s = find(copy, k)
+        if all(x["state"] == "landed" for x in copy if x["package"] == s["package"] and x["step"] != k) or since + 1 >= SECTION_EVERY:
+            return True
+        s["state"] = "landed"
+        since += 1
+    return False
+
+
+def batch_options(a, rows):
+    """What `gate.py land` gets for the batch: the tool's options, every extra check a step of it asks for, and --section."""
+    also = []
+    for r in rows:
+        also += [n for n in also_names(a.tree, r["step"]) if n not in also]
+    section = ["--section"] if any(r["section"] == "1" for r in rows) else []
+    return gate_options(a, rows[0]["agent"]) + (["--also", ",".join(also)] if also else []) + section
+
+
+def finish_batch_step(a, row, verdict, main, seconds, summary):
+    """What follows a pass, for one step of a batch, once (a step the landings list has is done)."""
+    if any(x["step"] == row["step"] for x in lv.read_landings(live_dir(a.live))):
+        return
+    a.id, a.agent = row["step"], int(row["agent"])
+    s = find(read_steps(a.tree, a.live), a.id)
+    passed = Verdict(True, verdict.rows, [], verdict.lines)
+    passed.commit = main
+    claimed = lv.claim_of(lv.read_claims(live_dir(a.live)), s["package"]) is not None
+    finish_landing(a, s, row["code"], passed, seconds, summary, section=row["section"] == "1", write_file=False, renew=claimed)
+    for n in sorted(AGENT_FOLDERS):
+        lv.drop_stack(live_dir(a.live), n, a.id)
+        lv.drop_ahead(live_dir(a.live), n, a.id)
+
+
+def batch_answer(a, rows, verdict, seconds, joined=False):
+    """The gate has answered for the batch `rows`: each step main has is recorded landed, each other one is named with why. The exit
+    code: 0 all landed, 3 the same failure three times, 1 a step failed, 4 the rest was not judged."""
+    said = {}
+    for line in verdict.lines:
+        parts = line.rstrip("\r\n").split(" ", 3)
+        if parts[0] == "LAND" and len(parts) > 2:
+            said[parts[1]] = (parts[2], parts[3] if len(parts) > 3 else "")
+    if joined:                      # a branch that had ended before this call joined: the queue's row says how
+        for r in rows:
+            queued = landing.Queue(a.queue_file).row(r["branch"]) if r["branch"] not in said else None
+            if queued is not None and landing.ended(queued):
+                said[r["branch"]] = (queued["state"], "main now has it as %s" % queued["commit"][:9]
+                                     if queued["state"] == landing.LANDED else queued["note"])
+    a.main_fetched = False
+    fetch_main_landed(a)
+    done = [r for r in rows if said.get(r["branch"], ("",))[0] == landing.LANDED or r["step"] in MAIN_LANDED]
+    left = [r for r in rows if r not in done]
+    summary = ", ".join("%d %s" % (n, k) for k, n in sorted(verdict.counts().items()))
+    for r in done:
+        detail = said.get(r["branch"], ("", ""))[1]
+        main = detail.split()[-1] if detail.startswith("main now has it as ") else ""
+        finish_batch_step(a, r, verdict, main, seconds // len(done), summary)
+    say()
+    say("BATCH: %d of %d landed%s." % (len(done), len(rows), ": " + ", ".join(r["step"] for r in done) if done else ""))
+    states = []
+    for r in left:
+        state, why = said.get(r["branch"], ("", "the gate said nothing of it"))
+        states.append(state)
+        word = {landing.FAILED: "NOT LANDED (failed)", landing.CONFLICT: "HELD"}.get(state, "NOT JUDGED")
+        say("%s %s: %s" % (word, r["step"], why))
+    if not left:
+        return 0
+    for check, kind, detail in verdict.failures:
+        say("  %-5s %s: %s" % (kind, check, detail))
+    if not verdict.gate_recorded:
+        record_faults(a, left[0]["step"], verdict)
+    refresh_page(a)
+    if landing.FAILED in states:
+        say("A failed step: mend it on its native/<ID> and give it to a batch again, or `plan.py hard <ID> \"<line>\"`. A held step goes "
+            "into a later batch, after the step it needs.")
+    if verdict.code == failures.STOP_CODE:
+        say(failures.STOP_TEXT)
+        return failures.STOP_CODE
+    if landing.FAILED in states or any(kind == "FAIL" and check == "git/push" for check, kind, _ in verdict.failures):
+        return 1
+    return 4
+
+
+def join_batch(a, rows):
+    """`batch` for the steps of the batch that is in the gate's hands (the command was cut, or given twice): it joins, waits and ends
+    as the call that started it would. Nothing is made again."""
+    if not all(r["branch"] for r in rows):
+        say("plan.py: %s; its branches are still being made by process %s: `plan.py wait %s` waits for it" % (
+            batch_line(rows), rows[0]["pid"], rows[0]["step"]))
+        return 1
+    queue = landing.Queue(a.queue_file)
+    going = [r["branch"] for r in rows if (queue.row(r["branch"]) or {}).get("state") and not landing.ended(queue.row(r["branch"]))]
+    say("joined the batch of %s, in the gate's hands since %s" % (", ".join(r["step"] for r in rows), hhmm(rows[0]["time"])))
+    pid = int(rows[0]["pid"]) if rows[0]["pid"].isdigit() else 0
+    began = time.time()
+    if going:
+        verdict = BATCH_LAND(pathlib.Path(a.work_root) / BATCH_FOLDER, going, [], a.tablet, a.tablet_wait, batch_options(a, rows),
+                             push=False)
+    else:
+        say("no branch of it waits or runs in the queue and process %s still has it; waiting for that process" % pid)
+        if pid and not wait_for_process(pid):
+            say("plan.py: process %s is still running after 30 minutes; run batch again later" % pid)
+            return 1
+        verdict = Verdict(False)
+        verdict.gate_recorded = True
+    code = batch_answer(a, rows, verdict, int(time.time() - began), joined=True)
+    if not (pid and pid != os.getpid() and alive(pid)):
+        lv.drop_batch(live_dir(a.live))
+    return code
+
+
+def set_aside_refused(a, steps, members):
+    """(the members that make this batch, [(id, why)] set aside). A step the gate has refused and that has not landed since (the
+    failure store holds it) never shares a batch: it and every member that stands on it are set aside. The ready ones go; when
+    none is ready, the first refused one goes alone."""
+    if len(members) < 2:
+        return members, []
+    store = failures.Store(a.failures)
+    refused = [s["step"] for s in members if store.count("native/" + s["step"]) > 0]
+    if not refused:
+        return members, []
+    order, before = batch_order(a, steps, members)
+    order = order or [s["step"] for s in members]
+    aside = {k: "refused by the gate and not landed since: it lands alone (plan.py batch %s)" % k for k in refused}
+    for k in order:
+        under = [j for j in before.get(k, []) if j in aside]
+        if under and k not in aside:
+            aside[k] = "it stands on %s, which is set aside" % ", ".join(under)
+    ready = [s for s in members if s["step"] not in aside]
+    if not ready:
+        first = next(k for k in order if k in refused)
+        del aside[first]
+        ready = [s for s in members if s["step"] == first]
+    return ready, [(k, aside[k]) for k in order if k in aside]
+
+
+def cmd_batch(a):
+    """`batch <ID> [<ID> ...]`: the written steps named land with one call of the gate, each from its branch (the section above)."""
+    ids = list(a.ids)
+    if len(set(ids)) != len(ids):
+        say("plan.py: a step is named twice")
+        return 1
+    fetch_main_landed(a)
+    steps = read_steps(a.tree, a.live)
+    unknown = [i for i in ids if find(steps, i) is None]
+    if unknown:
+        say("plan.py: no step %s" % ", ".join(unknown))
+        return 1
+    going = batch_active(a.live, a.queue_file)
+    if going:
+        theirs = {r["step"] for r in going}
+        if theirs & set(ids) and all(i in theirs or i in MAIN_LANDED for i in ids):
+            return join_batch(a, going)
+        say("plan.py: %s. One batch at a time: `plan.py wait %s` waits for it." % (batch_line(going), going[0]["step"]))
+        return 1
+    settle_github(a)
+    steps = read_steps(a.tree, a.live)
+    claims = lv.read_claims(live_dir(a.live))
+    for i in [i for i in ids if i in MAIN_LANDED]:
+        s = find(steps, i)
+        a.id, a.agent = i, int(step_agent(a, s, claims))
+        if not any(x["step"] == i for x in lv.read_landings(live_dir(a.live))):
+            found_on_main(a, steps, s)
+        else:
+            say("step %s is landed already" % i)
+        ids.remove(i)
+    if not ids:
+        return 0
+    members = [find(steps, i) for i in ids]
+    members, aside = set_aside_refused(a, steps, members)
+    for k, why in aside:
+        say("SET ASIDE %s: %s" % (k, why))
+    for s in members:
+        a.agent = int(step_agent(a, s, claims))
+        if mend_blocks(a, s["step"]):
+            return 1
+    refused = batch_refusals(a, steps, members)
+    order, before = batch_order(a, steps, members) if not refused else ([], {})
+    if not refused and not order:
+        refused = ["no order of these steps puts each one after the steps it needs and the steps its branch holds"]
+    if not refused:
+        marked = [dict(x) for x in steps]
+        for k in order:
+            waiting = unmet(find(marked, k), marked)
+            if waiting:
+                refused.append("step %s needs first: %s: neither landed nor in this batch" % (k, ", ".join("%s (%s)" % w for w in waiting)))
+            row = written_row(a, k)
+            under = find(marked, row["after"]) if row else None
+            if under is not None and under["state"] != "landed" and under["package"] not in PACING_PACKAGES \
+                    and find(marked, k)["package"] not in PACING_PACKAGES:
+                refused.append("step %s stands on %s, which is neither landed nor in this batch" % (k, under["step"]))
+            find(marked, k)["state"] = "landed"
+    if not refused:
+        busy = queue_busy(a)
+        if busy:
+            refused = [busy]
+    if refused:
+        say("plan.py: the batch is refused. Nothing was committed or queued:")
+        for line in refused:
+            say("  " + line)
+        return 1
+    section = "1" if batch_is_section(a, steps, order) else "0"
+    stamp = lv.stamp()
+    rows = [{"step": k, "branch": "", "code": "", "agent": step_agent(a, find(steps, k), claims), "section": section, "time": stamp,
+             "pid": str(os.getpid())} for k in order]
+    if not lv.take_batch(live_dir(a.live), rows):
+        say("plan.py: another batch was begun this moment. One batch at a time.")
+        return 1
+    try:
+        built, refused = build_batch(a, steps, order, before)
+        if refused:
+            say("plan.py: the batch is refused. Nothing was queued:")
+            for line in refused:
+                say("  " + line)
+            return 1
+        for r, b in zip(rows, built):
+            r["branch"], r["code"] = b["branch"], b["code"]
+        lv.write_batch(live_dir(a.live), rows)
+        say("BATCH of %d steps, one run of the gate%s: %s" % (len(rows), ", the section's full check" if section == "1" else "",
+                                                             ", ".join("%s (%s)" % (r["step"], r["code"]) for r in rows)))
+        began = time.time()
+        verdict = BATCH_LAND(pathlib.Path(a.work_root) / BATCH_FOLDER, [r["branch"] for r in rows], ["native/" + r["step"] for r in rows],
+                             a.tablet, a.tablet_wait, batch_options(a, rows))
+        code = batch_answer(a, rows, verdict, int(time.time() - began))
+    finally:
+        lv.drop_batch(live_dir(a.live))
+    settle_github(a)
+    if aside:
+        say("Set aside from this batch: %s. A refused step goes to its fixer (plan.py hard <ID> \"<line>\") and lands alone." %
+            ", ".join(k for k, _ in aside))
+        code = code or 1
+    return code
+
+
 def park_branch(a, folder, branch):
     """What `blocked` does for something in work: the folder must have no uncommitted change, and the branch goes to origin so
     that nothing is lost. Returns the refusal text, or None."""
@@ -3103,15 +4648,28 @@ def cmd_blocked(a):
     if s["state"] == "landed":
         say("plan.py: step %s is landed" % a.id)
         return 1
+    if say_in_batch(a, a.id):
+        return 1
     branch = "native/" + a.id
+    owner = s["agent"] or "1"
     if s["state"] == "started":                      # in work: its folder is left clean and its branch goes to origin
-        why = park_branch(a, work_folder(a.work_root, s["agent"] or "1"), branch)
+        folder = work_folder(a.work_root, owner)
+        if a.id in handed_in(a, steps):
+            # Its writer has gone on: only a folder that is on this step's branch holds its work (none: the branch is pushed as it is).
+            folder = branch_folders(a.tree).get(branch) or pathlib.Path(a.work_root) / ("no-folder-on-" + a.id)
+        why = park_branch(a, folder, branch)
         if why:
             say("plan.py: " + why)
             return 1
     first = failures.Store(a.failures).last_line(branch) or "(no failure recorded)"
     reason = " ".join(a.why.split())
     set_state(a.tree, a.id, "blocked", agent=agent_of(a), reason=reason, live=a.live)
+    if reason.startswith(HARD_PREFIX):
+        # With its fixer: the commit that was refused is kept, and handin takes a newer one back (the owner: the package's claim).
+        claim = lv.claim_of(lv.read_claims(live_dir(a.live)), s["package"])
+        lv.put_handed(live_dir(a.live), a.id, (claim or {}).get("agent") or owner, commit_of(a.tree, "refs/heads/" + branch), lv.REFUSED)
+    else:
+        lv.drop_handed(live_dir(a.live), a.id)
     append_under(blocked_path(a.live), "steps", "- %s %s: %s | first failure line: %s" % (
         datetime.date.today().isoformat(), a.id, reason, first))
     refresh_page(a)
@@ -3225,35 +4783,48 @@ def minutes_since(stamp_text, at=None):
 def mend_prompt(a, mend_id):
     return ["Read %s/%s/TOOL-MEND.md whole." % (pathlib.Path(a.tree).as_posix(), NATIVE),
             "Read the fault sheet at %s." % lv.sheet_path(live_dir(a.live), mend_id).as_posix(),
-            "Your mend is %s." % mend_id]
+            "Your mend is %s." % mend_id,
+            "Report once, at your end: `MENDED %s <main's commit>` or `NOT MENDED %s`. Send no progress note before it." % (mend_id, mend_id)]
 
 
-def mend_blocks(a):
-    """While a mend is open the agent starts no step, writes nothing ahead and lands nothing (AGENT.md section 9): `start`, `ahead` and
-    `land` answer WAIT, as `next` does. True when one is open."""
+def mend_blocks(a, ident=None):
+    """While a mend is open the agent starts no step and lands nothing that the mend holds (AGENT.md section 9): `start`, `stack` and `land`
+    answer WAIT, as `next` does. A step whose card and commits touch none of the mend's files goes on (`mend_hold`). With no `ident` only the
+    fail-closed case is asked (the mend names no file): the caller asks again with the step once it knows it. The step after the one in
+    work may be written meanwhile (`ahead`: cmd_ahead). True when the item is held."""
     m = lv.open_mend(live_dir(a.live))
     if m is None:
         return False
+    if ident:
+        why = mend_hold(a, m, ident)
+    else:
+        why = "" if mend_files(a, m, work_folder(a.work_root, agent_of(a))) else mend_empty_why(a, m)
+    if not why:
+        return False
     say("WAIT: mend %s is open: %s" % (m["id"], m["title"]))
-    say("Nothing is started, written ahead or landed while a mend is open: the step goes on only when main holds the mend. `python -X utf8 -I %s next` "
-        "says what to do now." % plan_path(a))
+    say("Nothing is started or landed that the mend holds: the step goes on only when main holds the mend. %s. `python -X utf8 -I %s ahead` writes "
+        "the step after it meanwhile; `python -X utf8 -I %s next` says what to do now." % (why[0].upper() + why[1:], plan_path(a), plan_path(a)))
     return True
 
 
-def say_mend_wait(a, m):
-    """What `next` prints while a mend is open: nothing else."""
+def say_mend_wait(a, m, why=""):
+    """What `next` prints while a mend holds what it would give: nothing else."""
     sheet = lv.sheet_path(live_dir(a.live), m["id"])
     plan = plan_path(a)
     say("WAIT: mend %s is open: %s" % (m["id"], m["title"]))
-    say("Step in work: %s. Opened %s, %d minutes ago. Nothing else is given while a mend is open." % (
+    say("Step in work: %s. Opened %s, %d minutes ago. Nothing is started or landed that the mend holds." % (
         m["step"] if m["step"] != "-" else "none", lv.parse_stamp(m["opened"]).strftime("%H:%M") if lv.parse_stamp(m["opened"]) else m["opened"],
         minutes_since(m["opened"])))
+    if why:
+        say(why[0].upper() + why[1:] + ".")
     say()
     say("What to do (AGENT.md section 9):")
     say("1. The sheet is %s; its five headings are filled in." % sheet.as_posix())
-    say("2. A helper (the Agent tool, model sonnet, one at a time) is started with these three lines, and you wait for it:")
+    say("2. A helper (the Agent tool, model sonnet, one at a time) is started with these lines; it reports once, at its end:")
     for l in mend_prompt(a, m["id"]):
         say("     " + l)
+    say("   Meanwhile you write the step after the one in work: `python -X utf8 -I %s ahead` (it hands nothing in; it refuses when the mend touches a file "
+        "that step touches). Nothing is landed until main holds the mend." % plan)
     say("3. MENDED <commit>: read the commit against TOOL-MEND.md section 5, then `python -X utf8 -I %s mend close %s <commit>`." % (plan, m["id"]))
     say("   NOT MENDED, or no result %d hours after its start: look at the gate's line for a landing of `mend/%s` (never two writers); then "
         "`python -X utf8 -I %s mend failed %s \"<why>\"`: it counts the attempts on the sheet (now %s of %d) and says what comes next: "
@@ -3412,7 +4983,7 @@ def mend_open(a):
         lv.set_state_entry(live, step, "started", (lv.read_state(live).get(step) or {}).get("agent") or "1", WAIT_REASON % row["id"])
     refresh_page(a)
     say("opened %s: %s" % (row["id"], title))
-    say("The fault sheet is %s. Fill in its five headings, then start ONE helper (the Agent tool, model sonnet) with these three lines and wait:" % sheet.as_posix())
+    say("The fault sheet is %s. Fill in its five headings, then start ONE helper (the Agent tool, model sonnet) with these lines and wait (it reports once, at its end):" % sheet.as_posix())
     for l in mend_prompt(a, row["id"]):
         say("  " + l)
     say("%s is not blocked and its time is not counted against the three-failures and four-hours rules while the mend is open." % (step or "No step"))
@@ -3501,7 +5072,7 @@ def mend_failed(a):
         refresh_page(a)
         say("attempt %d of %d of %s failed; the step keeps waiting." % (attempts, lv.MEND_ATTEMPTS, a.id))
         if attempts == 1:
-            say("SECOND HELPER: start one new Sonnet helper with the same three lines; the first helper's notes are on the sheet under "
+            say("SECOND HELPER: start one new Sonnet helper with the same lines; the first helper's notes are on the sheet under "
                 "\"Attempt 1\" and it reads them there:")
             for l in mend_prompt(a, a.id):
                 say("  " + l)
@@ -3613,7 +5184,7 @@ def mend_land(a):
             return 1
 
     def passed(verdict, seconds, summary):
-        lv.set_mend(live, a.id, m["state"], note="landed as %s" % (verdict.commit or "?"))
+        lv.note_landed(live, a.id, "landed as %s" % (verdict.commit or "?"))      # the row as it is now, never as it was at the start
         refresh_page(a)
         say("LANDED %s as %s in %d s. Verdict by kind: %s." % (branch, verdict.commit or "(commit not read)", seconds, summary or "no check rows read"))
         say("Report `MENDED %s %s`." % (a.id, verdict.commit or "<main's commit>"))
@@ -3652,7 +5223,8 @@ def cmd_check(a):
     committed or queued."""
     agent = agent_of(a)
     folder = work_folder(a.work_root, agent)
-    if not folder.is_dir():
+    own_folder = folder.is_dir()
+    if not own_folder:
         folder = pathlib.Path(a.tree)
     on = head_branch(folder)
     item = branch_item(on) if on else None
@@ -3662,39 +5234,105 @@ def cmd_check(a):
         say("plan.py: the folder %s is on %s, which is no step's branch (native/<ID>); check is for a step in work" % (folder.as_posix(), on or "no branch"))
         return 1
     groups = prechecks(a, s, folder, on, first_only=False)
+    info = []
+    if getattr(a, "no_units", False):
+        info.append("unit tests: not run (--no-units); run `check` whole before `land`")
+    elif not own_folder:
+        info.append("unit tests: not run (the agent's work folder %s is not there; they are run in it)" % work_folder(a.work_root, agent).as_posix())
+    else:
+        # GitHub's Check runs the unit tests: so does this, every one that can run on this PC (units.py); the rest is named as not proven here.
+        failed, info = units.check(folder, build_folder(a, agent), build_first=not getattr(a, "no_build", False))
+        groups = groups + failed
     if not groups:
         say("check: nothing of what `land %s` checks before it queues refuses %s as it stands (the gate's own checks are still to come)." % (s["step"], on))
-        return 0
-    say("check: %d thing%s would refuse `land %s`:" % (len(groups), "" if len(groups) == 1 else "s", s["step"]))
-    for g in groups:
+    else:
+        say("check: %d thing%s would refuse `land %s`:" % (len(groups), "" if len(groups) == 1 else "s", s["step"]))
+        for g in groups:
+            say()
+            for l in g:
+                say(l)
+    if info:
         say()
-        for l in g:
+        for l in info:
             say(l)
-    return 1
+    return 1 if groups else 0
+
+
+DECISION_COLUMNS = ["date", "step", "what", "because", "doc", "replaces"]
+
+
+def numbered_decisions(tree):
+    """[row] of every row of decisions.tsv, each with `number` (`<step>#<n>`: n counts the step's rows in the file's order, from 1) and
+    `replaced_by` (the number of the later row that names it in its `replaces`, or "")."""
+    rows = lv.read_rows(native(tree) / "decisions.tsv", DECISION_COLUMNS)
+    count = {}
+    for r in rows:
+        count[r["step"]] = count.get(r["step"], 0) + 1
+        r["number"] = "%s#%d" % (r["step"], count[r["step"]])
+        r["replaced_by"] = ""
+    by = {r["number"]: r for r in rows}
+    for r in rows:
+        old = by.get(r["replaces"])
+        if old is not None:
+            old["replaced_by"] = r["number"]
+    return rows
+
+
+def decision_number(text, step_id):
+    """`3` or `S0.2.1#3` as the number of a decision: `<step>#<n>` (a bare n is the step's own)."""
+    text = (text or "").strip()
+    return text if "#" in text else "%s#%s" % (step_id, text)
 
 
 def cmd_decide(a):
-    """A decision of the agent (AGENT.md section 7): one line of docs/plan/native/decisions.tsv, which lands with the step."""
-    cols = ["date", "step", "what", "because", "doc"]
+    """A decision of the agent (AGENT.md section 7): one line of docs/plan/native/decisions.tsv, which lands with the step. A later decision
+    replaces an earlier one by naming its number (`--replaces`): the file keeps both, the page and `--list` show the newest. `--list`: the
+    step's decisions as they stand, with their numbers."""
     steps = read_steps(a.tree, a.live)
     if find(steps, a.id) is None and not is_repair(a.id):
         say("plan.py: no step %s" % a.id)
         return 1
-    row = [datetime.date.today().isoformat(), a.id, " ".join(a.what.split()), " ".join(a.because.split()), " ".join((a.doc or "-").split())]
-    if not row[2] or not row[3]:
+    rows = numbered_decisions(a.tree)
+    if a.list:
+        shown = [r for r in rows if r["step"] == a.id and not r["replaced_by"]]
+        for r in shown:
+            say("%s  %s: %s (because %s)%s" % (r["number"], r["date"], r["what"], r["because"], ("  [replaces %s]" % r["replaces"]) if r["replaces"] else ""))
+        if not shown:
+            say("%s has no decision." % a.id)
+        return 0
+    what = " ".join((a.what or "").split())
+    because = " ".join((a.because or "").split())
+    if not what or not because:
         say("plan.py: a decision has a text and a reason")
         return 1
+    replaces = ""
+    if a.replaces:
+        replaces = decision_number(a.replaces, a.id)
+        old = next((r for r in rows if r["number"] == replaces), None)
+        if old is None:
+            say("plan.py: no decision %s to replace (plan.py decide %s --list shows the numbers)" % (replaces, a.id))
+            return 1
+        if old["replaced_by"]:
+            say("plan.py: decision %s is replaced already, by %s: replace that one" % (replaces, old["replaced_by"]))
+            return 1
+    row = [datetime.date.today().isoformat(), a.id, what, because, " ".join((a.doc or "-").split()), replaces]
     path = native(a.tree) / "decisions.tsv"
-    text = path.read_text(encoding="utf-8") if path.exists() else "\t".join(cols) + "\n"
-    atomic_write(path, text.rstrip("\n") + "\n" + "\t".join(row) + "\n")
-    say("decided: %s: %s (because %s) -> %s; it lands with the step: commit the file." % (a.id, row[2], row[3], path.as_posix()))
+    text = path.read_text(encoding="utf-8") if path.exists() else "\t".join(DECISION_COLUMNS) + "\n"
+    first, _, rest = text.partition("\n")
+    if replaces and "replaces" not in first.split("\t"):
+        text = "\t".join(DECISION_COLUMNS) + "\n" + rest             # the file's old rows have five cells: a short row reads as no replaces
+    line = "\t".join(row if replaces else row[:5])
+    atomic_write(path, text.rstrip("\n") + "\n" + line + "\n")
+    number = "%s#%d" % (a.id, sum(1 for r in rows if r["step"] == a.id) + 1)
+    say("decided %s: %s: %s (because %s) -> %s%s; it lands with the step: commit the file." % (
+        number, a.id, what, because, path.as_posix(), (", replacing %s" % replaces) if replaces else ""))
     return 0
 
 
 def read_decisions(tree):
-    """[{date, step, what, because, doc}] of the plan tree's decisions.tsv (a missing file has none)."""
-    path = native(tree) / "decisions.tsv"
-    return lv.read_rows(path, ["date", "step", "what", "because", "doc"])
+    """[{date, step, what, because, doc, replaces, number}] of the plan tree's decisions.tsv that stand: a decision a later one replaces is not
+    among them (a missing file has none)."""
+    return [r for r in numbered_decisions(tree) if not r["replaced_by"]]
 
 
 def read_strictness_log(tree):
@@ -3722,7 +5360,7 @@ def run_state(a, at=None):
     if age is not None and age <= lv.HEARTBEAT_HOURS:
         return "working"
     qf = getattr(a, "queue_file", None)
-    if active_landing(a.live, "1", qf) or active_landing(a.live, "mend", qf):
+    if active_landing(a.live, "1", qf) or active_landing(a.live, "mend", qf) or batch_active(a.live, qf):
         return "working"
     return "stale"
 
@@ -3765,7 +5403,7 @@ def cmd_page(a):
             repo = main_repo(a.tree)
             if repo is None:
                 raise RuntimeError("%s is no git tree" % a.tree)
-            say("progress branch: " + publish_progress(repo, written.text, written.landed, written.total))
+            say("progress branch: " + push_progress(repo, written))
         except Exception as e:  # noqa: BLE001 - a failed push is a warning, never the command's result
             say("plan.py: warning: the progress branch was not pushed: %s: %s" % (type(e).__name__, " ".join(str(e).split())[:200]))
     else:
@@ -3777,6 +5415,7 @@ def parser():
     p = argparse.ArgumentParser(prog="plan.py", description=__doc__.split("\n")[0])
     p.add_argument("--tree", default=str(TREE), help="the plan tree (default: the tree this file is in)")
     p.add_argument("--work-root", default=WORK_ROOT)
+    p.add_argument("--build-root", default=BUILD_ROOT, help="the folder the agents' build folders are in (the self-tests and plants use their own)")
     p.add_argument("--live", default=LIVE, help="the live folder (claims, state, tool faults, the page)")
     p.add_argument("--failures", default=FAILURES, help="the three-failure store")
     p.add_argument("--queue-file", default=QUEUE_FILE, help="the gate's landing queue (a landing record is read against it)")
@@ -3784,13 +5423,34 @@ def parser():
     p.add_argument("--tablet", default=TABLET)
     p.add_argument("--tablet-wait", type=float, default=TABLET_WAIT)
     who = argparse.ArgumentParser(add_help=False)
-    who.add_argument("--agent", type=int, choices=(1, 2), default=1, help="1 is the master (the default), 2 the helper")
+    who.add_argument("--agent", type=int, choices=(1, 2, 3), default=1,
+                     help="1 is the master (the default), 2 the helper, 3 the second helper (its own claimed package)")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("next", parents=[who]).set_defaults(fn=cmd_next)
     sub.add_parser("status", parents=[who]).set_defaults(fn=cmd_status)
     sub.add_parser("ahead", parents=[who], help="while a landing plays: the branch and the card of the step that follows it, on top of "
                    "the commit being tested").set_defaults(fn=cmd_ahead)
     sub.add_parser("page").set_defaults(fn=cmd_page)
+    sk = sub.add_parser("stack", parents=[who], help="the writer of a section: the branch and the card of the step after the last one "
+                        "written, on its tip; nothing lands (mend M-007)")
+    sk.add_argument("--list", action="store_true", help="the stack's rows; changes nothing")
+    sk.set_defaults(fn=cmd_stack)
+    wt = sub.add_parser("wait", parents=[who], help="the lander: one line when the landing of ID ends, or after N minutes")
+    wt.add_argument("id")
+    wt.add_argument("--minutes", type=float, default=WAIT_MAX, help="0 to %d (default %d)" % (WAIT_MAX, WAIT_MAX))
+    wt.add_argument("--log", help="the land command's output file: its last line is shown")
+    wt.set_defaults(fn=cmd_wait)
+    hi = sub.add_parser("handin", parents=[who], help="the writer (or the fixer) gives a written step to the lander; the next step "
+                        "may then be started")
+    hi.add_argument("id")
+    hi.set_defaults(fn=cmd_handin)
+    ho = sub.add_parser("handoff", help="the path of a step's hand-off sheet (made with its headings) and what it lacks")
+    ho.add_argument("id")
+    ho.set_defaults(fn=cmd_handoff)
+    hd = sub.add_parser("hard", parents=[who], help="the lander: a failure it may not fix; the step is blocked for the fixer")
+    hd.add_argument("id")
+    hd.add_argument("line")
+    hd.set_defaults(fn=cmd_hard)
     cd = sub.add_parser("card", help="any step's card, its package's rows and the checks it needs; changes nothing")
     cd.add_argument("id")
     cd.set_defaults(fn=cmd_card)
@@ -3815,6 +5475,11 @@ def parser():
                            help="a must job of GitHub that is red for the commit is run again once, then the landing judges by "
                                 "the new result (when the log shows a download or an install failing, not the game)")
         q.set_defaults(fn=fn)
+    bt = sub.add_parser("batch", help="written steps of either agent land with one run of the gate, each from its branch (mend M-018)")
+    bt.add_argument("ids", nargs="+", metavar="ID", help="up to %d steps; a pacing package's steps alone, up to %d" % (
+        BATCH_MAX, PACING_BATCH_MAX))
+    bt.add_argument("--github-again", action="store_true", help="as for land")
+    bt.set_defaults(fn=cmd_batch)
     c = sub.add_parser("claim", parents=[who])
     c.add_argument("package")
     c.add_argument("--take-stale", action="store_true")
@@ -3853,12 +5518,19 @@ def parser():
     md.set_defaults(fn=cmd_mend)
     dc = sub.add_parser("decide", parents=[who], help="a decision of the agent: one line of docs/plan/native/decisions.tsv")
     dc.add_argument("id")
-    dc.add_argument("what")
-    dc.add_argument("--because", required=True)
+    dc.add_argument("what", nargs="?", help="the decision, in one sentence")
+    dc.add_argument("--because", help="the reason (required with a decision)")
     dc.add_argument("--doc", default="", help="the file and section that settle it")
+    dc.add_argument("--replaces", default="", metavar="N", help="the number of an earlier decision this one corrects (N, or <step>#N): "
+                    "the file keeps both, the page shows this one")
+    dc.add_argument("--list", action="store_true", help="the step's decisions that stand, with their numbers; changes nothing")
     dc.set_defaults(fn=cmd_decide)
     sub.add_parser("alive", parents=[who], help="one word: working, ended or stale").set_defaults(fn=cmd_alive)
-    sub.add_parser("check", parents=[who], help="what `land` checks before it queues, on the folder as it is: nothing is queued").set_defaults(fn=cmd_check)
+    ck = sub.add_parser("check", parents=[who], help="what `land` checks before it queues, and the unit tests GitHub's Check runs that this PC "
+                        "can run, on the folder as it is: nothing is queued")
+    ck.add_argument("--no-units", action="store_true", help="only what `land` checks before it queues (quick, while you write); run `check` whole before `land`")
+    ck.add_argument("--no-build", action="store_true", help="run the unit tests of the build folder as it stands, without building first (the self-tests use it)")
+    ck.set_defaults(fn=cmd_check)
     rp = sub.add_parser("repair", help="what is found wrong after a landing: add one, list them")
     rsub = rp.add_subparsers(dest="repair_cmd", required=True)
     ra = rsub.add_parser("add", help="write a repair (the nightly run calls this) and print its id")
@@ -3903,7 +5575,7 @@ def main(argv=None):
         if why:
             say(why)
             return 2
-    if a.cmd not in ("next", "start", "land", "status", "card", "ahead"):
+    if a.cmd not in ("next", "start", "land", "status", "card", "ahead", "batch", "handin"):
         read_main_quietly(a)           # the others read what is landed from the last fetched origin/main, with no fetch and no line
     try:
         return a.fn(a)

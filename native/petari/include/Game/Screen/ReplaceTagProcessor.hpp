@@ -1,32 +1,35 @@
 #pragma once
 
-#include <cstdarg>
+#include <NebulaGpu.h>
+#include <nebula_math.h>
 
-class MessageEditorMessageTag;
+class TextRunBuffer;
+struct TextRuns;
 
+// The tags whose text is written in when the game sets a message (a text box's, LayoutCoreUtil::setTextBoxMessage) or
+// makes one (a date, a time, MR::makeDateString): their texts as text runs, every other tag as its record.
 namespace ReplaceTagProcessor {
-    // The code units Replace writes for pSrc, with the terminator.
-    u32 getReplaceRoom(const char16_t* pSrc);
-    u32 Replace(char16_t* pDst, const char16_t* pSrc);
-    // argCount is the number of arguments args holds; a tag naming a later one gives the empty text.
-    u32 ReplaceArgs(char16_t* pDst, const char16_t* pSrc, va_list args, u32 argCount);
-    u32 exePictureGroup(char16_t* pDst, const MessageEditorMessageTag& rTag);
-    u32 exeStringGroup(char16_t* pDst, const MessageEditorMessageTag& rTag, va_list args, u32 argCount);
-    // The code units exeStringGroup writes for the tag, without the terminator.
-    u32 getStringGroupRoom(const MessageEditorMessageTag& rTag, va_list args, u32 argCount);
-    u32 exeNumberGroup(char16_t* pDst, const MessageEditorMessageTag& rTag, va_list args, u32 argCount);
-    u32 exeLocalizeGroup(char16_t* pDst, const MessageEditorMessageTag& rTag);
-    // The code units exeLocalizeGroup writes for the tag, with the terminator.
-    u32 getLocalizeGroupRoom(const MessageEditorMessageTag& rTag);
-    u32 exeLocalizeGroupPlayerName(char16_t* pDst, u8 form);
-    u32 exeRaceTimeGroup(char16_t* pDst, const MessageEditorMessageTag& rTag);
-    // The code units exeRaceTimeGroup writes for the tag, without the terminator.
-    u32 getRaceTimeGroupRoom(const MessageEditorMessageTag& rTag);
-};  // namespace ReplaceTagProcessor
+    // A race time tag's text (tag 5: the race being run; another: the best time of the race it numbers), added to pDst;
+    // the game's is makeRaceTimeText. Given to ReplaceRuns so that a caller may write it without the scene's race
+    // manager.
+    typedef void (*RaceTimeText)(TextRunBuffer* pDst, int tag);
+    void makeRaceTimeText(TextRunBuffer* pDst, int tag);
 
-namespace ReplaceTagFunction {
-    // Writes pFormat with its tags replaced into pDst (length units with the terminator, cut to fit) and returns the
-    // whole text's units without the terminator, cut or not. A null pDst only measures. argCount is how many
-    // arguments follow.
-    u32 ReplaceArgs(char16_t* pDst, s32 length, const char16_t* pFormat, u32 argCount, ...);
-};  // namespace ReplaceTagFunction
+    // rSrc's first page into pDst (cleared first): the player's name and race times written in, the player's picture made
+    // Mario's or Luigi's, every other tag as its record.
+    void ReplaceRuns(TextRunBuffer* pDst, const TextRuns& rSrc, RaceTimeText pRaceTime);
+    // rSrc's first page added to pDst with each number tag that names one of the numbers (its argument index, the
+    // tag's second 32-bit parameter, below numberNum) written as its figures, one that names none left out, every other
+    // tag as its record.
+    void ReplaceNumbers(TextRunBuffer* pDst, const TextRuns& rSrc, const s32* pNumbers, u32 numberNum);
+
+    // A number tag's figures: tags 5 to 9 at least 2 to 6 of them, any other as many as the number has. pDst holds
+    // cNumberRoom units with the terminator; returns the units written.
+    const u32 cNumberRoom = 16;  // an s32 is at most 11 characters, "-2147483648"
+    u32 formatNumber(char16_t* pDst, int tag, s32 number);
+    // A localize tag's text added to pDst: tag 0, the player's name in the form `param` (the tag's first parameter
+    // byte); any other tag, nothing.
+    void addLocalizeText(TextRunBuffer* pDst, int tag, u8 param);
+    // The player's name in the form `form`, Mario's or Luigi's as the file is played: a message of the game.
+    TextRuns findPlayerName(u8 form);
+};  // namespace ReplaceTagProcessor

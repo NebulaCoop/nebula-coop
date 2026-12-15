@@ -10,7 +10,10 @@
    ("stage": E_ARGUMENT), program 999 ("set_bad": E_HANDLE), 17 params ("params_many"), a null values with a count
    ("params_null"), a NaN ("params_nan"), program_free 999 ("free_bad": E_HANDLE); fp_tint five more times
    ("more": how many came LUMA_OK, 5) and a ninth ("ninth": E_LIMIT). k 6 program_free of fp_depth ("free_depth"):
-   the WORLD slot running it empties. */
+   the WORLD slot running it empties.
+   CASE 2, fp-many-1 to fp-many-9 (2482, M-071): k 7 makes LUMA_DRAW_POST_PROGRAMS_MOST programs of fp_tint ("made":
+   how many came LUMA_OK) and sets the first in WORLD ("set"): nine mods hold 72 programs at once, each mod refused
+   only at its own most. */
 #include "../loader/lt.h"
 #include <luma_draw_post.h>
 
@@ -19,12 +22,15 @@
 #endif
 
 static const LumaDrawPostService* post;
+#if CASE == 1
 static LumaDrawPostProgram tint, left, depth;
+#endif
 
 static int32_t trigger(LumaCall* call, void* user) {
     (void)user;
     const int32_t k = LUMA_ARG(call, 2, int32_t) - 2480;
     if (k < 1 || k > 9) return 0;
+#if CASE == 1
     if (k == 1) {
         lt_fact("tint", post->program(lt_mod, "fp_tint", &tint));
         lt_fact("set_world", post->set(lt_mod, LUMA_DRAW_POST_WORLD, tint));
@@ -49,6 +55,8 @@ static int32_t trigger(LumaCall* call, void* user) {
         LumaDrawPostProgram none = 0;
         lt_fact("null_name", post->program(lt_mod, 0, &none));
         lt_fact("empty_name", post->program(lt_mod, "", &none));
+        lt_fact("root_name", post->program(lt_mod, "/Luma/fp-post/post/fp_tint", &none));
+        lt_fact("up_name", post->program(lt_mod, "../post/fp_tint", &none));
         lt_fact("null_out", post->program(lt_mod, "fp_tint", 0));
         lt_fact("missing", post->program(lt_mod, "fp_none", &none));
         lt_fact("bad", post->program(lt_mod, "fp_bad", &none));
@@ -72,6 +80,21 @@ static int32_t trigger(LumaCall* call, void* user) {
         lt_fact("ninth", post->program(lt_mod, "fp_tint", &ninth));
     }
     if (k == 6) lt_fact("free_depth", post->program_free(lt_mod, depth));
+#elif CASE == 2
+    if (k == 7) {
+        LumaDrawPostProgram first = 0;
+        long long made = 0;
+        for (unsigned i = 0; i < LUMA_DRAW_POST_PROGRAMS_MOST; i++) {
+            LumaDrawPostProgram p = 0;
+            if (post->program(lt_mod, "fp_tint", &p) == LUMA_OK && p != 0) {
+                made++;
+                if (first == 0) first = p;
+            }
+        }
+        lt_fact("made", made);
+        lt_fact("set", post->set(lt_mod, LUMA_DRAW_POST_WORLD, first));
+    }
+#endif
     LUMA_RESULT(call, int32_t) = 1;
     return 0;
 }

@@ -37,6 +37,7 @@ pub(crate) fn check(ctx: &mut Ctx) {
     let own_id = ctx.manifest.as_ref().and_then(|r| r.get("id")).and_then(|v| v.as_str()).map(str::to_string);
     if let Some(id) = &own_id {
         given_schemas(ctx, id);
+        interface_permissions(ctx, id);
     }
     let declared: Vec<(String, Option<i64>, Pos)> = ctx
         .manifest
@@ -161,11 +162,37 @@ pub(crate) fn check(ctx: &mut Ctx) {
                     continue;
                 }
             };
-            for problem in schema.check(&value) {
+            let problems = match schema.check(&value) {
+                Ok(problems) => problems,
+                // Its check would pass the budget (M-160): refused, at every start alike.
+                Err(o) => {
+                    ctx.add(808, &name, None, None, vec![("what", p(o.resource.phrase())), ("max", t(o.limit.to_string()))]);
+                    continue;
+                }
+            };
+            for problem in problems {
                 let mut args = vec![("module", t(key.clone())), ("text", p(problem.phrase))];
                 args.extend(problem.args);
                 ctx.add(701, &name, Some(problem.pos), Some(&problem.pointer), args);
             }
+        }
+    }
+}
+
+/// The most of an interface file read (LumaKit's is about 150 KiB).
+const MAX_INTERFACE: u64 = 4 << 20;
+
+/// What the library's interface file, `code/<id>.lumi`, says its functions need of the mods that call them
+/// (names::interface_permissions), kept in its report for their checks (L218, MODQA-049). A file too large or not
+/// read gives nothing: the file is LumaLink's, and no rule of this check reads it otherwise.
+fn interface_permissions(ctx: &mut Ctx, id: &str) {
+    let name = format!("code/{id}.lumi");
+    let Some(index) = ctx.m.items.iter().position(|i| i.kind == EntryKind::File && i.name == name) else { return };
+    let Ok(bytes) = ctx.m.read(index, MAX_INTERFACE) else { return };
+    for (export, permission) in crate::names::interface_permissions(&String::from_utf8_lossy(&bytes)) {
+        let row = format!("{export}{SEP}{permission}");
+        if !ctx.facts.touches.export_permissions.contains(&row) {
+            ctx.facts.touches.export_permissions.push(row);
         }
     }
 }

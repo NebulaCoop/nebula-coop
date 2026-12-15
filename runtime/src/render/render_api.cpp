@@ -23,8 +23,8 @@ std::string startup_failure() {
     return backend().startup_failure();
 }
 
-void render_frame(bool present_swap_chain, bool black) {
-    backend().render_frame(present_swap_chain, black);
+void render_frame(bool present_swap_chain, bool black, bool list_shows) {
+    backend().render_frame(present_swap_chain, black, list_shows);
 }
 
 void set_step_moment(std::int64_t qpc) noexcept {
@@ -54,6 +54,22 @@ core::Registries& registries() noexcept {
 
 PipelineProgress pipeline_progress() noexcept {
     return backend().pipeline_progress();
+}
+
+void set_pipelines_hurried(bool hurried) noexcept {
+    backend().set_pipelines_hurried(hurried);
+}
+
+void drain_pipelines() noexcept {
+    backend().drain_pipelines();
+}
+
+void count_every_draw(bool on) noexcept {
+    backend().count_every_draw(on);
+}
+
+std::uint64_t draws_counted() noexcept {
+    return backend().draws_counted();
 }
 
 TextureStore& textures() noexcept {

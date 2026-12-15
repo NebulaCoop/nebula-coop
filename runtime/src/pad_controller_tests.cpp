@@ -20,6 +20,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -791,6 +792,19 @@ void test_pad_sample() {
     const Decoded small = decode(ps::Model::DualShock4, ps::Transport::Usb, r);
     expect(switch_hid::pad_sample_from(small.state, ControlScheme::PlayStation, {}, {}, 0.1f, 0.2f).axes[2] == 0.0f,
            "the pointer stick has its own dead zone");
+
+    // The walking stick's dead zone is round (P-073): 40% at 20 degrees past a 0.24 dead zone keeps its direction and is
+    // scaled along it, where a dead zone per axis would zero the smaller axis (0.137 < 0.24) and walk straight.
+    switch_hid::DecodedState walk{};
+    walk.normalized = true;
+    const float angle = 20.0f * 3.14159265f / 180.0f;
+    walk.axes[0] = 0.4f * std::cos(angle);
+    walk.axes[1] = 0.4f * std::sin(angle);
+    const PadSample walked = switch_hid::pad_sample_from(walk, ControlScheme::Generic, {}, {}, 0.24f, 0.24f);
+    expect(close_to(std::atan2(walked.axes[1], walked.axes[0]), angle) &&
+               close_to(std::sqrt(walked.axes[0] * walked.axes[0] + walked.axes[1] * walked.axes[1]),
+                        (0.4f - 0.24f) / (1.0f - 0.24f)),
+           "a slight diagonal walks in its own direction, scaled past the round dead zone");
 }
 
 ControllerInfo controller(ControlScheme scheme, std::uint32_t slot, ControllerLink link, const char* model) {
@@ -1338,6 +1352,34 @@ void test_switch2_ble() {
     expect(report && (*report)[0] == sw::kSwitch2InputReport && sw::decode_switch2_report(*report, imu, state) && (state.buttons & bit(pad::kEastBit)) != 0u,
            "the common report decodes as report 0x05");
     expect(!ble::usb_report(Bytes(10, 0)), "a short value is no report");
+
+    // A reply that comes after its command was given up on is never the next command's (P-287).
+    {
+        using namespace std::chrono_literals;
+        ble::ReplySlot slot(1500ms);
+        const Bytes first_reply{0x02, 0x01, 0x01, 0x04, 0xaa};
+        const Bytes second_reply{0x02, 0x01, 0x01, 0x04, 0xbb};
+        slot.open();
+        slot.deliver(first_reply);
+        expect(slot.wait(50ms) == first_reply, "a reply in time is its command's");
+        slot.deliver(second_reply);
+        slot.open();
+        expect(slot.wait(20ms).empty(), "a value with no command asking is dropped");
+        // The command timed out; its reply comes 100 ms later, while the next command would be out.
+        std::thread late([&slot, &first_reply] {
+            std::this_thread::sleep_for(100ms);
+            slot.deliver(first_reply);
+        });
+        slot.open();
+        late.join();
+        std::thread next([&slot, &second_reply] {
+            std::this_thread::sleep_for(50ms);
+            slot.deliver(second_reply);
+        });
+        const Bytes got = slot.wait(2000ms);
+        next.join();
+        expect(got == second_reply, "a late reply is dropped, the next command gets its own");
+    }
 
     const auto motor = ble::motor_value(3, galaxy::input::rumble::kLevelSteps, 100);
     expect(motor[0] == 0x00u && motor[1] == 0x53u && motor[2] != 0u && motor[2] == motor[7] && motor[3] == motor[8] && motor[6] == motor[16],

@@ -51,19 +51,10 @@ Object AmbientOcclusion::function(unsigned index) {
     if (functions_[index] != nullptr) {
         return functions_[index];
     }
-    @autoreleasepool {
-        MTLCompileOptions* const options = [MTLCompileOptions new];
-        options.fastMathEnabled = NO;
-        options.languageVersion = MTLLanguageVersion2_4;
-        NSError* error = nil;
-        id<MTLLibrary> const library = [device() newLibraryWithSource:@(utility_msl(kShaders[index])) options:options error:&error];
-        id<MTLFunction> const made = library != nil ? [library newFunctionWithName:@"main0"] : nil;
-        if (made == nil) {
-            std::fprintf(stderr, "[ambient-occlusion] program %u did not compile: %s\n", index,
-                         error != nil ? error.localizedDescription.UTF8String : "no main0");
-            return nullptr;
-        }
-        functions_[index] = own(made);
+    // From utility.metallib (utility_msl.h renderer_function).
+    functions_[index] = renderer_function(utility_msl(kShaders[index]));
+    if (functions_[index] == nullptr) {
+        std::fprintf(stderr, "[ambient-occlusion] program %u could not be made\n", index);
     }
     return functions_[index];
 }
@@ -89,6 +80,11 @@ bool AmbientOcclusion::initialize(Format depth_format) {
         depth.depthCompareFunction = MTLCompareFunctionAlways;
         depth.depthWriteEnabled = NO;
         no_depth_ = own([device() newDepthStencilStateWithDescriptor:depth]);
+        if (no_depth_ == nullptr) {
+            std::cerr << "[ambient-occlusion] the multiply's depth state could not be made\n";
+            shutdown();
+            return false;
+        }
     }
     ready_ = true;
     return true;
@@ -106,8 +102,8 @@ void AmbientOcclusion::shutdown() noexcept {
     }
     for (Apply& apply : apply_) {
         release(apply.pipeline);
-        apply = Apply{};
     }
+    apply_.clear();
     for (Object& compiled : functions_) {
         release(compiled);
         compiled = nullptr;
@@ -116,20 +112,26 @@ void AmbientOcclusion::shutdown() noexcept {
     no_depth_ = nullptr;
 }
 
-// The multiply: the shader's output times the scene target's colour (RGB; the game's alpha stays), no depth.
-Object AmbientOcclusion::apply_pipeline(Format color_format, unsigned samples) {
-    Apply* free_slot = nullptr;
-    for (Apply& apply : apply_) {
-        if (apply.pipeline != nullptr && apply.color == color_format && apply.samples == samples && apply.fused == fused_) {
-            return apply.pipeline;
+// Both forms of the multiply for each scene pass, made at the start so finish never makes one in a frame.
+void AmbientOcclusion::prepare_pipelines(std::span<const ScenePassFormat> passes) {
+    for (const ScenePassFormat& pass : passes) {
+        for (const bool fused : {false, true}) {
+            static_cast<void>(apply_pipeline(pass.color, pass.samples, fused));
         }
-        if (apply.pipeline == nullptr && free_slot == nullptr) {
-            free_slot = &apply;
+    }
+}
+
+// The multiply: the shader's output times the scene target's colour (RGB; the game's alpha stays), no depth.
+Object AmbientOcclusion::apply_pipeline(Format color_format, unsigned samples, bool fused) {
+    for (const Apply& apply : apply_) {
+        if (apply.color == color_format && apply.samples == samples && apply.fused == fused) {
+            return apply.pipeline;  // null for a key that could not be made: reported once, not tried again
         }
     }
     const Object vs = function(kApplyVs);
-    const Object ps = function(fused_ ? kApplyFusedPs : kApplyPs);
-    if (free_slot == nullptr || vs == nullptr || ps == nullptr) {
+    const Object ps = function(fused ? kApplyFusedPs : kApplyPs);
+    if (vs == nullptr || ps == nullptr) {
+        apply_.push_back(Apply{color_format, samples, fused, nullptr, true});
         return nullptr;
     }
     @autoreleasepool {
@@ -154,11 +156,12 @@ Object AmbientOcclusion::apply_pipeline(Format color_format, unsigned samples) {
         if (state == nil) {
             std::fprintf(stderr, "[ambient-occlusion] the multiply's pipeline: %s\n",
                          error != nil ? error.localizedDescription.UTF8String : "");
+            apply_.push_back(Apply{color_format, samples, fused, nullptr, true});
             return nullptr;
         }
-        *free_slot = Apply{color_format, samples, fused_, own(state)};
+        apply_.push_back(Apply{color_format, samples, fused, own(state), false});
     }
-    return free_slot->pipeline;
+    return apply_.back().pipeline;
 }
 
 bool AmbientOcclusion::ensure(std::shared_ptr<Texture>& target, unsigned width, unsigned height, Format format, const char* name) {
@@ -237,28 +240,44 @@ bool AmbientOcclusion::prepare(Object commands, const Texture& depth, unsigned p
     tiles_buffer_ = ring.resource_of(tiles_at)->buffer;
     tiles_offset_ = tiles_at.offset;
     @autoreleasepool {
-        id<MTLComputeCommandEncoder> const compute = [(__bridge id<MTLCommandBuffer>)commands computeCommandEncoder];
-        compute.label = @"ambient occlusion";
-        const Object encoder = (__bridge void*)compute;
-        if (mark) mark(Stage::Distance);
+        // One encoder for every stage; with marks, an encoder a stage in the buffer its mark gives.
+        Object buffer = commands;
+        id<MTLComputeCommandEncoder> compute = nil;
+        const auto stage = [&](Stage at) -> bool {
+            if (mark) {
+                if (compute != nil) {
+                    [compute endEncoding];
+                    compute = nil;
+                }
+                buffer = mark(at);
+            }
+            if (compute == nil && buffer != nullptr) {
+                compute = [(__bridge id<MTLCommandBuffer>)buffer computeCommandEncoder];
+                compute.label = @"ambient occlusion";
+            }
+            return compute != nil;  // none (memory, or a lost device): the frame goes without the occlusion
+        };
+        bool made = stage(Stage::Distance);
         // The distance pass reads the depth alone; its other inputs are textures it does not write.
-        dispatch(encoder, kDistance, depth, *denoised_, *raw_, *distance_, width, height);
-        if (mark) mark(Stage::Occlusion);
-        dispatch(encoder, ssao ? kSsao : kOcclusion, depth, *denoised_, *distance_, *raw_, width, height);
-        if (mark) mark(Stage::Denoise);
-        dispatch(encoder, kDenoise, depth, *raw_, *distance_, *denoised_, width, height);
-        if (!fused_) {
-            if (mark) mark(Stage::Upsample);
+        if (made) dispatch((__bridge void*)compute, kDistance, depth, *denoised_, *raw_, *distance_, width, height);
+        made = made && stage(Stage::Occlusion);
+        if (made) dispatch((__bridge void*)compute, ssao ? kSsao : kOcclusion, depth, *denoised_, *distance_, *raw_, width, height);
+        made = made && stage(Stage::Denoise);
+        if (made) dispatch((__bridge void*)compute, kDenoise, depth, *raw_, *distance_, *denoised_, width, height);
+        if (made && !fused_) {
+            made = stage(Stage::Upsample);
             // The scene's part of the multiplier (the multiply reads no further).
-            dispatch(encoder, kUpsample, depth, *denoised_, *distance_, *scale_, scene_width, scene_height);
+            if (made) dispatch((__bridge void*)compute, kUpsample, depth, *denoised_, *distance_, *scale_, scene_width, scene_height);
         }
-        [compute endEncoding];
+        if (compute != nil) {
+            [compute endEncoding];
+        }
+        return made;
     }
-    return true;
 }
 
 void AmbientOcclusion::finish(Object encoder, Format color_format, unsigned samples) {
-    const Object pipeline = apply_pipeline(color_format, samples);
+    const Object pipeline = apply_pipeline(color_format, samples, fused_);  // made at the start (prepare_pipelines)
     const Texture* const read = fused_ ? denoised_.get() : scale_.get();
     if (pipeline == nullptr || read == nullptr) {
         return;

@@ -84,7 +84,7 @@ void ElectricRailMoving::drawWith(MaterialDraw& rMaterial) const {
 
     rMaterial.setCoordinate(1, mTexMtx);
     rMaterial.setRegister(MaterialRegister_1, Color8(0xFF, 0xFF, 0xFF, mAlpha));
-    TypedDraw site(rMaterial, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(rMaterial, nullptr, TypedDraw::cGameCamera);
 
     if (isNerve(GET_NERVE(ElectricRailMoving, ElectricRailMovingNrvWait))) {
         mMesh.draw(site);
@@ -250,8 +250,10 @@ void ElectricRailMoving::initMesh() {
 
 // Two crossed planes (the diagonals of the width x width square around the rail).
 void ElectricRailMoving::drawRail(TypedDraw& rDraw, f32 width) const {
-    drawPlaneQuad(rDraw, width, width, -width, -width);
-    drawPlaneQuad(rDraw, -width, width, width, -width);
+    KeptStrips< VertexPT > strips(rDraw, mVanish);
+    drawPlaneQuad(strips, width, width, -width, -width);
+    drawPlaneQuad(strips, -width, width, width, -width);
+    strips.finish();
 }
 
 void ElectricRailMoving::drawPlane(f32 side0, f32 up0, f32 side1, f32 up1) {
@@ -264,9 +266,9 @@ void ElectricRailMoving::drawPlane(f32 side0, f32 up0, f32 side1, f32 up1) {
     }
 }
 
-void ElectricRailMoving::drawPlaneQuad(TypedDraw& rDraw, f32 side0, f32 up0, f32 side1, f32 up1) const {
+void ElectricRailMoving::drawPlaneQuad(KeptStrips< VertexPT >& rStrips, f32 side0, f32 up0, f32 side1, f32 up1) const {
     for (s32 level = 0; level < mStackHeight; level++) {
-        VertexPT* vtx = rDraw.vertices< VertexPT >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, mRailPosNum * 2);
+        VertexPT* vtx = rStrips.strip(mRailPosNum * 2);
 
         for (s32 j = 0; j < mRailPosNum; j++) {
             setVertexAttribute(j, level, side0, up0, side1, up1, vtx);

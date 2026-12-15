@@ -28,22 +28,37 @@ GROUPS = {
              ["repo/*"]),
     "tools": ("the self-tests of the test tools and of the game's description tools",
               ["harness/self", "description/self"]),
-    "build": ("the Windows build",
-              ["build/windows"]),
+    # pace/pc (G10.1): every landing that builds the game judges its pacing, the match cut to 30 s on Direct3D 12 and Vulkan.
+    "build": ("the Windows build, and its pacing on Direct3D 12 and Vulkan (pace/pc)",
+              ["build/windows", "pace/pc"]),
     "unit": ("the unit tests of the engine and of the game",
              ["unit/windows", "unit/game"]),
     "start": ("a start of each of the three renderers",
               ["start/*"]),
-    "engine1": ("the engine tests on Direct3D 12, with their pictures",
-                ["engine/d3d12", "pictures/engine/d3d12"]),
-    "engine3": ("the engine tests on the three renderers, with their pictures",
-                ["engine/*", "pictures/engine/*"]),
+    # Some engine tests name another disc (`"disc"` in their test.json): that disc's data comes with the group (mend M-017).
+    "engine1": ("the engine tests on Direct3D 12, with their pictures and the other discs' data",
+                ["engine/d3d12", "pictures/engine/d3d12", "data/RMGP01", "data/RMGJ01"]),
+    "engine3": ("the engine tests on the three renderers, with their pictures and the other discs' data",
+                ["engine/*", "pictures/engine/*", "data/RMGP01", "data/RMGJ01"]),
     "tour1": ("the 12-stop tour on Direct3D 12, with its pictures and its replays",
               ["tour/d3d12", "pictures/tour/d3d12", "replays/d3d12", "pictures/declared"]),
     "tour3": ("the 12-stop tour on the three renderers, with pictures and replays (the other two renderers' replays "
               "compared with Direct3D 12's)",
               ["tour/d3d12", "tour/vulkan", "tour/d3d11", "pictures/tour/*", "replays/d3d12", "replays/vulkan",
                "replays/d3d11", "pictures/declared"]),
+    "pictures": ("every picture the main level compares: the engine tests and every stop of the tour on the three renderers, the "
+                 "two other discs' tours on Direct3D 12, the tablet's 12 stops (the groups engine3, tour3 and tablet12 come with it), "
+                 "and the pictures/declared check; the landing is of the main level, with these checks only. Every stop its "
+                 "PICTURES-CHANGE.txt names is also played on the other discs' Direct3D 11 and Vulkan, which the long run compares",
+                 ["pictures/*", "engine/*", "tour/*", "replays/d3d12", "replays/vulkan", "replays/d3d11",
+                  "pictures/declared"]),
+    "regions": ("the other discs' tours on Direct3D 12, with their pictures, in a step's landing too: the landing is of the main "
+                "level, so it plays every stop of every tour that level has",
+                ["tour-RMGP01/*", "tour-RMGJ01/*", "pictures/tour-RMGP01/*", "pictures/tour-RMGJ01/*"]),
+    # Not a row of the table: gate.py adds it when a changed file is switched code (SWITCHED_CODE), or --scope names it.
+    "paths": ("the switched steps' new path (FRAME-MODEL 2.7.4): the 12-stop tour played again on the three renderers with "
+              "`paths new`, each picture equal to the same run's normal tour, and the step hashes equal",
+              ["paths/*"]),
     "validate": ("the 12-stop tour on the three renderers with the graphics API's debug layer on (a layer that is not "
                  "installed on this PC is left out with one line)",
                  ["validate/*"]),
@@ -72,11 +87,27 @@ GROUPS = {
     "measure_tablet": ("the speed measure of the play route on the tablet, in the Android lane after its build (owed when the "
                        "tablet does not answer)",
                        ["measure/step/tablet"]),
+    # Not a row of the table either: the step tool asks for it (`gate.py land --section`) at the last step of a package of the
+    # native plan, or at the fourth step landed since the last one. No check of its own: it brings the main level's whole set.
+    "section": ("the section's full check: every picture the main level compares, the debug layers, the Android build and both "
+                "speed measures, whatever the changed files are",
+                []),
 }
 GROUP_NAMES = tuple(GROUPS)
 # The speed measure's groups (package B8, tools/gate/gate.py measure/step/pc and measure/step/tablet): a plan that holds an engine or a
 # tour group gets measure_pc; one that holds the Android build besides gets measure_tablet. No row of the table names them.
 GAME_GROUPS = ("engine1", "engine3", "tour1", "tour3")
+# A group that brings others with it: `pictures` is the main level's picture checks, whose tablet part is the group tablet12.
+BRINGS = {"pictures": ("engine3", "tour3", "tablet12"),
+          "section": ("pictures", "engine3", "tour3", "tablet12", "validate", "android", "measure_pc", "measure_tablet")}
+# The section's full check (mend M-006, docs/plan/04-GATE-AND-MAIN.md "Two tiers"): a landing without it is a step's, which plays
+# the 12 quick stops on the three renderers and on the tablet and leaves these groups to the section's check.
+SECTION = "section"
+STEP_LEAVES = ("validate", "measure_pc", "measure_tablet")
+# The group of a change that can move a picture of the game: the landing takes every picture the main level compares.
+PICTURES = "pictures"
+# The group of a change of the text table (mend M-038): the other discs show other words, so their tours are played in every tier.
+REGIONS = "regions"
 # A pseudo-group a row may name: it makes the run full, as a file no row names does.
 FULL = "full"
 # A row may also name `-full`: for the files that row matches, a `full` that another row brought is taken away (a narrow row for
@@ -84,6 +115,36 @@ FULL = "full"
 NOT_FULL = "-full"
 # The groups that switch GitHub's part on, and the one that makes the move wait for it.
 GITHUB, GITHUB_FIRST = "github", "github-first"
+# The owner's order of 11-29 (mend M-032): a section's full picture tour only for render or game code, and the tablet's pacing check
+# (PACED_CHECK, asked for by name) only for Android, render or pacing code. A change of documents, tools or plan files holds neither.
+GAME_CODE = ("native/**", "runtime/**", "platform/sdl/**", "platform/apple/**", "platform/linux/**", "crates/**", "third_party/**",
+             "CMakeLists.txt", "cmake/**", "PICTURES-CHANGE.txt", "tests/replays/**", "tests/engine/**", "localization/**")
+PACING_CODE = ("platform/**", "runtime/**", "native/host/**", "third_party/**", "CMakeLists.txt", "cmake/**", "tests/android/**",
+               "tests/pace/**", "tools/gate/pace.py", "tools/gate/frametimeline.py")
+PACED_CHECK = "pace/tablet"
+# R3.2a (FRAME-MODEL 2.7.3, 2.7.4): the switched code, the steps' old and new paths side by side behind one switch, and the
+# tools that play and compare them. A landing that changes one of these plays the 12 stops again on the three renderers with
+# `paths new` (the group `paths`); no other does (it would add a second tour for nothing). R4, R5 and R6 add their writers.
+SWITCHED_CODE = ("native/petari/include/Game/Render/RenderPath.hpp", "native/petari/src/Game/Render/Material.cpp",
+                 "native/petari/include/Game/Render/Material.hpp", "native/petari/src/Game/Render/FrameList.cpp",
+                 "native/petari/include/Game/Render/FrameList.hpp", "native/petari/src/Game/System/GameSystem.cpp",
+                 "native/include/nebula_frame_list.h", "runtime/include/galaxy/render/list_still.h",
+                 "runtime/src/render/core/draw_walker.cpp", "runtime/src/render/render_core.cpp",
+                 "tools/test_driver/extension/harness.cpp", "tools/lumacore/luma_test.py", "tools/gate/both_paths.py",
+                 "tools/gate/gate_tour.py")
+# The owner's order of 11-29 (mend M-033). The tablet's tour plays 4 stops unless Vulkan drawing changed (VULKAN_DRAWING, less
+# the files only Direct3D or Metal compile), and the other discs' tours are played only for text, region or data code (REGION_CODE).
+VULKAN_DRAWING = ("runtime/**render**", "platform/sdl/**", "platform/android/**", "native/**shader**", "native/**Shader**",
+                  "third_party/**", "CMakeLists.txt", "cmake/**", "tests/android/**", "tools/gate/gate_tour.py",
+                  "tools/verify/tours/**")
+NOT_VULKAN_DRAWING = ("runtime/**d3d11**", "runtime/**d3d12**", "runtime/**dxgi**", "runtime/**/mtl/**")
+REGION_CODE = ("crates/**", "tests/engine/**", "tools/verify/tours/**", "tools/gate/gate_tour.py", "tools/gate/gamedata.py",
+               "third_party/**", "CMakeLists.txt", "cmake/**", "runtime/src/ui/**", "runtime/include/galaxy/ui/**",
+               "localization/**") + tuple(
+    "%s/**%s**" % (root, word) for root in ("native", "runtime")
+    for name in ("message", "text", "font", "layout", "region", "lang", "locale", "string", "resource", "archive", "data", "file",
+                 "asset", "disc", "pak")
+    for word in (name, name.capitalize()))
 # The groups every run has, whatever the table says: the cheap repository checks (the audit, the code checks, the scripts).
 ALWAYS = ("repo",)
 # Checks that are taken with a group whose pictures they read; the checks they name as needs are not pulled in by them.
@@ -111,6 +172,17 @@ class Plan:
 
     def __init__(self, groups, full, unmatched, why):
         self.groups, self.full, self.unmatched, self.why = list(groups), full, list(unmatched), why
+
+    @property
+    def takes_pictures(self):
+        """Whether the landing of this plan compares pictures of the game (the group `pictures`, or a full run): every picture the
+        main level compares when it is also the section's check (`is_section`), else the 12 quick stops on each place."""
+        return self.full or PICTURES in self.groups
+
+    @property
+    def is_section(self):
+        """Whether the landing of this plan is a section's full check (the group `section`, or a full run)."""
+        return self.full or SECTION in self.groups
 
     def text(self):
         if self.full:
@@ -201,6 +273,14 @@ def path_matches(path, pattern):
     return bool(glob_regex(pattern).match(path))
 
 
+def expand(groups):
+    """The groups with those each one brings (BRINGS), as a set."""
+    out = set(groups)
+    for name in list(out):
+        out.update(BRINGS.get(name, ()))
+    return out
+
+
 def measure_groups(groups):
     """The speed measure's groups a plan of `groups` gets: measure_pc when it holds an engine or a tour group, and measure_tablet
     too when it holds the Android build as well. None otherwise."""
@@ -227,6 +307,7 @@ def plan_for(paths, table):
             full = True
         wanted.update(g for g in brought if g not in (FULL, NOT_FULL))
         why[path] = brought
+    wanted = expand(wanted)
     wanted.update(measure_groups(wanted))
     ordered = [g for g in GROUP_NAMES if g in wanted]
     return Plan(ordered, full, unmatched, why)
@@ -236,7 +317,53 @@ def with_group(plan, name):
     """The plan with the group `name` added (a full plan has every group already)."""
     if plan.full or name in plan.groups:
         return plan
-    return Plan([g for g in GROUP_NAMES if g in set(plan.groups) | {name}], False, plan.unmatched, plan.why)
+    return Plan([g for g in GROUP_NAMES if g in expand(set(plan.groups) | {name})], False, plan.unmatched, plan.why)
+
+
+def step_plan(plan):
+    """The plan of a step's landing (not a section's check): the plan without the debug layers and the speed measures (STEP_LEAVES),
+    which the section's check runs. A full plan stays full; a section's plan stays as it is."""
+    if plan.is_section:
+        return plan
+    return Plan([g for g in plan.groups if g not in STEP_LEAVES], False, plan.unmatched, plan.why)
+
+
+def holds(plan, patterns):
+    """Whether a changed file of the plan matches one of `patterns`. True too for a full plan (a file no row names may be
+    anything) and for a plan whose files are not known (groups given by hand): then what is asked runs."""
+    if plan.full or not plan.why:
+        return True
+    return any(path_matches(path, pattern) for path in plan.why for pattern in patterns)
+
+
+def touches(paths, patterns):
+    """Whether a changed file (the list known) matches `patterns`: what `patterns` guard is then added."""
+    return any(path_matches(p.replace("\\", "/"), pattern) for p in paths if p and p.strip() for pattern in patterns)
+
+
+def untouched(paths, table, patterns, but=()):
+    """Whether the changed files are known, each is named by a row of the table, and none matches `patterns` (a file that
+    matches `but` does not count): only then may what `patterns` guard be left out."""
+    paths = [p.replace("\\", "/") for p in paths if p and p.strip()]
+    if not paths or plan_for(paths, table).unmatched:
+        return False
+    return not any(any(path_matches(path, p) for p in patterns) and not any(path_matches(path, p) for p in but)
+                   for path in paths)
+
+
+def section_plan(plan):
+    """The plan of a section's full check: the plan with the group `section` and all it brings, where a changed file is render or
+    game code (GAME_CODE); else the step's plan (no full tour, no debug layers, no speed measure)."""
+    if not holds(plan, GAME_CODE):
+        return step_plan(plan)
+    return with_group(plan, SECTION)
+
+
+def also_for(plan, names):
+    """(the checks asked for by name that the plan's files call for, those left out): PACED_CHECK only for PACING_CODE."""
+    if holds(plan, PACING_CODE):
+        return list(names), []
+    return [n for n in names if n != PACED_CHECK], [n for n in names if n == PACED_CHECK]
 
 
 def github_form(plan):
@@ -257,7 +384,7 @@ def groups_from_text(text):
     bad = [g for g in names if g not in GROUPS]
     if bad:
         raise ScopeError(["not a group: %s (%s)" % (", ".join(bad), ", ".join(GROUP_NAMES))])
-    return [g for g in GROUP_NAMES if g in names], False
+    return [g for g in GROUP_NAMES if g in expand(names)], False
 
 
 # The checks ---------------------------------------------------------------------------------------------------------

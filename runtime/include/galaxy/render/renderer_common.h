@@ -10,6 +10,7 @@
 #include "galaxy/render/frame_pass.h"
 #include "galaxy/render/gpu_types.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/variable_refresh.h"
 #include "galaxy/render_api.h"
 
 #include <algorithm>
@@ -79,18 +80,27 @@ struct SamplerSlotKeyHasher {
 // GPU past them, when the array is nearly full.
 class SamplerSlotCache {
 public:
-    struct Allocation { unsigned index; bool created; };
+    // `stand_in`: the array was full, and `index` is the slot of the made sampler nearest the asked one (the same filter and
+    // wrap with the nearest levels and bias, else the default sampler's); nothing is made and the key is not kept.
+    struct Allocation { unsigned index; bool created; bool stand_in = false; };
     // The index may pass kSamplerHeapSlots: the renderer checks it where it writes the slot.
     [[nodiscard]] Allocation get_or_allocate(const SamplerSlotKey& key);
+    // As get_or_allocate, within `limit` slots. A frame that makes more new samplers than the array has left draws the
+    // rest with near ones; the array starts again before the next frame (core::renew_samplers, the frame room).
+    [[nodiscard]] Allocation get_within(const SamplerSlotKey& key, unsigned limit);
+    // Samplers drawn with a near one since the last reset.
+    [[nodiscard]] unsigned nears() const noexcept { return nears_; }
     void reset() noexcept {
         slots_.clear();
         cursor_ = kSamplerReservedSlots;
+        nears_ = 0u;
     }
     // Slots taken, the reserved ones included.
     [[nodiscard]] unsigned used() const noexcept { return cursor_; }
 private:
     std::unordered_map<SamplerSlotKey, unsigned, SamplerSlotKeyHasher> slots_;
     unsigned cursor_ = kSamplerReservedSlots;
+    unsigned nears_ = 0u;
 };
 
 // A bound table's samplers (Vulkan without descriptor indexing): one descriptor set holds them all, as many as the table
@@ -110,13 +120,11 @@ struct SceneClearValues {
     std::array<float, 4> color{};
     float reversed_depth = 0.0f;
 };
-// A clear's values as given; on a frame without alpha (frame_format 0, 1 with alpha) alpha 255.
-[[nodiscard]] SceneClearValues make_scene_clear_values(
-    std::uint32_t rgba,
-    std::uint8_t frame_format) noexcept;
+// A clear's values: the rgba as given, the far depth.
+[[nodiscard]] SceneClearValues make_scene_clear_values(std::uint32_t rgba) noexcept;
 
 // The capture shader's constants (b0, seven 32-bit values): the rectangle's origin in frame pixels, frame pixels per
-// picture pixel, the picture's channels (NebulaTargetChannels; kCopyLayoutDisplay the frame shown), and the part of the
+// picture pixel, kCopyLayoutDisplay for the frame shown (else 0: every channel, frame_copy_layout), and the part of the
 // source that holds the picture, in its pixels from the top left (dynamic resolution draws the scene in a part of its
 // targets): no sample reaches past it. Two scalars, not a vector, so every shading language lays them out alike.
 struct SceneConversionShaderConstants {
@@ -134,6 +142,9 @@ inline constexpr unsigned kSceneConversionConstantCount = 7u;
 // HDR output's 2D layer written back into the float scene: t0 the layer as drawn, t1 the layer as it started; a pixel the
 // layer left as it started is discarded (the float scene keeps its light past white there), any other takes the layer's.
 [[nodiscard]] std::string_view layer_merge_shader_source() noexcept;
+// The 2D layer's start without MSAA: the float scene ended at white into SV_Target0 (the layer) and SV_Target1 (its kept
+// start), one draw (SceneConversionShaderConstants, one pixel to one).
+[[nodiscard]] std::string_view layer_start_shader_source() noexcept;
 
 // Direct3D 11's constants watch (d3d11::ConstantsWatch): b0's first three words, as one dispatch reads them, into u0.
 [[nodiscard]] std::string_view constants_watch_shader_source() noexcept;
@@ -155,24 +166,12 @@ inline constexpr unsigned kSceneConversionConstantCount = 7u;
                                                                              float step_x, float step_y, float limit_x = 0.0f,
                                                                              float limit_y = 0.0f) noexcept;
 
-// Variable refresh. A display whose refreshes follow the presents (G-SYNC, FreeSync, Adaptive-Sync) shows itself in the vblank grid:
-// IDXGIOutput::WaitForVBlank returns at each refresh, so the interval between wakes is the frame time, well over the mode's own
-// period, where a fixed-rate display gives the mode's period. `was` keeps the answer between the two thresholds.
-[[nodiscard]] inline bool next_variable_refresh(bool was, double mode_hz, double measured_hz) noexcept {
-    if (mode_hz <= 1.0 || measured_hz <= 1.0) {
-        return was;
-    }
-    return was ? measured_hz < mode_hz * 0.95 : measured_hz < mode_hz * 0.8;
-}
-// The rate a variable refresh display is held under so that it stays in its range: a presented frame never waits for a
-// refresh. The mode's rate less mode^2 / 3600 (the rule the latency-reduction libraries use: 144 gives 138.2, 60 gives 59).
-[[nodiscard]] inline double variable_refresh_cap(double mode_hz) noexcept {
-    return mode_hz > 1.0 ? mode_hz - mode_hz * mode_hz / 3600.0 : 0.0;
-}
+// Variable refresh: render/variable_refresh.h (whether the display is variable, and the cap it is held under).
 
 // Present pacing with vsync off and a frame-rate cap. The game's frame clock paces presents; the pacer smooths one that arrives
 // early by waiting at most 2 ms toward its slot at the cap: a high-resolution sleep to 0.2 ms before the target,
-// then yields.
+// then yields. Holding (`hold`: a variable refresh display at its cap, or the presents' proof at its probe rate), every
+// present waits for its slot whole, by the precise wait, so no two presents come closer than the period.
 class PresentPacer {
 public:
     PresentPacer() noexcept;
@@ -180,7 +179,7 @@ public:
     PresentPacer(const PresentPacer&) = delete;
     PresentPacer& operator=(const PresentPacer&) = delete;
     // Waits for this present's turn; the milliseconds waited.
-    double pace(unsigned vsync_interval, float max_fps);
+    double pace(unsigned vsync_interval, float max_fps, bool hold = false);
     void reset() noexcept;
 
 private:
@@ -192,6 +191,38 @@ private:
     // Sleeps until a target `remaining_ms` away.
     void sleep_before(double remaining_ms);
 };
+
+// Every renderer's variable-refresh answer (render/variable_refresh.h), kept on the render thread (the pacer's: its precise
+// waits give point 2's margin). `update` at a frame boundary where `ask` (point 5's events, a display change) or a change of
+// the mode asks again; it takes the system's answer, publishes the result (g_variable_refresh) and logs a change.
+class RefreshAnswer {
+public:
+    // `can_vary`: a present can be shown at once (a flip-model chain that may tear; every Vulkan and Metal surface);
+    // `system`/`shortest_s`: what the system says (RefreshQuestion::told). Returns whether the display is variable.
+    bool update(double mode_hz, bool can_vary, bool ask, RefreshKind system, double shortest_s);
+    // The proof changed its answer since `update` (each present's statistics feed it): act on it at this boundary.
+    [[nodiscard]] bool changed(bool can_vary) const noexcept { return question_.varies(can_vary) != variable_; }
+    [[nodiscard]] bool variable() const noexcept { return variable_; }
+    // Point 2's cap for the mode (hertz).
+    [[nodiscard]] double cap_hz(double mode_hz) const;
+    // The rate presents are held at for the presents' proof now (0: none), published for the schedule (g_refresh_probe_hz).
+    // `hears`: the renderer hears when a present was shown (RefreshQuestion::probing).
+    double probe(bool can_vary, bool vsync, bool hears = true);
+    // The present's id, call and the period it was held to; when one was shown.
+    void presented(std::uint64_t id, std::int64_t call, std::int64_t held) noexcept { question_.presented(id, call, held); }
+    void shown(std::uint64_t id, std::int64_t at) noexcept { question_.shown(id, at); }
+
+private:
+    RefreshQuestion question_;
+    double asked_mode_hz_ = 0.0;
+    bool variable_ = false;
+    RefreshKind proved_ = RefreshKind::kUnknown;
+};
+
+// The period (clock ticks) a present held at `rate` hertz was held to; 0 when none (`rate` 0 or unlimited).
+[[nodiscard]] inline std::int64_t held_period(double rate, std::int64_t frequency) noexcept {
+    return rate > 1.0 && rate < 1e6 ? static_cast<std::int64_t>(static_cast<double>(frequency) / rate + 0.5) : 0;
+}
 
 #if defined(_WIN32)
 // The adapter's user-mode driver version as Windows shows it ("32.0.15.6094"); empty when it does not say.

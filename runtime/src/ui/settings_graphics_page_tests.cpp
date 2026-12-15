@@ -13,13 +13,26 @@ class Host final : public galaxy::ui::GraphicsPageHost {
 public:
     bool temporal = false;
     bool folders = true;
+    bool clock_missing = false;
+    bool missed = false;
+    bool dynamic_offered = false;
+    unsigned msaa_max = 8;
+    const char* fsr3_needs = nullptr;
     unsigned refresh_hz = 144;
     mutable int opened = -1;
     galaxy::ui::GraphicsPageState query(const galaxy::ui::RenderConfig&) const override {
         galaxy::ui::GraphicsPageState state;
         state.upscalers = {0, 1, 5};
+        if (fsr3_needs != nullptr) {
+            state.upscalers.push_back(2);
+            state.upscaler_needs[2] = fsr3_needs;
+        }
+        state.msaa_max_samples = msaa_max;
         state.render_percent = 50;
         state.frame_rates.refresh_hz = refresh_hz;
+        state.frame_rates.display_clock_missing = clock_missing;
+        state.target_missed = missed;
+        state.dynamic_resolution_offered = dynamic_offered;
         state.temporal_upscaling = temporal;
         state.folders_open = folders;
         state.anti_aliasing_text = "ANTI-ALIASING: OFF";
@@ -63,14 +76,73 @@ int main() {
         check(config.upscaler == 1, "upscaler action");
         row(rows, "INTERPOLATION").change(config, 1);
         check(config.frame_generation == 0 && config.max_fps == 0, "native interpolation action");
+        {
+            // G2.9, P-009: a frame generation saved on another renderer, on one that does not offer it (Direct3D 11, Metal):
+            // the rows show what runs, Nebula's own frames at the saved target, and step from there.
+            galaxy::ui::RenderConfig saved = config;
+            saved.max_fps = 0.0f;
+            for (const unsigned generation : {1u, 2u}) {
+                saved.frame_generation = generation;
+                auto shown = galaxy::ui::graphics_page(saved, host);
+                check(row(shown, "INTERPOLATION").value == "NATIVE", "a frame generation not offered shows as what runs");
+                check(has(shown, "TARGET FRAME RATE") && !has(shown, "FRAME RATE LIMIT"), "the target row of what runs");
+                galaxy::ui::RenderConfig stepped = saved;
+                row(shown, "INTERPOLATION").change(stepped, -1);
+                check(stepped.frame_generation == 0u && stepped.max_fps == 60.0f, "the mode before native is off, generation cleared");
+            }
+            // A display no faster than the step: nothing between runs, so no interpolation row, and the limit row says 60.
+            host.refresh_hz = 60;
+            saved.frame_generation = 1u;
+            auto sixty = galaxy::ui::graphics_page(saved, host);
+            check(!has(sixty, "INTERPOLATION") && row(sixty, "FRAME RATE LIMIT").value == "60 FPS",
+                  "at 60 Hz a saved frame generation or the display's rate shows the step's limit");
+            saved.frame_generation = 0u;
+            sixty = galaxy::ui::graphics_page(saved, host);
+            check(!has(sixty, "INTERPOLATION") && row(sixty, "FRAME RATE LIMIT").value == "60 FPS",
+                  "the display's rate at 60 Hz is the step's limit, not 30");
+            host.refresh_hz = 144;
+        }
         row(rows, "TEXTURE DUMPS FOLDER").press(config, 0);
         check(host.opened == static_cast<int>(galaxy::ui::GraphicsFolder::TextureDumps), "texture folder action");
         row(rows, "MOVIES FOLDER").press(config, 0);
         check(host.opened == static_cast<int>(galaxy::ui::GraphicsFolder::Movies), "movie folder action");
 
+        // Native interpolation with no display clock to time its frames by (Linux before its clock runs, I-005): the
+        // row says they are not synchronized; with a clock it says nothing more.
+        rows = galaxy::ui::graphics_page(config, host);
+        check(row(rows, "INTERPOLATION").value == "NATIVE", "native interpolation on a display clock");
+        host.clock_missing = true;
+        rows = galaxy::ui::graphics_page(config, host);
+        check(row(rows, "INTERPOLATION").value == "NATIVE (NOT SYNCHRONIZED)",
+              "native interpolation with no display clock is marked not synchronized");
+        host.clock_missing = false;
+
+        // A target missed for a sustained time (the picture arbiter, G2.5) is said under TARGET FRAME RATE with what to
+        // change; the frame rate is not changed.
+        check(row(rows, "TARGET FRAME RATE").help.rfind("SHOWING", 0) == 0, "a held target shows the frame rate");
+        host.missed = true;
+        rows = galaxy::ui::graphics_page(config, host);
+        check(row(rows, "TARGET FRAME RATE").help == "FRAMES ARE LATE. LOWER THE TARGET FRAME RATE", "a missed target is said");
+        host.dynamic_offered = true;
+        config.dynamic_resolution = false;
+        rows = galaxy::ui::graphics_page(config, host);
+        check(row(rows, "TARGET FRAME RATE").help ==
+                  "FRAMES ARE LATE. LOWER THE TARGET FRAME RATE OR TURN ON DYNAMIC RESOLUTION",
+              "a missed target with dynamic resolution off names it");
+        check(config.max_fps == 0, "a missed target changes no setting");
+        // Each setting shows only where it acts (G2.9, P-042): dynamic resolution only where the renderer offers it.
+        check(has(rows, "DYNAMIC RESOLUTION"), "dynamic resolution shown where the renderer offers it");
+        host.missed = false;
+        host.dynamic_offered = false;
+        rows = galaxy::ui::graphics_page(config, host);
+        check(!has(rows, "DYNAMIC RESOLUTION"), "no dynamic resolution row where the renderer does not offer it");
+
         // An upscaler on: its mode sets the resolution, the exact height is not offered beside it.
         rows = galaxy::ui::graphics_page(config, host);
         check(!has(rows, "INTERNAL RESOLUTION") && has(rows, "QUALITY MODE"), "one resolution row with an upscaler");
+        // P-364: the hidden row is named where it is hidden, with the way back to it.
+        check(row(rows, "UPSCALING").help.find("TURN UPSCALING OFF TO CHOOSE THE INTERNAL RESOLUTION") != std::string::npos,
+              "the upscaling row's help names the internal resolution row and how to show it");
         check(at(rows, "QUALITY MODE") == resolution_at, "the mode row takes the resolution row's place");
         // A temporal upscaler antialiases itself: no anti-aliasing or MSAA rows.
         config.upscaler = 5;
@@ -95,6 +167,31 @@ int main() {
         check(!has(rows, "RAY TRACING") && !has(rows, "RAY TRACING QUALITY") && has(rows, "SMAA QUALITY") && has(rows, "MSAA") &&
                   has(rows, "LIGHTING") && has(rows, "AMBIENT OCCLUSION"),
               "no ray tracing rows; anti-aliasing, MSAA, lighting and occlusion are always offered");
+        // P-087: MSAA offers no more samples than the renderer's scene target takes, and shows the count that runs.
+        host.msaa_max = 4;
+        config.msaa_samples = 8;
+        rows = galaxy::ui::graphics_page(config, host);
+        check(row(rows, "MSAA").value == "4X", "a device that takes 4 samples shows the 4X that runs, not 8X");
+        row(rows, "MSAA").change(config, 1);
+        check(config.msaa_samples == 4, "no step past the device's most");
+        row(rows, "MSAA").change(config, -1);
+        check(config.msaa_samples == 2, "a step down");
+        host.msaa_max = 1;
+        rows = galaxy::ui::graphics_page(config, host);
+        check(!has(rows, "MSAA"), "no multisampled scene target: no MSAA row");
+        host.msaa_max = 8;
+        config.msaa_samples = 1;
+        // P-362: an upscaler the device cannot run is listed with its reason.
+        host.fsr3_needs = "NEEDS NEWER GPU FEATURES";
+        config.upscaler = 2;
+        rows = galaxy::ui::graphics_page(config, host);
+        check(row(rows, "UPSCALING").value == "FSR 3 (NEEDS NEWER GPU FEATURES)", "FSR 3 shown with what the device lacks");
+        config.upscaler = 5;
+        rows = galaxy::ui::graphics_page(config, host);
+        row(rows, "UPSCALING").change(config, 1);
+        check(config.upscaler == 2, "the listed upscaler can be chosen (it runs FSR 1 meanwhile)");
+        host.fsr3_needs = nullptr;
+        config.upscaler = 0;
         std::cout << "graphics page: passed\n";
         return 0;
     } catch (const std::exception& error) {

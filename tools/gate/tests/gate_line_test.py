@@ -50,18 +50,26 @@ The kind worse:
   also_after_the_checks            they run after the needed checks and before the measure, one after another
   also_stress_is_a_fail            asked for by name, the stress lane is told its result is a fail; the nightly's is not
   also_refusals                    a name of the table whose part is not built is refused (exit 2, with the words), soak with soak/long, an unknown name, as before
-Exit 0 when every case holds.
+The guard:
+  guard_refuses_without_self_test  without NEBULA_SELF_TEST=1 the script refuses (exit 2) before any test runs: outside it the gate's runs here
+                                   would start a real Android build beside their fake checks (gate.early_android_wanted)
+It runs only with NEBULA_SELF_TEST=1 (the gate's harness/self sets it; by hand through tools/gate/tests/guarded.py).
+Exit 0 when every case holds, 2 when it refuses to run.
 """
 import contextlib
 import io
+import itertools
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
 import unittest.mock
 
@@ -78,7 +86,10 @@ import landing_test as lt  # noqa: E402
 import scope  # noqa: E402
 import speedbase  # noqa: E402
 
-TABLE = scope.read_table()
+# The speed measure's tests need a plan that has the game's groups at the landing level, the Android build and no tablet part: the table
+# of the real tree with `native/**` as it was before the group `pictures` (which takes every picture of the main level and the tablet).
+TABLE = scope.parse(scope.TABLE.read_text(encoding="utf-8").replace(
+    "native/**\trepo,build,unit,start,pictures,android,github", "native/**\trepo,build,unit,start,engine1,tour1,android,github"))
 
 FAKE_MEASURE = '''
 import json, os, pathlib, sys, time
@@ -129,6 +140,8 @@ if args[0] in ("pair", "pair-probe"):
                 rows.append([r, fig, state, "measure/step/pc %s %s %s: base 1.000, candidate 1.100 (+10.0%%)" % (r, fig, state)])
                 figures[r][fig] = {"value": 1.1, "median": 1.0, "band": 0.05, "judged": True, "verdict": state, "anchor": None,
                                    "ratios": [1.1, 1.09, 1.11] if state == "worse" else [1.01]}
+                if "%s.%s" % (r, fig) in p.get("rise_ms", {}):
+                    figures[r][fig]["rise_ms"] = p["rise_ms"]["%s.%s" % (r, fig)]
         code = 2 if "tool" in states.values() else 1 if "worse" in states.values() else 0
         code = p.get("exit", code)
         if opts.get("--pending"):
@@ -137,9 +150,10 @@ if args[0] in ("pair", "pair-probe"):
         if not p.get("no_result"):
             work = pathlib.Path(opts["--work"])
             work.mkdir(parents=True, exist_ok=True)
+            loads = {r: p.get("loads", {}).get(r, {"value": 320, "median": 316, "rise_ms": 4}) for r in renderers}
             body = {"commit": "fake", "exit": p.get("result_exit", code), "verdict": "x",
-                    "runs": {r: {"state": states[r], "reason": reasons[r] if states[r] == "tool" else "", "figures": figures[r]}
-                             for r in renderers}}
+                    "runs": {r: {"state": states[r], "reason": reasons[r] if states[r] == "tool" else "", "figures": figures[r],
+                                 "loads": loads[r]} for r in renderers}}
             (work / "result.json").write_text(json.dumps(body), encoding="utf-8")
     note({"run": kind, "args": args, "start": start, "end": time.time()})
     sys.exit(code)
@@ -314,7 +328,7 @@ class Gates:
     def land(self, plan, also=(), tablet="T"):
         """The landing's selection and run, as main() does them: (the Gate, the args)."""
         args = gate.parser().parse_args(self.argv(tablet, also))
-        args.mode = gate.LAND_LEVEL if not also else "main"
+        args.mode = gate.landing_level(plan, also)
         selected = gate.landing_selection(args, plan, list(also), {}, {})
         with contextlib.redirect_stdout(io.StringIO()) as out:
             g = gate.run_checks(args, {}, {}, selected)
@@ -551,8 +565,8 @@ class Pair(unittest.TestCase):
         self.assertEqual(gate.pair_renderers(G({"tour/d3d11", "engine/d3d12"})), ["d3d12", "d3d11"])
         self.assertEqual(gate.pair_renderers(G({"engine/vulkan"})), ["d3d12", "vulkan"])
         self.assertEqual(gate.pair_renderers(G({"start/vulkan", "pictures/tour/d3d11"})), ["d3d12"], "a start or a picture is no play")
-        # engine1 and tour1 run d3d12 only; engine3 the three
-        for paths, want in ((NATIVE, "d3d12"), (ENGINE_ONLY, "d3d12,d3d11,vulkan"), (("tests/replays/x.tsv",), "d3d12")):
+        # engine1 and tour1 run d3d12 only; engine3 and the group pictures the three
+        for paths, want in ((NATIVE, "d3d12"), (ENGINE_ONLY, "d3d12,d3d11,vulkan"), (("tests/replays/x.tsv",), "d3d12,d3d11,vulkan")):
             g, w = self.go(plan=paths)
             runs = [c for c in w.runs() if c["run"] == "pair"][0]["args"]
             self.assertEqual(runs[runs.index("--runs") + 1], want, paths)
@@ -633,6 +647,18 @@ class Pair(unittest.TestCase):
         order = [r["check"] for r in g.results]
         self.assertLess(order.index("speed/anchor"), order.index(PC), "before the landing's own pair")
         self.assertEqual(g.speed, {"speed/anchor": "judged", PC: "judged"})
+
+    def test_the_anchor_alone_is_judged_by_the_median(self):
+        g, w = self.go(also=["speed/anchor"])
+        calls = {a[a.index("--name") + 1]: a for a in (c["args"] for c in w.runs() if c["run"] == "pair")}
+        mine = calls["speed/anchor"]
+        self.assertEqual(mine[mine.index("--verdict") + 1], "median", "the planner's order of 11-30")
+        self.assertEqual(mine[mine.index("--floor-ms") + 1], "0.1")
+        pair = calls[PC]
+        self.assertEqual(pair[pair.index("--verdict") + 1], "median-times", "the planner's order of 11-30: its times by the median")
+        self.assertEqual(pair[pair.index("--floor-ms") + 1], "0.1")
+        self.assertEqual(pair[pair.index("--memory-rise-mb") + 1], "48", "the planner's order of 11-30: the step pair refuses the rise")
+        self.assertNotIn("--memory-rise-mb", mine, "against the anchor the memory is judged by its band")
 
     def test_a_worse_anchor_fails_with_kind_worse(self):
         with Gates(self) as w:
@@ -780,26 +806,34 @@ class Screen(unittest.TestCase):
             g = self.gate_of(w)
             g.args.serial = False
             seen = []
+            order = itertools.count()          # the order things happened in, not the clock: a busy machine runs a thread late
+            tail_began, released = threading.Event(), {}
 
-            def lane(name, seconds, copies=1, tablet=False, part=""):
+            def lane(name, seconds, copies=1, tablet=False, part="", until_tail=False):
                 def run():
-                    seen.append(("start", name, time.time()))
+                    seen.append(("start", name, next(order)))
                     if name == "tablet":
                         time.sleep(0.1)
                         g.android_over.set()      # its build is over
-                    time.sleep(seconds)
+                    if until_tail:                # this lane ends only after the tail began; a tail that waited for it never does
+                        released[name] = tail_began.wait(60)
+                    else:
+                        time.sleep(seconds)
                     g.rows().append({"check": name, "state": "pass", "passed": True})
-                    seen.append(("end", name, time.time()))
+                    seen.append(("end", name, next(order)))
                 run.__name__, run.copies, run.part = name, copies, part
                 return run
-            tablet = lane("tablet", 1.2)
+            tablet = lane("tablet", 1.2, until_tail=True)
             tablet.part = "tablet"
 
             def tail():
-                seen.append(("start", "tail", time.time()))
+                seen.append(("start", "tail", next(order)))
+                tail_began.set()
                 g.rows().append({"check": "tail", "state": "pass", "passed": True})
-                seen.append(("end", "tail", time.time()))
-            g.lanes_with_tail([lane("a", 0.3), lane("b", 0.6), lane("self", 1.0, copies=0, part="self")], [tablet], tail, wait_for_cpu_lane=False)
+                seen.append(("end", "tail", next(order)))
+            g.lanes_with_tail([lane("a", 0.3), lane("b", 0.6), lane("self", 1.0, copies=0, part="self", until_tail=True)], [tablet], tail,
+                              wait_for_cpu_lane=False)
+            self.assertEqual(released, {"self": True, "tablet": True}, "the tail began while these two lanes ran")
             at = {(k, n): t for k, n, t in seen}
             self.assertGreaterEqual(at[("start", "tail")], at[("end", "b")], "after the PC's lanes")
             self.assertLess(at[("start", "tail")], at[("end", "self")], "not waiting for the lane that starts no game")
@@ -859,7 +893,7 @@ class Where(unittest.TestCase):
         self.assertEqual(len(pc), 1, w.runs())
         start = pc[0]["start"]
         pcs = [(n, b, e) for n, b, e in w.times
-               if n not in self.TABLETS and n != "tour/tablet-pc" and not n.startswith(("replays/", "pictures/"))]
+               if n not in self.TABLETS and n not in ("tour/tablet-pc", gate.PACE_PC_CHECK) and not n.startswith(("replays/", "pictures/"))]
         self.assertGreaterEqual(start, max(e for n, b, e in pcs), "after every check of the PC's own lanes: %s" % pcs)
         self.assertGreaterEqual(start, w.span("build/android")[1], "never beside a build")
         self.assertLess(start, w.span("tablet/prepare")[1], "while the tablet's lane is still going")
@@ -867,21 +901,29 @@ class Where(unittest.TestCase):
         self.assertIsNotNone(pc_tour, [n for n, b, e in w.times])
         self.assertGreaterEqual(pc_tour[0], max(e for n, b, e in pcs), "tour/tablet-pc after the PC's lanes too")
         self.assertLessEqual(pc_tour[1], start, "one at a time: tour/tablet-pc, then the pair")
+        pace = w.span(gate.PACE_PC_CHECK)
+        self.assertIsNotNone(pace, "pace/pc runs in every landing that builds the game")
+        self.assertTrue(pc_tour[1] <= pace[0] and pace[1] <= start, "one at a time: tour/tablet-pc, pace/pc, then the pair")
         self.assertEqual(w.row(g, PC)["state"], "pass")
         order = [r["check"] for r in g.results]
-        self.assertLess(order.index("tour/tablet-pc"), order.index(PC))
+        self.assertLess(order.index("tour/tablet-pc"), order.index(gate.PACE_PC_CHECK))
+        self.assertLess(order.index(gate.PACE_PC_CHECK), order.index(PC))
         self.assertLess(order.index(PC), order.index("tablet/prepare"), "the rows: the PC's, its tail, the tablet's")
 
     def test_the_pair_does_not_wait_for_the_self_tests(self):
         # B14 part 3's proof: the pair beside the tools' self-tests stays inside its bands, so it does not wait for them.
-        slow = {"harness/self": 2.5, "description/self": 0.1, "tour/d3d12": 0.2, "tablet/prepare": 3.0}
+        slow = {"harness/self": 0.2, "description/self": 2.5, "tour/d3d12": 0.2, "tablet/prepare": 3.0}
         g, w, _ = self.run_plan(WITH_TABLET + ("tools/gate/x.py",), slow=slow)
         pc = [c for c in w.runs() if c["run"] == "pair"][0]
-        self.assertLess(pc["start"], w.span("harness/self")[1], "the self-tests go on beside the pair")
+        self.assertLess(pc["start"], w.span("description/self")[1], "the descriptions' self-tests go on beside the pair")
         order = [r["check"] for r in g.results]
-        self.assertLess(order.index(PC), order.index("harness/self"), "the self-tests' rows come after the PC's lanes and the tail")
+        self.assertLess(order.index(PC), order.index("description/self"), "their rows come after the PC's lanes and the tail")
         self.assertEqual(w.row(g, "harness/self")["state"], "pass")
         self.assertEqual(w.row(g, "description/self")["state"], "pass")
+        # M-033: harness/self never beside a pace or speed measure: it starts after every other check of the run has ended.
+        own = w.span("harness/self")
+        self.assertGreaterEqual(own[0], max(e for n, b, e in w.times if n != "harness/self"), w.times)
+        self.assertGreaterEqual(own[0], w.span(gate.PACE_PC_CHECK)[1])
 
     def test_the_self_tests_are_a_lane_of_their_own_and_rust_stays_in_the_cpu_lane(self):
         with Gates(self) as w:
@@ -968,13 +1010,17 @@ class Where(unittest.TestCase):
     def test_the_plan_decides_what_is_measured(self):
         cases = [(NATIVE, True, True), (ENGINE_ONLY, True, False), (("tests/replays/x.tsv",), True, False),
                  (("platform/android/app/build.gradle",), False, False), (("tools/gate/x.py",), False, False),
-                 (("crates/nebula-import/src/lib.rs",), False, False), (("docs/plan/x.md",), False, False)]
+                 (("docs/plan/x.md",), False, False)]
         for paths, pc, tablet in cases:
             plan = scope.plan_for(list(paths), TABLE)
             self.assertEqual(("measure_pc" in plan.groups, "measure_tablet" in plan.groups), (pc, tablet), paths)
             g, w, _ = self.run_plan(paths)
             self.assertEqual((w.row(g, PC) is not None, w.row(g, TABLET) is not None), (pc, tablet), (paths, g.printed))
             self.assertEqual({c["run"] for c in w.runs()}, ({"pair"} if pc else set()) | ({"tablet"} if tablet else set()), paths)
+        # An importer change can move a picture (the group `pictures`), so its plan has both measures; the run of it is not played here (the
+        # collision proof of its group has no disc image in this fake world).
+        importer = scope.plan_for(["crates/nebula-import/src/lib.rs"], TABLE)
+        self.assertEqual(("measure_pc" in importer.groups, "measure_tablet" in importer.groups), (True, True))
         full = scope.groups_from_text("full")[0]
         self.assertIn("measure_pc", full)
         self.assertIn("measure_tablet", full)
@@ -1019,6 +1065,11 @@ class Where(unittest.TestCase):
         self.assertNotIn("--quiet-minutes", tablet)
         self.assertEqual(gate.MEASURE_PC_RUN, "d3d12")
         self.assertEqual(gate.MEASURE_TABLET_RUN, "tablet")
+
+    def test_the_tablets_measure_is_given_the_floor(self):
+        g, w, _ = self.run_plan(NATIVE)
+        tablet = [c for c in w.runs() if c["run"] == "tablet"][0]["args"]
+        self.assertEqual(tablet[tablet.index("--floor-ms") + 1], "0.1", "the planner's order of 11-30")
 
 
 class Keep(unittest.TestCase):
@@ -1173,8 +1224,19 @@ class Also(unittest.TestCase):
             g, w = self.run_also([name])
             self.assertIsNotNone(w.row(g, check), "%s: %s" % (name, [r["check"] for r in g.results]))
             self.assertEqual(w.row(g, check)["state"], "pass", name)
-        self.assertEqual(sorted(gate.ALSO_PARTS), ["replays/rates", "replays/software", "sanitizer/tour", "soak", "soak/long", "speed/anchor", "stress"])
+        self.assertEqual(sorted(gate.ALSO_PARTS), ["fuzz", "pace/tablet", "replays/rates", "replays/software", "sanitizer/tour", "soak", "soak/long",
+                                                   "speed/anchor", "stress"])
         self.assertTrue(all(part.run is not None for part in gate.ALSO_PARTS.values()), "every name of the table is built")
+
+    def test_pace_tablet_needs_the_android_build_and_the_tablet(self):
+        # G10.1: the tablet's pace suite, asked for by name; it runs where the landing built the test app and the tablet answers.
+        g, w = self.run_also(["pace/tablet"], paths=WITH_TABLET)
+        self.assertEqual(w.row(g, gate.PACE_TABLET_CHECK)["state"], "pass")
+        g, w = self.run_also(["pace/tablet"], setup=lambda w: setattr(w, "answers", False), paths=WITH_TABLET)
+        self.assertEqual(w.row(g, gate.PACE_TABLET_CHECK)["state"], "owed", "the tablet does not answer: owed")
+        g, w = self.run_also(["pace/tablet"])
+        self.assertEqual((w.row(g, "build/android")["state"], w.row(g, gate.PACE_TABLET_CHECK)["state"]), ("pass", "pass"),
+                         "a landing of documents asked for pace/tablet builds the test app it needs")
 
     def test_the_soaks_ask_for_their_lengths(self):
         g, w = self.run_also(["soak"])
@@ -1224,7 +1286,8 @@ class Also(unittest.TestCase):
     def test_they_run_after_the_needed_checks_and_before_the_measure_one_after_another(self):
         slow = {"engine/vulkan": 0.6, "pictures/engine/d3d12": 0.2}
         g, w = self.run_also(["sanitizer/tour", "soak"], setup=lambda w: w.slow.update(slow), paths=ENGINE_ONLY)
-        also_names = ("build/windows-asan", "unit/game-asan", "tour-asan/d3d12", "soak", "soak-process")
+        # The sanitizer part runs the mod tests on its build too (N-1041, mods on since 12-05): mods-asan/d3d12 is the part's.
+        also_names = ("build/windows-asan", "unit/game-asan", "tour-asan/d3d12", "mods-asan/d3d12", "soak", "soak-process")
         needed = [e for n, b, e in w.times if n not in also_names]
         first_also = min(b for n, b, e in w.times if n in also_names)
         self.assertGreaterEqual(first_also, max(needed), "after every needed check ended")
@@ -1295,7 +1358,243 @@ class Also(unittest.TestCase):
             self.assertTrue(any("and, asked for by name: soak,stress" in l for l in L.out), L.out)
 
 
+class PaceReading(unittest.TestCase):
+    """G10.1: what the gate reads of a run of pace.py (pace_reading): every renderer asked has a run with rows; a FAIL row, a missing run,
+    the time limit and an unreadable folder each fail with their kind; a run played again is said."""
+
+    def write(self, work, runs, harness, busy=None):
+        (work / "pace.json").write_text(json.dumps(runs), encoding="utf-8")
+        (work / "pace-run.json").write_text(json.dumps({"harness_exit": harness, "not_quiet": busy or {}}), encoding="utf-8")
+
+    @staticmethod
+    def run_of(renderer, *rows):
+        return {"renderer": renderer, "run_key": "pace-match-30/%s" % renderer, "rows": [list(r) for r in rows]}
+
+    def test_the_readings(self):
+        good = ("jumps", "0, largest change 0.20 ms", "no change over 1 ms", "pass")
+        loads = ("loads", "3 missed, 1 jumps in 2 windows", "recorded", "recorded")
+        bad = ("even pictures", "4 missed (0 the system's)", "no missed refresh", "FAIL")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = pathlib.Path(tmp)
+            self.write(work, [self.run_of("d3d12", good, loads), self.run_of("vulkan", good)], {"d3d12": 0, "vulkan": 0})
+            passed, detail, _, kind = gate.pace_reading(work, 0, gate.PACE_RENDERERS)
+            self.assertTrue(passed, detail)
+            self.assertIn("pace-match-30/d3d12: pass, loads 3 missed, 1 jumps in 2 windows (recorded)", detail)
+            self.write(work, [self.run_of("d3d12", good), self.run_of("vulkan", bad)], {"d3d12": 0, "vulkan": 1})
+            (work / "first" / "vulkan").mkdir(parents=True)
+            passed, detail, _, kind = gate.pace_reading(work, 1, gate.PACE_RENDERERS)
+            self.assertEqual((passed, kind), (False, "fail"))
+            self.assertIn("pace-match-30/vulkan: FAIL even pictures 4 missed (0 the system's) (played again)", detail)
+            # A renderer pace.py did not play because the machine stayed busy: env (not judged), never a pass and never a finding.
+            self.write(work, [self.run_of("d3d12", good)], {"d3d12": 0, "vulkan": None}, {"vulkan": "nebula.exe (pid 7)"})
+            passed, detail, _, kind = gate.pace_reading(work, gate.pace_tool.NOT_QUIET, gate.PACE_RENDERERS)
+            self.assertEqual((passed, kind), (False, "env"), "not played on a busy machine: the machine's")
+            self.assertIn("vulkan: not played, the machine was not quiet: nebula.exe (pid 7)", detail)
+            self.write(work, [], {"d3d12": None, "vulkan": None}, {"d3d12": "nebula.exe (pid 7)", "vulkan": "nebula.exe (pid 7)"})
+            self.assertEqual(gate.pace_reading(work, gate.pace_tool.NOT_QUIET, gate.PACE_RENDERERS)[::3], (False, "env"), "neither played")
+            self.write(work, [self.run_of("d3d12", bad)], {"d3d12": 1, "vulkan": None}, {"vulkan": "nebula.exe (pid 7)"})
+            self.assertEqual(gate.pace_reading(work, 1, gate.PACE_RENDERERS)[3], "fail", "a FAIL played on a quiet machine stays the change's")
+            self.write(work, [self.run_of("d3d12", good)], {"d3d12": 0, "vulkan": gate.ENV_EXIT})
+            passed, detail, _, kind = gate.pace_reading(work, 1, gate.PACE_RENDERERS)
+            self.assertEqual((passed, kind), (False, "env"), detail)
+            self.write(work, [self.run_of("d3d12", good)], {"d3d12": 0, "vulkan": 2})
+            self.assertEqual(gate.pace_reading(work, 1, gate.PACE_RENDERERS)[3], "tool", "no run, no machine's reason: the tool's")
+            self.assertEqual(gate.pace_reading(work, 124, gate.PACE_RENDERERS)[:2], (False, "its time limit"))
+            (work / "pace.json").unlink()
+            self.assertEqual(gate.pace_reading(work, 1, gate.PACE_RENDERERS)[3], "tool", "no pace.json")
+            self.assertEqual(gate.pace_reading(work, gate.pace_tool.LOCK_HELD, gate.PACE_RENDERERS)[3], "env", "the measurement lock held")
+
+    def test_the_quiet_wait_is_the_measures(self):
+        sys.path.insert(0, str(pathlib.Path(gate.TREE) / "tools" / "measure"))
+        import quiet
+        self.assertEqual(gate.PACE_QUIET_MINUTES, quiet.WAIT_MINUTES, "pace/pc waits for a quiet machine as long as the speed measure")
+
+
+class PaceCommand(unittest.TestCase):
+    """G10.1: the exact commands gate.py runs for pace/pc and pace/tablet, parsed by pace.py's own parser and run by pace.py's own run,
+    with a fake harness in place of luma_test.py that takes each run's options only from luma_test.py's `run` options and reads its
+    target by luma_test.py's own rule (a list only from a file named suite.json, --test of its tests) and its own test reader; no game
+    plays. So a suite, an option, a lock, a renderer or a result file the two tools do not agree on is refused here in seconds (the
+    landing of 11-26 09:51 played nothing: tests/pace/gate.json was read as a test folder)."""
+
+    HARNESS = pathlib.Path(gate.TREE) / "tools" / "lumacore" / "luma_test.py"
+
+    @classmethod
+    def harness_options(cls):
+        text = cls.HARNESS.read_text(encoding="utf-8")
+        block = text[text.index('run = sub.add_parser("run")'):text.index('sub.add_parser("refs")')]
+        return set(re.findall(r'run\.add_argument\("(--[a-z-]+)"', block))
+
+    def fake_harness(self, seen):
+        sys.path.insert(0, str(self.HARNESS.parent))
+        import luma_test
+        options = self.harness_options()
+
+        def run(command, env=None, check=False):
+            self.assertEqual(command[:6], [sys.executable, "-X", "utf8", "-I", str(self.HARNESS), "run"])
+            target, words, said = pathlib.Path(command[6]).resolve(), command[7:], {}
+            self.assertEqual(len(words) % 2, 0, words)
+            for name, value in zip(words[::2], words[1::2]):
+                self.assertIn(name, options, "an option luma_test.py run does not have")
+                said.setdefault(name, []).append(value)
+            for name in ("--bin", "--work", "--lock", "--renderer"):
+                self.assertIn(name, said, "the harness's run needs %s" % name)
+            # luma_test.py run_tests: a list of tests is read only from a file named suite.json; anything else is one test's folder.
+            if target.is_file() and target.name == "suite.json":
+                names = json.loads(target.read_text(encoding="utf-8"))["tests"]
+                self.assertTrue(set(said.get("--test", [])) <= set(names), "--test names the suite does not list")
+                folders = [target.parent / t for t in names if not said.get("--test") or t in said["--test"]]
+            else:
+                folders = [target]
+            tests = [luma_test.read_test(folder) for folder in folders]     # the harness's own reader: HarnessError as in the landing
+            lock = pathlib.Path(said["--lock"][0])
+            self.assertFalse(lock.exists(), "a held run lock: the harness would refuse the run")
+            renderer = said["--renderer"][0]
+            seen.append((renderer, lock.name, target.name, [t["name"] for t in tests]))
+            for test in tests:
+                folder = pathlib.Path(said["--work"][0]) / "runs" / "pace" / test["name"] / renderer
+                folder.mkdir(parents=True)
+                zero = "extension: harness: frame 0 is game frame 900"
+                (folder / "run.log").write_text("\n".join([zero] + [
+                    "[pace] seconds=9.983333 steps=600 steps_per_second=60.0000 pictures=1198 displayed=1198 generated=0 refresh_ms=8.333 "
+                    "on_time=1198 missed=0 doubled=0 missed_system=0 jumps=0 jump_max_us=100.0 animation_within_1ms=1.0 animation_p99_us=80.0 "
+                    "delay_avg_us=8000.0 delay_p99_us=10000.0 render_avg_us=3000.0 render_p99_us=4000.0 step_work_avg_us=3000.0 "
+                    "step_work_p99_us=4000.0 step_work_max_us=5000.0"] * 3) + "\n", encoding="utf-8")
+                (folder / "test.json").write_text(json.dumps({"test": test["raw"]}), encoding="utf-8")
+            return types.SimpleNamespace(returncode=0)
+        return run
+
+    def test_pace_pc_command_runs_through_pace_py(self):
+        pace = gate.pace_tool
+        seen, looks = [], []
+        saved = (pace.subprocess, pace.machine_quiet)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            g = types.SimpleNamespace(bin=t / "bins", work=t / "run", args=types.SimpleNamespace(work=str(t), pace_fault=False),
+                                      paks_text=lambda: "RMGJ01=a.pak;RMGP01=b.pak")
+            work = t / "run" / "pace-pc"
+            cmd = gate.pace_pc_command(g, work)
+            self.assertEqual(cmd[:5], [sys.executable, "-X", "utf8", "-I", str(gate.PACE)])
+            args = pace.parser().parse_args(cmd[5:])
+            self.assertEqual((args.command, args.renderers, args.again, args.quiet_minutes, args.history),
+                             ("run", "d3d12,vulkan", True, gate.PACE_QUIET_MINUTES, str(t / gate.PACE_HISTORY)))
+            args.lock = str(t / "measure.lock")      # the gate leaves pace.py its own measurement lock; the test takes one of its own
+            try:
+                pace.subprocess = types.SimpleNamespace(run=self.fake_harness(seen))
+                pace.machine_quiet = lambda minutes: looks.append(minutes) or (True, "")
+                code = pace.run(args)
+            finally:
+                pace.subprocess, pace.machine_quiet = saved
+            self.assertEqual(code, 0, (work / "pace.json").read_text(encoding="utf-8") if (work / "pace.json").is_file() else "no pace.json")
+            self.assertEqual(seen, [("d3d12", "harness-d3d12.lock", "match-30", ["pace-match-30"]),
+                                    ("vulkan", "harness-vulkan.lock", "match-30", ["pace-match-30"])],
+                             "the match cut to 30 s, once on each renderer, each with its own run lock")
+            self.assertEqual(looks, [gate.PACE_QUIET_MINUTES] * 2, "each renderer waits for a quiet machine")
+            self.assertFalse((t / "measure.lock").exists(), "the measurement lock is given back")
+            passed, detail, _, kind = gate.pace_reading(work, code, gate.PACE_RENDERERS)
+            self.assertTrue(passed, detail)
+            self.assertIn("pace-match-30/d3d12: pass", detail)
+            self.assertIn("pace-match-30/vulkan: pass", detail)
+
+    def test_measure_full_command_runs_through_pace_py(self):
+        # measure/full (N-1043): pace/pc's command with the whole suite, every renderer, through pace.py's own parser and run.
+        pace = gate.pace_tool
+        seen, looks = [], []
+        saved = (pace.subprocess, pace.machine_quiet)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            g = types.SimpleNamespace(bin=t / "bins", work=t / "run", args=types.SimpleNamespace(work=str(t), pace_fault=False),
+                                      paks_text=lambda: "RMGJ01=a.pak;RMGP01=b.pak")
+            work = t / "run" / "measure-full-pc"
+            cmd = gate.measure_full_command(g, work)
+            self.assertEqual(cmd[:5], [sys.executable, "-X", "utf8", "-I", str(gate.PACE)])
+            args = pace.parser().parse_args(cmd[5:])
+            self.assertEqual((args.command, args.renderers, args.again, args.quiet_minutes, pathlib.Path(args.suite)),
+                             ("run", "d3d12,vulkan,d3d11", True, gate.PACE_QUIET_MINUTES, gate.MEASURE_FULL_SUITE))
+            args.lock = str(t / "measure.lock")
+            try:
+                pace.subprocess = types.SimpleNamespace(run=self.fake_harness(seen))
+                pace.machine_quiet = lambda minutes: looks.append(minutes) or (True, "")
+                code = pace.run(args)
+            finally:
+                pace.subprocess, pace.machine_quiet = saved
+            suite = json.loads(gate.MEASURE_FULL_SUITE.read_text(encoding="utf-8"))["tests"]
+            self.assertEqual([s[0] for s in seen], ["d3d12", "vulkan", "d3d11"], "every renderer once")
+            self.assertTrue(all(len(s[3]) == len(suite) for s in seen), "every test of the suite on each: %s" % seen)
+            self.assertEqual(looks, [gate.PACE_QUIET_MINUTES] * 3, "each renderer waits for a quiet machine")
+            passed, detail, _, kind = gate.pace_reading(work, code, gate.MEASURE_FULL_RENDERERS)
+            for renderer in gate.MEASURE_FULL_RENDERERS:
+                self.assertIn("/%s" % renderer, detail)
+            self.assertNotIn("no run", detail)
+
+    def test_pace_tablet_command_runs_through_pace_py(self):
+        pace = gate.pace_tool
+        seen, calls = [], []
+        fake_measure = types.SimpleNamespace(on_tablet=lambda tablet, command, env: calls.append(tablet) or (
+            harness(command).returncode, None))
+        saved_module = sys.modules.get("measure")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            g = types.SimpleNamespace(android_bin=t / "android", work=t / "run", pak="game.pak", paks_text=lambda: "",
+                                      args=types.SimpleNamespace(work=str(t), pace_fault=True, tablet="T", tablet_lock=str(t / "tablet.lock"),
+                                                                 tablet_wait=20.0, pak=""))
+            work = t / "run" / "pace-tablet"
+            args = pace.parser().parse_args(gate.pace_tablet_command(g, work, t / "test.apk")[5:])
+            args.lock = str(t / "measure.lock")
+            harness = self.fake_harness(seen)
+            try:
+                sys.modules["measure"] = fake_measure
+                code = pace.run(args)
+            finally:
+                if saved_module is None:
+                    sys.modules.pop("measure", None)
+                else:
+                    sys.modules["measure"] = saved_module
+            self.assertEqual(code, 0, (work / "pace.json").read_text(encoding="utf-8") if (work / "pace.json").is_file() else "no pace.json")
+            self.assertEqual(seen, [("vulkan", "harness-vulkan.lock", "suite.json", ["pace-rate-60", "pace-rate-120"])],
+                             "the tablet's two tests in one harness run of the suite (one install)")
+            self.assertEqual([(c.device, c.apk) for c in calls], [("T", str(t / "test.apk"))])
+            self.assertEqual(args.diagnostics, "pace-fault")
+
+
+GUARD_EXIT = 2
+GUARD_LINE = ("gate_line_test: refused: NEBULA_SELF_TEST is not 1. Its runs of the gate start a real Android build outside a self-test "
+              "(gate.early_android_wanted). Run it with NEBULA_SELF_TEST=1: python -X utf8 -I tools/gate/tests/guarded.py "
+              "tools/gate/tests/gate_line_test.py")
+
+
+def guard_refusal(environ=None):
+    """Why the tests may not run in this environment ("" when they may)."""
+    environ = os.environ if environ is None else environ
+    return "" if environ.get("NEBULA_SELF_TEST") == "1" else GUARD_LINE
+
+
+def setUpModule():      # the guard also holds when unittest loads the module itself
+    why = guard_refusal()
+    if why:
+        raise RuntimeError(why)
+
+
+class Guard(unittest.TestCase):
+    def test_guard_refuses_without_self_test(self):
+        self.assertEqual(guard_refusal({"NEBULA_SELF_TEST": "1"}), "")
+        for environ in ({}, {"NEBULA_SELF_TEST": "0"}, {"NEBULA_SELF_TEST": ""}):
+            self.assertEqual(guard_refusal(environ), GUARD_LINE)
+        # The planted case, by the script's own main(): unittest.main is replaced, so that a broken guard shows here as exit 99
+        # and still runs no test and starts no build.
+        child = "; ".join(("import sys, unittest", "sys.path.insert(0, %r)" % str(HERE), "import gate_line_test as t",
+                           "unittest.main = lambda *a, **k: sys.exit(99)", "sys.exit(t.main())"))
+        env = {k: v for k, v in os.environ.items() if k != "NEBULA_SELF_TEST"}
+        r = subprocess.run([sys.executable, "-X", "utf8", "-I", "-c", child], env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, GUARD_EXIT, r.stdout + r.stderr)
+        self.assertIn("refused: NEBULA_SELF_TEST is not 1", r.stdout)
+
+
 def main():
+    why = guard_refusal()
+    if why:
+        print(why)
+        return GUARD_EXIT
     result = unittest.main(argv=[sys.argv[0]], exit=False, verbosity=1).result
     print("gate_line_test: %s (%d tests)" % ("pass" if result.wasSuccessful() else "FAIL", result.testsRun))
     return 0 if result.wasSuccessful() else 1

@@ -69,6 +69,11 @@
         <!-- Profilers (simpleperf, Android Studio) may sample a release build over adb: the shell user only. -->
         <profileable android:shell="true" />
 
+        <!-- Android's game modes, answered by the game (res/xml/game_mode_config.xml, GameActivity). -->
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
+
         <!-- The launcher: setup, play, settings. Standard launch mode: the app's icon brings back a running game
              rather than clearing it. -->
         <activity
@@ -106,6 +111,9 @@
                 <data android:pathPattern=".*\\.lumacoop" />
                 <data android:pathPattern=".*\\..*\\.lumacoop" />
                 <data android:pathPattern=".*\\..*\\..*\\.lumacoop" />
+                <data android:pathPattern=".*\\.lumas" />
+                <data android:pathPattern=".*\\..*\\.lumas" />
+                <data android:pathPattern=".*\\..*\\..*\\.lumas" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -145,6 +153,15 @@
             android:screenOrientation="fullUser"
             android:resizeableActivity="true"
             android:preferMinimalPostProcessing="true"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density|colorMode|grammaticalGender|fontWeightAdjustment" />
+
+        <!-- The game's restart, in the launcher's process: it waits for the game's process to end, then starts the game
+             again in this task (RestartActivity). It handles every configuration change, as the game does. -->
+        <activity
+            android:name=".RestartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.Nebula.Game"
             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection|density|colorMode|grammaticalGender|fontWeightAdjustment" />
 
         <!-- Android's installer's answer to an update (Updates.install): its confirmation screen. -->

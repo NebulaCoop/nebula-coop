@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Game/LiveActor/DeadSearch.hpp"
 #include "Game/NameObj/NameObjGroup.hpp"
 
 class LiveActor;
@@ -27,6 +28,9 @@ public:
 
         return false;
     }
+
+    // Where the next search for a dead member starts (P-137). The plain module's.
+    mutable DeadSearch mDeadSearch;
 };
 
 template < typename T >
@@ -41,5 +45,19 @@ public:
 
     T* getDeadMember() const {
         return static_cast< T* >(getDeadActor());
+    }
+
+    // A dead member; when every member is busy, a new one from `make` (made as the members made at load were, in the
+    // scene's arena), joined to the group and given its after-placement start: a shared pool grows (P-192: it answered
+    // none, and the attack or effect was dropped).
+    template < typename Make >
+    T* takeDeadMember(Make make) {
+        T* pMember = getDeadMember();
+        if (pMember == nullptr) {
+            pMember = make();
+            registerActor(pMember);
+            pMember->initAfterPlacement();
+        }
+        return pMember;
     }
 };

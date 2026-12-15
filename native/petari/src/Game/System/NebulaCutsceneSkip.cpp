@@ -13,7 +13,6 @@
 #include "Game/Demo/DemoTimeKeeper.hpp"
 #include "Game/Scene/GameSceneFunction.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
-#include "Game/Screen/NebulaSettingsMenu.hpp"
 #include "Game/Screen/SysInfoWindow.hpp"
 #include "Game/System/GameSequenceFunction.hpp"
 #include "Game/System/GameSystem.hpp"
@@ -43,8 +42,7 @@ namespace {
     };
 
     const s32 cEndQuietFrames = 2;        // frames with no cutscene before the picture returns
-    const u32 cStepBudgetMicros = 9000;   // the extra steps' share of a frame, in microseconds of wall time (not of play)
-    const s32 cStepsPerFrameMax = 40;
+    const s32 cStepsPerFrameMax = 40;  // the extra steps' wall time is NebulaCutsceneSkipBound::frameBudgetNs
     const s32 cStallSteps = NebulaFrameClock::stepsOfSeconds(10);          // a demo's clock held this long waits on the player: the skip ends there
 
     // The demos + skips, by their time sheets; EscapeDriverApr only in the launch star lessons.
@@ -88,6 +86,7 @@ namespace {
     s32 sFadeFrames = 0;
     s32 sFrameSteps = 0;
     s64 sFrameStart = 0;  // NebulaClock
+    s64 sFrameBudgetNs = 0;  // this frame's share of the picture interval (NebulaCutsceneSkipBound::frameBudgetNs)
 
     bool isGameSceneRunning() {
         GameSystem* pSystem = SingletonHolder< GameSystem >::get();
@@ -259,15 +258,15 @@ namespace NebulaCutsceneSkip {
 
         switch (sState) {
         case State_Idle: {
-            // The HDR calibration's reference stage plays under the settings menu, a benchmark's stage under the run's
-            // cover: their opening tours are skipped unasked (the screen is black meanwhile).
-            const bool covered = NebulaSettingsMenu::isSceneLive() || isRunCovered();
+            // A benchmark's stage plays under the run's cover: its opening tours are skipped unasked (the screen is black
+            // meanwhile). A scene playing under the settings (a mod's live pause) is the player's own: nothing skipped.
+            const bool covered = isRunCovered();
             if (covered && isSkippableNow()) {
                 sState = State_FadeOut;
                 sFadeFrames = 0;
                 mute(true);
                 MR::closeSystemWipeFade();
-                report(NebulaSettingsMenu::isSceneLive() ? "skipping under the HDR calibration" : "skipping under the benchmark's cover");
+                report("skipping under the benchmark's cover");
                 break;
             }
             if (!MR::isHeldPause(PLAYER_1)) {
@@ -388,9 +387,9 @@ namespace NebulaCutsceneSkip {
         }
         if (sFrameSteps == 0) {
             sFrameStart = NebulaClock::nowNs();
+            sFrameBudgetNs = NebulaCutsceneSkipBound::frameBudgetNs(static_cast< s64 >(NebulaHost::pictureIntervalNs()));
         }
-        if (sFrameSteps >= cStepsPerFrameMax ||
-            (NebulaClock::nowNs() - sFrameStart) / 1000 >= cStepBudgetMicros) {
+        if (sFrameSteps >= cStepsPerFrameMax || NebulaClock::nowNs() - sFrameStart >= sFrameBudgetNs) {
             sFrameSteps = 0;
             return false;
         }

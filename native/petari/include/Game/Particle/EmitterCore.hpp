@@ -11,6 +11,7 @@
 
 class ParticleResources;
 class EmitterCore;
+class SingleEmitter;
 struct ParticleChunk;
 class EmitterManager;
 class ParticleCallBack;
@@ -59,6 +60,10 @@ struct EmitterWork {
     u32 mPrjType;
     s16 mClrKeyFrame;
     u8 mDrawCount;
+    // A worker's calc (G3.5): its emitters' new chunks come from this cache, refilled from the manager's list under its
+    // lock. Off a worker both stay null and false, and a chunk comes from the list itself.
+    bool mOnWorker;
+    ParticleChunk* mpChunkCache;
 };
 
 enum {
@@ -81,8 +86,9 @@ public:
     bool processTermination();
     void calcEmitterGlobalPosition(Vec3f*) const;
     void deleteAllParticle();
-    ParticleCore* createChild(ParticleCore*);
-    ParticleCore* createParticle();
+    // A new particle of the calc whose work record is given (the manager's, or a worker's).
+    ParticleCore* createChild(EmitterWork*, ParticleCore*);
+    ParticleCore* createParticle(EmitterWork*);
 
     void initStatus(u32 status) {
         mStatus = status;
@@ -100,10 +106,10 @@ public:
     u32 checkFlag(u32 flag) const {
         return (mpRes->getDyn()->getFlag() & flag);
     }
-    u8 getResourceManagerID() const {
+    u32 getResourceManagerID() const {
         return mResMgrID;
     }
-    u8 getGroupID() const {
+    u32 getGroupID() const {
         return mGroupID;
     }
     u8 getDrawTimes() const {
@@ -194,11 +200,12 @@ public:
         clearStatus(EmitterStatus_StopDraw);
     }
 
-    uintptr_t getUserWork() const {
+    // The emitter's owner (EffectSystemUtil's SingleEmitter), held as what it is (P-149).
+    SingleEmitter* getUserWork() const {
         return mpUserWork;
     }
-    void setUserWork(uintptr_t userWork) {
-        mpUserWork = userWork;
+    void setUserWork(SingleEmitter* pUserWork) {
+        mpUserWork = pUserWork;
     }
     u32 getParticleNumber() const {
         return mAlivePtclBase.getNum() + mAlivePtclChld.getNum();
@@ -247,7 +254,13 @@ public:
     Vec2f mGlobalPScl;
     NebulaColor8 mGlobalPrmClr;
     NebulaColor8 mGlobalEnvClr;
-    uintptr_t mpUserWork;  // a pointer natively too (EffectSystemUtil's SingleEmitter)
+    SingleEmitter* mpUserWork;
+    // P-149: the draw's rotation and direction (ParticleResource::calcWorkData_d), made at the first draw of a game
+    // frame and kept for the frame's other draws.
+    Mtx mDrawRot;
+    Vec3f mDrawDir;
+    u32 mDrawWorkFrame;
+    bool mDrawWorkMade;
     ParticleRandom mRndm;
     ParticleList mAlivePtclBase;
     ParticleList mAlivePtclChld;
@@ -269,11 +282,17 @@ public:
     NebulaColor8 mPrmClr;
     NebulaColor8 mEnvClr;
     u8 mDrawTimes;
-    u8 mTexAnmIdx;
-    u8 mGroupID;
-    u8 mResMgrID;
+    u32 mTexAnmIdx;  // a place in the resource's texture list
+    u32 mGroupID;
+    u32 mResMgrID;
     u32 mDrawSlot;  // names its draws from frame to frame
+    u32 mEffectName;  // its effect's name for its draws (MotionSignal::emitterName), set when it is made
     u32 mMotionEpoch;  // counts the pooled emitter's effects (MotionSignal)
+    // The workers' pass (G3.5): the calc it was handed to (the manager's count), the next emitter of its resource's
+    // bucket, and its calc's answer.
+    u32 mWorkerStamp;
+    EmitterCore* mpNextJob;
+    bool mWorkerDone;
 };
 
 enum {

@@ -27,6 +27,7 @@ constexpr std::array<RefusalText, kRendererRefusalCount> kRefusals{{
     {"vulkan-version", "Vulkan 1.0 without VK_KHR_maintenance1 or VK_KHR_get_physical_device_properties2"},
     {"no-swapchain", "no VK_KHR_swapchain"},
     {"no-present-queue", "no graphics queue that presents to a window"},
+    {"no-dxgi-1.4", "this renderer needs Windows 10 or later"},
 }};
 
 bool same_letters(std::string_view a, std::string_view b) noexcept {
@@ -101,13 +102,11 @@ RendererRefusal d3d12_refusal(const D3D12Facts& facts) noexcept {
     return RendererRefusal::kNone;
 }
 
-// Feature level 11_0 (the programs' shader model 5.0), and constant buffers bound at an offset and written in part: the
-// draws' rows live in shared buffers.
+// Feature level 11_0 (the programs' shader model 5.0). Without the Direct3D 11.1 interfaces or constant buffer offsets
+// the renderer takes its plain path, without DXGI 1.4 a bit-block-transfer swap chain (d3d11/d3d11_context.h): Windows 7.
 RendererRefusal d3d11_refusal(const D3D11Facts& facts) noexcept {
     if (!facts.device) return RendererRefusal::kNoDevice;
     if (facts.feature_level < 0xb000u) return RendererRefusal::kFeatureLevel;
-    if (!facts.device1) return RendererRefusal::kNoD3D11_1;
-    if (!facts.constant_buffer_offsets) return RendererRefusal::kConstantBufferOffsets;
     return RendererRefusal::kNone;
 }
 
@@ -158,10 +157,10 @@ CardRenderers renderers_for(const std::vector<CardRenderers>& cards, std::string
     return any;
 }
 
-RendererKind fallback_renderer(RendererKind failed, const CardRenderers& card) noexcept {
+RendererKind fallback_renderer(RendererKind failed, const CardRenderers& card, bool chosen) noexcept {
     bool below = false;
     for (const RendererKind kind : kRendererPreference) {
-        if (below && card.runs(kind)) return kind;
+        if ((below || chosen) && kind != failed && card.runs(kind)) return kind;
         below = below || kind == failed;
     }
     return RendererKind::kAuto;

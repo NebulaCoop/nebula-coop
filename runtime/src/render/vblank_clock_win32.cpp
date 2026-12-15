@@ -5,6 +5,7 @@
 // display; the grid is the display's own.
 
 #include "galaxy/render/host_window.h"
+#include "galaxy/windows_later.h"
 #include "galaxy/platform_time.h"
 
 #include <dxgi.h>
@@ -102,7 +103,7 @@ ComPtr<IDXGIOutput> find_output(HMONITOR monitor) {
 }
 
 void vblank_thread() {
-    SetThreadDescription(GetCurrentThread(), L"Nebula Vblank");
+    ::galaxy::win::set_thread_description(GetCurrentThread(), L"Nebula Vblank");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     const std::int64_t frequency = galaxy::qpc_frequency();
     HMONITOR monitor = nullptr;
@@ -186,6 +187,9 @@ bool vblank_grid(NativeWindow window, std::int64_t& vblank, std::int64_t& period
     period = g_period;
     return period != 0;
 }
+
+// The monitor's vblanks are timed here: a present's time adds nothing.
+void note_present_shown(std::int64_t, bool) noexcept {}
 
 bool vblank_grid_known(std::int64_t& vblank, std::int64_t& period) noexcept {
     const std::lock_guard<std::mutex> lock(g_mutex);

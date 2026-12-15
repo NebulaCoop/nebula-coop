@@ -16,4 +16,14 @@ final class Harness {
     static String[] arguments(Activity activity) {
         return null;
     }
+
+    static boolean diagnosing(Activity activity, String name) {
+        return false;
+    }
+
+    static int[] window(Activity activity) {
+        return null;
+    }
+
+    static void probe(Activity activity, TouchControlsView controls, android.view.SurfaceView surface) {}
 }

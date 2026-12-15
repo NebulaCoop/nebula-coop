@@ -1,5 +1,5 @@
 """gen_types.py --commands COMPILE_COMMANDS --out DIR [--entry FILE] [--defined DIR] [--depfile FILE] [--libclang PATH]
-                [--tree DIR] [--needs FILE]
+                [--tree DIR] [--needs FILE] [--guarantees FILE]
 
 The type rows of every record, field, base, enum, alias and global the game's headers declare (language/types.md).
 One unit includes every game header (native/petari/include, native/math/include, native/include) and is parsed by libclang
@@ -24,6 +24,7 @@ What a .cpp defines (nerve classes, file-level structs) comes from instrument.py
 The tree is the one this script is in (tools/lumacore). --tree: one folder's headers in place of the game's (the
 fixture of tools/lumacore/types_fixture_test.py), and no hand table of needs unless --needs names one.
 --needs: the hand table of what functions need (default tools/lumacore/needs.json).
+--guarantees: the sets a handler proves (default tools/lumacore/guarantees.json; none with --tree unless named).
 """
 import ctypes
 import json
@@ -240,7 +241,7 @@ def main():
     finally:
         _sys.path.remove(_gate)
     selftest_guard.install_if_asked()
-    global OUT, DEFINED, DEPFILE, NEEDS_TABLE
+    global OUT, DEFINED, DEPFILE, NEEDS_TABLE, GUARANTEES_TABLE
     if option("--commands") is None or option("--out") is None:
         sys.exit(__doc__)
     OUT = pathlib.Path(option("--out")).resolve()
@@ -254,8 +255,11 @@ def main():
         global GAME_INCLUDES, GAME_TREES
         GAME_INCLUDES = GAME_TREES = [pathlib.Path(option("--tree")).resolve()]
         NEEDS_TABLE = None
+        GUARANTEES_TABLE = None
     if option("--needs"):
         NEEDS_TABLE = pathlib.Path(option("--needs")).resolve()
+    if option("--guarantees"):
+        GUARANTEES_TABLE = pathlib.Path(option("--guarantees")).resolve()
     commands = json.loads(pathlib.Path(option("--commands")).read_text(encoding="utf-8"))
     if DEFINED is not None:
         name_units(commands, DEFINED)
@@ -302,6 +306,8 @@ def main():
             included.append(reader.text(api.fileName(file)))
 
         api.inclusions(tu, I.INCLUSION(note), None)
+        # The hand tables are read here too: a change to one makes the rows again.
+        included += [str(t) for t in (NEEDS_TABLE, GUARANTEES_TABLE) if t is not None]
         I.write_depfile(str(DEPFILE), str(OUT / "luma_types_table.cpp"), included)
 
 
@@ -317,7 +323,8 @@ def set_target(raw):
 def parse(api, index, args):
     tu = c_void_p()
     encoded = (c_char_p * len(args))(*[a.encode() for a in args])
-    code = api.parse(index, None, encoded, len(args), None, 0, 0, byref(tu))  # with bodies: a virtual's calls
+    # With bodies (a virtual's calls) and the macro expansions (the marks, LumaMarks.hpp).
+    code = api.parse(index, None, encoded, len(args), None, 0, I.PARSE_OPTIONS, byref(tu))
     if code != 0 or not tu:
         sys.exit(f"gen_types.py: the headers could not be parsed (libclang error {code})")
     errors = []
@@ -345,6 +352,7 @@ class Reader:
             unit.api = api
             unit.tu = tu
             unit.label = None  # no file: a local function (identity()'s "file#...") has no row name here
+            unit.read_field_marks()  # the fields' marks (N-4004)
         self.unit = unit
         self.foreign = {}   # typedefs outside the game's trees at file scope (<stdint.h>'s): name -> cursor
         self.named_instances = set()  # unit pass: the instances (and their members) its types name
@@ -757,6 +765,8 @@ class Reader:
             field = {"name": prefix + spelled, "type": text, "count": count,
                      "extents": extents if len(extents) > 1 else None, "access": ACCESS.get(self.api.access(m)),
                      "offset": at_bits // 8, "bits": None}
+            if self.unit.field_nullable(m):
+                field["nullable"] = True  # LUMA_NULLABLE (N-4004): the game tests it; written only when marked
             if bits is not None:
                 if bits > 32:
                     self.left.append(("field", row["name"] + "." + prefix + spelled, row["file"], row["line"], R_WIDE_BITS))
@@ -958,13 +968,24 @@ class Reader:
             if wrong:
                 sys.exit("gen_types.py: the function rows' facts (luma_functions.json) do not hold:\n  " +
                          "\n  ".join(wrong[:200]) + ("\n  ... %d in all" % len(wrong) if len(wrong) > 200 else ""))
-            wrong = merge_needs(DEFINED, functions, NEEDS_TABLE)
+            helpers, wrong = merge_text_helpers(DEFINED)
+            if wrong:
+                sys.exit("gen_types.py: the text facts of functions with no row (.texts) do not hold:\n  " + "\n  ".join(wrong))
+            I.write_if_changed(OUT / "luma_texts.left", prove_text_in(functions, helpers).encode("utf-8"))
+            guarantees, wrong = read_guarantees(GUARANTEES_TABLE)
+            if wrong:
+                sys.exit("gen_types.py: the sets a handler proves (guarantees.json) do not hold:\n  " + "\n  ".join(wrong))
+            # What every game scene makes (the sets' needs) and the game system's: a need on anything else stops at a
+            # member function's call (merge_needs). Without sets (--tree alone), every need goes through every call.
+            every_scene = set(SYSTEM_NEEDS).union(*(g["needs"] for g in guarantees)) if guarantees else None
+            wrong = merge_needs(DEFINED, functions, NEEDS_TABLE, every_scene)
             if wrong:
                 sys.exit("gen_types.py: what the functions need (luma_functions.json needs) does not hold:\n  " +
                          "\n  ".join(wrong[:200]) + ("\n  ... %d in all" % len(wrong) if len(wrong) > 200 else ""))
             lines += needs_rows(functions)
+            lines += guarantee_rows(guarantees)
             I.write_if_changed(OUT / "luma_functions.json", (json.dumps(
-                {"functions": functions}, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+                {"functions": functions, "guarantees": guarantees}, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
             numbers, wrong = merge_numbers(DEFINED, {(f["name"], f["signature"]) for f in functions})
             if wrong:
                 sys.exit("gen_types.py: the numbers (luma_numbers.json) do not hold:\n  " + "\n  ".join(wrong[:200]))
@@ -1590,6 +1611,153 @@ def merge_functions(folder, records, left_records):
     return functions, wrong
 
 
+def merge_text_helpers(folder):
+    """N-4002: every unit's .texts (instrument.py text_helper_facts), one entry per function: a function defined in a
+    header is seen by many units, each with the same body. Returns (helpers, what is wrong)."""
+    helpers, wrong = {}, []
+    for rows_file in unit_files(folder, "*.rows"):  # the units the build compiles now (a deleted unit's are stale)
+        source = rows_file.relative_to(folder).as_posix()[:-len(".rows")]
+        texts_file = rows_file.with_suffix(".texts")
+        if not texts_file.is_file():
+            wrong.append("%s: no .texts" % source)
+            continue
+        for h in json.loads(texts_file.read_text(encoding="utf-8")):
+            key = (h["name"], h["signature"])
+            have = helpers.get(key)
+            if have is None:
+                helpers[key] = h
+            elif have["texts"] != h["texts"]:
+                # One function, two bodies (an ODR fault, or a macro that differs per unit): read as the one that
+                # lets out the most, parameter by parameter.
+                for k, (a, b) in enumerate(zip(have["texts"]["params"], h["texts"]["params"])):
+                    if a is None or b is None:
+                        continue
+                    a["escape"] = a["escape"] or b["escape"]
+                    a["passes"] = sorted({tuple(p) for p in a["passes"] + b["passes"]})
+                    a["passes"] = [list(p) for p in a["passes"]]
+                have["texts"]["bases"] = sorted({tuple(b) for b in have["texts"]["bases"] + h["texts"]["bases"]})
+                have["texts"]["bases"] = [list(b) for b in have["texts"]["bases"]]
+    return [helpers[k] for k in sorted(helpers)], wrong
+
+
+# N-4002: the C library functions with no row that only read a text argument during the call: name -> the argument
+# indexes read, or ("from", n): every argument from n on (a formatter's format and its values). A v-formatter reads its
+# format and the va_list of a `...` (instrument.py TextUses.use_list). A function whose result points into a text
+# argument reads its others (strstr's second); the first is followed (instrument.py TEXT_DERIVED).
+TEXT_READERS = {
+    "strcmp": (0, 1), "strncmp": (0, 1), "strcasecmp": (0, 1), "strncasecmp": (0, 1), "stricmp": (0, 1),
+    "strnicmp": (0, 1), "_stricmp": (0, 1), "_strnicmp": (0, 1), "strlen": (0,), "strnlen": (0,), "strspn": (0, 1),
+    "strcspn": (0, 1), "strcpy": (1,), "strncpy": (1,), "strcat": (1,), "strncat": (1,), "memcmp": (0, 1),
+    "memcpy": (1,), "memmove": (1,), "atoi": (0,), "atol": (0,), "atof": (0,), "sscanf": (0, 1), "puts": (0,),
+    "fputs": (0,), "printf": ("from", 0), "sprintf": ("from", 1), "snprintf": ("from", 2), "vsprintf": (1, 2),
+    "vsnprintf": (2, 3), "vprintf": (0, 1), "strstr": (1,), "strpbrk": (1,),
+    # The game module's own C library (it links none: Game/System/NebulaFormat.c and NebulaModule.c, C units, which get
+    # no rows): each formats into its own buffer or the caller's, copying a text's characters (%s) and printing an
+    # address as a number (%p); the log and the fatal error hand the host that buffer, never an argument.
+    "nebula_vsnprintf": (2, 3), "nebula_snprintf": ("from", 2), "nebula_vsprintf": (1, 2), "nebula_sprintf": ("from", 1),
+    "nebula_vlog": (0, 1), "nebula_log": ("from", 0), "nebula_panic": ("from", 0), "nebula_fatal": ("from", 0),
+    # The number readers, given a null end pointer (instrument.py TEXT_NUMBERS lets any other end out).
+    "strtol": (0,), "strtoul": (0,), "strtoll": (0,), "strtoull": (0,), "strtof": (0,), "strtod": (0,), "strtold": (0,),
+    # N-1093: the host tables' function pointers that only read a text (instrument.py TEXT_FIELDS, each checked against the
+    # host's code): the argument after the table's user or mod (unknown_mod has neither: its first).
+    "NebulaHostServices::asset_find": (1,), "NebulaHostServices::asset_find_game": (1,),
+    "NebulaHostServices::asset_added_child": (1,), "NebulaHostServices::achievement": (1,),
+    "NebulaHostServices::movie_frame": (1,), "LumaServiceKernel::copy_text": (1,),
+    "LumaServiceKernel::report": (1,), "LumaServiceKernel::unknown_mod": (0,),
+}
+
+
+def list_entry(t, k):
+    """How luma_texts.left names a "list" text fact: a variadic function's `...`, or a va_list parameter."""
+    return "its ..." if t["list"] == "..." else "parameter %d (a va_list)" % (k + 1)
+
+
+def prove_text_in(functions, helpers=()):
+    """N-4002: gives `in` (read during the call only, not kept) to each `const char *` parameter the game's code proves
+    so: the function lets it out nowhere (instrument.py's TextUses), every callee parameter it hands it to is `in` or a
+    C library reader (TEXT_READERS), and so is the parameter in every function that overrides it, at every level (a
+    call may reach any of them). The greatest set where that holds (a cycle of calls that keeps nothing is `in`).
+    A variadic function's parameters are not marked (the compiler calls no marked variadic function); its `...` and a
+    va_list parameter ("list" facts) are proven as text parameters are, and never marked. `helpers`: the
+    text facts of functions with no row (merge_text_helpers), read as rows are and never marked. Takes each row's
+    "texts" out and fills an unmarked text parameter's mark; returns luma_texts.left: each text parameter left
+    unmarked, and why, and each of a function with no row ("(no row)") that lets one out."""
+    by = {(f["name"], f["signature"]): f for f in functions}
+    every = functions + [h for h in helpers if (h["name"], h["signature"]) not in by]
+    by.update({(h["name"], h["signature"]): h for h in every})
+    overriders = {}
+    for f in every:
+        for name, signature in (f.get("texts") or {}).get("bases", []):
+            overriders.setdefault((name, signature), []).append(f)
+    holds, why = {}, {}
+    for f in every:
+        for k, t in enumerate((f.get("texts") or {}).get("params", [])):
+            if t is not None:
+                key = (f["name"], f["signature"], k)
+                holds[key] = t["escape"] is None
+                if t["escape"] is not None:
+                    why[key] = "line " + t["escape"]
+
+    def reaches(name, signature, k):
+        """Whether a call to (name, signature) with the text as argument k keeps it nowhere: the row's own parameter
+        and every override's; a C library reader; else no."""
+        rows = ([by[(name, signature)]] if (name, signature) in by else []) + overriders.get((name, signature), [])
+        if rows:
+            return all(holds.get((r["name"], r["signature"], k), False) for r in rows)
+        read = TEXT_READERS.get(name)
+        if read is None:
+            return False
+        return k >= read[1] if read[0] == "from" else k in read
+
+    changed = True
+    while changed:
+        changed = False
+        for f in every:
+            texts = f.get("texts") or {}
+            for k, t in enumerate(texts.get("params", [])):
+                key = (f["name"], f["signature"], k)
+                if t is None or not holds[key]:
+                    continue
+                for name, signature, j, line in t["passes"]:
+                    if not reaches(name, signature, j):
+                        to = ("%s's ... (argument %d)" % (name, j + 1) if signature == "..." else
+                              "%s, which no row names (argument %d)" % (name, j + 1) if signature == "?" else
+                              "%s %s argument %d" % (name, signature, j + 1))
+                        holds[key], why[key] = False, "line %s: given to %s" % (line, to)
+                        break
+                else:
+                    for o in overriders.get((f["name"], f["signature"]), []):
+                        if not holds.get((o["name"], o["signature"], k), False):
+                            holds[key], why[key] = False, "overridden by %s %s" % (o["name"], o["signature"])
+                            break
+                if not holds[key]:
+                    changed = True
+    left = []
+    for f in functions:
+        texts = f.pop("texts", None) or {}
+        for k, t in enumerate(texts.get("params", [])):
+            if t is None:
+                continue
+            key = (f["name"], f["signature"], k)
+            if t.get("list"):
+                if not holds[key]:
+                    left.append("%s %s %s: %s" % (f["name"], f["signature"], list_entry(t, k), why[key]))
+            elif f["signature"].endswith("...)") or f["signature"].endswith("...) const"):
+                left.append("%s %s parameter %d: a variadic function" % (f["name"], f["signature"], k + 1))
+            elif holds[key]:
+                if f["marks"][k] is None:
+                    f["marks"][k] = {"way": "in", "count": None, "fixed": None, "nullable": False}
+            else:
+                left.append("%s %s parameter %d: %s" % (f["name"], f["signature"], k + 1, why[key]))
+    for h in every[len(functions):]:
+        for k, t in enumerate(h["texts"]["params"]):
+            key = (h["name"], h["signature"], k)
+            if t is not None and not holds[key]:
+                entry = list_entry(t, k) if t.get("list") else "parameter %d" % (k + 1)
+                left.append("%s %s %s (no row): %s" % (h["name"], h["signature"], entry, why[key]))
+    return "".join(line + "\n" for line in sorted(left))
+
+
 # What each function needs (M2; the audit's design note "marking every function with what it needs"): the units'
 # .needs (instrument.py Needs) closed over the whole game. A need is a scene object by its SceneObj_ name without the
 # prefix (MarioHolder), or "scene": the scene's holder of those objects (MR::getSceneObjHolder reads the scene
@@ -1599,7 +1767,15 @@ def merge_functions(folder, records, left_records):
 #   needs      the needs whose absence makes it fault: a scene object or a callee's null result it uses untested, a
 #              scene object read without MR::isExistSceneObj ("scene"), and every callee's needs
 #   needs_why  for each need, the first place that adds it: "file:line callee" (or the scene object)
-# A call through a virtual function adds the named row's needs only (each override keeps its own). The hand table
+# A call under a test that a scene object is there (MR::isExistSceneObj(id) around it or in an earlier `if (...) return;`,
+# the call's guards) passes on none of the callee's needs on that object, nor "scene" (the test reads the scene's
+# holder): MR::getKarikariClingNum tests KarikariDirector, then calls the helper that reads it.
+# A call through a virtual function adds the named row's needs only (each override keeps its own). A call of a member
+# function (a method or destructor: of an object that already exists) adds only the needs every game scene makes or the
+# game system's (the sets' needs, SYSTEM_NEEDS; `every_scene`): an object only some stages make (KarikariDirector,
+# WaterAreaHolder, BlueChipHolder) is made by the objects whose code reaches it (Karikari::init makes KarikariDirector),
+# so an existing object's member reaches it only while it is there (MarioActor touches KarikariDirector for an attached
+# Karikari). A free or static function's call, and a constructor's (a new object), add every need. The hand table
 # (tools/lumacore/needs.json) adds what the pass cannot see; a row it names that does not exist stops the build. Its
 # rows name one function (name, signature) or a class (class, except): each member function of the class but the
 # named ones (all their overloads; each must exist) gets the row's needs. Besides the scene objects and "scene", a
@@ -1609,7 +1785,7 @@ SYSTEM_NEEDS = {"scene": "luma::kNeedScene", "UserFile": "luma::kNeedUserFile",
                 "CometScheduler": "luma::kNeedCometScheduler", "MarioActor": "luma::kNeedMarioActor"}
 
 
-def merge_needs(folder, functions, table_path):
+def merge_needs(folder, functions, table_path, every_scene=None):
     wrong = []
     by_key = {(f["name"], f["signature"]): f for f in functions}
     facts = {}
@@ -1665,13 +1841,16 @@ def merge_needs(folder, functions, table_path):
         for c in e["calls"]:
             callee = (c["name"], c["signature"])
             if callee in by_key:
-                callers[callee].append((key, c["use"], "%s:%d %s" % (source, c["line"], c["name"])))
+                guards = set(c.get("guards", []))
+                if guards:
+                    guards.add("scene")
+                callers[callee].append((key, c["use"], "%s:%d %s" % (source, c["line"], c["name"]), guards))
     work = [k for k in by_key if makes[k]]
     queued = set(work)
     while work:
         callee = work.pop()
         queued.discard(callee)
-        for caller, _use, _why in callers[callee]:
+        for caller, _use, _why, _guards in callers[callee]:
             if not makes[callee] <= makes[caller]:
                 makes[caller] |= makes[callee]
                 if caller not in queued:
@@ -1701,15 +1880,20 @@ def merge_needs(folder, functions, table_path):
     while work:
         callee = work.pop()
         queued.discard(callee)
-        for caller, use, why in callers[callee]:
+        member = every_scene is not None and by_key[callee]["kind"] in ("method", "destructor")
+        for caller, use, why, guards in callers[callee]:
             grew = False
             for need in needs[callee]:
+                if member and need not in every_scene or need in guards:
+                    continue
                 if need not in needs[caller] and need not in makes[caller]:
                     needs[caller][need] = why
                     grew = True
             if use in ("returned", "deref") or use == "tested" and gives_pointer[caller]:
                 into = null_when[caller] if use != "deref" else needs[caller]
                 for need in null_when[callee]:
+                    if member and need not in every_scene or need in guards:
+                        continue
                     if need not in into and need not in makes[caller]:
                         into[need] = why
                         grew = True
@@ -1737,6 +1921,67 @@ def result_text(signature):
             if depth == 0:
                 return signature[:i].strip()
     return signature.strip()
+
+
+# The sets a handler proves (docs/plan/M2-NEEDS-PROOF.md): a set's needs hold together at a frame's start when the
+# kernel says so (LumaCore.holds), so the checker takes them as proved in a handler that runs only then.
+GUARANTEES_TABLE = pathlib.Path(__file__).resolve().parent / "guarantees.json"
+SET_NAME = re.compile(r"[a-z][a-z_]{0,30}")
+NEED_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,62}")
+
+
+def read_guarantees(path):
+    """guarantees.json's sets in order, each {name, holds, made, needs: {need: why}} with the needs of the sets it
+    names in "with" (earlier ones) folded in, and what is wrong with the table. made: the game scene's making is
+    finished too (the kernel's check). A need's name the module does not know fails its compile (SceneObj_<name>)."""
+    if path is None:
+        return [], []
+    table = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+    sets, wrong, known = [], [], {}
+    for i, row in enumerate(table.get("sets", [])):
+        name = row.get("name")
+        at = "sets[%d]" % i
+        if not isinstance(name, str) or not SET_NAME.fullmatch(name) or name in known:
+            wrong.append("%s: the name %r is not a new one of a-z and _" % (at, name))
+            continue
+        if not isinstance(row.get("holds"), str) or not row["holds"]:
+            wrong.append("%s (%s): no holds" % (at, name))
+        needs = {}
+        made = bool(row.get("made", False))
+        for earlier in row.get("with", []):
+            if earlier not in known:
+                wrong.append("%s (%s): with %r is no earlier set" % (at, name, earlier))
+                continue
+            needs.update(known[earlier][0])
+            made = made or known[earlier][1]
+        for need, why in row.get("needs", {}).items():
+            if not NEED_NAME.fullmatch(need):
+                wrong.append("%s (%s): %r is no need's name" % (at, name, need))
+            if need in needs:
+                wrong.append("%s (%s): %s is named twice" % (at, name, need))
+            if not isinstance(why, str) or not why:
+                wrong.append("%s (%s): %s has no why" % (at, name, need))
+            needs[need] = why
+        if not needs:
+            wrong.append("%s (%s): no needs" % (at, name))
+        known[name] = (needs, made)
+        sets.append({"name": name, "holds": row.get("holds", ""), "made": made, "needs": needs})
+    return sets, wrong
+
+
+def guarantee_rows(sets):
+    """The kernel's table of the sets (luma_hook.h GuaranteeSet): each its name, whether the scene's making must be
+    finished, and its needs' ids as a NeedsRow's, ended by kNeedsEnd."""
+    lines = ["", "// The sets a handler proves (M2): luma_hook.h GuaranteeSet.", "namespace {"]
+    for i, g in enumerate(sets):
+        ids = "".join(SYSTEM_NEEDS.get(n, "SceneObj_" + n) + ", " for n in g["needs"])
+        lines.append("const unsigned char kGs%d[] = {%sluma::kNeedsEnd};" % (i, ids))
+    lines.append("}  // namespace")
+    rows = ["{%s, %s, kGs%d}" % (I.quote(g["name"]), "true" if g["made"] else "false", i) for i, g in enumerate(sets)]
+    lines.append("namespace luma {")
+    lines.append("extern const GuaranteeSet kGuaranteeSets[] = {%s};" % ", ".join(rows + ["{nullptr, false, nullptr}"]))
+    lines.append("}  // namespace luma")
+    return lines
 
 
 def needs_rows(functions):

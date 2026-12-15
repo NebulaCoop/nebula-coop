@@ -18,6 +18,7 @@
 #include "Game/Util/LayoutUtil.hpp"
 #include "Game/Util/MathUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
+#include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
 #include "Game/Util/StarPointerUtil.hpp"
 #include "Game/Util/SystemUtil.hpp"
@@ -575,15 +576,58 @@ void StarPointerLayout::updateBlurShown() {
     }
 }
 
+// Player 1's pointer on the picture is drawn where the pointer is at the picture's moment (P-078): from where the step
+// drew it (the controller's place, held to the picture's edges as forceInsideScreenEdge holds it), in the layouts' units.
+// The rules keep the step's place (StarPointerController).
+static bool pointerMove(const StarPointerController* pController, NebulaFrameMove* pLayout) {
+    if (pController == nullptr || !pController->mInfo.mInScreen) {
+        return false;
+    }
+    const f32 halfWidth = MR::getScreenWidth() * 0.5f;
+    const f32 halfHeight = static_cast< s32 >(NebulaFrameClock::cScreenLines) * 0.5f;
+    if (halfWidth <= 0.0f || halfHeight <= 0.0f) {
+        return false;
+    }
+    NebulaFrameMove move;
+    move.source = NEBULA_MOVE_POINTER;
+    move.axes = NEBULA_MOVE_ACROSS | NEBULA_MOVE_DOWN;
+    move.from[0] = pController->mInfo.mPos.x / halfWidth - 1.0f;
+    move.from[1] = pController->mInfo.mPos.y / halfHeight - 1.0f;
+    move.least[0] = -1.0f;
+    move.least[1] = -1.0f;
+    move.most[0] = MR::getScreenWidth() / halfWidth - 1.0f;
+    move.most[1] = MR::getScreenHeight() / halfHeight - 1.0f;
+    Vec2f origin, across, down;
+    MR::convertScreenPosToLayoutPos(&origin, Vec2f(halfWidth, halfHeight));
+    MR::convertScreenPosToLayoutPos(&across, Vec2f(halfWidth * 2.0f, halfHeight));
+    MR::convertScreenPosToLayoutPos(&down, Vec2f(halfWidth, halfHeight * 2.0f));
+    *pLayout = move;
+    pLayout->units[0] = across.x - origin.x;
+    pLayout->units[1] = down.y - origin.y;
+    return true;
+}
+
 void StarPointerLayout::draw() const {
     if (!isShown()) {
         return;
     }
 
     MotionSignal::drawObject(mDrawSlot, mMotionEpoch);
+    // The trail (its points, one a step) and the line to a held object stay where the steps put them. Moved as one piece
+    // to the picture's moment, the whole ribbon slid sideways between steps and jumped back at each, which read as
+    // jitter with a mouse; only the pointer's head moves.
     drawDecoration();
+    NebulaFrameMove layoutMove;
+    const bool moving =
+        mPadChannel == 0 && pointerMove(StarPointerFunction::getStarPointerDirector()->getStarPointerController(mPadChannel), &layoutMove);
+    if (moving) {
+        Frame::moveBegin(layoutMove);
+    }
     LayoutActor::draw();
     mNumber->draw();
+    if (moving) {
+        Frame::moveEnd();
+    }
 }
 
 void StarPointerLayout::drawDecoration() const {
@@ -720,10 +764,6 @@ void StarPointerLayout::rotateTest() {
 void StarPointerLayout::calcPoseNozzle(const Vec2f& rTargetPos, const Vec2f& rPointerPos) {
     Vec2f diff = rPointerPos;
     diff.sub(rTargetPos);
-
-    if (MR::isScreen16Per9()) {
-        // stripped
-    }
 
     if (mPicNozzlePane != nullptr && !MR::isNearZero(diff)) {
         f32 dist;

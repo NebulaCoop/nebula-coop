@@ -1,4 +1,6 @@
 #include "Game/System/LumaDrawPost.hpp"
+#include "Game/System/LumaModEnum.hpp"
+#include "Game/System/LumaGrowTable.hpp"
 
 #include "Game/Render/FrameList.hpp"
 #include "Game/System/GameAssets.hpp"
@@ -24,8 +26,6 @@ namespace luma {
     namespace draw {
         namespace post {
             namespace {
-                const u32 kPrograms = 64;      // programs of all mods at once
-                const u32 kSlots = 32;         // mods with a program in one stage
                 const u32 kParams = LUMA_DRAW_POST_PARAMS_MOST;
                 const u32 cMissingCode = 540;  // Draw.Post.Missing {found}
                 const u32 cCompileCode = 541;  // Draw.Post.Compile {found, detail}
@@ -48,11 +48,15 @@ namespace luma {
                 };
 
                 const LumaServiceKernel* sKernel = nullptr;
-                Program sPrograms[kPrograms];
+                // Programs, and each stage's slots, of every mod: as many as memory holds (M-071). A mod is refused only
+                // at its own LUMA_DRAW_POST_PROGRAMS_MOST, never for what other mods hold. Entries never move.
+                luma::GrowTable< Program > sPrograms;
+                u32 sProgramHigh = 0;  // entries below are in use or were (all reserved)
                 LumaHandle sNextHandle = 0;
-                Slot sSlots[LUMA_DRAW_POST_STAGES][kSlots];
-                u32 sUsed[LUMA_DRAW_POST_STAGES];  // slots set in each stage
-                Slot sCalling[kSlots];
+                luma::GrowTable< Slot > sSlots[LUMA_DRAW_POST_STAGES];
+                u32 sSlotHigh[LUMA_DRAW_POST_STAGES];  // as sProgramHigh, a stage's
+                u32 sUsed[LUMA_DRAW_POST_STAGES];      // slots set in each stage
+                luma::GrowTable< Slot > sCalling;      // a stage's slots in the order they run
 
                 void report(const LumaMod* pMod, const char* pWhere, u32 code, const char* pArg0) {
                     const char* args[1] = {pArg0};
@@ -104,18 +108,18 @@ namespace luma {
                     if (handle == 0) {
                         return nullptr;
                     }
-                    for (u32 i = 0; i < kPrograms; i++) {
-                        if (sPrograms[i].handle == handle) {
-                            return sPrograms[i].mod == pMod ? &sPrograms[i] : nullptr;
+                    for (u32 i = 0; i < sProgramHigh; i++) {
+                        if (sPrograms.at(i).handle == handle) {
+                            return sPrograms.at(i).mod == pMod ? &sPrograms.at(i) : nullptr;
                         }
                     }
                     return nullptr;
                 }
 
                 Slot* slotOf(const LumaMod* pMod, u32 stage) {
-                    for (u32 i = 0; i < kSlots; i++) {
-                        if (sSlots[stage][i].mod == pMod) {
-                            return &sSlots[stage][i];
+                    for (u32 i = 0; i < sSlotHigh[stage]; i++) {
+                        if (sSlots[stage].at(i).mod == pMod) {
+                            return &sSlots[stage].at(i);
                         }
                     }
                     return nullptr;
@@ -207,44 +211,64 @@ namespace luma {
                     return value == value && value - value == 0.0f;
                 }
 
+                // A program's name names one of the mod's own (M-075): a path under its post folder, so never from the
+                // store's root (another mod's programs), above it (".."), or with a '\\' or ':'.
+                bool ownName(const char* pName) {
+                    if (pName[0] == '/') {
+                        return false;
+                    }
+                    for (const char* p = pName; *p != 0; p++) {
+                        if (*p == '\\' || *p == ':' || (p[0] == '.' && p[1] == '.')) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+
                 // ---- Calls ----
 
-                int32_t svcProgram(const LumaMod* pMod, const char* pName, LumaDrawPostProgram* pOut) {
+                int32_t svcProgram(const LumaMod* pMod, const char* pNameGiven, LumaDrawPostProgram* pOut) {
                     const char* const pWhere = "draw.post.program";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
                     }
-                    if (pName == nullptr || pName[0] == 0 || strlen(pName) > 200) {
+                    // The mod's name (1 to 200 bytes) and out through the kernel (M-029).
+                    char name[201];
+                    const char* const pName = name;
+                    if (luma_text_in(sKernel, pMod, pNameGiven, name) != LUMA_OK || name[0] == 0 || !ownName(pName)) {
                         return badArgument(pMod, pWhere, "name");
                     }
-                    if (pOut == nullptr) {
+                    if (luma_out_ready(sKernel, pMod, pOut) != LUMA_OK) {
                         return badArgument(pMod, pWhere, "out");
                     }
                     u32 own = 0;
                     Program* pFree = nullptr;
-                    for (u32 i = 0; i < kPrograms; i++) {
-                        if (sPrograms[i].handle == 0) {
+                    for (u32 i = 0; i < sProgramHigh; i++) {
+                        if (sPrograms.at(i).handle == 0) {
                             if (pFree == nullptr) {
-                                pFree = &sPrograms[i];
+                                pFree = &sPrograms.at(i);
                             }
-                        } else if (sPrograms[i].mod == pMod) {
+                        } else if (sPrograms.at(i).mod == pMod) {
                             own++;
                         }
                     }
-                    if (own >= LUMA_DRAW_POST_PROGRAMS_MOST || pFree == nullptr) {
+                    if (own >= LUMA_DRAW_POST_PROGRAMS_MOST) {
                         char most[16];
-                        nebula_snprintf(most, sizeof(most), "%u", own >= LUMA_DRAW_POST_PROGRAMS_MOST ? LUMA_DRAW_POST_PROGRAMS_MOST : kPrograms);
+                        nebula_snprintf(most, sizeof(most), "%u", LUMA_DRAW_POST_PROGRAMS_MOST);
                         report(pMod, pWhere, 104u, most);
                         return LUMA_E_LIMIT;
                     }
-                    // The mod's own Luma/<id>/post/<name>.post, as the cook writes it (cook/post_shader.rs); a name from the
-                    // store's root ("/Luma/<other>/post/<name>") as given.
-                    char path[288];
-                    if (pName[0] == '/') {
-                        nebula_snprintf(path, sizeof(path), "%s.post", pName);
-                    } else {
-                        nebula_snprintf(path, sizeof(path), "/Luma/%s/post/%s.post", sKernel->mod_id(pMod), pName);
+                    if (pFree == nullptr) {
+                        pFree = sPrograms.reserve(sProgramHigh);
+                        if (pFree == nullptr) {
+                            report(pMod, pWhere, 104u, "memory");
+                            return LUMA_E_MEMORY;
+                        }
+                        sProgramHigh++;
                     }
+                    // The mod's own Luma/<id>/post/<name>.post, as the cook writes it (cook/post_shader.rs).
+                    char path[288];
+                    nebula_snprintf(path, sizeof(path), "/Luma/%s/post/%s.post", sKernel->mod_id(pMod), pName);
                     const s32 entry = GameAssets::find(path);
                     GameAssets::File file;
                     file.mEntry = -1;
@@ -280,7 +304,7 @@ namespace luma {
                     program.mod = pMod;
                     program.host = host;
                     *pFree = program;
-                    *pOut = program.handle;
+                    (void)luma_value_out(sKernel, pMod, pOut, program.handle);
                     return LUMA_OK;
                 }
 
@@ -289,7 +313,7 @@ namespace luma {
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
                     }
-                    if (static_cast< u32 >(stage) >= LUMA_DRAW_POST_STAGES) {
+                    if (modEnum(stage) >= LUMA_DRAW_POST_STAGES) {
                         return badArgument(pMod, pWhere, "stage");
                     }
                     const u32 s = static_cast< u32 >(stage);
@@ -309,10 +333,12 @@ namespace luma {
                     if (pSlot == nullptr) {
                         pSlot = slotOf(nullptr, s);
                         if (pSlot == nullptr) {
-                            char most[16];
-                            nebula_snprintf(most, sizeof(most), "%u", kSlots);
-                            report(pMod, pWhere, 104u, most);
-                            return LUMA_E_LIMIT;
+                            pSlot = sSlots[s].reserve(sSlotHigh[s]);
+                            if (pSlot == nullptr) {
+                                report(pMod, pWhere, 104u, "memory");
+                                return LUMA_E_MEMORY;
+                            }
+                            sSlotHigh[s]++;
                         }
                         pSlot->mod = pMod;
                         sUsed[s]++;
@@ -323,18 +349,22 @@ namespace luma {
                     return LUMA_OK;
                 }
 
-                int32_t svcParams(const LumaMod* pMod, LumaDrawPostStage stage, const float* pValues, uint32_t count) {
+                int32_t svcParams(const LumaMod* pMod, LumaDrawPostStage stage, const float* pValuesGiven, uint32_t count) {
                     const char* const pWhere = "draw.post.params";
                     if (const s32 status = enter(pMod, pWhere); status != LUMA_OK) {
                         return status;
                     }
-                    if (static_cast< u32 >(stage) >= LUMA_DRAW_POST_STAGES) {
+                    if (modEnum(stage) >= LUMA_DRAW_POST_STAGES) {
                         return badArgument(pMod, pWhere, "stage");
                     }
                     if (count > kParams) {
                         return badArgument(pMod, pWhere, "count");
                     }
-                    if (count != 0 && pValues == nullptr) {
+                    // The mod's values through the kernel (M-029).
+                    f32 values[kParams];
+                    const f32* const pValues = pValuesGiven != nullptr ? values : nullptr;
+                    if (count != 0 && (pValuesGiven == nullptr ||
+                                       sKernel->copy_in(pMod, values, pValuesGiven, count * sizeof(f32)) != LUMA_OK)) {
                         return badArgument(pMod, pWhere, "values");
                     }
                     for (u32 i = 0; i < count; i++) {
@@ -379,9 +409,9 @@ namespace luma {
 
                 void modGone(void* pUser, const LumaMod* pMod) {
                     (void)pUser;
-                    for (u32 i = 0; i < kPrograms; i++) {
-                        if (sPrograms[i].handle != 0 && sPrograms[i].mod == pMod) {
-                            freeProgram(sPrograms[i]);  // its slots with it
+                    for (u32 i = 0; i < sProgramHigh; i++) {
+                        if (sPrograms.at(i).handle != 0 && sPrograms.at(i).mod == pMod) {
+                            freeProgram(sPrograms.at(i));  // its slots with it
                         }
                     }
                 }
@@ -417,27 +447,29 @@ namespace luma {
                 }
                 // Bottom of the Mods list first (as the draw points): the top one's program runs last, over the others.
                 u32 count = 0;
-                for (u32 i = 0; i < kSlots; i++) {
-                    const Slot& rSlot = sSlots[stage][i];
-                    if (rSlot.mod != nullptr && sKernel->mod_live(rSlot.mod) != 0) {
-                        sCalling[count] = rSlot;
-                        sCalling[count].order = sKernel->mod_order(rSlot.mod);
+                for (u32 i = 0; i < sSlotHigh[stage]; i++) {
+                    const Slot& rSlot = sSlots[stage].at(i);
+                    // The copy has room for every slot (reserved as slots are; no memory: the slot is passed over).
+                    if (rSlot.mod != nullptr && sKernel->mod_live(rSlot.mod) != 0 && sCalling.reserveTo(count + 1u)) {
+                        sCalling.at(count) = rSlot;
+                        sCalling.at(count).order = sKernel->mod_order(rSlot.mod);
                         count++;
                     }
                 }
                 for (u32 i = 1; i < count; i++) {
-                    const Slot moving = sCalling[i];
+                    const Slot moving = sCalling.at(i);
                     u32 j = i;
-                    while (j > 0 && sCalling[j - 1].order < moving.order) {
-                        sCalling[j] = sCalling[j - 1];
+                    while (j > 0 && sCalling.at(j - 1).order < moving.order) {
+                        sCalling.at(j) = sCalling.at(j - 1);
                         j--;
                     }
-                    sCalling[j] = moving;
+                    sCalling.at(j) = moving;
                 }
                 for (u32 i = 0; i < count; i++) {
-                    const Program* const pProgram = programOf(sCalling[i].mod, sCalling[i].program);
+                    const Slot& rCall = sCalling.at(i);
+                    const Program* const pProgram = programOf(rCall.mod, rCall.program);
                     if (pProgram != nullptr) {
-                        Frame::post(pProgram->host, reinterpret_cast< const f32(*)[4] >(sCalling[i].params));
+                        Frame::post(pProgram->host, reinterpret_cast< const f32(*)[4] >(rCall.params));
                     }
                 }
             }

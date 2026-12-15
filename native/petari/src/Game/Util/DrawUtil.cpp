@@ -1,6 +1,7 @@
 #include "Game/Util/DrawUtil.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Render/FrameList.hpp"
+#include "Game/Util/DirectDraw.hpp"
 #include "Game/Render/RenderTexture.hpp"
 #include "Game/Render/Material.hpp"
 #include "Game/Scene/GameSceneFunction.hpp"
@@ -29,8 +30,8 @@ Vec3f mShadowVec;
 namespace MR {
     void resetDrawState() {
         const NebulaColor8 black = {0, 0, 0, 0};
-        MaterialAmbient::set(0, black);
-        MaterialAmbient::set(1, black);
+        Frame::useAmbient(0, black);
+        Frame::useAmbient(1, black);
     }
 
     void loadViewMtxFor2DModel() {
@@ -45,7 +46,7 @@ namespace MR {
 
         Mtx44 projMtx;
         NebulaMtxOrtho(projMtx, 0.0f, -MR::getScreenHeight(), 0.0f, MR::getScreenWidth(), ::cNearZ, ::cFarZ);
-        Frame::setOrthographic(projMtx);
+        MR::useOrthographic(projMtx);
 
         Mtx viewMtx;
         NebulaMtxIdentity(viewMtx);
@@ -54,8 +55,16 @@ namespace MR {
     }
 
     void setDefaultViewportAndScissor() {
-        Frame::setViewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
-        Frame::setScissor(0.0f, 0.0f, 1.0f, 1.0f);
+        Frame::View view = Frame::view();
+        view.viewport(0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f);
+        view.scissor(0.0f, 0.0f, 1.0f, 1.0f);
+        Frame::useView(view);
+    }
+
+    void useOrthographic(const f32 (*pMtx)[4]) {
+        Frame::View view = Frame::view();
+        view.orthographic(pMtx);
+        Frame::useView(view);
     }
 
     // The whole screen, for a fill or a picture over it.
@@ -63,7 +72,7 @@ namespace MR {
         setDefaultViewportAndScissor();
         Mtx44 projection;
         NebulaMtxOrtho(projection, 0.0f, ::getScreenHeightInline(), 0.0f, getScreenWidth(), -30000.0f, 30000.0f);
-        Frame::setOrthographic(projection);
+        MR::useOrthographic(projection);
     }
 
     // runtime/src/render/materials/vertex_color.hlsl: the colour over the screen, blended by its alpha.
@@ -77,11 +86,9 @@ namespace MR {
         const u32 color = static_cast< u32 >(rColor.r) << 24 | static_cast< u32 >(rColor.g) << 16 |
                           static_cast< u32 >(rColor.b) << 8 | rColor.a;
         TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-    VertexPC* vtx = site.vertices< VertexPC >(NEBULA_PRIMITIVE_QUADS, 4);
-        *vtx++ = {0.0f, 0.0f, 0.0f, Rgba8(color)};
-        *vtx++ = {width, 0.0f, 0.0f, Rgba8(color)};
-        *vtx++ = {width, height, 0.0f, Rgba8(color)};
-        *vtx++ = {0.0f, height, 0.0f, Rgba8(color)};
+        // The shape program's quad over the screen (R4.6, kind 2) in the colour.
+        const Vec3f corners[4] = {Vec3f(0.0f, 0.0f, 0.0f), Vec3f(width, 0.0f, 0.0f), Vec3f(width, height, 0.0f), Vec3f(0.0f, height, 0.0f)};
+        TDDraw::drawQuad(site, corners, 0.0f, 0.0f, 1.0f, 1.0f, color);
     }
 
     // runtime/src/render/materials/j2d_picture.hlsl: the texture over the screen.
@@ -96,11 +103,10 @@ namespace MR {
         const f32 width = getScreenWidth();
         const f32 height = ::getScreenHeightInline();
         TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-    VertexPCT* vtx = site.vertices< VertexPCT >(NEBULA_PRIMITIVE_QUADS, 4);
-        *vtx++ = {0.0f, 0.0f, 0.0f, Rgba8(0xFFFFFFFFu), 0.0f, 0.0f};
-        *vtx++ = {width, 0.0f, 0.0f, Rgba8(0xFFFFFFFFu), 1.0f, 0.0f};
-        *vtx++ = {width, height, 0.0f, Rgba8(0xFFFFFFFFu), 1.0f, 1.0f};
-        *vtx++ = {0.0f, height, 0.0f, Rgba8(0xFFFFFFFFu), 0.0f, 1.0f};
+        // The kept white square over the screen (R4.6, kind 1).
+        Mtx place;
+        ScreenQuads::place(place, nullptr, 0.0f, 0.0f, width, height);
+        ScreenQuads::drawPCT(site, 0xFFFFFFFFu, false, place);
     }
 
     // Across the game's screen units, wider than the canvas: the star pointer's trail and the cursor it follows.
@@ -108,22 +114,16 @@ namespace MR {
         MR::setupScreen2D();
         Mtx44 projection;
         NebulaMtxOrtho(projection, 0.0f, ::getScreenHeightInline(), 0.0f, MR::getScreenWidth(), -30000.0f, 30000.0f);
-        Frame::setOrthographic(projection);
+        MR::useOrthographic(projection);
     }
 
     void setupDrawForLayout() {
-        f32 height = MR::getScreenHeight();
-        f32 width = NebulaFrameClock::cLayoutWidth;
-        // The layout canvas widens with the picture; under 16:9 the layouts keep their width and gain height.
-        if (MR::isScreen16Per9() && MR::getDisplay().wide) {
-            height *= MR::getDisplay().vertical_fit;
-            width = MR::getDisplay().layout_width;
-        }
-        f32 halfWidth = width / 2.0f;
-        height *= 0.5f;
+        // The square layout canvas: it widens with the picture; under 16:9 the layouts keep their width and gain height.
+        const f32 halfWidth = MR::getLayoutCanvasWidth() * 0.5f;
+        const f32 height = MR::getLayoutCanvasHeight() * 0.5f;
         Mtx44 projMtx;
         NebulaMtxOrtho(projMtx, height, -height, -halfWidth, halfWidth, -1000.0f, 1000.0f);
-        Frame::setOrthographic(projMtx);
+        MR::useOrthographic(projMtx);
     }
 
     // The frame's depth cleared to far, with the view, matrix and pixel state the next draws start from.
@@ -132,40 +132,20 @@ namespace MR {
         const f32 height = NebulaFrameClock::cScreenLines;
         Mtx44 projMtx;
         NebulaMtxOrtho(projMtx, 0.0f, height, 0.0f, width, 0.0f, 1.0f);
-        Frame::setOrthographic(projMtx);
+        MR::useOrthographic(projMtx);
         MR::setDefaultViewportAndScissor();
         Frame::clearFrame(0, NEBULA_CLEAR_DEPTH);
     }
 
-    // The stencil zero over the whole screen.
+    // The frame's stencil to zero: a clear (P-239), which the renderer makes as its pass opens where it can.
     void clearStencil() {
-        const f32 width = MR::getScreenWidth();
-        const f32 height = NebulaFrameClock::cScreenLines;
-        Mtx44 projection;
-        NebulaMtxOrtho(projection, 0.0f, ::getScreenHeightInline(), 0.0f, getScreenWidth(), -1.0f, 1.0f);
-        Frame::setOrthographic(projection);
-        Mtx matrix;
-        NebulaMtxIdentity(matrix);
-        SiteMaterial material;
-        material.init(NEBULA_SHADER_FLAT_COLOR, SiteMaterial::BLEND_OPAQUE, NEBULA_COMPARE_ALWAYS, false,
-                           NEBULA_CULL_NONE);
-        material.mState.color_write = 0;
-        material.mState.alpha_write = 0;
-        material.setColor(0, 0, 0, 0, 0);
-        material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_ZERO);
-        TypedDraw site = TypedDraw::eyeSpace(material, matrix);
-
-        VertexP* vtx = site.vertices< VertexP >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, 4);
-        *vtx++ = {0.0f, 0.0f, 0.0f};
-        *vtx++ = {width, 0.0f, 0.0f};
-        *vtx++ = {0.0f, height, 0.0f};
-        *vtx++ = {width, height, 0.0f};
+        Frame::clearFrame(0, NEBULA_CLEAR_STENCIL);
     }
 
     SiteMaterial fillScreenSetup(const NebulaColor8& rColor, bool opaque) {
         Mtx44 projMtx;
         NebulaMtxOrtho(projMtx, 0.0f, ::getScreenHeightInline(), 0.0f, MR::getScreenWidth(), -1.0f, 1.0f);
-        Frame::setOrthographic(projMtx);
+        MR::useOrthographic(projMtx);
         // runtime/src/render/materials/flat_color.hlsl in the colour, depth off, no culling; the blending and writes
         // the drawing state has (its callers set them).
         SiteMaterial material;
@@ -176,11 +156,10 @@ namespace MR {
     }
 
     void fillScreenArea(TypedDraw& rDraw, const Vec2f& rMin, const Vec2f& rMax) {
-        VertexP* vtx = rDraw.vertices< VertexP >(NEBULA_PRIMITIVE_QUADS, 4);
-        *vtx++ = {rMin.x, rMin.y, 0.0f};
-        *vtx++ = {rMax.x, rMin.y, 0.0f};
-        *vtx++ = {rMax.x, rMax.y, 0.0f};
-        *vtx++ = {rMin.x, rMax.y, 0.0f};
+        // The kept square (R4.6, kind 2) placed over the area, under the draw's own matrix.
+        Mtx place;
+        ScreenQuads::place(place, nullptr, rMin.x, rMin.y, rMax.x, rMax.y);
+        ScreenQuads::drawP(rDraw, place);
     }
 
     void fillScreen(const NebulaColor8& color, bool opaque) {
@@ -203,7 +182,7 @@ namespace MR {
     void fillSilhouetteColor() {
         Mtx44 projMtx;
         NebulaMtxOrtho(projMtx, 0.0f, MR::getScreenHeight(), 0.0f, MR::getScreenWidth(), -1.0f, 1.0f);
-        Frame::setOrthographic(projMtx);
+        MR::useOrthographic(projMtx);
         Mtx34f mtxImm;
         mtxImm.identity();
         // Half black where the volumes and marks left the stencil set, and the stencil cleared there.
@@ -217,12 +196,11 @@ namespace MR {
 
         const f32 width = MR::getScreenWidth();
         const f32 height = MR::getScreenHeight();
-        VertexP* vtx = site.vertices< VertexP >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, 4);
-        *vtx++ = {0.0f, 0.0f, 0.0f};
-        *vtx++ = {width, 0.0f, 0.0f};
-        *vtx++ = {0.0f, height, 0.0f};
-        *vtx++ = {width, height, 0.0f};
-
+        // The kept square over the screen (R4.3, R4.6): flat_color's own vertex stage, so its half black (the shape
+        // program's colour is a vertex's).
+        Mtx place;
+        ScreenQuads::place(place, nullptr, 0.0f, 0.0f, width, height);
+        ScreenQuads::drawP(site, place);
     }
 
     const GameTexture* getMarioShadowTex() {

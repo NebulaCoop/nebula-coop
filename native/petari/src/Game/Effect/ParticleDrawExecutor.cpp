@@ -1,5 +1,6 @@
 #include "Game/Effect/ParticleDrawExecutor.hpp"
 #include "Game/Render/FrameList.hpp"
+#include "Game/Util/DrawUtil.hpp"
 #include "Game/Effect/EffectSystem.hpp"
 #include "Game/NameObj/NameObjAdaptor.hpp"
 #include "Game/Scene/SceneFunction.hpp"
@@ -38,13 +39,13 @@ void ParticleDrawExecutor::draw2D() const {
 
     f32 width;
     f32 height = static_cast< s32 >(NebulaFrameClock::cScreenLines);
-    width = MR::isScreen16Per9() ? MR::getScreenWidth() : NebulaFrameClock::cLayoutWidth;
+    width = MR::getScreenWidth();
     width *= 0.5f;
     height *= 0.5f;
 
     Mtx44 projection;
     NebulaMtxOrtho(projection, height, -height, -width, width, -1000.0f, 1000.0f);
-    Frame::setOrthographic(projection);
+    MR::useOrthographic(projection);
     NebulaMtxLightOrtho(drawInfo.mPrjMtx, height, -height, -width, width, 0.5f, 0.5f, 0.5f, 0.5f);
     mHost->mEmitterManager->draw(&drawInfo, 6);
     mHost->mEmitterManager->draw(&drawInfo, 7);

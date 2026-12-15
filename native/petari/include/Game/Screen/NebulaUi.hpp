@@ -10,10 +10,11 @@
 #include <NebulaGpu.h>
 
 class NebulaPaneKit;
+class TextRunBuffer;
 
 // What Nebula's own screens (the achievement board, the settings menu) are built from: the game's message font placed
 // by its letters (not its box), the game's windows reshaped and repainted, its buttons stretched to their labels. In
-// screen units: the layout's units made square (readScreen).
+// screen units: square, under a screen root (makeScreenRoot; readScreen).
 namespace NebulaUi {
     typedef Ui::Pane Pane;
     typedef Ui::Picture Picture;
@@ -76,12 +77,14 @@ namespace NebulaUi {
 
     Color8 color(u32 rgba);
     void setTextColor(TextBox* pText, u32 top, u32 bottom);
-    NebulaColor16 tevColor(u32 rgba, bool alpha);
+    Ui::StageColor stageColor(u32 rgba, bool alpha);
     // A window's fill and ring: its content and frame mix colour 0 (the ring) to colour 1 (the fill) by their texture.
     void paint(Window* pWindow, u32 fill, u32 ring);
     // A rounded box `w` x `h` centred on (x, y) with corners of `radius`.
     void shape(Pane* pPane, f32 x, f32 y, f32 w, f32 h, f32 radius);
     void setText(TextBox* pText, const char16_t* pString);
+    // A text in runs (built with TextRunBuffer), set as a message is.
+    void setText(TextBox* pText, const TextRuns& rText);
     void setTextSize(TextBox* pText, f32 size);
     // `anchor`: the pane's base point and the text's place in it, 0-8 row by row from the top left (4 the centre).
     void setAnchor(TextBox* pText, s32 anchor);
@@ -94,8 +97,9 @@ namespace NebulaUi {
     f32 glyphCentre(f32 y, f32 size);
     // The lines a measured box holds at `size`.
     s32 countLines(f32 height, f32 size);
-    // A unit of text: one character, or a whole tag (its parameters may be zero).
-    s32 unitLength(const char16_t* p);
+    // wrapWords' breaking of a text in runs into *pOut, a line's drawn width given by pLineWidth(pUser, line).
+    void wrapWordRuns(TextRunBuffer* pOut, const TextRuns& rText, f32 limit, f32 (*pLineWidth)(void* pUser, const TextRuns& rLine),
+                      void* pUser);
     // `pSource` set broken into lines at its spaces so that none runs wider than `limit`.
     void wrapWords(TextBox* pText, const char16_t* pSource, f32 limit, f32* pWidth, f32* pHeight);
     // A box's font size for picture-font glyphs `size` high.
@@ -108,7 +112,7 @@ namespace NebulaUi {
     bool inkOffset(const TextBox* pText, f32* pX, f32* pY, f32* pWidth = nullptr, f32* pHeight = nullptr);
     // `code`'s ink box as the font's shader draws it, in its cell's pixels, right and bottom its far edges (false when
     // there is none to read). A distance sheet is read at its own size, its edge where the field crosses one half.
-    bool glyphInkBox(const Ui::Font* pFont, u16 code, f32* pLeft, f32* pTop, f32* pRight, f32* pBottom);
+    bool glyphInkBox(const Ui::Font* pFont, Ui::CharCode code, f32* pLeft, f32* pTop, f32* pRight, f32* pBottom);
     // `pString`'s letters side by side as the font's writer sets them (`space` between them, in the font's pixels),
     // their ink boxes joined: in the font's pixels from the first cell's top left, and the cursor after the last
     // letter. False without ink, or (`strict`) when a letter's ink cannot be read.
@@ -116,7 +120,6 @@ namespace NebulaUi {
                       f32* pRight, f32* pBottom, f32* pEnd);
     f32 clamp(f32 v, f32 lo, f32 hi);
     f32 easeOut(f32 t);
-    u8 toAlpha(f32 a);
     char16_t* append(char16_t* pDst, char16_t* pEnd, const char16_t* pSrc);
     // NebulaText's text for `pId` whole, in room that grows to hold it; its length.
     s32 getText(MR::Text16& rText, const char* pId);
@@ -125,6 +128,9 @@ namespace NebulaUi {
     Window* makeWindow(const Kits& rKits, Pane* pParent, const char* pName);
     TextBox* makeText(const Kits& rKits, Pane* pParent, const char* pName, u32 length);
     Pane* makeGroup(Pane* pParent, const char* pName);
+    // A screen's own root under its layout's root: a square branch (it adjusts its location), so that every size in
+    // it is what it looks like.
+    Pane* makeScreenRoot(Pane* pLayoutRoot, const char* pName);
     Picture* makePicture(Pane* pParent, const char* pName, Ui::TexMap* pTexture);
     // A button in the game's art with a label of `textSize` in `textColor`; `arrow`: Back's arrow on its face.
     bool makeChip(const Kits& rKits, Pane* pParent, Chip* pChip, const char* pName, bool arrow, f32 textSize, u32 textColor);
@@ -137,11 +143,11 @@ namespace NebulaUi {
     void setInfluencedAlphaRecursive(Pane* pPane, s32 depth);
     // Nebula's screens with small text ask the host for the 2D layer at the window's resolution while they show (the
     // HUD otherwise follows the internal scale, and small letters lose strokes): one bit each.
-    enum { SharpBoard = 1, SharpSettings = 2, SharpPrepare = 4, SharpPlayerList = 8 };
+    enum { SharpBoard = 1, SharpSettings = 2, SharpPrepare = 4, SharpPanels = 8, SharpPlayerList = 16 };
     void setSharp(u32 screen, bool shown);
     bool isSharpScreenShown();
-    // The screen in screen units (LayoutAspect's canvas, its width made square) and the root's horizontal scale.
-    void readScreen(f32* pScaleX, f32* pWidth, f32* pHeight);
+    // The screen in screen units: the square layout canvas.
+    void readScreen(f32* pWidth, f32* pHeight);
     // `pPane` drawn cut to the box `left`..`right`, `top`..`bottom` (in its parent's units),
     // so that a list scrolled past its window never covers what is around it. After its layout's own draw.
     void drawClipped(Pane* pPane, const Ui::DrawInfo& rDrawInfo, f32 left, f32 right, f32 top, f32 bottom);

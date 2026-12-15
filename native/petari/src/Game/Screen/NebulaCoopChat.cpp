@@ -116,7 +116,6 @@ struct NebulaCoopChatParts {
     f32 mLineHeight;
     s32 mBlink;
     bool mShown;
-    f32 mScaleX;
     f32 mWidth;
     f32 mHeight;
     NebulaCoopChatView mView;
@@ -232,13 +231,11 @@ void NebulaCoopChat::control() {
     }
 
     // A new screen shape sets every line again (its width bounds them).
-    f32 scaleX, width, height;
-    readScreen(&scaleX, &width, &height);
-    const bool reshaped = __builtin_fabsf(width - p->mWidth) > 0.5f || __builtin_fabsf(height - p->mHeight) > 0.5f || scaleX != p->mScaleX;
-    p->mScaleX = scaleX;
+    f32 width, height;
+    readScreen(&width, &height);
+    const bool reshaped = __builtin_fabsf(width - p->mWidth) > 0.5f || __builtin_fabsf(height - p->mHeight) > 0.5f;
     p->mWidth = width;
     p->mHeight = height;
-    p->mRoot->mScale = Vec2f(scaleX, 1.0f);
     f32 limit = width * cWidthShare;
     limit = limit > cWidthMost ? cWidthMost : limit;
     const f32 left = -width * 0.5f + cMargin;
@@ -372,7 +369,7 @@ void NebulaCoopChat::control() {
         const f32 nameWidth = named ? rRow.mName->mSize.width - 2.0f : 0.0f;
         rRow.mName->mTranslate = Vec3f(left + cPadX, top, 0.0f);
         rRow.mText->mTranslate = Vec3f(left + cPadX + (named ? nameWidth + cNameGap : 0.0f), top, 0.0f);
-        rRow.mGroup->mAlpha = static_cast< u8 >(rView.lines[i].alpha > 255 ? 255 : rView.lines[i].alpha);
+        rRow.mGroup->SetAlphaByte(static_cast< u8 >(rView.lines[i].alpha > 255 ? 255 : rView.lines[i].alpha));
         bottom += h + cGap;
     }
 }

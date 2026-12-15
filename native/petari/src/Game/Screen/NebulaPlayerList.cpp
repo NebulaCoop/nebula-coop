@@ -14,6 +14,7 @@
 #include "Game/Util/LayoutUtil.hpp"
 #include "Game/Util/MessageUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include <cstdio>
 #include <cstring>
 #include <nebula_game_api.h>
@@ -92,10 +93,15 @@ namespace {
     }
 
     // The game's own message, when the disc has it.
-    const char16_t* gameMessage(const char* pFormat, const char* pStage, s32 scenario) {
+    // Its plain characters in rDst (MR::getPlainText); false when the disc has none.
+    bool gameMessage(MR::Text16& rDst, const char* pFormat, const char* pStage, s32 scenario) {
         char id[96];
         nebula_snprintf(id, sizeof(id), pFormat, pStage, scenario);
-        return MR::isExistGameMessage(id) ? MR::getGameMessageDirect(id) : nullptr;
+        if (!MR::isExistGameMessage(id)) {
+            return false;
+        }
+        MR::getPlainText(rDst, MR::getGameMessageDirect(id));
+        return true;
     }
 
     // Where a player plays in the game's own words: the galaxy, then its star when one was chosen.
@@ -105,12 +111,12 @@ namespace {
             NebulaText::get(pDst, capacity, "PlayerListArriving");
             return;
         }
-        const char16_t* pGalaxy = gameMessage("GalaxyName_%s", rPlayer.stage, 0);
-        char16_t* p = pGalaxy != nullptr ? append(pDst, pEnd, pGalaxy) : appendAscii(pDst, pEnd, rPlayer.stage);
-        const char16_t* pStar = rPlayer.scenario > 0 ? gameMessage("ScenarioName_%s%d", rPlayer.stage, rPlayer.scenario) : nullptr;
-        if (pStar != nullptr) {
+        MR::Text16 text;
+        char16_t* p = gameMessage(text, "GalaxyName_%s", rPlayer.stage, 0) ? append(pDst, pEnd, text.c_str())
+                                                                         : appendAscii(pDst, pEnd, rPlayer.stage);
+        if (rPlayer.scenario > 0 && gameMessage(text, "ScenarioName_%s%d", rPlayer.stage, rPlayer.scenario)) {
             p = append(p, pEnd, u" - ");
-            append(p, pEnd, pStar);
+            append(p, pEnd, text.c_str());
         }
     }
 
@@ -147,7 +153,6 @@ struct NebulaPlayerListParts {
     s32 mShownCount;
     u32 mRoomSize;
     u32 mShownRoomSize;
-    f32 mScaleX;
     f32 mWidth;
     f32 mHeight;
     bool mArranged;
@@ -265,7 +270,7 @@ namespace {
 
     // The window and its rows for the screen's shape and the players: at the top of the screen, as wide as reads well.
     void arrange(NebulaPlayerListParts* p) {
-        readScreen(&p->mScaleX, &p->mWidth, &p->mHeight);
+        readScreen(&p->mWidth, &p->mHeight);
         p->mArranged = true;
         const s32 count = p->mCount > 0 ? p->mCount : 1;
         f32 panelWidth = p->mWidth - cMargin * 2.0f;
@@ -467,17 +472,15 @@ void NebulaPlayerList::control() {
     // Laid out again when a player comes, goes or moves, and for a new screen shape (a resized window).
     const bool firstFrame = !p->mRoot->IsVisible();
     const bool changed = fillRows(p);
-    f32 scaleX, width, height;
-    readScreen(&scaleX, &width, &height);
-    if (changed || !p->mArranged || __builtin_fabsf(width - p->mWidth) > 0.5f || __builtin_fabsf(height - p->mHeight) > 0.5f ||
-        scaleX != p->mScaleX) {
+    f32 width, height;
+    readScreen(&width, &height);
+    if (changed || !p->mArranged || __builtin_fabsf(width - p->mWidth) > 0.5f || __builtin_fabsf(height - p->mHeight) > 0.5f) {
         arrange(p);
     }
     writePings(p, firstFrame || changed);
 
     const f32 t = easeOut(static_cast< f32 >(p->mFade) / cFadeFrames);
     p->mRoot->SetVisible(true);
-    p->mRoot->mScale = Vec2f(p->mScaleX, 1.0f);
-    p->mRoot->mAlpha = toAlpha(t);
+    p->mRoot->SetAlpha(t);
     p->mRoot->mTranslate = Vec3f(0.0f, (1.0f - t) * cDrop, 0.0f);
 }

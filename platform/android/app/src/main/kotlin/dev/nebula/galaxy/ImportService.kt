@@ -86,7 +86,11 @@ class ImportService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.SetupChannel), NotificationManager.IMPORTANCE_LOW)
         )
-        startForeground(NOTIFICATION, notification(0, 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION, notification(0, 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION, notification(0, 0))
+        }
         val gameId = intent.getStringExtra(EXTRA_GAME_ID).orEmpty()
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         val format = intent.getStringExtra(EXTRA_FORMAT).orEmpty()
@@ -133,8 +137,8 @@ class ImportService : Service() {
             }
             val bytes = output.length()
             when {
-                error == null && GameSwap.commit(folder) {
-                    Install(gameId, title, format, source, bytes, System.currentTimeMillis()).write(this)
+                error == null && GameSwap.commit(folder) { record ->
+                    Install(gameId, title, format, source, bytes, System.currentTimeMillis()).store(record)
                 } -> Imports.publish(ImportState.Finished)
                 error == null -> Imports.publish(ImportState.Failed(getString(R.string.SetupSwapFailed)))
                 Imports.cancelRequested -> Imports.publish(ImportState.Cancelled)

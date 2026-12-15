@@ -7,9 +7,12 @@
 //
 // Devices: Windows, WASAPI (shared mode, the default capture endpoint) and Media Foundation (the first video
 // capture source, its video processor converting to RGB32); Android, AAudio (the default input) and the NDK's
-// Camera2 (the first camera through an image reader, YUV 4:2:0 converted to RGBA). Other platforms
-// answer LUMA_E_ABSENT until their backends land (Core Audio and AVFoundation on Apple; PipeWire and V4L2 on Linux).
+// Camera2 (the first camera through an image reader, YUV 4:2:0 converted to RGBA); Linux, SDL3's recording (the
+// default recording device) and camera (the first camera, V4L2 or PipeWire, converted by SDL to RGBA). Other
+// platforms answer LUMA_E_ABSENT; Apple (macOS and iOS) runs AVFoundation's engine input and capture session
+// (luma_capture_apple.mm), the system asking the player on the first open and a refusal ending the item as ABSENT.
 #include "galaxy/luma_capture_service.h"
+#include "galaxy/luma_mod_memory.h"
 
 #include <luma_capture.h>
 
@@ -56,6 +59,21 @@
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <SDL3/SDL_system.h>  // the system's question to the player for a device (the Android host is the SDL host)
+#elif defined(NEBULA_CAPTURE_SDL)
+// Linux: SDL3's recording and camera (the Linux host is the SDL host).
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_camera.h>
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_surface.h>
+
+#include <cmath>
+
+#include "galaxy/capture_handover.h"
+#include "galaxy/capture_removals.h"
+#elif defined(NEBULA_CAPTURE_APPLE)
+#include "luma_capture_apple.h"
 #endif
 
 namespace galaxy::luma_capture {
@@ -105,10 +123,20 @@ struct Item {
     std::vector<std::uint8_t> shown;  // the game thread's
 };
 
-std::mutex g_lock;
-std::vector<std::shared_ptr<Item>> g_items;  // g_lock; an item leaves once closed and not queued
+// The device threads are detached and may still run as the process ends (a Media Foundation read has no time limit;
+// M-092): the lock and the list they meet are made once and never destroyed, so no static destructor frees them
+// under a thread. A mod's stop marks its items closed first (the game's end stops every mod, N-2020), so a thread
+// still running then posts nothing.
+std::mutex& g_lock = *new std::mutex;
+std::vector<std::shared_ptr<Item>>& g_items = *new std::vector<std::shared_ptr<Item>>;  // g_lock; an item leaves once
+                                                                                        // closed and not queued
 const Item* g_delivering = nullptr;          // g_lock
 std::atomic<const LumaServiceKernel*> g_kernel{nullptr};
+
+// The kernel a call reads and writes the mod's memory through (M-029). Set while a call runs: enter checks it.
+const LumaServiceKernel* mod_kernel() noexcept {
+    return g_kernel.load(std::memory_order_acquire);
+}
 std::atomic<LumaHandle> g_next_handle{1};
 
 void report(const LumaMod* mod, const char* where, std::uint32_t code, const char* a = nullptr) noexcept {
@@ -799,6 +827,314 @@ void camera_thread(std::shared_ptr<Item> item) {
 }
 
 constexpr bool kHasDevices = true;
+#elif defined(NEBULA_CAPTURE_SDL)
+
+// Linux: SDL3's recording (PipeWire, PulseAudio or ALSA, whichever SDL's audio runs on) and its camera (V4L2 or
+// PipeWire). The host started SDL's audio; the camera's part is started once, on the main thread, by the first open.
+
+constexpr auto kPollWait = std::chrono::milliseconds(4);
+
+// The default recording device until stop, as float at the mod's rate and channels (SDL converts). One opened as the
+// default follows the system's default; one unplugged with nothing to follow gives silence until closed.
+void microphone_thread(std::shared_ptr<Item> item) {
+    std::int32_t status = LUMA_E_ABSENT;
+    SDL_AudioStream* stream = nullptr;
+    Converter converter;
+    std::vector<float> floats;
+    do {
+        if (SDL_WasInit(SDL_INIT_AUDIO) == 0u) {
+            break;
+        }
+        SDL_AudioSpec spec{};
+        spec.format = SDL_AUDIO_F32;
+        spec.channels = static_cast<int>(item->channels);
+        spec.freq = static_cast<int>(item->rate);
+        stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, nullptr, nullptr);
+        if (stream == nullptr || !SDL_ResumeAudioStreamDevice(stream)) {
+            break;  // none, or the system refuses it: ABSENT
+        }
+        status = LUMA_OK;
+        const std::size_t frame_bytes = sizeof(float) * item->channels;
+        while (!item->stop.load(std::memory_order_acquire)) {
+            const int have = SDL_GetAudioStreamAvailable(stream);
+            if (have < 0) {
+                status = LUMA_E_IO;
+                break;
+            }
+            const std::size_t frames = static_cast<std::size_t>(have) / frame_bytes;
+            if (frames == 0u) {
+                std::this_thread::sleep_for(kPollWait);
+                continue;
+            }
+            floats.resize(frames * item->channels);
+            const int got = SDL_GetAudioStreamData(stream, floats.data(), static_cast<int>(frames * frame_bytes));
+            if (got < 0) {
+                status = LUMA_E_IO;
+                break;
+            }
+            // Already at the mod's rate and channels: the converter only cuts blocks.
+            converter.push(*item, floats.data(), static_cast<std::size_t>(got) / frame_bytes, item->channels,
+                           item->rate);
+        }
+    } while (false);
+    if (status != LUMA_OK) {
+        const std::lock_guard<std::mutex> lock(g_lock);
+        end_locked(item.get(), status);
+    }
+    if (stream != nullptr) {
+        SDL_DestroyAudioStream(stream);
+    }
+}
+
+// SDL's camera part, started on the main thread (SDL_InitSubSystem is the main thread's) during its event pumping.
+// 0: not asked, 1: asked, 2: started, 3: refused.
+std::atomic<int> g_camera_part{0};
+
+// The cameras the system took away (galaxy/capture_removals.h): SDL keeps an unplugged camera that is open in its list,
+// making blank frames, until it is closed; its removal comes as an event on the thread that pumps SDL's events.
+galaxy::capture::RemovedDevices& g_removed_cameras = *new galaxy::capture::RemovedDevices;
+
+bool SDLCALL watch_camera_removals(void*, SDL_Event* event) {
+    if (event->type == SDL_EVENT_CAMERA_DEVICE_REMOVED) g_removed_cameras.mark(event->cdevice.which);
+    return true;  // the watch only looks
+}
+
+void start_camera_part(void*) {
+    const bool started = SDL_InitSubSystem(SDL_INIT_CAMERA);
+    if (started) SDL_AddEventWatch(watch_camera_removals, nullptr);
+    g_camera_part.store(started ? 2 : 3, std::memory_order_release);
+}
+
+// False when the camera part cannot start, or the item closed while it was waited for.
+bool camera_part(const Item& item) {
+    int expected = 0;
+    if (g_camera_part.compare_exchange_strong(expected, 1, std::memory_order_acq_rel) &&
+        !SDL_RunOnMainThread(start_camera_part, nullptr, false)) {
+        g_camera_part.store(3, std::memory_order_release);
+    }
+    for (;;) {
+        const int part = g_camera_part.load(std::memory_order_acquire);
+        if (part >= 2) {
+            return part == 2;
+        }
+        if (item.stop.load(std::memory_order_acquire)) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// Of the camera's own formats, the one nearest the size asked (by area, then shape), then the rate asked; with none
+// asked, SDL's first (its best).
+SDL_CameraSpec nearest_format(SDL_CameraID id, std::uint32_t width, std::uint32_t height, std::uint32_t fps) {
+    SDL_CameraSpec chosen{};
+    int count = 0;
+    SDL_CameraSpec** formats = SDL_GetCameraSupportedFormats(id, &count);
+    if (formats != nullptr && count > 0) {
+        chosen = *formats[0];
+        if ((width != 0u || fps != 0u) && formats[0]->width > 0 && formats[0]->height > 0) {
+            auto miss = [&](const SDL_CameraSpec& s) {
+                const double w = width != 0u ? static_cast<double>(width) : static_cast<double>(formats[0]->width);
+                const double h = height != 0u ? static_cast<double>(height) : static_cast<double>(formats[0]->height);
+                const double size = std::abs(static_cast<double>(s.width) * s.height - w * h) / (w * h) +
+                                    std::abs(static_cast<double>(s.width) / s.height - w / h);
+                const double rate = s.framerate_denominator > 0
+                                        ? static_cast<double>(s.framerate_numerator) / s.framerate_denominator
+                                        : 0.0;
+                return std::make_pair(size, fps != 0u ? std::abs(rate - fps) : 0.0);
+            };
+            for (int i = 1; i < count; ++i) {
+                if (formats[i]->width > 0 && formats[i]->height > 0 && miss(*formats[i]) < miss(chosen)) {
+                    chosen = *formats[i];
+                }
+            }
+        }
+    }
+    SDL_free(formats);
+    return chosen;
+}
+
+// The camera's device, held by one thread at a time (capture_handover.h): a thread whose item was closed lets it go some
+// milliseconds after the close, and an open in between would be refused (ABSENT on a machine with a camera). Made once and
+// never destroyed, as g_lock.
+galaxy::capture::DeviceHandover& g_camera_handover = *new galaxy::capture::DeviceHandover;
+constexpr auto kHandoverWait = std::chrono::seconds(2);
+
+bool camera_present(SDL_CameraID id) {
+    int count = 0;
+    SDL_CameraID* ids = SDL_GetCameras(&count);
+    const bool present = ids != nullptr && std::find(ids, ids + count, id) != ids + count;
+    SDL_free(ids);
+    return present;
+}
+
+// The first camera until stop, at its own format nearest the one asked, converted by SDL to RGBA rows top first.
+void camera_thread(std::shared_ptr<Item> item) {
+    std::int32_t status = LUMA_E_ABSENT;
+    SDL_Camera* camera = nullptr;
+    bool holds = false;  // in g_camera_handover, from the claim (or the open after its bound) to the let-go
+    std::vector<std::uint8_t> picture;
+    do {
+        if (!camera_part(*item)) {
+            break;
+        }
+        int count = 0;
+        SDL_CameraID* ids = SDL_GetCameras(&count);
+        const SDL_CameraID id = ids != nullptr && count > 0 ? ids[0] : 0;
+        SDL_free(ids);
+        if (id == 0) {
+            break;
+        }
+        // A camera closed just before (the same mod's, opening it again at another size) lets the device go first; the claim
+        // is made before the open, so a close during the open makes this thread the one the next open waits for.
+        holds = g_camera_handover.claim(item.get(), item->stop, std::chrono::steady_clock::now() + kHandoverWait);
+        if (!holds && item->stop.load(std::memory_order_acquire)) {
+            break;  // closed before or while it waited: no event follows a close
+        }
+        SDL_CameraSpec spec = nearest_format(id, item->width, item->height, item->fps);
+        spec.format = SDL_PIXELFORMAT_RGBA32;  // bytes R, G, B, A in memory
+        camera = SDL_OpenCamera(id, spec.width > 0 ? &spec : nullptr);
+        if (camera == nullptr) {
+            break;
+        }
+        if (!holds) {  // the bound passed with a closed holder still there, and the open worked all the same
+            g_camera_handover.hold(item.get(), &item->stop);
+            holds = true;
+        }
+        // The system may ask the player (PipeWire's camera portal): until then no frame comes.
+        SDL_CameraPermissionState permission = SDL_CAMERA_PERMISSION_STATE_PENDING;
+        while (!item->stop.load(std::memory_order_acquire) &&
+               (permission = SDL_GetCameraPermissionState(camera)) == SDL_CAMERA_PERMISSION_STATE_PENDING) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (permission != SDL_CAMERA_PERMISSION_STATE_APPROVED) {
+            break;  // refused, or closed while asked: ABSENT (no event follows a close)
+        }
+        status = LUMA_OK;
+        auto looked = std::chrono::steady_clock::now();
+        while (!item->stop.load(std::memory_order_acquire)) {
+            // An unplugged camera gives blank frames until closed (SDL's zombie, still in its list while open): its removal
+            // event is the end, looked for before each frame; its leaving the list too, once a second.
+            if (g_removed_cameras.removed(id)) {
+                status = LUMA_E_IO;
+                break;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - looked >= std::chrono::seconds(1)) {
+                looked = now;
+                if (!camera_present(id)) {
+                    status = LUMA_E_IO;
+                    break;
+                }
+            }
+            SDL_Surface* frame = SDL_AcquireCameraFrame(camera, nullptr);
+            if (frame == nullptr) {
+                std::this_thread::sleep_for(kPollWait);
+                continue;
+            }
+            const auto width = static_cast<std::uint32_t>(frame->w);
+            const auto height = static_cast<std::uint32_t>(frame->h);
+            const std::size_t row = static_cast<std::size_t>(width) * 4u;
+            if (frame->format == SDL_PIXELFORMAT_RGBA32 && width != 0u && height != 0u && frame->pixels != nullptr &&
+                static_cast<std::size_t>(frame->pitch) >= row) {
+                picture.resize(row * height);
+                for (std::uint32_t y = 0; y < height; ++y) {
+                    std::memcpy(picture.data() + y * row,
+                                static_cast<const std::uint8_t*>(frame->pixels) + static_cast<std::size_t>(y) * frame->pitch,
+                                row);
+                }
+                SDL_ReleaseCameraFrame(camera, frame);
+                for (std::size_t i = 3u; i < picture.size(); i += 4u) {
+                    picture[i] = 255u;  // alpha opaque
+                }
+                const auto stamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                const std::lock_guard<std::mutex> lock(g_lock);
+                if (!item->closed) {
+                    item->skipped |= item->fresh;
+                    item->ready.swap(picture);
+                    item->fresh = true;
+                    item->ready_width = width;
+                    item->ready_height = height;
+                    item->ready_time = stamp;
+                    post_locked(item.get());
+                }
+            } else {
+                SDL_ReleaseCameraFrame(camera, frame);
+            }
+        }
+    } while (false);
+    if (status != LUMA_OK) {
+        const std::lock_guard<std::mutex> lock(g_lock);
+        end_locked(item.get(), status);
+    }
+    if (camera != nullptr) {
+        SDL_CloseCamera(camera);
+    }
+    if (holds) {
+        g_camera_handover.let_go(item.get());  // after the device is closed (or its open failed): the next open may have it
+    }
+}
+
+constexpr bool kHasDevices = true;
+#elif defined(NEBULA_CAPTURE_APPLE)
+
+// Apple: AVFoundation (luma_capture_apple.mm) runs the device on this thread and calls back with what it heard or saw.
+struct AppleRun {
+    Item* item;
+    Converter converter;
+    std::vector<std::uint8_t> picture;
+};
+
+bool apple_stopped(void* user) {
+    return static_cast<AppleRun*>(user)->item->stop.load(std::memory_order_acquire);
+}
+
+void microphone_thread(std::shared_ptr<Item> item) {
+    AppleRun run{item.get(), {}, {}};
+    const std::int32_t status = apple::run_microphone(
+        item->rate, item->channels, apple_stopped,
+        [](void* user, const float* samples, std::size_t frames) {
+            auto* run = static_cast<AppleRun*>(user);
+            // Already at the mod's rate and channels: the converter only cuts blocks.
+            run->converter.push(*run->item, samples, frames, run->item->channels, run->item->rate);
+        },
+        &run);
+    if (status != LUMA_OK) {
+        const std::lock_guard<std::mutex> lock(g_lock);
+        end_locked(item.get(), status);
+    }
+}
+
+void camera_thread(std::shared_ptr<Item> item) {
+    AppleRun run{item.get(), {}, {}};
+    const std::int32_t status = apple::run_camera(
+        item->width, item->height, item->fps, apple_stopped,
+        [](void* user, const std::uint8_t* rgba, std::uint32_t width, std::uint32_t height) {
+            auto* run = static_cast<AppleRun*>(user);
+            Item& item = *run->item;
+            run->picture.assign(rgba, rgba + static_cast<std::size_t>(width) * height * 4u);
+            const auto stamp = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            const std::lock_guard<std::mutex> lock(g_lock);
+            if (!item.closed) {
+                item.skipped |= item.fresh;
+                item.ready.swap(run->picture);
+                item.fresh = true;
+                item.ready_width = width;
+                item.ready_height = height;
+                item.ready_time = stamp;
+                post_locked(&item);
+            }
+        },
+        &run);
+    if (status != LUMA_OK) {
+        const std::lock_guard<std::mutex> lock(g_lock);
+        end_locked(item.get(), status);
+    }
+}
+
+constexpr bool kHasDevices = true;
 #else
 constexpr bool kHasDevices = false;
 void microphone_thread(std::shared_ptr<Item>) {}
@@ -911,7 +1247,7 @@ std::int32_t open_item(const LumaMod* mod, const char* where, bool camera, LumaE
         g_items.reserve(g_items.size() + 1u);
         std::thread(camera ? camera_thread : microphone_thread, item).detach();
         item->handle = g_next_handle.fetch_add(1, std::memory_order_relaxed);
-        *out = item->handle;
+        (void)luma_value_out(mod_kernel(), mod, out, item->handle);
         g_items.push_back(item);
     } catch (...) {
         item->stop.store(true, std::memory_order_release);
@@ -937,13 +1273,16 @@ std::int32_t close_item(const LumaMod* mod, const char* where, bool camera, Luma
     return LUMA_E_HANDLE;
 }
 
-std::int32_t microphone_open(const LumaMod* mod, const LumaAudioMicrophoneDesc* desc, LumaEventFn fn, void* user,
+std::int32_t microphone_open(const LumaMod* mod, const LumaAudioMicrophoneDesc* desc_given, LumaEventFn fn, void* user,
                              LumaHandle* out) noexcept {
     static constexpr const char* where = "audio.microphone.open";
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (desc == nullptr) {
+    // The mod's desc, function and out through the kernel (M-029).
+    LumaAudioMicrophoneDesc desc_copy{};
+    const LumaAudioMicrophoneDesc* const desc = &desc_copy;
+    if (galaxy::mod_memory::sized(mod_kernel(), mod, desc_given, &desc_copy) != LUMA_OK) {
         return argument(mod, where, "desc");
     }
     if (desc->size < sizeof(LumaAudioMicrophoneDesc)) {
@@ -956,10 +1295,10 @@ std::int32_t microphone_open(const LumaMod* mod, const LumaAudioMicrophoneDesc* 
     if (desc->channels != 1u && desc->channels != 2u) {
         return argument(mod, where, "desc.channels");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     try {
@@ -982,13 +1321,16 @@ std::int32_t microphone_close(const LumaMod* mod, LumaHandle microphone) noexcep
     }
 }
 
-std::int32_t camera_open(const LumaMod* mod, const LumaCaptureCameraDesc* desc, LumaEventFn fn, void* user,
+std::int32_t camera_open(const LumaMod* mod, const LumaCaptureCameraDesc* desc_given, LumaEventFn fn, void* user,
                          LumaHandle* out) noexcept {
     static constexpr const char* where = "capture.camera.open";
     if (const std::int32_t status = enter(mod, where); status != LUMA_OK) {
         return status;
     }
-    if (desc == nullptr) {
+    // The mod's desc, function and out through the kernel (M-029).
+    LumaCaptureCameraDesc desc_copy{};
+    const LumaCaptureCameraDesc* const desc = &desc_copy;
+    if (galaxy::mod_memory::sized(mod_kernel(), mod, desc_given, &desc_copy) != LUMA_OK) {
         return argument(mod, where, "desc");
     }
     if (desc->size < sizeof(LumaCaptureCameraDesc)) {
@@ -1001,10 +1343,10 @@ std::int32_t camera_open(const LumaMod* mod, const LumaCaptureCameraDesc* desc, 
     if (desc->fps > LUMA_CAPTURE_CAMERA_FPS_MOST) {
         return argument(mod, where, "desc.fps");
     }
-    if (fn == nullptr) {
+    if (!galaxy::mod_memory::code(mod_kernel(), mod, reinterpret_cast<const void*>(fn))) {
         return argument(mod, where, "fn");
     }
-    if (out == nullptr) {
+    if (luma_out_ready(mod_kernel(), mod, out) != LUMA_OK) {
         return argument(mod, where, "out");
     }
     try {

@@ -26,6 +26,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -139,6 +140,11 @@ def main():
         check(order == [1, 2], "--serial runs the lanes in turn")
 
         # 3. The levels.
+        # The dry runs read declared pictures from this test's own place, not the tree's: the tree a landing tests may hold a
+        # PICTURES-CHANGE.txt, whose stops the other discs then play on two more renderers (mend M-022).
+        declared = t / "PICTURES-CHANGE.txt"
+        own_changes = mock.patch.object(gate.picture_tool, "CHANGES_NAME", str(declared))
+        own_changes.start()
         names = {}
         for level in gate.LEVELS:
             dry = gate.run_checks(args_for("--" + level, "--tablet", "T", "--work", str(work)), known, planned, dry=True)
@@ -156,10 +162,24 @@ def main():
                "tour-RMGP01/d3d12", "pictures/tablet"} <= m and "soak" not in m and "tour-RMGP01/vulkan" not in m,
               "main: %s" % sorted(m))
         check({"soak", "tour-asan/d3d12", "tour-RMGJ01/vulkan", "tour-RMGP01/d3d11", "tour/tablet", "coverage"} <= lg
-              and not any(n.startswith(("measure/", "speed/")) for n in lg) and "github" not in lg and "unit/windows" not in lg and "pictures/tablet" not in lg, "long: %s" % sorted(lg))
-        # The mod suites and LumaLink's own check run in no level while the table says mods = off (package T4).
-        check(not any(n.startswith("mods") or n == "lumalink" for n in q | m | lg | f if n not in planned),
-              "mods = off: no mod check at any level: %s" % sorted(n for n in q | m | lg | f if n.startswith("mods") or n == "lumalink"))
+              and not any(n.startswith("measure/") for n in lg) and "github" not in lg and "unit/windows" not in lg and "pictures/tablet" not in lg, "long: %s" % sorted(lg))
+        # The long run plays speed/anchor every time (the planner's order of 11-30), after its build and the game's data; no other speed check.
+        check({n for n in lg if n.startswith("speed/")} == {"speed/anchor"} and set(long_needs.get("speed/anchor", ())) == set(gate.DATA),
+              "long: speed/anchor and no other speed check: %s %s" % (sorted(n for n in lg if n.startswith("speed/")), long_needs.get("speed/anchor")))
+        # The table's mods line (package T4) is full since the owner's 12-05: every mod suite, the two-mod tests and the tablet's quick
+        # set at the main level; the sanitizer build's and the tablet's full set in the long run; the sanitizer build's and the tablet's
+        # quick set in the final check (its full set is a run of its own, the owner's 12-07); none in the quick level's dry run here
+        # (its quick set is the landing's own choice).
+        modded = {n for n in q | m | lg | f if n.startswith("mods") or n in ("lumalink", "two-mods")}
+        check(gate.table_mods() == "full", "the table says mods = full: %s" % gate.table_mods())
+        check({"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "two-mods", "mods/tablet-quick"} <= m and "mods/tablet" not in m
+              and {"mods-asan/d3d12", "mods/tablet"} <= lg and "mods/tablet-quick" not in lg
+              and {"lumalink", "mods/d3d12", "two-mods", "mods-asan/d3d12", "mods/tablet-quick"} <= f and "mods/tablet" not in f,
+              "mods = full: %s" % sorted(modded))
+        off = {lv: set(gate.run_checks(args_for("--" + lv, "--tablet", "T", "--work", str(work), "--mods", "off"), known, planned,
+                                       dry=True).needs) for lv in ("main", "long", "final")}
+        check(not any(n.startswith("mods") or n in ("lumalink", "two-mods") for lv in off for n in off[lv] if n not in planned),
+              "mods = off: no mod check at any level: %s" % sorted(n for lv in off for n in off[lv] if n.startswith("mods")))
         # Behind the switch the sanitizer build runs the mod tests too (N-1041): a check of its own after that build.
         long_mods = gate.run_checks(args_for("--long", "--tablet", "T", "--work", str(work), "--mods", "full"), known, planned, dry=True)
         check(tuple(long_mods.needs.get("mods-asan/d3d12", ())) == ("build/windows-asan",) and "lumalink" not in long_mods.needs
@@ -176,11 +196,27 @@ def main():
         check(set(long_needs.get("coverage", ())) == {"build/windows-coverage", "data/RMGE01"} and "build/windows-coverage" in lg,
               "long: the coverage build's report runs: %s" % (long_needs.get("coverage"),))
         check("measure/route" not in long_needs and "measure/route" not in f,
-              "long and final: the long run has no speed part any more (B15 point 7): %s" % sorted(n for n in lg if n.startswith("measure")))
-        # The landing's speed measure (package B8) is a check of the main level alone: the long run has no speed part.
+              "long and final: the long run has no single speed measure any more (B15 point 7): %s" % sorted(n for n in lg if n.startswith("measure")))
+        # The landing's speed measure (package B8) is a check of the main level alone.
         step = {"measure/step/pc", "measure/step/tablet"}
         check(step <= m and not step & (q | lg | f), "the speed measure's two checks are the main level's alone: %s" % sorted(step & (q | lg | f)))
-        check((m | lg) - step <= f | {"pictures/tablet"} and "measure/full" in f, "final has main's and long's: %s" % sorted((m | lg) - f))
+        # The landing's pace check (G10.1) is the main level's alone too: it is judged against main's readings kept after a move, and the
+        # long run's and the final check's soak plays beside them (a machine that is never quiet).
+        pace = {"pace/pc"}
+        check(pace <= m and not pace & (q | lg | f), "the pace check is the main level's alone: %s" % sorted(pace & (q | lg | f)))
+        # The final check's tablet part plays the quick set (the owner's split of 12-07): every mod test on the tablet is its own run.
+        check((m | lg) - step - pace <= f | {"pictures/tablet", "mods/tablet"} and "measure/full" in f, "final has main's and long's: %s" % sorted((m | lg) - f))
+        # The final check's full measures (N-1043) are built: checks of the final level alone, nothing of them planned.
+        full = {"measure/full", "measure/full/tablet"}
+        check(full <= f and not full & (q | m | lg) and not any(r["check"].startswith("measure/full") for r in gate.read_lists()[1].values()),
+              "final: measure/full and measure/full/tablet run, at no other level, and are not planned: %s" % sorted(n for n in f if n.startswith("measure")))
+        # A declaration of this test's own that names a stop: the main level's other discs play it on Direct3D 11 and Vulkan too.
+        declared.write_text("tour/018-CosmosGardenGalaxy-4 arrive pc * RMGJ01 :: a declared picture\n", encoding="utf-8")
+        named = set(gate.run_checks(args_for("--main", "--tablet", "T", "--work", str(work)), known, planned, dry=True).needs)
+        more = {"tour-%s/%s" % (disc, r) for disc in ("RMGP01", "RMGJ01") for r in ("d3d11", "vulkan")}
+        check(more <= named and not more & m and m <= named, "a declared stop adds the other discs' renderers: %s" % sorted(named - m))
+        declared.unlink()
+        own_changes.stop()
         chosen = gate.select(main_needs, ["replays/vulkan"])
         check(chosen == {"replays/vulkan", "tour/vulkan", "tour/d3d12", "build/windows", "data/RMGE01"}, "--only and its needs: %s" % sorted(chosen))
         chosen = gate.select(main_needs, ["replays/tablet"])
@@ -195,7 +231,7 @@ def main():
         g3.android_built = True
         gate.tablet_part(g3, gate.QUICK_STOPS, device=Away())
         # At the main level its part includes the pictures' check.
-        whole = list(gate.TABLET_CHECKS) + ["pictures/tablet"]
+        whole = list(gate.TABLET_CHECKS) + ["pictures/tablet"] + (["mods/tablet-quick"] if gate.mods_on(g3) else [])
         check([r["state"] for r in g3.results] == ["owed"] * len(whole)
               and [r["check"] for r in g3.results] == whole, "a tablet away owes its whole part")
 

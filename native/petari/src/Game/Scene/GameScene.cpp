@@ -1,4 +1,5 @@
 #include "Game/Scene/GameScene.hpp"
+#include "Game/Scene/ScenePools.hpp"
 #include "Game/NameObj/LoadSlice.hpp"
 #include "Game/System/NebulaMods.hpp"
 #include "Game/System/NebulaLoadTrace.hpp"
@@ -22,6 +23,7 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/SequenceUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include <cstring>
 #include "Game/Screen/NebulaSettingsMenu.hpp"
 #include "Game/System/NebulaFrameGen.hpp"
@@ -41,6 +43,7 @@
 #include "Game/Map/WaterPoint.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
 #include "Game/Player/MarioAccess.hpp"
+#include "Game/Util/AreaObjUtil.hpp"
 #include "Game/Player/MarioActor.hpp"
 #include "Game/Util/AreaObjUtil.hpp"
 #include "Game/Util/ActorMovementUtil.hpp"
@@ -92,6 +95,7 @@
 #include "Game/Screen/NebulaCoopPopups.hpp"
 #include "Game/Screen/NebulaPlayerList.hpp"
 #include "Game/Screen/NebulaModLogNotice.hpp"
+#include "Game/Screen/NebulaModPanels.hpp"
 #include "Game/System/NebulaAchievements.hpp"
 #include "Game/Player/NebulaCoopBubble.hpp"
 #include "Game/Player/NebulaCharacter.hpp"
@@ -111,6 +115,7 @@
 #include "Game/System/LumaDrawPost.hpp"
 #include <luma_draw_post.h>
 #include "Game/System/LumaDrawView.hpp"
+#include "Game/LiveActor/MirrorCamera.hpp"
 
 namespace {
     CometRetryButton* getCometRetryButton() {
@@ -147,12 +152,67 @@ GameScene::~GameScene() {
     MR::onStarPointerSceneOut();
 }
 
+namespace {
+    struct AskedPool {
+        void* mPool;
+        ScenePools::Grow mGrow;
+    };
+
+    // Room for every pool kind a scene has and the added content's; an ask past it is left to the take's own making.
+    AskedPool sAskedPools[64];
+    s32 sAskedPoolNum = 0;
+    bool sPoolsStarted = false;
+}  // namespace
+
+void ScenePools::ask(void* pPool, Grow pGrow) {
+    for (s32 i = 0; i < sAskedPoolNum; i++) {
+        if (sAskedPools[i].mPool == pPool) {
+            return;
+        }
+    }
+
+    if (sAskedPoolNum < static_cast< s32 >(sizeof(sAskedPools) / sizeof(sAskedPools[0]))) {
+        sAskedPools[sAskedPoolNum].mPool = pPool;
+        sAskedPools[sAskedPoolNum].mGrow = pGrow;
+        sAskedPoolNum++;
+    }
+}
+
+// A pool's growing may ask again (coins short of their hosts' count): those asks are the next step's.
+void ScenePools::growAsked() {
+    if (!sPoolsStarted) {
+        return;
+    }
+
+    AskedPool asked[sizeof(sAskedPools) / sizeof(sAskedPools[0])];
+    const s32 num = sAskedPoolNum;
+    for (s32 i = 0; i < num; i++) {
+        asked[i] = sAskedPools[i];
+    }
+
+    sAskedPoolNum = 0;
+    for (s32 i = 0; i < num; i++) {
+        asked[i].mGrow(asked[i].mPool);
+    }
+}
+
+void ScenePools::start() {
+    sPoolsStarted = true;
+}
+
+void ScenePools::clear() {
+    sAskedPoolNum = 0;
+    sPoolsStarted = false;
+}
+
 void GameScene::init() {
     // The character this scene plays, before anything asks (the player's archives just below, MarioActor's model).
     NebulaCharacter::startScene();
     NebulaRemotePlayer::forgetAll();
     NebulaCoopBubble::forgetAll();
     NebulaCoopWorld::startScene();
+    // The asks of the scene before were its pools'.
+    ScenePools::clear();
     MR::createSceneObj(SceneObj_SceneDataInitializer);
     initNerve(GET_NERVE(GameScene, GameSceneScenarioOpeningCamera));
     SceneFunction::initForNameObj();
@@ -280,9 +340,15 @@ namespace {
     void reportPresence() {
         const char* pStage = MR::getCurrentStageName();
         const s32 scenario = MR::getCurrentScenarioNo();
-        const char16_t* pGalaxy = MR::getGalaxyNameOnCurrentLanguage(pStage);
-        const char16_t* pStar = scenario > 0 ? MR::getScenarioNameOnCurrentLanguage(pStage, scenario) : nullptr;
-        NebulaHost::presence(reinterpret_cast< const u16* >(pGalaxy), reinterpret_cast< const u16* >(pStar), MR::getPowerStarNum());
+        const TextRuns galaxyName = MR::getGalaxyNameOnCurrentLanguage(pStage);
+        const TextRuns starName = scenario > 0 ? MR::getScenarioNameOnCurrentLanguage(pStage, scenario) : TextRuns::none();
+        // The names' characters, their tags left out, as the host takes them (P-275).
+        MR::Text16 galaxy;
+        MR::Text16 star;
+        MR::getPlainText(galaxy, galaxyName);
+        MR::getPlainText(star, starName);
+        NebulaHost::presence(!galaxyName.isNone() ? reinterpret_cast< const u16* >(galaxy.c_str()) : nullptr,
+                             !starName.isNone() ? reinterpret_cast< const u16* >(star.c_str()) : nullptr, MR::getPowerStarNum());
     }
 
     // Online co-op (__NebulaCoopPlayer): the local player each scene frame, the instance it plays in and what other
@@ -400,6 +466,7 @@ namespace {
 };  // namespace
 
 void GameScene::start() {
+    ScenePools::start();
     NebulaMods::fire(NEBULA_MOD_EVENT_STAGE_START, MR::getCurrentScenarioNo(), nullptr, MR::getCurrentStageName());
     AudWrap::getSceneMgr()->startScene();
     sBoardRequested = false;
@@ -422,11 +489,14 @@ void GameScene::answerGalaxySelectNames() {
     }
     MR::FormattedName id;
     u32 stars = 0;
+    // Each name's characters, its tags left out, as the host takes them (P-275).
+    MR::Text16 name;
     for (u32 i = 0; ::getGalaxySelectStage(i, &id, &stars) != 0; ++i) {
-        NebulaHost::galaxySelectName(i, 0, reinterpret_cast< const u16* >(MR::getGalaxyNameOnCurrentLanguage(id.c_str())));
+        MR::getPlainText(name, MR::getGalaxyNameOnCurrentLanguage(id.c_str()));
+        NebulaHost::galaxySelectName(i, 0, reinterpret_cast< const u16* >(name.c_str()));
         for (u32 star = 1; star <= stars; ++star) {
-            NebulaHost::galaxySelectName(i, star,
-                                         reinterpret_cast< const u16* >(MR::getScenarioNameOnCurrentLanguage(id.c_str(), star)));
+            MR::getPlainText(name, MR::getScenarioNameOnCurrentLanguage(id.c_str(), star));
+            NebulaHost::galaxySelectName(i, star, reinterpret_cast< const u16* >(name.c_str()));
         }
     }
 }
@@ -446,6 +516,7 @@ void GameScene::update() {
     }
     NebulaMods::stageFrame();
     updateMenusLeftOpen();
+    ScenePools::growAsked();
     mPauseCtrl->updateNerve();
     updateNerve();
     NebulaLoadTrace::gameScene();
@@ -483,6 +554,7 @@ void GameScene::update() {
     }
     // The mod log's notice runs as the pop-up does: in play, cutscenes and menus alike.
     if (MR::isExistSceneObj(SceneObj_GameSceneLayoutHolder)) {
+        NebulaModPanels::update();
         NebulaModLogNotice::update();
     }
     // Online co-op's chat, likewise everywhere in the scene (the host sends nothing outside a room's game).
@@ -508,10 +580,10 @@ void GameScene::draw() const {
                             isNerve(GET_NERVE(GameScene, GameSceneScenarioStarter)) ||
                             isNerve(GET_NERVE(GameScene, GameScenePowerStarGet)) ||
                             isNerve(GET_NERVE(GameScene, GameSceneGrandStarGet))));
-    // The scene shows play, whatever is over it: the HDR calibration's reference stage is ready once it does.
+    // The scene shows play, whatever is over it.
     NebulaHost::gameContext(NEBULA_CONTEXT_SCENE_PLAY,
                             !MR::isActiveMoviePlayer() && isNerve(GET_NERVE(GameScene, GameSceneAction)) ? 1 : 0);
-    LightFunction::initLightRegisterAll();
+    Frame::startLights();
     CategoryList::execute(MR::DrawType_MiiFaceIcon);
     CategoryList::execute(MR::DrawType_MiiFaceNew);
     drawMirror();
@@ -529,6 +601,9 @@ void GameScene::calcAnim() {
 
     CategoryList::execute(MR::CalcAnimType_AnimParticleIgnorePause);
     luma::draw::view::mainCamera();  // a mod's main camera (draw.view main_eye) before the poses take it (one load with none)
+    if (luma::draw::view::mainWatchPos() != nullptr && MR::isExistMirrorCamera()) {
+        MR::getMirrorCamera()->movement();  // the mirror from the main camera as set again (M-056)
+    }
     SceneFunction::executeCalcViewAndEntryList();
     luma::draw::inst::frame();  // the mods' overrides onto this frame's materials and draw poses (one load with none)
 }
@@ -696,9 +771,16 @@ void GameScene::initEffect() {
     SceneFunction::initEffectSystem(512);
 }
 
+// The mirror's view drawn into the capture's own target, the picture the mirror materials read (IndDummy), when the
+// capture at the mirror's place would take it (FRAME-MODEL 2.15): the frame is neither drawn, copied nor cleared for it.
+// At another capture timing nothing takes the mirror's view, so it is not drawn.
 void GameScene::drawMirror() const {
-    if (isDrawMirror()) {
-        Frame::mirror(true);
+    if (!isDrawMirror()) {
+        return;
+    }
+    Frame::mirror(true);
+    const bool drawn = MR::beginCaptureScreenTargetIfAllow("Indirect");
+    if (drawn) {
         ModelSys::mViewRole = NEBULA_CAMERA_MIRROR;
         NebulaMtxCopy(MR::getMirrorCameraViewMtx(), ModelSys::mViewMtx);
         MR::loadProjectionMtx();
@@ -706,13 +788,12 @@ void GameScene::drawMirror() const {
         Frame::setPassAlpha(false);
         CategoryList::drawOpa(MR::DrawBufferType_MirrorMapObj);
         CategoryList::drawXlu(MR::DrawBufferType_MirrorMapObj);
-        CategoryList::execute(MR::DrawType_CaptureScreenIndirect);
-        Frame::mirror(false);
+        MR::endCaptureScreenTarget();
+    }
+    Frame::mirror(false);
+    if (drawn) {
         // The scene's view, not the mirror's under the scene's role: a draw before draw3D's own load is in the scene.
         MR::loadViewMtx();
-        MR::clearZBuffer();
-        NebulaColor8 c = {0, 0, 255, 0};
-        MR::fillScreen(c, true);
     }
 }
 
@@ -739,6 +820,7 @@ void GameScene::draw3D() const {
     MR::loadViewMtx();
     MR::loadProjectionMtx();
     MR::setDefaultViewportAndScissor();
+    Frame::sceneView();
     Frame::setPassAlpha(true);
     luma::draw::point(LUMA_DRAW_WORLD_BEFORE);  // the mods' world.before (one load with none)
     CategoryList::drawOpa(MR::DrawBufferType_ClippedMapParts);
@@ -800,6 +882,7 @@ void GameScene::draw2D() const {
     // The mod log's notice over the game and under the pause screens (and the settings menu, drawn later), so it never
     // covers a choice the player must read.
     if (MR::isExistSceneObj(SceneObj_GameSceneLayoutHolder)) {
+        NebulaModPanels::draw();  // the mods' corner panels, under the notice
         NebulaModLogNotice::draw();
     }
     CategoryList::execute(MR::DrawType_LayoutOnPause);
@@ -952,7 +1035,12 @@ bool GameScene::isDrawMirror() const {
         return false;
     }
 
-    return MR::isPlayerInAreaObj("MirrorArea");
+    if (!mMirrorAreasFound) {
+        mMirrorAreas = MR::getAreaObjManager("MirrorArea");
+        mMirrorAreasFound = true;
+    }
+    const MarioActor* pPlayer = MarioAccess::getPlayerActor();
+    return mMirrorAreas != nullptr && pPlayer != nullptr && mMirrorAreas->find_in(pPlayer->mPosition) != nullptr;
 }
 
 void GameScene::stageClear() {

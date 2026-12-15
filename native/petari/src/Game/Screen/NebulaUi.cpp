@@ -6,9 +6,11 @@
 #include "Game/Screen/LayoutCoreUtil.hpp"
 #include "Game/Screen/NebulaPaneKit.hpp"
 #include "Game/System/NebulaText.hpp"
+#include "Game/Util/MessageTag.hpp"
 #include "Game/Util/MessageUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
+#include "Game/Util/TextRunBuffer.hpp"
 #include "Game/Util/TextString.hpp"
 #include <cstdio>
 #include <Game/Ui/Layout.hpp>
@@ -27,12 +29,12 @@ namespace NebulaUi {
         pText->SetTextColor(1, color(bottom));
     }
 
-    NebulaColor16 tevColor(u32 rgba, bool alpha) {
-        NebulaColor16 c;
-        c.r = static_cast< s16 >((rgba >> 24) & 0xFF);
-        c.g = static_cast< s16 >((rgba >> 16) & 0xFF);
-        c.b = static_cast< s16 >((rgba >> 8) & 0xFF);
-        c.a = alpha ? static_cast< s16 >(rgba & 0xFF) : 0;
+    Ui::StageColor stageColor(u32 rgba, bool alpha) {
+        Ui::StageColor c;
+        c.r = static_cast< f32 >((rgba >> 24) & 0xFF) / 255.0f;
+        c.g = static_cast< f32 >((rgba >> 16) & 0xFF) / 255.0f;
+        c.b = static_cast< f32 >((rgba >> 8) & 0xFF) / 255.0f;
+        c.a = alpha ? static_cast< f32 >(rgba & 0xFF) / 255.0f : 0.0f;
         return c;
     }
 
@@ -42,13 +44,13 @@ namespace NebulaUi {
             return;
         }
         if (Ui::Material* pContent = pWindow->GetContentMaterial()) {
-            pContent->SetStageColor(0, tevColor(fill, false));
-            pContent->SetStageColor(1, tevColor(fill, true));
+            pContent->SetStageColor(0, stageColor(fill, false));
+            pContent->SetStageColor(1, stageColor(fill, true));
         }
         for (u32 i = 0; i < pWindow->mFrameNum; i++) {
             if (Ui::Material* pFrame = pWindow->GetFrameMaterial(i)) {
-                pFrame->SetStageColor(0, tevColor(ring, false));
-                pFrame->SetStageColor(1, tevColor(fill, true));
+                pFrame->SetStageColor(0, stageColor(ring, false));
+                pFrame->SetStageColor(1, stageColor(fill, true));
             }
         }
     }
@@ -69,7 +71,15 @@ namespace NebulaUi {
 
     void setText(TextBox* pText, const char16_t* pString) {
         if (pText != nullptr) {
-            LayoutCoreUtil::setTextBoxMessage(pText, pString);
+            TextRunBuffer text;
+            text.addUnits(pString);
+            LayoutCoreUtil::setTextBoxMessage(pText, text.view());
+        }
+    }
+
+    void setText(TextBox* pText, const TextRuns& rText) {
+        if (pText != nullptr) {
+            LayoutCoreUtil::setTextBoxMessage(pText, rText);
         }
     }
 
@@ -127,68 +137,66 @@ namespace NebulaUi {
 
     // `pSource` broken into lines at its spaces so that none runs wider than `limit`: the text writer alone breaks
     // anywhere, mid-word. A word wider than a line, and text written without spaces (Japanese, Chinese), keep the
-    // writer's breaks.
-    // A unit of text: one character, or a whole tag (0x1A, then its size in bytes in the next unit's low byte; its
-    // parameters may be zero).
-    s32 unitLength(const char16_t* p) {
-        if (*p == 0x1A && p[1] != 0) {
-            const s32 units = (p[1] & 0xFF) / 2;
-            return units > 0 ? units : 1;
+    // writer's breaks. The text is read into runs once (P-215): a word's tags are its records, bounded by the text's end.
+    void wrapWordRuns(TextRunBuffer* pOut, const TextRuns& rText, f32 limit, f32 (*pLineWidth)(void* pUser, const TextRuns& rLine),
+                      void* pUser) {
+        // The result holds the source's items, one break in place of each run of spaces; a line holds a word more.
+        TextRunBuffer& out = *pOut;
+        out.clear();
+        TextRunBuffer current;  // the result's last line
+        TextRunBuffer line;
+        TextRunReader reader(rText, TextRunReader::end(rText));
+        Ui::CharCode code = 0;
+        const MessageTagRecord* pTag = nullptr;
+        TextRunPos at = reader.GetPos();  // the place before item
+        TextRunReader::Item item = reader.Next(&code, &pTag);
+        while (item != TextRunReader::Item_End) {
+            const TextRunPos wordBegin = at;
+            while (item != TextRunReader::Item_End && !(item == TextRunReader::Item_Char && code == u' ')) {
+                at = reader.GetPos();
+                item = reader.Next(&code, &pTag);
+            }
+            const TextRunPos wordEnd = at;
+            // The line so far with the word added.
+            const bool started = current.view().mRunNum != 0;
+            line.assign(current);
+            if (started) {
+                line.addCode(u' ');
+            }
+            line.addRuns(rText, wordBegin, wordEnd);
+            if (pLineWidth(pUser, line.view()) > limit && started) {
+                out.addCode(u'\n');
+                current.clear();
+            } else if (started) {
+                out.addCode(u' ');
+                current.addCode(u' ');
+            }
+            out.addRuns(rText, wordBegin, wordEnd);
+            current.addRuns(rText, wordBegin, wordEnd);
+            while (item == TextRunReader::Item_Char && code == u' ') {
+                at = reader.GetPos();
+                item = reader.Next(&code, &pTag);
+            }
         }
-        return 1;
     }
 
-    void wrapWords(TextBox* pText, const char16_t* pSource, f32 limit, f32* pWidth, f32* pHeight) {
-        // The result holds the source's units, one break in place of each run of spaces; a line holds a word more.
-        const s32 sourceLength = static_cast< s32 >(MR::textLength(pSource));
-        const u32 room = static_cast< u32 >(sourceLength) + 3;
-        MR::Text16 outText;
-        MR::Text16 lineText;
-        char16_t* const out = outText.room(room);
-        char16_t* const line = lineText.room(room);
-        s32 length = 0;
-        s32 lineStart = 0;
-        s32 i = 0;
-        while (pSource[i] != 0) {
-            s32 end = i;
-            while (pSource[end] != 0 && pSource[end] != u' ') {
-                end += unitLength(&pSource[end]);
-            }
-            // A tag longer than the text left (a mod's text) ends at the text's end.
-            if (end > sourceLength) {
-                end = sourceLength;
-            }
-            // The line so far with the word added.
-            s32 n = 0;
-            for (s32 k = lineStart; k < length; k++) {
-                line[n++] = out[k];
-            }
-            if (length > lineStart) {
-                line[n++] = u' ';
-            }
-            for (s32 k = i; k < end; k++) {
-                line[n++] = pSource[k];
-            }
-            line[n] = 0;
-            setText(pText, line);
+    namespace {
+        // A line's drawn width in the box (its text set, measured without a limit).
+        f32 boxLineWidth(void* pUser, const TextRuns& rLine) {
+            TextBox* const pText = static_cast< TextBox* >(pUser);
+            setText(pText, rLine);
             f32 width, height;
             measure(pText, 4000.0f, &width, &height);
-            if (width > limit && length > lineStart) {
-                out[length++] = u'\n';
-                lineStart = length;
-            } else if (length > lineStart) {
-                out[length++] = u' ';
-            }
-            for (s32 k = i; k < end; k++) {
-                out[length++] = pSource[k];
-            }
-            i = end;
-            while (pSource[i] == u' ') {
-                i++;
-            }
+            return width;
         }
-        out[length] = 0;
-        setText(pText, out);
+    }  // namespace
+
+    void wrapWords(TextBox* pText, const char16_t* pSource, f32 limit, f32* pWidth, f32* pHeight) {
+        TextRunBuffer source;
+        source.addUnits(pSource);
+        TextRunBuffer out;
+        wrapWordRuns(&out, source.view(), limit, boxLineWidth, pText);
+        setText(pText, out.view());
         measure(pText, limit, pWidth, pHeight);
     }
 
@@ -205,9 +213,9 @@ namespace NebulaUi {
         if (pText == nullptr) {
             return;
         }
-        char16_t glyph[8] = {0};  // one picture font tag (3 units) and the terminator
-        MR::addPictureFontTag(glyph, code);
-        setText(pText, glyph);
+        TextRunBuffer glyph;
+        glyph.addTag(MessageTagGroup_Picture, static_cast< u16 >(code - '0'), nullptr, 0);
+        setText(pText, glyph.view());
         pText->SetFontSize(glyphFontSize(pText, size));
         pText->mCharSpace = 0.0f;
         setAnchor(pText, 4);
@@ -235,7 +243,7 @@ namespace NebulaUi {
     // its top, right and bottom the far edges); false when the picture cannot be read or holds no ink. A distance sheet
     // (Font::GetFieldRange) is larger than the glyph's sheet size, its texels finer; its edge is where the field crosses
     // one half between two texels' centres, as the GPU samples it. A picture's ink is a texel at a quarter or more.
-    bool glyphInkBox(const Ui::Font* pFont, u16 code, f32* pLeft, f32* pTop, f32* pRight, f32* pBottom) {
+    bool glyphInkBox(const Ui::Font* pFont, Ui::CharCode code, f32* pLeft, f32* pTop, f32* pRight, f32* pBottom) {
         Ui::Glyph glyph;
         pFont->GetGlyph(&glyph, code);
         const u8* pData = static_cast< const u8* >(glyph.pTexture);
@@ -320,10 +328,15 @@ namespace NebulaUi {
 
     bool inkOffset(const TextBox* pText, f32* pX, f32* pY, f32* pWidth, f32* pHeight) {
         const Ui::Font* pFont = pText->mpFont;
-        const char16_t* pString = pText->mTextBuf;
-        if (pFont == nullptr || pString == nullptr || pString[0] == 0 || pFont->GetWidth() <= 0 || pFont->GetHeight() <= 0) {
+        if (pFont == nullptr || pFont->GetWidth() <= 0 || pFont->GetHeight() <= 0) {
             return false;
         }
+        // The box's characters, its tags left out.
+        MR::Text16 plain;
+        if (MR::getPlainText(plain, pText->GetTextRuns()) == 0) {
+            return false;
+        }
+        const char16_t* const pString = plain.c_str();
         // The text's glyphs side by side as the writer sets them (its space between them), their ink boxes joined.
         const f32 scaleX = pText->mFontSize.width / pFont->GetWidth();
         const f32 scaleY = pText->mFontSize.height / pFont->GetHeight();
@@ -352,13 +365,18 @@ namespace NebulaUi {
         f32 right = -1e9f;
         f32 top = 1e9f;
         f32 bottom = -1e9f;
-        for (const char16_t* p = pString; *p != 0; p++) {
-            const Ui::CharWidths widths = pFont->GetCharWidths(static_cast< u16 >(*p));
-            if (p != pString) {
+        // The letters as code points (a surrogate pair is one).
+        Ui::CharStrmReader reader(&Ui::CharStrmReader::ReadNextCharUTF16);
+        reader.Set(pString);
+        bool first = true;
+        for (Ui::CharCode code = reader.Next(); code != 0; code = reader.Next()) {
+            const Ui::CharWidths widths = pFont->GetCharWidths(code);
+            if (!first) {
                 cursor += space;
             }
+            first = false;
             f32 l, t, r, b;
-            if (glyphInkBox(pFont, static_cast< u16 >(*p), &l, &t, &r, &b)) {
+            if (glyphInkBox(pFont, code, &l, &t, &r, &b)) {
                 left = cursor + widths.left + l < left ? cursor + widths.left + l : left;
                 right = cursor + widths.left + r > right ? cursor + widths.left + r : right;
                 top = t < top ? t : top;
@@ -383,10 +401,6 @@ namespace NebulaUi {
     f32 easeOut(f32 t) {
         const f32 u = 1.0f - clamp(t, 0.0f, 1.0f);
         return 1.0f - u * u * u;
-    }
-
-    u8 toAlpha(f32 a) {
-        return static_cast< u8 >(clamp(a, 0.0f, 1.0f) * 255.0f + 0.5f);
     }
 
     char16_t* append(char16_t* pDst, char16_t* pEnd, const char16_t* pSrc) {
@@ -453,6 +467,14 @@ namespace NebulaUi {
         return pPane;
     }
 
+    Pane* makeScreenRoot(Pane* pLayoutRoot, const char* pName) {
+        Pane* pPane = makeGroup(pLayoutRoot, pName);
+        if (pPane != nullptr) {
+            pPane->SetLocationAdjust(true);
+        }
+        return pPane;
+    }
+
     Picture* makePicture(Pane* pParent, const char* pName, Ui::TexMap* pTexture) {
         if (pTexture == nullptr) {
             return nullptr;
@@ -503,7 +525,7 @@ namespace NebulaUi {
             pChip->mLayers[layer] = pLayer;
             if (layer == LayerShadow) {
                 pLayer->mScale = Vec2f(1.07f, 1.1f);
-                pLayer->mAlpha = 128;
+                pLayer->SetAlphaByte(128);
             } else {
                 pLayer->mScale = Vec2f(cButtonGroup, cButtonGroup);
             }
@@ -564,17 +586,9 @@ namespace NebulaUi {
         }
     }
 
-    // The screen in screen units (LayoutAspect's canvas, its width made square).
-    void readScreen(f32* pScaleX, f32* pWidth, f32* pHeight) {
-        f32 canvasWidth = NebulaFrameClock::cLayoutWidth;
-        f32 canvasHeight = NebulaFrameClock::cScreenHeight;
-        if (MR::isScreen16Per9() && MR::getDisplay().wide) {
-            canvasWidth = MR::getDisplay().layout_width;
-            canvasHeight = NebulaFrameClock::cScreenHeight * MR::getDisplay().vertical_fit;
-        }
-        *pScaleX = MR::isScreen16Per9() ? 0.75f : 1.0f;
-        *pWidth = canvasWidth / *pScaleX;
-        *pHeight = canvasHeight;
+    void readScreen(f32* pWidth, f32* pHeight) {
+        *pWidth = MR::getLayoutCanvasWidth();
+        *pHeight = MR::getLayoutCanvasHeight();
     }
 
     static u32 sShown = 0;
@@ -594,11 +608,9 @@ namespace NebulaUi {
     // the scissor is in the frame's units: the layout's canvas spans the default viewport.
     void drawClipped(Pane* pPane, const Ui::DrawInfo& rDrawInfo, f32 left, f32 right, f32 top, f32 bottom) {
         const Mtx34f& rPlace = pPane->mpParent->mGlbMtx;
-        f32 scaleX;
-        f32 width;
+        f32 canvasWidth;
         f32 canvasHeight;
-        readScreen(&scaleX, &width, &canvasHeight);
-        const f32 canvasWidth = width * scaleX;
+        readScreen(&canvasWidth, &canvasHeight);
         const f32 x0f = (rPlace.mMtx[0][0] * left + rPlace.mMtx[0][3]) / canvasWidth + 0.5f;
         const f32 x1f = (rPlace.mMtx[0][0] * right + rPlace.mMtx[0][3]) / canvasWidth + 0.5f;
         const f32 y0f = 0.5f - (rPlace.mMtx[1][1] * top + rPlace.mMtx[1][3]) / canvasHeight;
@@ -610,8 +622,12 @@ namespace NebulaUi {
         if (x1 <= x0 || y1 <= y0) {
             return;
         }
-        Frame::setScissor(x0, y0, x1 - x0, y1 - y0);
+        Frame::View clipped = Frame::view();
+        clipped.scissor(x0, y0, x1 - x0, y1 - y0);
+        Frame::useView(clipped);
         pPane->Draw(rDrawInfo);
-        Frame::setScissor(0.0f, 0.0f, 1.0f, 1.0f);
+        Frame::View after = Frame::view();
+        after.scissor(0.0f, 0.0f, 1.0f, 1.0f);
+        Frame::useView(after);
     }
 };  // namespace NebulaUi

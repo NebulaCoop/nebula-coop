@@ -9,15 +9,13 @@ contentType: reference
 
 The `content.model` service puts your mod's cooked models on actors and changes models' materials and parts. For how models are made, see [Adding models](../../how-tos/adding-models.md).
 
+An attached model follows the actor's base, one of its joints, or its whole skeleton by joint name. You can show it, hide it or detach it, and list the player's parts.
+
 | Service | Version | Permission | C import | LumaScript |
 |---|---|---|---|---|
 | `content.model` | 1.1 | None | `LUMA_SERVICE(slot, "content.model", "1.1")` | `use svc.content.model` |
 
-The header is `native/include/luma_content_model.h`. In LumaScript, a service is called by the last part of its name, such as `model.` for `content.model`. Each function below shows its LumaScript form first and its C form second. For how the forms are made, see [Calling services](calling-services.md).
-
-### Details from the header
-
-LumaCore's content.model service: a model drawn with an actor of the game, following its base, one of its joints, or its whole skeleton by joint name; shown, hidden, detached; the player's parts listed. Import: `LUMA_SERVICE(slot, "content.model", "1.0")`.
+The header is `native/include/luma_content_model.h`. In LumaScript, a service is called by the last part of its name, such as `model.` for `content.model`. Each function below shows its LumaScript form first and its C form second. For how the forms are made, see [Calling services](calling-services.md). A C mod may import an earlier minor version when it calls only what that version has: each function says the version it needs when it is not 1.0.
 
 ## Limits and constants
 
@@ -53,8 +51,8 @@ Its size in version 1.0 is 24 bytes.
 
 | Name | Description |
 |---|---|
-| `uint32_t size` | Sizeof(`LumaPlayerPart`) as the mod was built. |
-| `const char* name` | "MarioHandR": the model, ObjectData/<name>.arc. |
+| `uint32_t size` | `sizeof(LumaPlayerPart)` as the mod was built. |
+| `const char* name` | "MarioHandR": the model, ObjectData/&lt;name&gt;.arc. |
 | `const char* joint` | The body's joint it is drawn at ("HandR"); "" for one drawn at the base. |
 
 ## `content.model` functions
@@ -64,7 +62,7 @@ In C, each function takes your mod (`const LumaMod* mod`) first. LumaScript pass
 ### `attach`
 
 ```lumascript
-model.attach(actor: LiveActor, model: model, follow: model.Follow, joint: text?, place: content.Place?) -> model.Model
+model.attach(actor: LiveActor, model: model, follow: model.Follow, joint: text?, place: model.Place?) -> model.Model
 ```
 
 ```c
@@ -99,11 +97,13 @@ Call it on the game thread. Shown (`on` true) or hidden (false); hidden with its
 
 ### `player_parts`
 
+```lumascript
+model.player_parts() -> list<model.PlayerPart>
+```
+
 ```c
 int32_t player_parts(const LumaMod* mod, LumaPlayerPart* parts, uint32_t count, uint32_t* total);
 ```
-
-Not callable from LumaScript.
 
 You can call it on any thread. The player's parts, the first `count` into `parts` (each one's size set by the mod; null when count is 0), and their number in *total (null: not wanted). `LUMA_OK`; a part's size below 1.0's, or a null parts with a count: `LUMA_E_ARGUMENT` (reported) (`Service.StructSize`).
 
@@ -119,7 +119,7 @@ int32_t set_param(const LumaMod* mod, LumaContentModel model, const char* materi
 
 Needs `content.model` 1.1 or later.
 
-Call it on the game thread. A parameter of a material shader: the attached model's material `material` takes `rgba` (four floats; a float parameter reads the first) as its parameter `param`, on this model only, until it is set again or a clip that moves that color plays. The cook names each parameter's place in <model>.params beside the model: places 0 to 2 hold -4 to 4, places 3 to 6 hold 0 to 1, both in 255ths; a value outside is held to them. `LUMA_OK`. A material or parameter the model's parameters lack, or a model that shows nothing: `LUMA_E_NOT_FOUND`, `Content.MissingParam` in the mod log. An ended handle: `LUMA_E_HANDLE` (reported); a null material, param or rgba, or a value that is not a number: `LUMA_E_ARGUMENT` (reported). Off the game thread: `LUMA_E_THREAD` (reported); while the game takes the mod out: `LUMA_E_CANCELLED`.
+Call it on the game thread. A parameter of a material shader: the attached model's material `material` takes `rgba` (four floats; a float parameter reads the first) as its parameter `param`, on this model only, until it is set again or a clip that moves that color plays. The cook names each parameter's place in &lt;model&gt;.params beside the model: places 0 to 2 hold -4 to 4, places 3 to 6 hold 0 to 1, both in 255ths; a value outside is held to them. `LUMA_OK`. A material or parameter the model's parameters lack, or a model that shows nothing: `LUMA_E_NOT_FOUND`, `Content.MissingParam` in the mod log. An ended handle: `LUMA_E_HANDLE` (reported); a null material, param or rgba, or a value that is not a number: `LUMA_E_ARGUMENT` (reported). Off the game thread: `LUMA_E_THREAD` (reported); while the game takes the mod out: `LUMA_E_CANCELLED`.
 
 ## Further reading
 

@@ -9,6 +9,8 @@ OUTPUT keeps SOURCE's line numbers.
 Beside OUTPUT: OUTPUT.rows (name, signature, kind, line of every row), OUTPUT.left (what got no row, and why) and
 OUTPUT.globals (the mangled name of every variable with external linkage SOURCE defines: gen_types.py gives a header's
 global a row only when some unit defines it), OUTPUT.types (this unit's part of the self-description) and
+OUTPUT.texts (N-4002: the text facts of each function with no row this unit sees defined that a text reaches: one
+a text is handed to, or one overriding another; gen_types.py's prove_text_in closes over them as over rows) and
 OUTPUT.functions (each row's facts, in the rows' order: gen_types.py merges them into luma_functions.json):
   {"name", "signature"}  the row, as OUTPUT.rows has it
   "kind"                 "free", "method", "static", "constructor" or "destructor"
@@ -189,6 +191,7 @@ def load(path):
     api.rangeStart = fn('clang_getRangeStart', CXSourceLocation, CXSourceRange)
     api.rangeEnd = fn('clang_getRangeEnd', CXSourceLocation, CXSourceRange)
     api.inMain = fn('clang_Location_isFromMainFile', c_int, CXSourceLocation)
+    api.inSystem = fn('clang_Location_isInSystemHeader', c_int, CXSourceLocation)
     api.expansion = fn('clang_getExpansionLocation', None, CXSourceLocation, POINTER(c_void_p), POINTER(c_uint),
                        POINTER(c_uint), POINTER(c_uint))
     api.spellingLocation = fn('clang_getSpellingLocation', None, CXSourceLocation, POINTER(c_void_p), POINTER(c_uint),
@@ -302,6 +305,9 @@ class Unit:
         self.rows = []
         self.facts = []  # per row, in order: (cursor, name, signature, kind)
         self.functions = []
+        self.text_calls = []  # N-4002: each function a text parameter is handed to (TextUses.call), as called
+        self.text_helpers = []  # N-4002: OUTPUT.texts
+        self.text_types = None  # N-4002: the types reader text_identity names a template instance's record with
         self.marks = {}
         self.left = []
         self.defines = set()
@@ -1263,7 +1269,89 @@ class Unit:
                 'name': name, 'signature': signature, 'kind': role, 'owner': owner,
                 'virtual': member and bool(api.isVirtual(cursor)), 'pure': member and bool(api.isPure(cursor)),
                 'const': role == 'method' and bool(api.isConst(cursor)), 'overrides': overrides,
-                'marks': self.marks_of(cursor)})
+                'marks': self.marks_of(cursor), 'texts': self.text_facts(cursor, types)})
+        self.text_helper_facts(types)
+
+    def text_helper_facts(self, types):
+        """N-4002: the text facts (text_facts) of each function with no row of this unit's that it sees defined and a
+        text may reach (OUTPUT.texts): each one a text is handed to (a header's inline function, a static one; and in
+        turn each one those hand it to), and each override defined outside this file (a header's): a call through its
+        base may reach it, so prove_text_in reads it as one of the base's overriders. A class template's own functions
+        are not read (their instances are), nor a system header's (the C library's: TEXT_READERS knows those it may
+        read)."""
+        api = self.api
+        seen = {(name, signature) for _, name, signature, _ in self.facts}
+        found = []
+
+        def overrides(cursor):
+            for child in self.children(cursor):
+                if child.kind in (K_METHOD, K_DESTRUCTOR):
+                    if api.isVirtual(child) and api.isDefinition(child) and not self.in_main(child):
+                        found.append(child)
+                elif child.kind in SCOPES and not api.inSystem(api.location(child)):
+                    scope = self.scope(child)
+                    if scope is not None and not (scope and scope[0][0] == 'std'):
+                        overrides(child)
+
+        overrides(api.cursor(self.tu))
+        done = 0
+        while True:
+            todo = [api.definition(c) for c in self.text_calls[done:]] + found
+            done, found = len(self.text_calls), []
+            if not todo:
+                return
+            for body in todo:
+                if api.isNull(body) or not api.isDefinition(body) or api.inSystem(api.location(body)):
+                    continue
+                ident = self.text_identity(body)
+                if ident is None or ident in seen:
+                    continue
+                seen.add(ident)
+                texts = self.text_facts(body, types)
+                if texts is not None:
+                    self.text_helpers.append({'name': ident[0], 'signature': ident[1], 'texts': texts})
+
+    def text_identity(self, cursor):
+        """identity(), or for a member function of a class template's instance (no row; the text proof follows its
+        instantiated body, as libclang gives it) the instance's name in the types file and identity_signature()."""
+        known = self.identity(cursor)
+        if known is not None or self.text_types is None:
+            return known
+        api = self.api
+        parent = api.semanticParent(cursor)
+        if parent.kind not in (K_STRUCT, K_UNION, K_CLASS) or api.isNull(api.specialized(parent)):
+            return None
+        record = self.text_types.name(parent)
+        rest = self.identity_signature(cursor)
+        return (f'{record}::{self.string(api.spelling(cursor))}', rest) if record and rest else None
+
+    def text_facts(self, cursor, types):
+        """N-4002: None for a row with no `const char *` parameter; else {"params": TextUses' facts, "bases": every
+        function it overrides, through every level ([name, signature]; gen_types.py's prove_text_in reads a call
+        through any of them as able to reach this one)."""
+        self.text_types = types
+        params = TextUses(self, cursor).facts()
+        if all(p is None for p in params):
+            return None
+        api = self.api
+        bases, seen, todo = [], set(), [cursor]
+        while todo:
+            found, count = POINTER(CXCursor)(), c_uint()
+            api.overridden(todo.pop(), byref(found), byref(count))
+            for i in range(count.value):
+                base = CXCursor.from_buffer_copy(found[i])
+                known = self.identity(base)
+                if known is None:
+                    record = types.name(api.semanticParent(base))
+                    rest = self.identity_signature(base)
+                    known = (f'{record}::{self.string(api.spelling(base))}', rest) if record and rest else None
+                if known is not None and known not in seen:
+                    seen.add(known)
+                    bases.append(list(known))
+                todo.append(base)
+            if count.value:
+                api.disposeOverridden(found)
+        return {'params': params, 'bases': bases}
 
     # Places (docs/modding/concepts/the-game-description.md; the cook reads a stage's placement arguments by name): what
     # each function this unit gives a row does with a placement iterator, read from its body, nothing matched by name:
@@ -1308,7 +1396,9 @@ class Unit:
     # without a test is `deref`; one it gives back is `returned`; one it tests first (compares, a condition, an earlier
     # `if (...) return;` that names it) is `tested`. A use the rules do not place is `deref`: the pass marks more, never
     # less. gen_types.py closes these over the whole game (needs, null_when).
-    #   calls  [{"name", "signature", "use", "line"}]: each callee with a row, once per use
+    #   calls  [{"name", "signature", "use", "line", "guards"}]: each callee with a row, once per use and guards; guards
+    #          (left out when none): the ids of the scene objects a test of MR::isExistSceneObj (or of the object) on the
+    #          way to the call names, as for a root's `checked`
     #   roots  [{"id", "use", "checked", "line"}]: each MR::getSceneObj<T>(id), by the id's enum constant without
     #          SceneObj_; checked: under a test of MR::isExistSceneObj with the same id
     def needs_facts(self):
@@ -1318,7 +1408,8 @@ class Unit:
             Needs(self, calls, roots, made).go(cursor, [])
             self.needs.append({
                 'name': name, 'signature': signature,
-                'calls': [{'name': n, 'signature': sg, 'use': u, 'line': ln} for (n, sg, u), ln in calls.items()],
+                'calls': [dict({'name': n, 'signature': sg, 'use': u, 'line': ln}, **({'guards': list(g)} if g else {}))
+                          for (n, sg, u, g), ln in calls.items()],
                 'roots': [{'id': i, 'use': u, 'checked': c, 'line': ln} for (i, u, c), ln in roots.items()],
                 'made': [{'id': i, 'line': ln} for i, ln in made.items()]})
 
@@ -1523,12 +1614,35 @@ class Unit:
         """Each LUMA_ mark bound to the parameter it is written in: after the function's name or the previous
         parameter, up to the end of this one (`LUMA_OUT Vec3f* p`, `const LUMA_OUT Vec3f* p`); checked; merged over a
         function's declarations, an unmarked parameter taking the marked one's. self.marks: hash of a canonical
-        declaration -> [(canonical, one entry per parameter)]. Stops, naming the file and line, on a mark that marks no
-        parameter, a mark of the wrong form, or two declarations marking one parameter differently."""
+        declaration -> [(canonical, one entry per parameter)]. A mark written before a field (after the previous member,
+        up to the field's name: `LUMA_NULLABLE LiveActor* mHost;`) is the field's (N-4004): self.field_marks, the
+        (file, offset of the name) of each field marked LUMA_NULLABLE. Stops, naming the file and line, on a mark that
+        marks no parameter or field, a mark of the wrong form, or two declarations marking one parameter differently."""
         api = self.api
         self.marks = {}
+        self.field_marks = set()
+        found = self.mark_expansions()
+        if not found:
+            return
+        starts = {file: [m[0] for m in marks] for file, marks in found.items()}
+        bound = set()
+        self.bind_field_marks(api.cursor(self.tu), found, bound)
+        self.bind_parameter_marks(found, starts, bound)
+
+    def read_field_marks(self):
+        """gen_types.py's header pass: the fields' marks only (read_marks' self.field_marks); a function's marks are the
+        unit pass's, which sees each template's instances."""
+        self.field_marks = set()
+        found = self.mark_expansions()
+        if found:
+            self.bind_field_marks(self.api.cursor(self.tu), found, set())
+
+    def mark_expansions(self):
+        """Every LUMA_ mark the unit writes, checked as LumaMarks.hpp's and written outside a macro: file -> [(start, end,
+        line, name, argument)], in the order written."""
+        api = self.api
         self.marks_in_macros()
-        found = {}  # file -> [(start, end, line, name, argument)], in the order written
+        found = {}
         texts = {}
         for c in self.children(api.cursor(self.tu)):
             if c.kind != K_MACRO_EXPANSION:
@@ -1557,12 +1671,12 @@ class Unit:
                     sys.exit(f'instrument.py: {where}: {name} is written "{written}": one argument in parentheses')
                 argument = match.group(1)
             found.setdefault(file, []).append((start, end, line, name, argument))
-        if not found:
-            return
         for marks in found.values():
             marks.sort()
-        starts = {file: [m[0] for m in marks] for file, marks in found.items()}
-        bound = set()
+        return found
+
+    def bind_parameter_marks(self, found, starts, bound):
+        api = self.api
         templates = []  # (file, start, end) of each function template's declaration
         for d in self.declarations(api.cursor(self.tu), []):
             if d.kind == K_FUNCTION_TEMPLATE:
@@ -1623,8 +1737,52 @@ class Unit:
                 where = f'{self.file_name(file)}:{line}'
                 if any(f == file and s <= start < e for f, s, e in templates):
                     sys.exit(f'instrument.py: {where}: {name} is on a function template: no row carries its marks')
-                sys.exit(f'instrument.py: {where}: {name} marks no parameter (a mark is written before a parameter\'s '
-                         'type in a function\'s declaration)')
+                sys.exit(f'instrument.py: {where}: {name} marks no parameter or field (a mark is written before a '
+                         'parameter\'s type in a function\'s declaration, or a field\'s)')
+
+    def bind_field_marks(self, cursor, found, bound):
+        """The marks written before a field: after the previous member (or the record's name), up to the field's name.
+        A field takes LUMA_NULLABLE only, on a pointer: the game reads it only after testing it, so a mod may store null
+        there (the compiler's field rule, M-123)."""
+        api = self.api
+        for c in self.children(cursor):
+            if c.kind in (K_STRUCT, K_UNION, K_CLASS, K_CLASS_TEMPLATE, K_CLASS_PARTIAL):
+                file, low, _ = self.spelled(api.location(c))
+                for member in self.children(c):
+                    if member.kind == K_FIELD:
+                        at_file, at, line = self.spelled(api.location(member))
+                        if at_file == file and file in found:
+                            names = [m for m in found[file] if low <= m[0] and m[1] <= at and (file, m[0]) not in bound]
+                            if names:
+                                self.field_mark(c, member, names, file, line)
+                                bound.update((file, m[0]) for m in names)
+                    end_file, end, _ = self.spelled(api.rangeEnd(api.extent(member)))
+                    if end_file == file:
+                        low = max(low, end)
+                self.bind_field_marks(c, found, bound)
+            elif c.kind in SCOPES:
+                self.bind_field_marks(c, found, bound)
+
+    def field_mark(self, record, member, names, file, line):
+        api = self.api
+        where = f'{self.file_name(file)}:{names[0][2]}'
+        field = f'{self.string(api.spelling(record))}::{self.string(api.spelling(member))}'
+        written = [m[3] for m in names]
+        if any(name != 'LUMA_NULLABLE' for name in written):
+            other = next(name for name in written if name != 'LUMA_NULLABLE')
+            sys.exit(f'instrument.py: {where}: {other} on the field {field}: a field takes LUMA_NULLABLE only')
+        if len(written) > 1:
+            sys.exit(f'instrument.py: {where}: LUMA_NULLABLE twice on the field {field}')
+        declared = api.type(member)
+        if api.canonical(declared).kind != T_POINTER:
+            sys.exit(f'instrument.py: {where}: LUMA_NULLABLE on the field {field} of type '
+                     f'{self.string(api.typeSpelling(declared))}: a field mark takes a pointer')
+        self.field_marks.add((self.file_name(file), self.spelled(api.location(member))[1]))
+
+    def field_nullable(self, member):
+        """Whether a field (any instance's: its location is the declaration's) is marked LUMA_NULLABLE."""
+        file, at, _ = self.spelled(self.api.location(member))
+        return bool(file) and (self.file_name(file), at) in getattr(self, 'field_marks', ())
 
     def marks_in_macros(self):
         """Stops on a #define whose own text names a mark (`#define OUT_VEC LUMA_OUT Vec3f*`): the preprocessing record
@@ -1852,6 +2010,7 @@ class Unit:
         write_if_changed(output + '.types', (json.dumps(self.types_part, ensure_ascii=False) + '\n').encode('utf-8'))
         write_if_changed(output + '.rows', ('\n'.join(self.rows) + '\n' if self.rows else '').encode())
         write_if_changed(output + '.functions', (json.dumps(self.functions, ensure_ascii=False) + '\n').encode('utf-8'))
+        write_if_changed(output + '.texts', (json.dumps(self.text_helpers, ensure_ascii=False) + '\n').encode('utf-8'))
         write_if_changed(output + '.places', (json.dumps(self.places_part, ensure_ascii=False) + '\n').encode('utf-8'))
         write_if_changed(output + '.needs', (json.dumps(self.needs, ensure_ascii=False) + '\n').encode('utf-8'))
         write_if_changed(output + '.left', ('\n'.join(self.left) + '\n' if self.left else '').encode())
@@ -1934,6 +2093,28 @@ class Needs:
                             return True
         return False
 
+    def guards(self, stack):
+        """The scene objects tested on the way here, by the places `guarded` reads: their ids, sorted."""
+        unit = self.unit
+        found = set()
+
+        def named(cond):
+            found.update(s[1] for s in self.mentions(cond) if s[0] == 'root' and s[1] != '?')
+
+        for depth in range(len(stack) - 1, 0, -1):
+            node, index = stack[depth - 1]
+            if node.kind in (K_IF_STMT, K_WHILE, K_FOR, K_CONDITIONAL) and index > 0:
+                kids = unit.children(node)
+                if kids:
+                    named(kids[0])
+            elif node.kind == K_COMPOUND:
+                for earlier in unit.children(node)[:index]:
+                    if earlier.kind == K_IF_STMT:
+                        parts = unit.children(earlier)
+                        if len(parts) >= 2 and unit.leaves(parts[1]):
+                            named(parts[0])
+        return tuple(sorted(found))
+
     def use(self, stack):
         """How the expression at the top of `stack` is used: 'deref', 'returned', 'tested', or ('local', hash) for a
         local it is stored in; 'deref' when no rule places it. stack: [(cursor, index of the child on the path)]."""
@@ -1980,7 +2161,7 @@ class Needs:
             return
         if use == 'deref' and self.guarded(subject, stack):
             use = 'tested'
-        self.calls.setdefault((subject[1], subject[2], use), line)
+        self.calls.setdefault((subject[1], subject[2], use, self.guards(stack)), line)
 
     def go(self, node, stack):
         api, unit = self.api, self.unit
@@ -2004,6 +2185,424 @@ class Needs:
             if child.kind != K_LAMBDA:
                 self.go(child, stack)
             stack.pop()
+
+# N-4002: which `const char *` parameters a function reads during the call only. Per row, per text parameter: where
+# the function lets the address out of the call ("escape", its first place), and each callee parameter it hands the
+# address to ("passes"); gen_types.py's prove_text_in closes these over the game. A use reads when it dereferences,
+# compares or tests the address; a local copy, a pointer derived from it (p + n, ++p, &p[i], strchr's result) and a
+# ?: branch are followed to their own uses; a call hands it on to the callee's parameter. Anything else lets it out: kept
+# in a member, a global, a static local or an initializer list, returned, captured by a lambda, cast to a number, its
+# address taken, or given to a call through a function pointer or past a C library variadic function's named parameters
+# (TEXT_READERS names those that read them).
+# A variadic function's `...` (one more entry, after the declared parameters) and a va_list parameter are proven the same
+# way (TextUses.use_list): the va_list that va_start fills, and a va_list parameter, may be read by va_start, va_end and
+# va_copy (a local copy is followed), read one value at a time by va_arg (a pointer is followed as a text is; a number
+# is read; anything else lets it out) and handed to a callee's va_list parameter. A text given past a game variadic
+# function's named parameters is handed to its `...`.
+U_POST_INC, U_POST_DEC, U_PRE_INC, U_PRE_DEC, U_ADDR_OF = 1, 2, 3, 4, 5
+B_ADD, B_SUB, B_COMMA = 6, 7, 33
+B_READS = (10, 11, 12, 13, 14, 15, 16, 20, 21)  # <=>, <, >, <=, >=, ==, !=, &&, ||
+T_CHARS = (4, 13)  # Char_U, Char_S: plain char
+SC_NONE, SC_AUTO, SC_REGISTER = 1, 6, 7
+# Every scalar a va_list may give (TextUses): bool, the character, integer and floating types; an enum. Its own name:
+# T_NUMBERS above is the narrower set a parameter mark takes (markable), which this must not replace.
+T_SCALARS = tuple(range(3, 24)) + (106,)
+LIST_MARKERS = ('__builtin_va_start', '__builtin_va_end')  # read the list (va_start fills it, va_end ends it)
+# C library functions whose result points into a text argument: (argument index), followed as the text is.
+TEXT_DERIVED = {'strchr': 0, 'strrchr': 0, 'strstr': 0, 'strpbrk': 0}
+# C library number readers (text, end, ...): the text is read when the end pointer given is null; any other end gets an
+# address into the text, which is let out.
+TEXT_NUMBERS = ('strtol', 'strtoul', 'strtoll', 'strtoull', 'strtof', 'strtod', 'strtold')
+# Standard algorithms that call the function object they are given during the call only and keep no copy of it past
+# their return: a lambda given straight to one is read as part of the function that writes it (TextUses.transient_lambda).
+STD_CALLS_ONLY = ('find_if', 'find_if_not', 'any_of', 'all_of', 'none_of', 'count_if', 'for_each', 'remove_if',
+                  'sort', 'stable_sort', 'lower_bound', 'upper_bound', 'equal_range', 'binary_search', 'partition',
+                  'min_element', 'max_element')
+# N-1093: the function pointers of the host's tables (nebula_game_api.h, luma_service_provider.h) whose every implementation
+# only reads a text argument during the call, by "Struct::field" (gen_types.py TEXT_READERS gives each its indexes).
+# Checked against the code: asset_find, asset_find_game and asset_added_child (host_main.cpp svc_asset_*) look the path up
+# as a std::string_view; achievement (svc_achievement) finds and unlocks by std::string_view; movie_frame
+# (RenderCore::attach_movie_frame) copies the name into its mark; copy_text copies the mod's text into the caller's buffer
+# (luma_service_provider.h luma_text_in); report (LumaServices.cpp kernelReport, LumaLoader.cpp record) compares the place
+# and the arguments and keeps its own copies (keepText, the mod log's entry); unknown_mod (kernelUnknownMod, sayCounted)
+# hashes the place and logs it.
+TEXT_FIELDS = ('NebulaHostServices::asset_find', 'NebulaHostServices::asset_find_game',
+               'NebulaHostServices::asset_added_child', 'NebulaHostServices::achievement',
+               'NebulaHostServices::movie_frame', 'LumaServiceKernel::copy_text', 'LumaServiceKernel::report',
+               'LumaServiceKernel::unknown_mod')
+
+
+class TextUses:
+    """One row's walk for N-4002 (Unit.text_facts)."""
+
+    def __init__(self, unit, function):
+        self.unit, self.api, self.function = unit, unit.api, function
+        self.params = {}  # a parameter's hash -> [(its cursor, index)]
+        self.aliases = {}  # a local's hash -> [(its cursor, the text parameters' indexes it may hold)]
+
+    def is_text(self, cxtype):
+        api = self.api
+        t = api.canonicalType(cxtype)
+        if t.kind != T_POINTER:
+            return False
+        pointee = api.pointeeType(t)
+        return api.canonicalType(pointee).kind in T_CHARS and bool(api.isConstType(pointee))
+
+    def is_list(self, cxtype):
+        return self.unit.type_text(cxtype) == 'va_list'
+
+    def bare_type(self, cxtype):
+        """A type's canonical spelling without its own const (a record's, written in front; a pointer's is after `*`, and
+        a `const` in front of one is its pointee's)."""
+        canonical = self.api.canonicalType(cxtype)
+        text = self.unit.string(self.api.typeSpelling(canonical))
+        if canonical.kind != T_POINTER and text.startswith('const '):
+            return text[len('const '):]
+        return text
+
+    def list_local(self, cursor):
+        """A non-static local va_list of this function (whatever the compiler's va_list type is)."""
+        api = self.api
+        if cursor.kind != K_VAR or not self.is_list(api.type(cursor)):
+            return False
+        if api.storageClass(cursor) not in (SC_NONE, SC_AUTO, SC_REGISTER) or api.tlsKind(cursor):
+            return False
+        return bool(api.equalCursors(api.semanticParent(cursor), self.function))
+
+    def facts(self):
+        """[None or {"escape": "line: why" or None, "passes": [[name, signature, index, line]]}] per parameter, a
+        va_list parameter's with "list": "va_list"; a variadic function's has one more, its `...` ("list": "...")."""
+        api = self.api
+        count = max(api.numArgs(self.function), 0)
+        self.dots = count if api.variadic(api.type(self.function)) else None
+        texts = [None] * (count + (self.dots is not None))
+        for i in range(count):
+            p = api.argument(self.function, i)
+            if self.is_text(api.type(p)):
+                texts[i] = {'escape': None, 'passes': []}
+                self.params.setdefault(api.hashCursor(p), []).append((p, i))
+            elif self.is_list(api.type(p)):
+                texts[i] = {'escape': None, 'passes': [], 'list': 'va_list'}
+                self.params.setdefault(api.hashCursor(p), []).append((p, i))
+        if self.dots is not None:
+            texts[self.dots] = {'escape': None, 'passes': [], 'list': '...'}
+        if all(t is None for t in texts):
+            return texts
+        # The locals that may hold a text parameter, to a fixed point (a copy made after its use in a loop), then the uses.
+        while True:
+            held = sum(len(ix) for bucket in self.aliases.values() for _, ix in bucket)
+            self.texts = None
+            self.walk(self.function, [], False)
+            if sum(len(ix) for bucket in self.aliases.values() for _, ix in bucket) == held:
+                break
+        self.texts = texts
+        self.walk(self.function, [], False)
+        for t in texts:
+            if t is not None:
+                t['passes'] = sorted({tuple(p) for p in t['passes']}, key=lambda p: (p[3], p[0], p[1], p[2]))
+                t['passes'] = [list(p) for p in t['passes']]
+        return texts
+
+    def held(self, ref):
+        """The text parameters' indexes a reference names: a parameter's own, or those a local holds."""
+        api = self.api
+        target = api.referenced(ref)
+        if api.isNull(target):
+            return set()
+        key = api.hashCursor(target)
+        found = set()
+        for c, i in self.params.get(key, []):
+            if api.equalCursors(c, target):
+                found.add(i)
+        for c, ix in self.aliases.get(key, []):
+            if api.equalCursors(c, target):
+                found.update(ix)
+        return found
+
+    def hold(self, local, indexes):
+        api = self.api
+        bucket = self.aliases.setdefault(api.hashCursor(local), [])
+        for c, ix in bucket:
+            if api.equalCursors(c, local):
+                ix.update(indexes)
+                return
+        bucket.append((local, set(indexes)))
+
+    def walk(self, node, stack, in_lambda):
+        unit = self.unit
+        for i, child in enumerate(unit.children(node)):
+            stack.append((node, i))
+            if child.kind == K_CALL and self.dots is not None and self.api.numArgs(child) >= 1:
+                # va_start(list, last): the local va_list holds the `...` from here.
+                target = self.api.referenced(child)
+                if not self.api.isNull(target) and unit.string(self.api.spelling(target)) == '__builtin_va_start':
+                    list_ref = unit.bare(self.api.argument(child, 0))
+                    local = self.api.referenced(list_ref) if list_ref.kind == K_DECL_REF_EXPR else None
+                    if local is not None and not self.api.isNull(local) and self.list_local(local):
+                        self.hold(local, {self.dots})
+            if child.kind == K_DECL_REF_EXPR:
+                indexes = self.held(child)
+                if indexes:
+                    self.note(indexes, self.use(stack + [(child, -1)], in_lambda), unit.line(child))
+            self.walk(child, stack, in_lambda or child.kind == K_LAMBDA and not self.transient_lambda(stack))
+            stack.pop()
+
+    def transient_lambda(self, stack):
+        """Whether the lambda just entered (stack's top child) is given straight to a standard algorithm that calls it
+        during the call and keeps no copy (STD_CALLS_ONLY): its body is then read as part of this function's (N-1093)."""
+        api, unit = self.api, self.unit
+        at = len(stack) - 1
+        while at >= 0 and (stack[at][0].kind in (K_UNEXPOSED_EXPR, K_PAREN) or stack[at][0].kind in K_CASTS):
+            at -= 1
+        if at < 0 or stack[at][0].kind != K_CALL:
+            return False
+        target = api.referenced(stack[at][0])
+        if api.isNull(target) or target.kind not in FUNCTIONS:
+            return False
+        scope = unit.scope(target)
+        names = [name for name, _, _ in scope] if scope is not None else []
+        # std, or one of its inline namespaces (libc++'s __1, Android's __ndk1).
+        return bool(names) and names[0] == 'std' and all(n.startswith('__') for n in names[1:]) and \
+            unit.string(api.spelling(target)) in STD_CALLS_ONLY
+
+    def note(self, indexes, use, line):
+        if use[0] == 'alias':
+            self.hold(use[1], indexes)
+            return
+        if self.texts is None or use[0] == 'read':
+            return
+        for i in indexes:
+            t = self.texts[i]
+            if use[0] == 'pass':
+                t['passes'].append([use[1], use[2], use[3], line])
+            elif t['escape'] is None:
+                t['escape'] = f'{line}: {use[1]}'
+
+    def local(self, cursor):
+        """A non-static local variable or parameter of this function holding a pointer."""
+        api = self.api
+        if cursor.kind not in (K_VAR, K_PARM) or api.canonicalType(api.type(cursor)).kind != T_POINTER:
+            return False
+        if cursor.kind == K_VAR and (api.storageClass(cursor) not in (SC_NONE, SC_AUTO, SC_REGISTER) or api.tlsKind(cursor)):
+            return False
+        return bool(api.equalCursors(api.semanticParent(cursor), self.function))
+
+    def use(self, path, in_lambda):
+        """How the address at the top of `path` is used: ('read',), ('alias', local), ('pass', name, signature, index)
+        or ('escape', why). path: [(cursor, index of the child on the path)]."""
+        api, unit = self.api, self.unit
+        if in_lambda:
+            return ('escape', 'used in a lambda')
+        if path[-1][0].kind == K_DECL_REF_EXPR and self.is_list(api.type(path[-1][0])):
+            return self.use_list(path)
+        at = len(path) - 1
+        while True:
+            if at == 0:
+                return ('escape', 'used where no rule reads it')
+            parent, index = path[at - 1]
+            kind = parent.kind
+            if kind in (K_UNEXPOSED_EXPR, K_PAREN) or kind in K_CASTS:
+                t = api.canonicalType(api.type(parent)).kind
+                if t == T_POINTER or kind == K_PAREN:
+                    at -= 1
+                    continue
+                if t == T_BOOL:
+                    return ('read',)
+                return ('escape', 'converted to ' + unit.string(api.typeSpelling(api.type(parent))))
+            if kind == K_CONDITIONAL:
+                if index == 0:
+                    return ('read',)
+                at -= 1
+                continue
+            if kind == K_ARRAY_SUBSCRIPT or kind == K_UNARY_OPERATOR and api.unaryKind(parent) == U_DEREF:
+                # A character read, or (under &) an address into the text.
+                up = at - 1
+                while up > 0 and path[up - 1][0].kind == K_PAREN:
+                    up -= 1
+                if up > 0 and path[up - 1][0].kind == K_UNARY_OPERATOR and api.unaryKind(path[up - 1][0]) == U_ADDR_OF:
+                    at = up - 1
+                    continue
+                return ('read',)
+            if kind == K_UNARY_OPERATOR:
+                op = api.unaryKind(parent)
+                if op == U_LNOT:
+                    return ('read',)
+                if op in (U_POST_INC, U_POST_DEC, U_PRE_INC, U_PRE_DEC):
+                    at -= 1
+                    continue
+                return ('escape', 'its address taken' if op == U_ADDR_OF else 'used by an operator')
+            if kind == K_BINARY:
+                op = api.binaryKind(parent)
+                if op in B_READS:
+                    return ('read',)
+                if op in (B_ADD, B_SUB):
+                    if api.canonicalType(api.type(parent)).kind == T_POINTER:
+                        at -= 1
+                        continue
+                    return ('read',)
+                if op == B_COMMA:
+                    if index == 0:
+                        return ('read',)
+                    at -= 1
+                    continue
+                if op == B_ASSIGN:
+                    if index == 0:
+                        return ('read',)  # the local itself given another address
+                    left = unit.bare(unit.children(parent)[0])
+                    target = api.referenced(left) if left.kind == K_DECL_REF_EXPR else None
+                    if target is not None and not api.isNull(target) and self.local(target):
+                        return ('alias', target)
+                    return ('escape', 'stored')
+                return ('escape', 'used by an operator')
+            if kind == K_COMPOUND_ASSIGN:
+                return ('read',)
+            if kind in (K_IF_STMT, K_WHILE) and index == 0 or kind == K_DO and index == 1 or kind in (K_FOR, K_COMPOUND):
+                return ('read',)
+            if kind == K_VAR:
+                if self.local(parent):
+                    return ('alias', parent)
+                return ('escape', 'kept in ' + unit.string(api.spelling(parent)))
+            if kind == K_RETURN:
+                return ('escape', 'returned')
+            if kind == K_CALL:
+                found = self.call(parent, path[at][0])
+                if found == 'derived':
+                    at -= 1
+                    continue
+                return found
+            if kind == K_INIT_LIST:
+                return ('escape', 'kept in an initializer list')
+            if kind in FUNCTIONS:
+                return ('escape', 'kept by a member initializer')
+            return ('escape', 'used where no rule reads it')
+
+    def use_list(self, path):
+        """How a va_list that holds texts (the `...`, a va_list parameter) at the top of `path`, a reference to it, is
+        used: ('read',), ('alias', local), ('pass', ...) or ('escape', why); see the rule's comment above."""
+        api, unit = self.api, self.unit
+        own = self.bare_type(api.type(path[-1][0]))
+        at = len(path) - 1
+        while True:
+            if at == 0:
+                return ('escape', 'a va_list used where no rule reads it')
+            parent, index = path[at - 1]
+            kind = parent.kind
+            if kind == K_PAREN or (kind == K_UNEXPOSED_EXPR or kind in K_CASTS) and (
+                    self.is_list(api.type(parent)) or self.bare_type(api.type(parent)) == own):
+                # The list itself: as written, decayed to a pointer, or made const (a struct va_list about to be copied).
+                at -= 1
+                continue
+            if kind == K_UNEXPOSED_EXPR and at == len(path) - 1 and not unit.string(api.spelling(parent)):
+                # va_arg(list, T) (clang's VAArgExpr, whose operand is the list's name; a conversion of a name is
+                # spelled with the name): one value read from the list.
+                t = api.canonicalType(api.type(parent)).kind
+                if t == T_POINTER:
+                    return self.use(path[:at - 1] + [(parent, -1)], False)
+                if t in T_SCALARS:
+                    return ('read',)
+                return ('escape', 'read from a va_list as ' + unit.string(api.typeSpelling(api.type(parent))))
+            if kind == K_CALL:
+                target = api.referenced(parent)
+                spelling = '' if api.isNull(target) else unit.string(api.spelling(target))
+                n = max(api.numArgs(parent), 0)
+                j = next((j for j in range(n) if api.equalCursors(api.argument(parent, j), path[at][0])), None)
+                if spelling in LIST_MARKERS and j == 0:
+                    return ('read',)
+                if spelling == '__builtin_va_copy' and j is not None:
+                    if j == 0:
+                        return ('read',)  # the copy's destination given a new list
+                    dest = unit.bare(api.argument(parent, 0))
+                    local = api.referenced(dest) if dest.kind == K_DECL_REF_EXPR else None
+                    if local is not None and not api.isNull(local) and self.list_local(local):
+                        return ('alias', local)
+                    return ('escape', 'copied into a va_list that is not a local')
+                if not api.isNull(target) and target.kind == K_CONSTRUCTOR and self.is_list(api.type(parent)):
+                    at -= 1  # a copy of the list (a va_list that is a struct, given by value)
+                    continue
+                return self.call(parent, path[at][0])
+            if kind == K_VAR:
+                if self.list_local(parent):
+                    return ('alias', parent)
+                return ('escape', 'kept in ' + unit.string(api.spelling(parent)))
+            if kind == K_RETURN:
+                return ('escape', 'returned')
+            return ('escape', 'a va_list used where no rule reads it')
+
+    def span(self, cursor):
+        """(file, start, end) where an expression is, as expanded; None when unknown."""
+        api = self.api
+        extent = api.extent(cursor)
+        ends = []
+        for location in (api.rangeStart(extent), api.rangeEnd(extent)):
+            file, line, column, offset = c_void_p(), c_uint(), c_uint(), c_uint()
+            api.expansion(location, byref(file), byref(line), byref(column), byref(offset))
+            ends.append((file.value, offset.value))
+        if ends[0][0] is None or ends[0][0] != ends[1][0]:
+            return None
+        return ends[0][0], ends[0][1], ends[1][1]
+
+    @staticmethod
+    def holds(outer, inner):
+        return outer is not None and outer[0] == inner[0] and outer[1] <= inner[1] and inner[2] <= outer[2] and outer[1] < outer[2]
+
+    def call(self, call, argument):
+        """The use of `argument`, one of `call`'s arguments: ('pass', ...), 'derived' (the result points into it), or
+        ('escape', why)."""
+        api, unit = self.api, self.unit
+        n = api.numArgs(call)
+        j = next((j for j in range(max(n, 0)) if api.equalCursors(api.argument(call, j), argument)), None)
+        if j is None:
+            # The visit's cursor and the call's argument may be two nodes of one expression (a constructor's, an
+            # overload's): the argument whose written place holds it, when exactly one does.
+            at = self.span(argument)
+            inside = [j for j in range(max(n, 0)) if at is not None and self.holds(self.span(api.argument(call, j)), at)]
+            if len(inside) != 1:
+                return ('escape', 'used by a call, not as an argument')
+            j = inside[0]
+        target = api.referenced(call)
+        if not api.isNull(target) and target.kind == K_FIELD:
+            # A host table's function pointer (host->asset_find(...)): read when TEXT_FIELDS names it.
+            parent = api.semanticParent(target)
+            field = '%s::%s' % (unit.string(api.spelling(parent)), unit.string(api.spelling(target)))
+            if field in TEXT_FIELDS:
+                return ('pass', field, '?', j)
+        if api.isNull(target) or target.kind not in FUNCTIONS:
+            return ('escape', 'given to a call through a function pointer')
+        spelling = unit.string(api.spelling(target))
+        if target.kind in (K_METHOD, K_CONVERSION) and spelling.startswith('operator') and not api.isStatic(target) \
+                and n == api.numArgs(target) + 1:
+            j -= 1  # a member operator's call: argument 0 is the object
+            if j < 0:
+                return ('escape', 'the object of a call')
+        scope = unit.scope(target)
+        library = scope is not None and [name for name, _, _ in scope] in ([], ['std'])
+        if library and TEXT_DERIVED.get(spelling) == j:
+            return 'derived'
+        if library and spelling in TEXT_NUMBERS and j == 0:
+            end = unit.bare(api.argument(call, 1)) if n >= 2 else None
+            # Null as written (nullptr, NULL, 0): a macro's or a variable's value is not read here.
+            null = end is not None and (unit.text_of(end) or b'').strip() in (b'nullptr', b'NULL', b'0')
+            if not null:
+                return ('escape', f'given to {spelling} with an end pointer')
+            return ('pass', spelling, '?', 0)
+        # The C library's own (a system header's) is read by its name (TEXT_READERS), also where the header defines it
+        # inline (Android's fortified strcpy, snprintf), which would otherwise be read as a function of this file.
+        ident = None if library and api.inSystem(api.location(target)) else unit.text_identity(target)
+        if j >= max(api.numArgs(target), 0):
+            # Past the named parameters: a C library formatter's (gen_types.py's TEXT_READERS), or a game variadic
+            # function's `...`, its entry after the declared parameters (TextUses.facts).
+            if ident is not None and api.variadic(api.type(target)):
+                unit.text_calls.append(target)
+                return ('pass', ident[0], ident[1], max(api.numArgs(target), 0))
+            if library:
+                return ('pass', spelling, '...', j)
+            return ('escape', f'given to {spelling}\'s ...')
+        if ident is None:
+            if library:
+                return ('pass', spelling, '?', j)
+            return ('escape', f'given to {spelling}, which no row names')
+        unit.text_calls.append(target)
+        return ('pass', ident[0], ident[1], j)
 
 
 def number_value(written, floating):
@@ -2086,7 +2685,7 @@ def write_depfile(path, output, included):
 
 
 # What instrument.py writes beside OUTPUT (Unit.write), all kept by the cache.
-OUTPUT_SUFFIXES = ('', '.numbers', '.types', '.rows', '.functions', '.places', '.needs', '.left', '.globals')
+OUTPUT_SUFFIXES = ('', '.numbers', '.types', '.rows', '.functions', '.places', '.needs', '.texts', '.left', '.globals')
 
 
 def file_digest(path):

@@ -51,7 +51,8 @@ void Pairing::pair(ListData& now, const ListData* before) {
         return;
     }
     const NebulaFrameList& last = *before->list;
-    now.cut = (list.flags & NEBULA_FRAME_CAMERA_CUT) != 0u;
+    // A cut in any list since the one before (one never shown too) parts the pair (G2.7).
+    now.cut = list.camera_epoch != last.camera_epoch;
 
     // Cameras pair by what they are for. The game's own (scene, mirror, shadow) pair in order. The OTHER ones are views a
     // draw named (2D model views, capture views, a world site drawn in a 2D phase), listed in the order a frame first used
@@ -122,28 +123,53 @@ void Pairing::pair(ListData& now, const ListData* before) {
         }
     }
 
-    // Blocks by slot: a direct table, stamped by list.
-    const std::uint32_t stamp = before->serial + 1u;
+    // Blocks by slot: an open-addressed table at most half full, its entries emptied by the stamp. Not a table indexed by
+    // the slot: a model takes a slot once and never gives it back (Frame::newSlot), so such a table grew with every model
+    // the session ever made (P-343: 4.5 MB to 9 MB at 45 minutes of the soak, and on, doubling).
+    {
+        std::size_t capacity = 64u;
+        while (capacity < std::size_t{last.block_count} * 2u) capacity *= 2u;
+        if (slots_.size() < capacity) {
+            slots_.assign(capacity, SlotEntry{});
+            slot_stamp_ = 0u;
+        }
+        if (++slot_stamp_ == 0u) {
+            for (SlotEntry& entry : slots_) entry.stamp = 0u;
+            slot_stamp_ = 1u;
+        }
+    }
+    const std::uint32_t stamp = slot_stamp_;
+    const auto slot_mask = static_cast<std::uint32_t>(slots_.size() - 1u);
+    // The slot's entry, or the empty entry where it would go.
+    const auto slot_entry = [&](std::uint32_t slot) -> SlotEntry& {
+        auto at = static_cast<std::uint32_t>((std::uint64_t{slot} * 0x9E3779B97F4A7C15ull) >> 32u) & slot_mask;
+        for (;;) {
+            SlotEntry& entry = slots_[at];
+            if (entry.stamp != stamp || entry.slot == slot) {
+                return entry;
+            }
+            at = (at + 1u) & slot_mask;
+        }
+    };
     next_in_slot_.resize(last.block_count);
     used_.assign(last.block_count, 0u);
     for (std::uint32_t i = last.block_count; i != 0u; --i) {
         const std::uint32_t b = i - 1u;
         const std::uint32_t slot = last.blocks[b].slot;
-        if (slot >= slots_.size()) {
-            slots_.resize(std::max<std::size_t>(slot + 1u, slots_.size() * 2u));
-        }
-        SlotEntry& entry = slots_[slot];
-        next_in_slot_[b] = entry.list == stamp ? entry.first : NEBULA_NONE32;
+        SlotEntry& entry = slot_entry(slot);
+        next_in_slot_[b] = entry.stamp == stamp ? entry.first : NEBULA_NONE32;
+        entry.stamp = stamp;
+        entry.slot = slot;
         entry.first = b;
-        entry.list = stamp;
     }
     for (std::uint32_t b = 0; b < list.block_count; ++b) {
         const NebulaFrameBlock& block = list.blocks[b];
-        if (block.slot >= slots_.size() || slots_[block.slot].list != stamp) {
+        const SlotEntry& found = slot_entry(block.slot);
+        if (found.stamp != stamp) {
             continue;
         }
         const std::uint32_t camera_before = block.camera != NEBULA_NONE32 ? now.camera_before[block.camera] : NEBULA_NONE32;
-        for (std::uint32_t p = slots_[block.slot].first; p != NEBULA_NONE32; p = next_in_slot_[p]) {
+        for (std::uint32_t p = found.first; p != NEBULA_NONE32; p = next_in_slot_[p]) {
             const NebulaFrameBlock& other = last.blocks[p];
             if (used_[p] != 0u || other.generation != block.generation || other.joint_count != block.joint_count ||
                 other.model != block.model || other.calc_mode != block.calc_mode) {
@@ -347,31 +373,6 @@ void Pairing::prepare_motion(ListData& now, const ListData& before) {
             now.motion_first[b] = first;
         } else {
             now.joint_motion.resize(first);
-        }
-    }
-}
-
-void joints_at(const ListData& now, const NebulaFrameBlock& block, std::uint32_t block_index, float t, const Affine34* camera_t,
-               float (*out)[4]) noexcept {
-    const std::uint32_t first = now.motion_first[block_index];
-    if (block.camera == NEBULA_NONE32 || block.calc_mode == 1u) {
-        static const CameraMotion kNoCamera{};
-        const std::uint32_t camera = now.block_camera[block_index];
-        const CameraMotion& motion = camera != NEBULA_NONE32 ? now.camera_motion[camera] : kNoCamera;
-        const Affine34 at_camera = camera_t != nullptr ? *camera_t : Affine34{};
-        for (std::uint32_t j = 0; j < block.joint_count; ++j) {
-            const Affine34 at = eye_at(now.eye_motions[now.joint_motion[first + j]], motion, at_camera, t);
-            std::memcpy(out + 3u * j, at.data(), 12u * sizeof(float));
-        }
-        return;
-    }
-    for (std::uint32_t j = 0; j < block.joint_count; ++j) {
-        const std::uint32_t motion = now.joint_motion[first + j];
-        if (motion == NEBULA_NONE32) {
-            std::memcpy(out + 3u * j, block.joints + 3u * j, 12u * sizeof(float));
-        } else {
-            const Affine34 at = affine_motion_at(now.motions[motion], t);
-            std::memcpy(out + 3u * j, at.data(), 12u * sizeof(float));
         }
     }
 }

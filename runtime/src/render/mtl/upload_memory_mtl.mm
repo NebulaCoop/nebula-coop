@@ -6,7 +6,7 @@
 
 namespace galaxy::render::gpu {
 
-UploadMemory create_upload_memory(Device*, std::size_t bytes, const char* name, UploadPlace) {
+UploadMemory create_upload_memory(Device*, std::size_t bytes, const char* name, UploadPlace, UploadUse) {
     mtl::Context& context = mtl::Context::get();
     if (!context.ready() || bytes == 0u) {
         return {};
@@ -19,6 +19,7 @@ UploadMemory create_upload_memory(Device*, std::size_t bytes, const char* name, 
     }
     UploadMemory out;
     out.local = context.caps().unified_memory;
+    out.writable = true;  // a compute pass writes it (the compose pass's rows)
     out.cpu = buffer->mapped;
     out.gpu = buffer->address;
     out.buffer = std::move(buffer);

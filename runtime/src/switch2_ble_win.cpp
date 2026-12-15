@@ -1,5 +1,6 @@
 // The Bluetooth LE side of switch2_ble.h, through Windows' GATT API.
 #include "galaxy/switch2_ble.h"
+#include "galaxy/windows_later.h"
 
 #include "galaxy/windows_api.h"
 
@@ -40,6 +41,31 @@ constexpr winrt::guid kMotorLeft{"289326cb-a471-485d-a8f4-240c14f18241"};
 constexpr winrt::guid kMotorRight{"fa19b0fb-cd1f-46a7-84a1-bbb09e00c149"};
 constexpr winrt::guid kMotorPro{"cc483f51-9258-427d-a939-630c31f72b05"};
 
+// A GATT call's longest wait, a command reply's, and the time a late reply may still come in. Each wait is bounded, so
+// a set-up that hangs ends and stop() returns (P-287).
+constexpr std::chrono::seconds kGattWait{3};
+constexpr std::chrono::milliseconds kReplyWait{200};
+constexpr std::chrono::milliseconds kLateReply{500};
+// Set by stop(): a set-up ends at its next call.
+std::atomic<bool> gStopping{false};
+
+// An asynchronous call's result within kGattWait; one that does not finish then is cancelled and is an error.
+template <typename Async>
+auto bounded(const Async& call) {
+    if (gStopping.load(std::memory_order_acquire)) throw winrt::hresult_error(E_ABORT);
+    using winrt::Windows::Foundation::AsyncStatus;
+    const AsyncStatus status = call.wait_for(kGattWait);
+    if (status == AsyncStatus::Started) {
+        try {
+            call.Cancel();
+        } catch (...) {
+        }
+        throw winrt::hresult_error(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+    }
+    if (status == AsyncStatus::Canceled) throw winrt::hresult_error(E_ABORT);
+    return call.GetResults();  // an error's own code, thrown
+}
+
 IBuffer to_buffer(std::span<const std::uint8_t> bytes) {
     Buffer buffer(static_cast<std::uint32_t>(bytes.size()));
     std::memcpy(buffer.data(), bytes.data(), bytes.size());
@@ -53,11 +79,11 @@ public:
     static std::shared_ptr<WinLink> connect(std::uint64_t address, std::uint16_t product, HANDLE changed) {
         auto link = std::make_shared<WinLink>();
         link->changed_ = changed;
-        link->device_ = BluetoothLEDevice::FromBluetoothAddressAsync(address).get();
+        link->device_ = bounded(BluetoothLEDevice::FromBluetoothAddressAsync(address));
         if (link->device_ == nullptr) return nullptr;
-        const auto services = link->device_.GetGattServicesForUuidAsync(kControllerService, BluetoothCacheMode::Uncached).get();
+        const auto services = bounded(link->device_.GetGattServicesForUuidAsync(kControllerService, BluetoothCacheMode::Uncached));
         if (services.Status() != GattCommunicationStatus::Success || services.Services().Size() == 0u) return nullptr;
-        const auto characteristics = services.Services().GetAt(0).GetCharacteristicsAsync(BluetoothCacheMode::Uncached).get();
+        const auto characteristics = bounded(services.Services().GetAt(0).GetCharacteristicsAsync(BluetoothCacheMode::Uncached));
         if (characteristics.Status() != GattCommunicationStatus::Success) return nullptr;
         const winrt::guid motor = product == sw::kJoyCon2LeftProductId    ? kMotorLeft
                                   : product == sw::kJoyCon2RightProductId ? kMotorRight
@@ -77,7 +103,7 @@ public:
         link->reply_token_ = link->reply_.ValueChanged([weak](const GattCharacteristic&, const GattValueChangedEventArgs& args) {
             if (const auto self = weak.lock()) self->take_reply(args.CharacteristicValue());
         });
-        if (link->reply_.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue::Notify).get() !=
+        if (bounded(link->reply_.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue::Notify)) !=
             GattCommunicationStatus::Success) {
             return nullptr;
         }
@@ -86,7 +112,7 @@ public:
         link->input_token_ = link->input_.ValueChanged([weak](const GattCharacteristic&, const GattValueChangedEventArgs& args) {
             if (const auto self = weak.lock()) self->take_report(args.CharacteristicValue());
         });
-        if (link->input_.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue::Notify).get() !=
+        if (bounded(link->input_.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue::Notify)) !=
             GattCommunicationStatus::Success) {
             return nullptr;
         }
@@ -105,10 +131,11 @@ public:
 
     const Calibration& calibration() const noexcept override { return calibration_; }
 
-    void set_event(void* event) noexcept override {
+    void set_wake(Wake wake, void* context) noexcept override {
         const std::lock_guard lock(lock_);
-        event_ = event;
-        if (!reports_.empty() || lost_) SetEvent(event_);
+        wake_ = wake;
+        wake_context_ = context;
+        if (wake_ != nullptr && (!reports_.empty() || lost_)) wake_(wake_context_);
     }
 
     bool next_report(std::array<std::uint8_t, 64>& report) noexcept override {
@@ -133,7 +160,7 @@ private:
     void lose() {
         lost_.store(true, std::memory_order_release);
         const std::lock_guard lock(lock_);
-        if (event_ != nullptr) SetEvent(event_);
+        if (wake_ != nullptr) wake_(wake_context_);
         SetEvent(changed_);
     }
 
@@ -143,25 +170,16 @@ private:
         const std::lock_guard lock(lock_);
         if (reports_.size() >= 32u) reports_.pop_front();
         reports_.push_back(*report);
-        if (event_ != nullptr) SetEvent(event_);
+        if (wake_ != nullptr) wake_(wake_context_);
     }
 
-    void take_reply(const IBuffer& value) {
-        const std::lock_guard lock(reply_lock_);
-        last_reply_.assign(value.data(), value.data() + value.Length());
-        have_reply_ = true;
-        reply_ready_.notify_all();
-    }
+    void take_reply(const IBuffer& value) { replies_.deliver(std::span<const std::uint8_t>(value.data(), value.Length())); }
 
-    // A command and its reply: empty if none came.
+    // A command and its reply: empty if none came (a late one is dropped: ReplySlot).
     std::vector<std::uint8_t> exchange(std::span<const std::uint8_t> bytes) {
-        std::unique_lock lock(reply_lock_);
-        have_reply_ = false;
-        lock.unlock();
-        (void)write_.WriteValueAsync(to_buffer(bytes), GattWriteOption::WriteWithoutResponse).get();
-        lock.lock();
-        (void)reply_ready_.wait_for(lock, std::chrono::milliseconds(200), [this] { return have_reply_; });
-        return have_reply_ ? last_reply_ : std::vector<std::uint8_t>{};
+        replies_.open();
+        (void)bounded(write_.WriteValueAsync(to_buffer(bytes), GattWriteOption::WriteWithoutResponse));
+        return replies_.wait(kReplyWait);
     }
 
     void read_calibration(std::uint16_t product) {
@@ -206,13 +224,11 @@ private:
     winrt::event_token input_token_{};
     Calibration calibration_{};
     std::mutex lock_;
-    HANDLE event_ = nullptr;
+    Wake wake_ = nullptr;
+    void* wake_context_ = nullptr;
     std::deque<std::array<std::uint8_t, 64>> reports_;
     std::atomic<bool> lost_{false};
-    std::mutex reply_lock_;
-    std::condition_variable reply_ready_;
-    std::vector<std::uint8_t> last_reply_;
-    bool have_reply_ = false;
+    ReplySlot replies_{kLateReply};
 };
 
 struct Entry {
@@ -246,7 +262,7 @@ void run() {
     State& s = state();
     std::uint64_t host = 0;
     try {
-        const auto adapter = BluetoothAdapter::GetDefaultAsync().get();
+        const auto adapter = bounded(BluetoothAdapter::GetDefaultAsync());
         if (adapter == nullptr || !adapter.IsLowEnergySupported()) return;
         host = adapter.BluetoothAddress();
     } catch (const winrt::hresult_error&) {
@@ -323,16 +339,28 @@ void run() {
     s.connected.clear();
 }
 
+// The Windows Runtime the C++/WinRT calls need (both libraries are delay-loaded, CMakeLists.txt
+// nebula_host_delay_loads): RoGetActivationFactory is Windows 8's, RoOriginateLanguageException (every hresult_error)
+// Windows 8.1's. Windows 7 has neither, and no Bluetooth LE controllers then.
+bool windows_runtime_present() {
+    static const bool present =
+        ::galaxy::win::system_function<FARPROC>(L"combase.dll", "RoGetActivationFactory") != nullptr &&
+        ::galaxy::win::system_function<FARPROC>(L"combase.dll", "RoOriginateLanguageException") != nullptr;
+    return present;
+}
+
 }  // namespace
 
 void start(void* changed) {
+    if (!windows_runtime_present()) return;
     State& s = state();
     const std::lock_guard lock(s.lock);
     if (s.thread.joinable()) return;
     s.changed = changed;
     s.stopping = false;
+    gStopping.store(false, std::memory_order_release);
     s.thread = std::thread([] {
-        SetThreadDescription(GetCurrentThread(), L"nebula-controller-ble");
+        ::galaxy::win::set_thread_description(GetCurrentThread(), L"nebula-controller-ble");
         run();
     });
 }
@@ -342,8 +370,10 @@ void stop() {
     {
         const std::lock_guard lock(s.lock);
         s.stopping = true;
+        gStopping.store(true, std::memory_order_release);
         s.wake.notify_all();
     }
+    // Every GATT wait is bounded and a set-up ends at its next call: the worker ends within one wait.
     if (s.thread.joinable()) s.thread.join();
 }
 

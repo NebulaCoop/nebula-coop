@@ -3,6 +3,9 @@
 #include "Game/Ui/UiCommon.hpp"
 #include "Game/Ui/Pane.hpp"
 #include "Game/Util/Color.hpp"
+#include "Game/Util/TextRuns.hpp"
+
+class TextRunBuffer;
 
 namespace Ui {
     class Font;
@@ -30,15 +33,38 @@ namespace Ui {
         virtual void SetVtxColor(u32, Color8) override;
         virtual u8 GetVtxColorElement(u32) const override;
         virtual void SetVtxColorElement(u32, u8) override;
-        virtual void AllocStringBuffer(u32);
-        virtual void FreeStringBuffer();
-        virtual u32 SetString(const char16_t*, u32 dstIdx = 0);
-        virtual u32 SetString(const char16_t*, u32, u32);
+        // The units a plain text (SetString) may hold: the layout's room for its text, grown by the texts the game sets;
+        // 0: the box takes no text and draws nothing.
+        u32 GetTextRoom() const {
+            return mTextRoom;
+        }
+        // The room made at least `units` (it never shrinks).
+        void GrowTextRoom(u32 units);
+        // A plain text: its UTF-16 units as characters (no tags; a unit under U+0020 is the writer's line feed or tab),
+        // cut to the room. Returns the units set.
+        u32 SetString(const char16_t* pText);
+        u32 SetString(const char16_t* pText, u32 length);
+        // A text in runs (a message the game composed, LayoutCoreUtil::setTextBoxMessage), whole; a box with no room
+        // takes none.
+        void SetText(const TextRunBuffer& rText);
+        // The box's text in runs, which it measures and draws. Good until the text changes.
+        const TextRuns& GetTextRuns() const {
+            return mRunsView;
+        }
+        // The runs to change in place (CustomTagProcessor's arguments; null before the first text); UpdateTextRuns after.
+        TextRunBuffer* EditTextRuns() {
+            return mRuns;
+        }
+        void UpdateTextRuns();
 
         const Rect GetTextDrawRect(TextWriterBase< char16_t >*) const;
+        // The writer as the box prints with it: its font, size, spaces, width limit (none for a number), draw flag and
+        // processor; then its colours. PlaceTextRect moves a text's measured rectangle to where the box draws it.
+        void SetupTextWriter(TextWriterBase< char16_t >* pWriter, bool isNumber) const;
+        void SetupTextColors(TextWriterBase< char16_t >* pWriter) const;
+        Rect PlaceTextRect(Rect rect) const;
         void SetTextColor(Color8, Color8);
         void SetFont(const Font*);
-        u32 GetStringBufferLength() const;
         u32 MakeDrawFlag() const;
         f32 GetTextMagH() const;
         f32 GetTextMagV() const;
@@ -79,15 +105,15 @@ namespace Ui {
             return mBits.textAlignment;
         }
 
-        char16_t* mTextBuf;
         Color8 mTextColors[2];
         const Font* mpFont;
         Size mFontSize;
         f32 mLineSpace;
         f32 mCharSpace;
         TagProcessorBase< char16_t >* mpTagProcessor;
-        u32 mTextBufBytes;
-        u32 mTextLen;
+        u32 mTextRoom;
+        TextRunBuffer* mRuns;  // made at the first text
+        TextRuns mRunsView;
         u8 mTextPosition;
         union {
             struct {

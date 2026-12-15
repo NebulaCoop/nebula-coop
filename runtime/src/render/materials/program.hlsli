@@ -36,7 +36,14 @@ cbuffer Draw : register(b3) {
     float draw_half_line;   // a widened line's half width in pixels
     float draw_half_point;  // a widened point's half size in pixels
     uint draw_table;        // the draw's first entry in draw_tables
-    uint draw_map_bias;     // NEBULA_BOUND_TABLES: each map's frame bias kind, two bits a map from map 0
+    // NEBULA_BOUND_TABLES: each map's frame bias kind, two bits a map from map 0; else the first entry of the target
+    // slots in draw_tables (MAP_AT).
+    uint draw_maps;
+#if NEBULA_VIEW_FORMS
+    // Direct3D 11, whose views cannot repeat a channel: each map's channel form, four bits a map from map 0 (x maps 0-7,
+    // y 8-15): 0 rgba, 1 aaaa, 2 rrrr, 3 rgb with alpha one, 4 rrrg (d3d11 TextureBackend::write_view).
+    uint2 draw_forms;
+#endif
 };
 
 StructuredBuffer<float4> rows : register(t16);
@@ -46,7 +53,8 @@ StructuredBuffer<uint4> instances : register(t17);  // row base, last frame's ro
 // adds the frame's part of the map's level bias (BIAS(n): the renderer's SamplerFrameBias, kept out of the sampler so
 // dynamic resolution and the upscaler make no new samplers); SAMPLE_MAP(n, uv) is the same for an n that is not a number.
 #if NEBULA_BOUND_TABLES
-// Devices without descriptor indexing (Vulkan only): the draw's own table of NEBULA_TABLE_SLOTS maps, bound per draw.
+// Devices without descriptor indexing (Vulkan), Metal without texture arrays, Direct3D 11: the draw's own table of
+// NEBULA_TABLE_SLOTS maps, bound per draw.
 #ifndef NEBULA_TABLE_SLOTS
 #error NEBULA_BOUND_TABLES needs NEBULA_TABLE_SLOTS
 #endif
@@ -54,7 +62,7 @@ Texture2D tex[NEBULA_TABLE_SLOTS] : register(t0);
 SamplerState samp[NEBULA_TABLE_SLOTS] : register(s0);
 #define MAP_AT(n) tex[n]
 #define SAMP(n) samp[n]
-#define BIAS_KIND(n) ((draw_map_bias >> (2u * (n))) & 3u)
+#define BIAS_KIND(n) ((draw_maps >> (2u * (n))) & 3u)
 #else
 // Every texture and sampler in one array each, bound once; the draw's list holds each map's places in them (x the
 // texture, y the sampler), the same for every pixel of the draw.
@@ -64,20 +72,47 @@ Texture2D gTextures[] : register(t0, space1);
 SamplerState gSamplers[] : register(s0, space1);
 // The sampler's place is y's low 30 bits, the map's frame bias kind its top two (gpu::kTableBiasShift).
 StructuredBuffer<uint2> draw_tables : register(t18);
-#define MAP_AT(n) gTextures[draw_tables[draw_table + (n)].x]
+// A map that names a target (x's top bit, core::kTargetMap) reads its picture's place in the frame's target slots, at
+// draw_maps plus the target's number: the list stands while the target's pictures move (core::TargetSlots).
+uint map_slot(uint x) { return x >= 0x80000000u ? draw_tables[draw_maps + (x & 0x7FFFFFFFu)].x : x; }
+#define MAP_AT(n) gTextures[map_slot(draw_tables[draw_table + (n)].x)]
 #define SAMP(n) gSamplers[draw_tables[draw_table + (n)].y & 0x3FFFFFFFu]
 #define BIAS_KIND(n) (draw_tables[draw_table + (n)].y >> 30u)
 #endif
-#define BIAS(n) (BIAS_KIND(n) == 1u ? view_map_bias.x : BIAS_KIND(n) == 2u ? view_map_bias.y : 0.0)
-#define SAMPLE_MAP(n, uv) MAP_AT(n).SampleBias(SAMP(n), uv, BIAS(n))
+// TABLE_BIAS(n): map n's own level bias (the game's, a replacement's), where the sampler does not add it: Metal on a
+// device that takes MTLSamplerDescriptor.lodBias and ignores it, or before macOS 26 and iOS 26 (renderer_mtl_draw.mm
+// sampler_takes_lod_bias). The draw's sampler table holds the sixteen biases at t18, and draw_flags bit 11
+// (gpu::kDrawTableBias) says it does; the bias is added before the sampler's level clamp, as a sampler's bias is.
+// Only Metal's bound-table form declares it (NEBULA_METAL_TABLE_BIAS: the Apple build's programs, compile_programs.py
+// GALAXY_PROGRAMS_METAL, and Metal's mod programs): Vulkan's bound tables have no binding at t18, and Vulkan, Direct3D
+// and the array forms take the bias in their samplers, so their programs keep BIAS(n) as it was, byte for byte.
+#define KIND_BIAS(n) (BIAS_KIND(n) == 1u ? view_map_bias.x : BIAS_KIND(n) == 2u ? view_map_bias.y : 0.0)
+#if NEBULA_BOUND_TABLES && defined(NEBULA_METAL_TABLE_BIAS)
+StructuredBuffer<float> table_bias : register(t18);
+#define TABLE_BIAS(n) ((draw_flags & 0x800u) != 0u ? table_bias[n] : 0.0)
+#define BIAS(n) (TABLE_BIAS(n) + KIND_BIAS(n))
+#else
+#define BIAS(n) KIND_BIAS(n)
+#endif
+// FORM(n, c): what map n read as c gives through its view's channels (the view's own swizzle elsewhere).
+#if NEBULA_VIEW_FORMS
+float4 nebula_form(uint n, float4 c) {
+    const uint form = ((n < 8u ? draw_forms.x : draw_forms.y) >> (4u * (n & 7u))) & 15u;
+    return form == 1u ? c.aaaa : form == 2u ? c.rrrr : form == 3u ? float4(c.rgb, 1.0) : form == 4u ? c.rrrg : c;
+}
+#define FORM(n, c) nebula_form(n, c)
+#else
+#define FORM(n, c) (c)
+#endif
+#define SAMPLE_MAP(n, uv) FORM(n, MAP_AT(n).SampleBias(SAMP(n), uv, BIAS(n)))
 
 // TEX(n): a named map per number, whose methods are Texture2D's (a struct holding the number, not the texture: glslang
 // and shader model 5.0 take no texture in a struct, and glslang no method of a temporary).
 struct NebulaMap {
     uint n;
-    float4 Sample(SamplerState s, float2 uv) { return MAP_AT(n).SampleBias(s, uv, BIAS(n)); }
-    float4 SampleLevel(SamplerState s, float2 uv, float level) { return MAP_AT(n).SampleLevel(s, uv, level); }
-    float4 Load(int3 texel) { return MAP_AT(n).Load(texel); }
+    float4 Sample(SamplerState s, float2 uv) { return FORM(n, MAP_AT(n).SampleBias(s, uv, BIAS(n))); }
+    float4 SampleLevel(SamplerState s, float2 uv, float level) { return FORM(n, MAP_AT(n).SampleLevel(s, uv, level)); }
+    float4 Load(int3 texel) { return FORM(n, MAP_AT(n).Load(texel)); }
     void GetDimensions(out uint width, out uint height) { MAP_AT(n).GetDimensions(width, height); }
     void GetDimensions(out float width, out float height) { MAP_AT(n).GetDimensions(width, height); }
 };
@@ -164,11 +199,16 @@ float3 world_normal_skinned(Place p, float3 nrm) { return row_times_direction(p.
 uint light_count(uint base) { return uint(rows[base].x); }
 uint light_row(uint base, uint n) { return base + 1u + 4u * n; }
 
+// Light 4 is the point light. More point lights asked at the same time are the set's lights from number 8 on, which no
+// other light takes (nebula_frame_list.h): a channel names lights among the first eight, and light 4 stands for them all.
+static const uint kPointLight = 4u;
+static const uint kMorePointLights = 8u;
+
 // Light n's contribution to a lit channel, in 0-255 units (rgb, and a for an alpha channel): its colour by its attenuation
 // (1 specular, 2 directional, 3 spot) and diffuse function (0 none, 1 signed, 2 clamped), at the eye-space position and
 // normal. Four rows: colour; cosine attenuation, distance attenuation x; distance y and z, position x and y; position z,
 // direction.
-float4 light_term(uint base, uint n, uint atten, uint diffuse, float3 pos, float3 nrm) {
+float4 one_light_term(uint base, uint n, uint atten, uint diffuse, float3 pos, float3 nrm) {
     if (n >= light_count(base)) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
@@ -201,6 +241,17 @@ float4 light_term(uint base, uint n, uint atten, uint diffuse, float3 pos, float
     }
     const float facing = diffuse == 1u ? dot(ldir, nrm) : diffuse == 2u ? max(0.0, dot(ldir, nrm)) : 1.0;
     return attn * facing * lcol;
+}
+
+// Light n's term; light 4's with the more point lights'.
+float4 light_term(uint base, uint n, uint atten, uint diffuse, float3 pos, float3 nrm) {
+    float4 term = one_light_term(base, n, atten, diffuse, pos, nrm);
+    if (n == kPointLight) {
+        for (uint m = kMorePointLights; m < light_count(base); ++m) {
+            term += one_light_term(base, m, atten, diffuse, pos, nrm);
+        }
+    }
+    return term;
 }
 
 // A stage takes a register as an operand a, b or c through its low 8 bits: a value an unclamped stage left past 1 or below
@@ -263,7 +314,7 @@ NativeOut native_out_of(float4 c) {
 
 // Fog at once (the same math as the fog step had in place).
 float3 program_fog(float3 c, float3 colour, float amount) { return lerp(c, colour, amount); }
-float3 program_fog_curve(float3 c, float3 colour, float amount, float4 curve) { return lerp(c, colour, amount); }
+float3 program_fog_curve(float3 c, float3 colour, float amount) { return lerp(c, colour, amount); }
 #define PROGRAM_LIGHT(c) (c)
 // A sea's colour: its pattern and ring, the scene behind under its tint, and the painted environment.
 float4 sea_colour(float3 pattern, float3 ring, float3 screen, float3 tint, float3 painted, float alpha) {

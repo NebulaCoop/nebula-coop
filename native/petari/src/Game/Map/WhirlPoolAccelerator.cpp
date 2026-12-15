@@ -111,17 +111,39 @@ void WhirlPoolAccelerator::initPoints() {
     }
 }
 
-void WhirlPoolAccelerator::draw() const {
-    const SiteMaterial material = loadMaterial();
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
-    f32 u0 = mTexOffsetU0;
-    f32 nextU0 = 1.0f / 6.0f + u0;
-
-    for (s32 i = 0; i < 6; i++) {
-        drawPlane(site, cWhirlPoolOutline[i][0], cWhirlPoolOutline[i][1], cWhirlPoolOutline[i + 1][0], cWhirlPoolOutline[i + 1][1], u0, nextU0);
-        u0 = nextU0;
-        nextU0 += 1.0f / 6.0f;
+void writeWhirlBand(SiteStateMesh< VertexBand >& rBand, WhirlPoolPoint* const* pPoints, s32 count, f32 tStep) {
+    rBand.begin();
+    for (s32 plane = 0; plane < 6; plane++) {
+        VertexBand* pOut = rBand.strip(count * 2);
+        for (s32 i = 0; i < count; i++) {
+            const WhirlPoolPoint& rPoint = *pPoints[i];
+            Vec3f side(rPoint.mSide);
+            Vec3f normal(rPoint.mNormal);
+            side.scale(rPoint.mRadius);
+            normal.scale(rPoint.mRadius);
+            const Rgba8 color(0xFF, 0xFF, 0xFF, rPoint.mAlpha);
+            for (s32 k = 0; k < 2; k++) {
+                const f32* pCorner = cWhirlPoolOutline[plane + k];
+                *pOut++ = {rPoint.mPosition.x, rPoint.mPosition.y, rPoint.mPosition.z, side.x, side.y, side.z, normal.x, normal.y, normal.z,
+                           pCorner[0], pCorner[1], static_cast< f32 >(i), color, (plane + k) / 6.0f + rPoint.mTexCoord, tStep * i};
+            }
+        }
     }
+    rBand.send();
+}
+
+void WhirlPoolAccelerator::draw() const {
+    SiteMaterial material = loadMaterial();
+    // The points never move: their records are handed once; the scroll and the spiral's turn are values.
+    material.constants[8] = mTexOffsetU0;
+    material.constants[9] = mTexOffsetV0;
+    material.constants[10] = mRotation;
+    material.constants[11] = 30.0f;
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
+    if (!mBand.held()) {
+        writeWhirlBand(mBand, mPoints, mPointCount, 0.02f);
+    }
+    mBand.drawBand(site);
 }
 
 void WhirlPoolAccelerator::drawPlane(TypedDraw& rDraw, f32 side0, f32 normal0, f32 side1, f32 normal1, f32 u0, f32 u1) const {

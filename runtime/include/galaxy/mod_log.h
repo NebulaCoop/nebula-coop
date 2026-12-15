@@ -4,6 +4,7 @@
 // and English. The module keeps them, shows them and writes the harness's facts (luma_modlog.h).
 #pragma once
 
+#include "galaxy/mod_import.h"
 #include <functional>
 #include <cstdint>
 #include <filesystem>
@@ -77,7 +78,7 @@ void set_check_store(const galaxy::assets::AssetStore* store);
 
 // One finding of an import's check, worded in the played language.
 struct ImportFinding {
-    std::uint32_t code = 0;  // 509 is L509
+    std::uint32_t code = 0;  // 509 is L509; 0: `text` is a host sentence, in the played language (its S. row)
     bool error = false;      // an Error refuses the import; else a Note
     std::string file;        // the entry inside the mod ("" for the whole mod)
     std::string text;
@@ -85,8 +86,9 @@ struct ImportFinding {
     std::uint32_t column = 0;
 };
 
-// An import's check (validator 2 "at import"): `ran` false when the validator did not run (the importer's
-// library is missing; nothing is refused then, as at the start); `refused` when it found an Error.
+// An import's check (validator 2 "at import"): `ran` false when the check did not finish; it then refuses the mod
+// (fails closed, M-144: no library, a fault of the check's own, the game's self-description unreadable), with why;
+// `refused` when it found an Error or did not finish.
 struct ImportCheck {
     bool ran = false;
     bool refused = false;
@@ -100,6 +102,44 @@ struct ImportCheck {
 // take them). Any thread; it reads the validator's library, the kept reports and the packages it has to check alone.
 // The work is mod_check.h's, which the Android launcher's import calls too.
 ImportCheck check_import(const std::filesystem::path& folder, const std::vector<StartPackage>& others);
+// The check at import of a .lumas modpack (mod_check.h pack_import) against the same game as check_import's, among
+// the packages placed when it runs.
+[[nodiscard]] galaxy::mods::PackCheck check_pack_import();
+
+// EXPORT AS MODPACK (CONTRACT-M1-M2 6): a .lumas at `out` of the mods on in `mods` (the list as saved, in its order),
+// each a member made from its installed folder: on by default and not required, a pack's member with its role. Only a
+// .luma can be a member; the rest on (Riivolution, loose files, texture packs) is left out and counted. `name` is the
+// pack's name and `id` its id (luma.md 3: lowercase letters, digits, "-" and "."). Not ok: the reason (English) in
+// `why`. The work is the importer's library's (mod_check.cpp).
+struct PackExport {
+    bool ok = false;
+    unsigned members = 0;
+    unsigned left_out = 0;
+    std::vector<std::string> with_errors;  // the ids of mods on left out for their errors (ExportChoice)
+    std::string why;
+};
+// The mods on in `mods` an export makes members of, in order: each .luma on (not mandatory, not built in, each id
+// once). Left out: the rest on that is no .luma, counted; and a .luma the start's check refused or that could not be
+// read, named (MODQA-051: it went in, and the pack's import refused the whole pack for it).
+struct ExportChoice {
+    std::vector<const galaxy::mods::ModInfo*> members;
+    unsigned left_out = 0;
+    std::vector<std::string> with_errors;
+};
+[[nodiscard]] ExportChoice choose_export(const std::vector<galaxy::mods::ModInfo>& mods);
+// The run log's words for an export: "written (6 mods, 1 left out: qa.webp has errors)"; every mod left out is
+// counted (MODQA-052: those with errors were named but not counted).
+[[nodiscard]] std::string export_summary(const PackExport& made);
+[[nodiscard]] PackExport export_pack(const std::vector<galaxy::mods::ModInfo>& mods, const std::filesystem::path& out,
+                                     std::string_view name, std::string_view id);
+
+namespace check {
+// A post program a mod's code gives while running (draw.post_register), checked as the cook checks a screen pass's
+// HLSL (nebula-import luma_post_check): false with the reason (English) in `why`, and false when the importer's
+// library did not load (M-162: the path skips none of the cook's checks). What the host installs as the renderers'
+// post check (galaxy::render::set_mod_post_checker).
+bool check_post_text(std::string_view text, std::string& why);
+}  // namespace check
 
 // After add_not_started: the start's check's findings, each a VALIDATOR entry (Error or Note as the validator's).
 void add_start_findings();
@@ -115,7 +155,8 @@ void add_start_findings();
 void add_cook_facts(const std::filesystem::path& facts_file,
                     const std::vector<std::pair<std::string, std::string>>& owners = {});
 
-// The start's check found an Error in the package `id`: it is refused (the validator's errors refuse, as at import).
+// The start's check found an Error in the package `id`, or could not check it (fails closed, M-144, M-150): it is
+// refused (the validator's errors refuse, as at import) and its code does not run.
 [[nodiscard]] bool package_refused(std::string_view id);
 
 // The Mods page's sentence for a package refused by the start's check (a host sentence: S. row in 14 languages).
@@ -170,8 +211,26 @@ void page_fact(std::uint32_t row, std::string_view label, std::string_view value
 void fact(const std::string& key, const std::string& json);
 // Whether this run has the harness, so a screen builds its facts' JSON only then.
 [[nodiscard]] bool facts_wanted();
-// `text` as a JSON string, quoted and escaped, appended to `out`.
-void append_json_text(std::string& out, std::string_view text);
+// `text` as a JSON string, quoted and escaped, appended to `out`. In the header: the Android launcher's import library
+// (libnebula_mods.so) has mod_check.cpp, whose modpack export writes JSON, without the rest of the log.
+inline void append_json_text(std::string& out, std::string_view text) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    out += '"';
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (byte < 0x20u) {
+            out += "\\u00";
+            out += kHex[byte >> 4];
+            out += kHex[byte & 0xFu];
+        } else {
+            out += c;
+        }
+    }
+    out += '"';
+}
 // In a harness run, an entry opened whole (A or Space on its row) as `modlog.entry {"mod", "pages", "text"}`: the
 // window's pages and the text they hold, all of it.
 void entry_fact(std::string_view mod, std::uint32_t pages, std::string_view text);

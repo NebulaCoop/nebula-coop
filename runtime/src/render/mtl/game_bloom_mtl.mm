@@ -24,7 +24,8 @@ constexpr Format kWorkFormat = Format::Rgba16f;
 // linear sampler in set 1, the constants pushed.
 constexpr NSUInteger kLinearSampler = kUtilitySetStride + 0u;
 constexpr UtilityShader kShaders[] = {UtilityShader::BloomDownCs, UtilityShader::BloomBoxCs, UtilityShader::BloomBlurCs,
-                                      UtilityShader::BloomCompositeVs, UtilityShader::BloomCompositePs};
+                                      UtilityShader::BloomCompositeVs, UtilityShader::BloomCompositePs,
+                                      UtilityShader::BloomCompositeAddPs};
 
 [[nodiscard]] id<MTLDevice> device() noexcept {
     return (__bridge id<MTLDevice>)Context::get().device();
@@ -38,34 +39,29 @@ constexpr UtilityShader kShaders[] = {UtilityShader::BloomDownCs, UtilityShader:
 
 }  // namespace
 
-void GameBloom::initialize(Format depth_format) {
+bool GameBloom::initialize(Format depth_format, std::span<const ScenePassFormat> passes) {
     shutdown();
     depth_format_ = depth_format;
-    to_build_ = true;
-    const Object metal_device = Context::get().device();
-    compiling_ = std::async(std::launch::async, [metal_device] {
-        Functions made;
-        made.ok = true;
-        @autoreleasepool {
-            id<MTLDevice> const from = (__bridge id<MTLDevice>)metal_device;
-            MTLCompileOptions* const options = [MTLCompileOptions new];
-            options.fastMathEnabled = NO;
-            options.languageVersion = MTLLanguageVersion2_4;
-            for (unsigned program = 0; program < kProgramCount; ++program) {
-                NSError* error = nil;
-                id<MTLLibrary> const library = [from newLibraryWithSource:@(utility_msl(kShaders[program])) options:options error:&error];
-                id<MTLFunction> const function = library != nil ? [library newFunctionWithName:@"main0"] : nil;
-                if (function == nil) {
-                    std::fprintf(stderr, "[bloom] program %u did not compile: %s\n", program,
-                                 error != nil ? error.localizedDescription.UTF8String : "no main0");
-                    made.ok = false;
-                    continue;
-                }
-                made.at[program] = own(function);
-            }
+    // From utility.metallib (utility_msl.h renderer_function).
+    bool made = true;
+    for (unsigned program = 0; program < kProgramCount; ++program) {
+        functions_[program] = renderer_function(utility_msl(kShaders[program]));
+        if (functions_[program] == nullptr) {
+            std::fprintf(stderr, "[bloom] program %u could not be made\n", program);
+            made = false;
         }
-        return made;
-    });
+    }
+    ready_ = made && build();
+    if (!ready_) {
+        destroy();
+        std::cerr << "[bloom] Metal passes unavailable: the game draws its own bloom\n";
+        return false;
+    }
+    for (const ScenePassFormat& pass : passes) {
+        static_cast<void>(composite_pipeline(pass.color, pass.samples, false));
+        static_cast<void>(composite_pipeline(pass.color, pass.samples, true));
+    }
+    return true;
 }
 
 void GameBloom::destroy() noexcept {
@@ -75,8 +71,8 @@ void GameBloom::destroy() noexcept {
     }
     for (Composite& composite : composites_) {
         release(composite.pipeline);
-        composite = Composite{};
     }
+    composites_.clear();
     release(sampler_);
     sampler_ = nullptr;
     release(no_depth_);
@@ -84,41 +80,21 @@ void GameBloom::destroy() noexcept {
 }
 
 void GameBloom::shutdown() noexcept {
-    if (compiling_.valid()) {
-        functions_ = compiling_.get();
-    }
-    to_build_ = false;
     destroy();
-    for (Object& function : functions_.at) {
+    for (Object& function : functions_) {
         release(function);
         function = nullptr;
     }
-    functions_.ok = false;
     ready_ = false;
     kept_ = false;
+    glow_given_ = false;
     pending_ = false;
-    for (std::shared_ptr<Texture>* t : {&dummy_, &dummy_out_, &keep_, &source_, &work_, &box_tmp_, &mask_, &level1_, &level2_in_, &level2_}) {
+    pending_additive_ = false;
+    for (std::shared_ptr<Texture>* t : {&dummy_, &dummy_out_, &keep_, &glow_, &work_, &box_tmp_, &mask_, &level1_, &level2_in_, &level2_}) {
         t->reset();
     }
     for (auto& t : blur_h_) t.reset();
     for (auto& t : blur2_h_) t.reset();
-}
-
-bool GameBloom::poll_ready() {
-    if (ready_) {
-        return true;
-    }
-    if (!to_build_ || !compiling_.valid() || compiling_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-        return false;
-    }
-    to_build_ = false;
-    functions_ = compiling_.get();
-    ready_ = functions_.ok && build();
-    if (!ready_) {
-        destroy();
-        std::cerr << "[bloom] Metal passes unavailable: the game draws its own bloom\n";
-    }
-    return ready_;
 }
 
 bool GameBloom::build() {
@@ -132,10 +108,14 @@ bool GameBloom::build() {
         depth.depthCompareFunction = MTLCompareFunctionAlways;
         depth.depthWriteEnabled = NO;
         no_depth_ = own([device() newDepthStencilStateWithDescriptor:depth]);
+        if (sampler_ == nullptr || no_depth_ == nullptr) {
+            std::fprintf(stderr, "[bloom] the sampler or depth state could not be made\n");
+            return false;
+        }
         for (unsigned program = 0; program < 3u; ++program) {
             NSError* error = nil;
             id<MTLComputePipelineState> const state =
-                [device() newComputePipelineStateWithFunction:(__bridge id<MTLFunction>)functions_.at[program] error:&error];
+                [device() newComputePipelineStateWithFunction:(__bridge id<MTLFunction>)functions_[program] error:&error];
             if (state == nil) {
                 std::fprintf(stderr, "[bloom] compute pipeline %u: %s\n", program,
                              error != nil ? error.localizedDescription.UTF8String : "");
@@ -147,37 +127,44 @@ bool GameBloom::build() {
     return true;
 }
 
-Object GameBloom::composite_pipeline(Format color_format, unsigned samples) {
-    Composite* free_slot = nullptr;
-    for (Composite& composite : composites_) {
-        if (composite.pipeline != nullptr && composite.color == color_format && composite.samples == samples) {
-            return composite.pipeline;
+Object GameBloom::composite_pipeline(Format color_format, unsigned samples, bool additive) {
+    for (const Composite& composite : composites_) {
+        if (composite.color == color_format && composite.samples == samples && composite.additive == additive) {
+            return composite.pipeline;  // null for a key that could not be made: reported once, not tried again
         }
-        if (composite.pipeline == nullptr && free_slot == nullptr) {
-            free_slot = &composite;
-        }
-    }
-    if (free_slot == nullptr) {
-        return nullptr;
     }
     @autoreleasepool {
         MTLRenderPipelineDescriptor* const descriptor = [MTLRenderPipelineDescriptor new];
-        descriptor.vertexFunction = (__bridge id<MTLFunction>)functions_.at[kCompositeVs];
-        descriptor.fragmentFunction = (__bridge id<MTLFunction>)functions_.at[kCompositePs];
+        descriptor.vertexFunction = (__bridge id<MTLFunction>)functions_[kCompositeVs];
+        descriptor.fragmentFunction = (__bridge id<MTLFunction>)functions_[additive ? kCompositeAddPs : kCompositePs];
         descriptor.colorAttachments[0].pixelFormat = static_cast<MTLPixelFormat>(color_format);
-        descriptor.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+        if (additive) {
+            descriptor.colorAttachments[0].blendingEnabled = YES;
+            descriptor.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+            descriptor.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+            descriptor.colorAttachments[0].writeMask =
+                MTLColorWriteMaskRed | MTLColorWriteMaskGreen | MTLColorWriteMaskBlue;
+        } else {
+            descriptor.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
+        }
         descriptor.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(depth_format_);
         descriptor.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(depth_format_);
         descriptor.rasterSampleCount = samples;
         NSError* error = nil;
         id<MTLRenderPipelineState> const state = [device() newRenderPipelineStateWithDescriptor:descriptor error:&error];
         if (state == nil) {
-            std::fprintf(stderr, "[bloom] composite pipeline: %s\n", error != nil ? error.localizedDescription.UTF8String : "");
+            std::fprintf(stderr, "[bloom] composite%s pipeline: %s\n", additive ? " add" : "",
+                         error != nil ? error.localizedDescription.UTF8String : "");
+            composites_.push_back(Composite{color_format, samples, additive, nullptr, true});
             return nullptr;
         }
-        *free_slot = Composite{color_format, samples, own(state)};
+        composites_.push_back(Composite{color_format, samples, additive, own(state), false});
     }
-    return free_slot->pipeline;
+    return composites_.back().pipeline;
 }
 
 bool GameBloom::ensure(std::shared_ptr<Texture>& target, unsigned width, unsigned height, Format format, bool work,
@@ -198,6 +185,9 @@ bool GameBloom::copy_frame(Object commands, const Inputs& in, std::shared_ptr<Te
     }
     @autoreleasepool {
         id<MTLBlitCommandEncoder> const blit = [(__bridge id<MTLCommandBuffer>)commands blitCommandEncoder];
+        if (blit == nil) {
+            return false;
+        }
         blit.label = @(name);
         [blit copyFromTexture:metal(in.color)
                   sourceSlice:0
@@ -214,6 +204,9 @@ bool GameBloom::copy_frame(Object commands, const Inputs& in, std::shared_ptr<Te
 }
 
 std::shared_ptr<Texture> GameBloom::take_kept_image() {
+    if (glow_) {
+        return std::move(glow_);
+    }
     return std::move(keep_);
 }
 
@@ -223,19 +216,32 @@ void GameBloom::keep_picture(std::shared_ptr<Texture> picture) {
     kept_ = true;
 }
 
-std::shared_ptr<Texture> GameBloom::take_source_image() {
-    return std::move(source_);
+bool GameBloom::kept_by_trade(const Inputs& in) const {
+    return kept_ && keep_ && in.color != nullptr && keep_->width == in.color->width &&
+           keep_->height == in.color->height && keep_->format == in.color->format && keep_->samples == 1u;
 }
 
-void GameBloom::give_source(std::shared_ptr<Texture> picture) {
-    source_ = std::move(picture);
-    simple_used_ = idle_clock();
-    source_given_ = true;
+std::shared_ptr<Texture> GameBloom::take_kept_back() {
+    kept_ = false;
+    return std::move(keep_);
+}
+
+void GameBloom::set_aside(std::shared_ptr<Texture> picture) {
+    glow_ = std::move(picture);
+    glow_used_ = idle_clock();
+    kept_ = false;
+}
+
+void GameBloom::give_glow(std::shared_ptr<Texture> glow) {
+    glow_ = std::move(glow);
+    glow_used_ = idle_clock();
+    glow_given_ = glow_ != nullptr;
 }
 
 void GameBloom::trim_idle() {
     const auto idle = [&](std::uint64_t used) { return idle_since(used); };
     if (idle(keep_used_)) keep_.reset();
+    if (idle(glow_used_)) glow_.reset();
     if (idle(work_used_)) {
         for (std::shared_ptr<Texture>* t : {&work_, &box_tmp_, &mask_, &level1_, &blur_h_[0]}) t->reset();
     }
@@ -245,7 +251,6 @@ void GameBloom::trim_idle() {
             t->reset();
         }
     }
-    if (idle(simple_used_)) source_.reset();
 }
 
 bool GameBloom::keep(Object commands, const Inputs& in) {
@@ -270,35 +275,38 @@ void GameBloom::dispatch(Object compute_encoder, Program program, const Constant
 
 bool GameBloom::prepare(Object commands, const Inputs& in, const Params& p) {
     pending_ = false;
+    pending_additive_ = false;
     const bool kept = std::exchange(kept_, false);
-    const bool given = std::exchange(source_given_, false);
+    const bool given = std::exchange(glow_given_, false);
     const bool restore = p.kind == Kind::Restore;
     const bool normal = p.kind == Kind::Normal;
-    if (!ready_ || in.color == nullptr || in.frame_width == 0u || in.frame_height == 0u || ((normal || restore) && !kept)) {
+    if (!ready_ || in.color == nullptr || in.frame_width == 0u || in.frame_height == 0u ||
+        (restore && !kept) || (normal && !kept && !given)) {
         return false;
     }
-    keep_used_ = idle_clock();
-    if (!restore) {
-        work_used_ = idle_clock();
-        (normal ? normal_used_ : simple_used_) = idle_clock();
-    }
-    composite_width_ = in.frame_width;
-    composite_height_ = in.frame_height;
-    composite_constants_ = {};
+    const bool additive = !restore && (!normal || given);
     if (restore) {
-        // Kind 0: the scene alone, the levels unread.
+        keep_used_ = idle_clock();
+        composite_width_ = in.frame_width;
+        composite_height_ = in.frame_height;
+        composite_constants_ = {};
         composite_inputs_[0] = composite_inputs_[1] = composite_inputs_[2] = keep_.get();
         pending_ = true;
         return true;
     }
-    if (bloom::adds_nothing(p.threshold, normal ? 0u : p.channel, p.tap1, p.intensity, p.strength)) {
-        // The scene alone (kind 0), no level made: the kept scene, or a copy of the frame (multisampled, where the
-        // composite writes every sample from the resolved frame). A given source is drawn back by the caller.
-        if (!normal && (given || !copy_frame(commands, in, source_, "bloom source"))) {
-            return false;
-        }
-        const Texture* const scene = normal ? keep_.get() : source_.get();
-        composite_inputs_[0] = composite_inputs_[1] = composite_inputs_[2] = scene;
+    if (additive && bloom::adds_nothing(p.threshold, normal ? 0u : p.channel, p.tap1, p.intensity, p.strength)) {
+        return false;
+    }
+    keep_used_ = idle_clock();
+    work_used_ = idle_clock();
+    if (normal) {
+        normal_used_ = idle_clock();
+    }
+    composite_width_ = in.frame_width;
+    composite_height_ = in.frame_height;
+    composite_constants_ = {};
+    if (!additive && bloom::adds_nothing(p.threshold, 0u, p.tap1, p.intensity, p.strength)) {
+        composite_inputs_[0] = composite_inputs_[1] = composite_inputs_[2] = keep_.get();
         pending_ = true;
         return true;
     }
@@ -323,16 +331,18 @@ bool GameBloom::prepare(Object commands, const Inputs& in, const Params& p) {
             made = ensure(blur2_h_[i], cap.w2, cap.h2, kWorkFormat, true, "bloom level 2 blur");
         }
     }
-    if (!made || (!normal && !given && !copy_frame(commands, in, source_, "bloom source"))) {
+    if (!made) {
         return false;
     }
     const bloom::Widths w = bloom::widths_of(normal, s, in.frame_width, in.frame_height, p.ring_x, p.ring_y);
     @autoreleasepool {
         id<MTLComputeCommandEncoder> const compute = [(__bridge id<MTLCommandBuffer>)commands computeCommandEncoder];
+        if (compute == nil) {
+            return false;  // no encoder (memory, or a lost device): the frame goes without the bloom
+        }
         compute.label = @"game bloom";
         const Object encoder = (__bridge void*)compute;
-        // The selection's source: the glowing models drawn over black (normal: the scene target itself), the scene
-        // (simple).
+        // Selection source: dedicated glow target (`given`), or live `in.color` in place (simple or MSAA normal fallback).
         {
             Constants c{};
             c.size[0] = s.w1;
@@ -340,7 +350,7 @@ bool GameBloom::prepare(Object commands, const Inputs& in, const Params& p) {
             c.size[2] = s.f;
             c.uv[0] = static_cast<float>(in.frame_width);
             c.uv[1] = static_cast<float>(in.frame_height);
-            dispatch(encoder, kDown, c, {normal ? in.color : source_.get(), nullptr, nullptr}, {work_.get(), nullptr, nullptr},
+            dispatch(encoder, kDown, c, {given ? glow_.get() : in.color, nullptr, nullptr}, {work_.get(), nullptr, nullptr},
                      s.w1, s.h1);
         }
         // The game's 4 x 4 pixel footprint (across, then down with the selection).
@@ -359,7 +369,7 @@ bool GameBloom::prepare(Object commands, const Inputs& in, const Params& p) {
             c.size[1] = s.h1;
             c.size[3] = 1u;
             c.params[0] = s.box;
-            c.params[1] = static_cast<float>(std::min(p.threshold, 255u));
+            c.params[1] = bloom::selection_boundary(p.threshold, normal ? 0u : p.channel);
             c.params[2] = static_cast<float>(normal ? 0u : std::min(p.channel, 3u));
             dispatch(encoder, kBox, c, {(across ? box_tmp_ : work_).get(), nullptr, nullptr}, {mask_.get(), nullptr, nullptr},
                      s.w1, s.h1);
@@ -376,7 +386,7 @@ bool GameBloom::prepare(Object commands, const Inputs& in, const Params& p) {
                      {blur_h_[0].get(), blurs1 > 1u ? blur_h_[1].get() : nullptr, nullptr}, s.w1, s.h1);
             c.size[3] = 1u;
             for (unsigned i = 0; i < 3u; ++i) c.sigma[i] = w.y1[i];
-            c.params[0] = (normal ? bloom::kLevel1Taps : bloom::kSimpleTaps) * static_cast<float>(std::min(p.tap1, 255u)) / 255.0f;
+            c.params[0] = (normal ? bloom::kLevel1Taps : bloom::kSimpleTaps) * std::clamp(p.tap1, 0.0f, 1.0f);
             c.params[1] = normal ? 1.0f : 0.0f;
             dispatch(encoder, kBlur, c, {blur_h_[0].get(), blurs1 > 1u ? blur_h_[1].get() : nullptr, nullptr},
                      {level1_.get(), nullptr, nullptr}, s.w1, s.h1);
@@ -399,7 +409,7 @@ bool GameBloom::prepare(Object commands, const Inputs& in, const Params& p) {
                      {blur2_h_[0].get(), blur2_h_[1].get(), blur2_h_[2].get()}, s.w2, s.h2);
             c.size[3] = 1u;
             for (unsigned i = 0; i < 3u; ++i) c.sigma[i] = w.y2[i];
-            c.params[0] = bloom::kLevel2Taps * static_cast<float>(std::min(p.tap2, 255u)) / 255.0f;
+            c.params[0] = bloom::kLevel2Taps * std::clamp(p.tap2, 0.0f, 1.0f);
             c.params[1] = 1.0f;
             dispatch(encoder, kBlur, c, {blur2_h_[0].get(), blur2_h_[1].get(), blur2_h_[2].get()},
                      {level2_.get(), nullptr, nullptr}, s.w2, s.h2);
@@ -407,27 +417,31 @@ bool GameBloom::prepare(Object commands, const Inputs& in, const Params& p) {
         [compute endEncoding];
     }
     Constants& c = composite_constants_;
-    c.params[0] = static_cast<float>(std::min(p.intensity, 255u)) / 255.0f;
+    c.params[0] = std::clamp(p.intensity, 0.0f, 1.0f);
     c.params[1] = std::max(p.strength, 0.0f);
     c.params[2] = normal ? 1.0f : 2.0f;
     // The simple bloom's second level is level 1 again.
     const bloom::CompositeUv uv = bloom::composite_uv(s, normal ? cap : bloom::Capacity{cap.w1, cap.h1, cap.w1, cap.h1});
     std::copy(std::begin(uv.uv), std::end(uv.uv), c.uv);
     std::copy(std::begin(uv.limit), std::end(uv.limit), c.sigma);
-    composite_inputs_[0] = normal ? keep_.get() : source_.get();
+    composite_inputs_[0] = additive ? level1_.get() : keep_.get();
     composite_inputs_[1] = level1_.get();
     composite_inputs_[2] = normal ? level2_.get() : level1_.get();
     pending_ = true;
+    pending_additive_ = additive;
     return true;
 }
 
 bool GameBloom::prepare_draw_back(Format color_format, unsigned samples) {
-    return ready_ && composite_pipeline(color_format, samples) != nullptr;
+    return ready_ && composite_pipeline(color_format, samples, false) != nullptr;
 }
 
 void GameBloom::draw_back(Object encoder, Format color_format, unsigned samples, const Texture& picture, unsigned width,
                           unsigned height) {
-    const Object pipeline = composite_pipeline(color_format, samples);  // made by prepare_draw_back
+    const Object pipeline = composite_pipeline(color_format, samples, false);  // made by prepare_draw_back
+    if (pipeline == nullptr) {
+        return;  // not made (the key failed): no composite, the pass goes on with what it has
+    }
     const Constants constants{};  // kind 0: the picture alone
     id<MTLRenderCommandEncoder> const pass = (__bridge id<MTLRenderCommandEncoder>)encoder;
     [pass setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)pipeline];
@@ -449,9 +463,11 @@ void GameBloom::draw_back(Object encoder, Format color_format, unsigned samples,
 
 void GameBloom::finish(Object encoder, Format color_format, unsigned samples) {
     if (!std::exchange(pending_, false)) {
+        pending_additive_ = false;
         return;
     }
-    const Object pipeline = composite_pipeline(color_format, samples);
+    const bool additive = std::exchange(pending_additive_, false);
+    const Object pipeline = composite_pipeline(color_format, samples, additive);
     if (pipeline == nullptr) {
         return;
     }

@@ -7,6 +7,7 @@
 
 #include "galaxy/controller_roster.h"
 #include "galaxy/input_bindings.h"
+#include "galaxy/render/variable_refresh.h"
 
 #include <array>
 #include <cstdint>
@@ -18,7 +19,11 @@ namespace galaxy::sdl {
 bool start() noexcept;
 // A fatal error, for the player: a message box, and <data>/last_error.txt for the app's launcher.
 void show_fatal(const char* message) noexcept;
-// Window, touch, key and gamepad events, waiting up to `timeout_ms` for the first.
+// A question for the player in a message box with two answers: 1 `yes`, 0 `no`; -1 when none can be shown (a box is
+// SDL's thread's, AppKit's main thread's on a Mac).
+[[nodiscard]] int ask(const char* title, const char* text, const char* yes, const char* no) noexcept;
+// Window, touch, key and gamepad events, waiting up to `timeout_ms` for the first or for a request another thread
+// leaves (menu keys, rumble, the activity's calls), whichever comes first.
 void pump_events(int timeout_ms) noexcept;
 // The app is out of sight (Android: the activity stopped); the host stops the game's clocks meanwhile.
 [[nodiscard]] bool in_background() noexcept;
@@ -32,6 +37,11 @@ void pump_events(int timeout_ms) noexcept;
 // no recent vsyncs (out of sight, not yet shown), the display's rate does not divide the period, or the platform has
 // no display clock: the host's own clock times the frame then.
 bool wait_display_frame(std::int64_t period_ns, std::int64_t& last_ns, bool in_between) noexcept;
+// Linux (no vsync callbacks): a present completed at `stamp_ns` (CLOCK_MONOTONIC; `exact`: present timing's own time,
+// else when the render thread saw it complete), on a display mode `mode_period_ns` apart (0: not known). The display
+// clock's grid is fitted from these (galaxy/vsync_grid.h PresentStampFit). Any thread; called on Linux only
+// (host_window_sdl.cpp note_present_shown).
+void note_present_shown(std::int64_t stamp_ns, std::int64_t mode_period_ns, bool exact) noexcept;
 // The app out of sight: the display clock asks for no vsyncs (Android's Choreographer callbacks, Apple's display link)
 // until it is let go, so no thread wakes at the display's rate for a game that waits. Any thread.
 void set_display_clock_held(bool held) noexcept;
@@ -44,12 +54,41 @@ void set_display_clock_held(bool held) noexcept;
 [[nodiscard]] bool vsync_grid(std::int64_t& vsync_ns, std::int64_t& interval_ns) noexcept;
 // The display's refresh rate: the vsync period the system states, else as its vsyncs measure it (0: not known).
 [[nodiscard]] double display_refresh_hz() noexcept;
+#if defined(__APPLE__)
+// Apple's Metal display link (CAMetalDisplayLink, macOS 14 and iOS 17; display_clock_apple.mm). The layer (a
+// CAMetalLayer*; null: none) whose drawables the link gives and whose refreshes it times, in place of the older link;
+// nothing where the system has no such link. Any thread.
+void metal_link_layer(void* layer) noexcept;
+// The link's latest drawable not yet taken (retained: the caller releases it) and the time it will be shown
+// (CACurrentMediaTime's seconds), waiting up to `wait_ns` for one (not again after a wait ran out, until the link
+// gives an update). False where no link gives drawables or none came: the caller asks the layer itself.
+[[nodiscard]] bool metal_link_drawable(void*& drawable, double& shown_at, std::int64_t wait_ns) noexcept;
+// A drawable metal_link_drawable gave (retained; the call takes it) handed back unused: it waits for the next picture
+// unless the link gave a newer one meanwhile.
+void metal_link_give_back(void* drawable, double shown_at) noexcept;
+// The link gives the drawables, each shown at its update's time (false: none placed, or let go of). Any thread.
+[[nodiscard]] bool metal_link_runs() noexcept;
+// In-between pictures fill the display's fastest rate: the links ask it, else 60 with a range up to it (P-034).
+void set_display_fills(bool fills) noexcept;
+// The start check's look at the clock's hold (P-034): vsyncs counted for 0.5 s, held for 1 s (none expected), let
+// go (some again). Prints its counts; 0 when the hold holds or no vsyncs come on this machine, 6 when it does not.
+[[nodiscard]] int check_display_clock_hold() noexcept;
+// What the system says of the screen the window is on (G2.3.5): a Mac's through NSScreen's minimum and maximum refresh
+// intervals (macOS 12; read on the main thread as the clock follows the window), iOS fixed. `shortest_s` (may be null):
+// the screen's shortest interval where read (seconds; 0 otherwise). Any thread.
+[[nodiscard]] galaxy::render::RefreshKind apple_refresh_kind(double* shortest_s) noexcept;
+#endif
 // Android, when `adb shell setprop debug.nebula.profile <seconds>` asks: that many seconds on, the render, host-main and
 // game threads' instruction pointers are sampled for 2 s each and the busiest places logged (thread_sampler.cpp).
 void start_thread_sampler() noexcept;
 // Linux and Android: a fatal signal (a bad access, an abort) is reported in the log before the system's own handler runs
 // (crash_log.cpp): the signal, the thread and the stack as library + offset. `fd` is the log file (-1: stderr).
 void install_crash_log(int fd) noexcept;
+// Linux, Android and the Mac: SIGTERM, SIGINT and SIGHUP end the process again, as the system would without SDL (whose
+// handlers make them a quit event). For a fatal error's message box: the box reads no events, so with SDL's handlers
+// a stop asked from outside (systemd, a session's end, a launcher's kill) was never heard and only SIGKILL ended the
+// game.
+void end_on_stop_signals() noexcept;
 
 // The on-screen controls (Android: the activity's overlay, through JNI).
 enum TouchButton : std::uint32_t {

@@ -1,6 +1,7 @@
 #include <nebula_game_api.h>
 #include "Game/MapObj/SpiderThread.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/Render/BandStrips.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/LiveActor/Nerve.hpp"
@@ -53,11 +54,12 @@ inline SpiderThreadPart* connectPoints(SpiderThreadPoint* pPointA, SpiderThreadP
 }
 
 SpiderThread::SpiderThread(const char* pName)
-    : LiveActor(pName), mMainPoint(nullptr), mHangInfos(nullptr), mNumHangInfos(0), mShootHangInfo(nullptr), mNumRadialLines(8),
+    : LiveActor(pName), mMainPoint(nullptr), mHangInfos(nullptr), mNumHangInfos(0), mHangInfoRoom(0), mShootHangInfo(nullptr), mNumRadialLines(8),
       mRadialLines(nullptr), mAnchorPoints(nullptr), mRadialPartsBufferSize(0), mNumRadialParts(0), mRadialParts(nullptr), mNumCircleParts(0),
       mCircleParts(nullptr), mCutPointsBufferSize(0), mNumCutPoints(0), mCutPoints(nullptr), mFront(0.0f, 0.0f, 1.0f), mWindCtrl(nullptr),
       mIsBloomOn(false), mThreadTexture(nullptr), mIndirectTexture(nullptr) {
     lumacore::setClass(this, lumacore::kClassId< SpiderThread >);
+    mBloomSlot = Frame::newSlot();
     mRadialPartsBufferSize = mNumRadialLines * (::sMainRadialLinePointNum + 1);
     mCirclePartsBufferSize = mNumRadialLines * ::sMainRadialLinePointNum;
     mRadialParts = new SpiderThreadPart*[mRadialPartsBufferSize];
@@ -91,6 +93,7 @@ void SpiderThread::initThread(const Vec3f& rPos) {
     for (s32 idx = 0; idx < ::sHangActorNumMax; idx++) {
         mHangInfos[idx] = new SpiderThreadHangInfo();
     }
+    mHangInfoRoom = ::sHangActorNumMax;
 
     MR::registerDemoSimpleCastAll(this);
     makeActorDead();
@@ -135,19 +138,21 @@ void SpiderThread::movement() {
 void SpiderThread::draw() const {
     if (MR::isValidDraw(this)) {
         const SiteMaterial material = loadMaterial();
-        TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+        TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
+        BandStrips2 bands(site, mBand);
 
         // A free (cut) part draws nothing; each part owns its three strips' numbers so the parts after it keep theirs and
         // pair with themselves from frame to frame.
         for (s32 idx = 0; idx < mNumRadialParts; idx++) {
             site.setPart(static_cast< u32 >(idx * ::sStripsPerPart));
-            getRadialPart(idx)->draw(site);
+            getRadialPart(idx)->draw(bands);
         }
 
         for (s32 idx = 0; idx < mNumCircleParts; idx++) {
             site.setPart(static_cast< u32 >((mNumRadialParts + idx) * ::sStripsPerPart));
-            getCirclePart(idx)->draw(site);
+            getCirclePart(idx)->draw(bands);
         }
+        bands.finish();
     }
 }
 
@@ -156,6 +161,21 @@ void SpiderThread::startActorBind(LiveActor* pActor, const Vec3f** pPointPos, co
     s32 nearestIndex = 0;
     s32 pointNum = 0;
     findNearestPointPos(pPointPos, pNeutralPos, &nearestIndex, &pointNum, rPos);
+    // An actor hangs from a part of the web in reach, or its placement is wrong (P-246: the point stayed null and was read).
+    if (*pPointPos == nullptr) {
+        NEBULA_PANIC("%s: no point of the spider web within %.0f units", pActor->mName, static_cast< double >(::sMainRadialLineLength));
+    }
+    // Every actor bound gets its hang info: the infos grow past the 64 made with the web (P-246).
+    if (mNumHangInfos == mHangInfoRoom) {
+        const s32 room = mHangInfoRoom * 2;
+        SpiderThreadHangInfo** pGrown = new SpiderThreadHangInfo*[room];
+        for (s32 idx = 0; idx < room; idx++) {
+            pGrown[idx] = idx < mHangInfoRoom ? mHangInfos[idx] : new SpiderThreadHangInfo();
+        }
+        delete[] mHangInfos;
+        mHangInfos = pGrown;
+        mHangInfoRoom = room;
+    }
 
     SpiderThreadHangInfo* hangInfo = getActorHangInfo(mNumHangInfos);
     hangInfo->startBind(pActor, &pActor->mPosition, mCircleParts[nearestIndex], pointNum, rVel, priority);
@@ -278,6 +298,9 @@ void SpiderThread::connectMainPoint(SpiderThreadPoint* pPointA, SpiderThreadPoin
 bool SpiderThread::receiveOtherMsg(u32 msg, HitSensor* pSender, HitSensor* /*pReceiver*/) {
     if (msg == ACTMES_SLING_SHOOT_ACTOR_HANG_START) {
         SpiderThreadHangInfo* hangInfo = findHangInfo(pSender->mHost);
+        if (hangInfo == nullptr) {
+            return false;  // an actor not bound to the web hangs from nothing (P-246)
+        }
         if (mShootHangInfo != nullptr) {
             if (mShootHangInfo->mPriority < hangInfo->mPriority) {
                 mShootHangInfo->endHang(true);
@@ -301,6 +324,9 @@ bool SpiderThread::receiveOtherMsg(u32 msg, HitSensor* pSender, HitSensor* /*pRe
 
     if (msg == ACTMES_SLING_SHOOT_ACTOR_APART) {
         SpiderThreadHangInfo* hangInfo = findHangInfo(pSender->mHost);
+        if (hangInfo == nullptr) {
+            return false;  // only a bound actor comes apart; the count never goes below zero (P-246)
+        }
         hangInfo->endBind();
         if (mNumHangInfos > 1) {
             hangInfo->copyInfo(getActorHangInfo(mNumHangInfos - 1));
@@ -376,7 +402,7 @@ SpiderThreadHangInfo* SpiderThread::findHangInfo(LiveActor* pActor) const {
         }
     }
 
-    return getActorHangInfo(0);
+    return nullptr;
 }
 
 SiteMaterial SpiderThread::loadMaterial() const {
@@ -396,9 +422,6 @@ SiteMaterial SpiderThread::loadMaterial() const {
 }
 
 namespace {
-    // The bloom pass's drawing of the web has a draw slot of its own.
-    u32 sBloomSlot;
-
     SpiderThread* getSpiderThread() {
         return MR::getSceneObj< SpiderThread >(SceneObj_SpiderThread);
     }
@@ -468,10 +491,7 @@ void MR::drawSpiderThreadBloom() {
 
     if (::getSpiderThread()->mIsBloomOn) {
         // Called outside the object lists: without this the web would draw under the object drawn last, on its numbers.
-        if (::sBloomSlot == 0) {
-            ::sBloomSlot = Frame::newSlot();
-        }
-        Frame::setObject(::sBloomSlot, ::getSpiderThread()->mMotionEpoch);
+        Frame::setObject(::getSpiderThread()->mBloomSlot, ::getSpiderThread()->mMotionEpoch);
         ::getSpiderThread()->draw();
         CategoryList::drawOpa(MR::DrawBufferType_Ride);
     }

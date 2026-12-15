@@ -173,6 +173,12 @@ struct KeyboardMouseLevels {
     [[nodiscard]] bool key(std::uint8_t vk) const noexcept {
         return ((keys[vk >> 6u] >> (vk & 63u)) & 1u) != 0u;
     }
+    // Adds another's keys, places and buttons as down (a reader's levels with the presses since its last take, P-075).
+    void add(const KeyboardMouseLevels& other) noexcept {
+        for (std::size_t i = 0; i < keys.size(); ++i) keys[i] |= other.keys[i];
+        letter_positions |= other.letter_positions;
+        mouse = static_cast<std::uint8_t>(mouse | other.mouse);
+    }
     void set_position(std::uint8_t letter, bool down) noexcept {
         if (letter < 'A' || letter > 'Z') return;
         const auto mask = std::uint32_t{1} << (letter - 'A');
@@ -270,6 +276,15 @@ struct ControlsConfig {
     case ControlScheme::Generic: return (1u << pad::kFnLeftBit) - 1u;  // a HID pad has no Fn buttons
     }
     return 0u;
+}
+
+// A key (virtual-key code) one of `bindings` names as a key; KeyPosition sources are to be turned into keys first
+// (key_positions.h key_position_labels).
+[[nodiscard]] constexpr bool bindings_take_key(const TargetBindings& bindings, std::uint8_t vk) noexcept {
+    for (const InputSource& source : bindings) {
+        if (source.kind == SourceKind::Key && source.code == vk && vk != 0u) return true;
+    }
+    return false;
 }
 
 [[nodiscard]] BindingTable default_binding_table(ControlScheme scheme);

@@ -1,4 +1,5 @@
 #include "Game/System/LumaServices.hpp"
+#include "Game/System/LumaGrowTable.hpp"
 
 #include "Game/System/LumaGuard.hpp"
 #include "Game/System/LumaHook.hpp"
@@ -6,6 +7,8 @@
 #include "Game/System/LumaContentModel.hpp"
 #include "Game/System/LumaAnim.hpp"
 #include "Game/System/LumaCoop.hpp"
+#include "Game/System/LumaGame.hpp"
+#include "Game/System/LumaInspect.hpp"
 #include "Game/System/LumaPlayer.hpp"
 #include "Game/System/LumaUi.hpp"
 #include "Game/System/LumaDrawLight.hpp"
@@ -19,6 +22,7 @@
 #include "Game/System/LumaLoader.hpp"
 #include "Game/System/LumaSave.hpp"
 #include "Game/System/LumaTime.hpp"
+#include "Game/System/LumaModLog.hpp"
 #include <luma.h>
 #include <luma_capture.h>
 #include <luma_draw_native.h>
@@ -50,20 +54,20 @@ namespace luma {
             const CatalogRow cCatalog[] = {
                 {"time", 1, 0, nullptr, "services-time"},
                 {"events", 1, 0, nullptr, "services-events"},
-                {"system", 1, 0, nullptr, "services-system"},
+                {"system", 1, 2, nullptr, "services-system"},
                 {"system.clipboard", 1, 0, LUMA_SYSTEM_CLIPBOARD_PERMISSION, "services-system"},
                 {"system.links", 1, 0, LUMA_SYSTEM_LINKS_PERMISSION, "services-system"},
-                {"mods", 1, 1, nullptr, "services-mods"},
+                {"mods", 1, 2, nullptr, "services-mods"},
                 {"mods.ids", 1, 0, nullptr, "services-mods"},
                 {"mods.install", 1, 0, nullptr, "services-mods"},
                 {"content.fx", 1, 0, nullptr, "effects"},
                 {"content.model", 1, 1, nullptr, "models"},
-                {"ui", 1, 3, nullptr, "ui"},
+                {"ui", 1, 4, nullptr, "ui"},
                 {"draw.light", 1, 0, nullptr, "draw"},
                 {"draw", 1, 0, nullptr, "draw"},
                 {"movie", 1, 0, nullptr, "movies"},
                 {"draw.inst", 1, 0, nullptr, "draw"},
-                {"draw.view", 1, 1, nullptr, "draw"},
+                {"draw.view", 1, 3, nullptr, "draw"},
                 {"draw.post", 1, 0, nullptr, "draw"},
                 {"draw.native", 1, 0, LUMA_DRAW_NATIVE_PERMISSION, "draw"},
                 {"anim", 1, 1, nullptr, "animation"},
@@ -77,37 +81,55 @@ namespace luma {
                 {"net.local", 1, 4, LUMA_NET_LOCAL_PERMISSION, "services-net"},
                 {"net.internet", 1, 4, LUMA_NET_INTERNET_PERMISSION, "services-net"},
                 {"assets", 1, 1, nullptr, "services-assets"},
-                {"input", 1, 4, nullptr, "services-input"},
+                {"input", 1, 5, nullptr, "services-input"},
                 {"input.inject", 1, 0, LUMA_INPUT_INJECT_PERMISSION, "services-input"},
                 {"input.dev", 1, 0, LUMA_INPUT_DEV_PERMISSION, "services-input"},
                 {"audio", 1, 1, nullptr, "services-audio"},
                 {"audio.microphone", 1, 0, LUMA_AUDIO_MICROPHONE_PERMISSION, "services-audio"},
                 {"capture.camera", 1, 0, LUMA_CAPTURE_CAMERA_PERMISSION, "services-audio"},
+                {"inspect", 1, 0, nullptr, "services-inspect"},
+                {"game", 1, 0, nullptr, "services-game"},
                 {nullptr, 0, 0, nullptr, nullptr},
             };
 
-            // Registered services: the catalog's, the module's and the host's, and a host extension's "test." ones.
-            const u32 kMostServices = 64;
+            // Registered services: the catalog's, the module's and the host's, and a host extension's "test." ones, as
+            // many as are given. They are kept in chunks that never move, the first one static: any thread reads an
+            // entry below the count it loaded with acquire while the game thread adds more (N-3008).
+            const u32 kChunkEntries = 64;
             struct Entry {
                 const LumaServiceProvider* provider;
                 const char* permission;  // the catalog's, or a test service's own; null: none
                 u16 major;
                 u16 minor;
             };
-            Entry sEntries[kMostServices];
+            struct Chunk {
+                Entry entries[kChunkEntries];
+                Chunk* next;  // stored with release before the count that reaches it; loaded with acquire
+            };
+            Chunk sFirstChunk;
+            Chunk* sLastChunk = &sFirstChunk;  // game thread
             u32 sEntryCount = 0;  // written on the game thread before sSealed, with release; read with acquire
-            // Deterministic mode's providers with a frame_start (game thread), called at each frame's start.
-            const LumaServiceProvider* sFrameStarts[kMostServices];
+            // Deterministic mode's providers with a frame_start (game thread), called at each frame's start; grows.
+            const LumaServiceProvider** sFrameStarts = nullptr;
             u32 sFrameStartCount = 0;
+            u32 sFrameStartRoom = 0;
+
+            // Entry `index`, below a count loaded with acquire (any thread) or on the game thread.
+            Entry& entryAt(u32 index) {
+                Chunk* pChunk = &sFirstChunk;
+                for (; index >= kChunkEntries; index -= kChunkEntries) {
+                    pChunk = __atomic_load_n(&pChunk->next, __ATOMIC_ACQUIRE);
+                }
+                return pChunk->entries[index];
+            }
             bool sSealed = false; // a mod began: no more registrations (game thread)
             bool sOpened = false; // luma_services_open ran: the module's own are registered (game thread)
 
             // A provider as far as v1 defines it: everything up to mod_end.
             const u32 kProviderLeast = static_cast<u32>(offsetof(LumaServiceProvider, mod_end) + sizeof(void (*)(void*, const LumaMod*)));
 
-            // One mod, from its begin to its end. Slots are reused only after an end; a mod taken out waits for its
-            // grace in its slot, so there are twice as many slots as mods may be on.
-            const u32 kMostRecords = LUMA_MAX_MODS * 2u;
+            // One mod, from its begin to its end, as many as memory holds (N-3008). Slots are reused only after an end; a
+            // mod taken out waits for its grace in its slot.
             // A mod's id and its 0: luma.md 2 allows 3 to 64 characters.
             const u32 kIdBytes = 64u + 1u;
             struct Record {
@@ -121,16 +143,17 @@ namespace luma {
                 LumaEventNode* first;  // taken and not yet delivered, oldest first (game thread)
                 LumaEventNode* last;
                 u32 carried;           // nodes in first..last (game thread)
+                u32 slot;              // its own index in sRecords
             };
-            Record sRecords[kMostRecords];
+            luma::GrowTable<Record> sRecords;  // reserved on the game thread; entries never move
             u32 sRecordHigh = 0;  // slots below it may be in use; atomic
 
-            // The live records by list order, top first (game thread). Gone ones leave it.
-            Record* sByOrder[kMostRecords];
-            // frameStart's copy of sByOrder (game thread; a frame's start never runs inside another). Not on the
-            // stack: 4 KiB there needs __chkstk, which the module (no C runtime) does not have.
-            Record* sDeliverOrder[kMostRecords];
+            // The live records by list order, top first (game thread). Gone ones leave it. Grows.
+            Record** sByOrder = nullptr;
+            // frameStart's copy of sByOrder (game thread; a frame's start never runs inside another).
+            Record** sDeliverOrder = nullptr;
             u32 sByOrderCount = 0;
+            u32 sByOrderRoom = 0;
 
             u32 sPosted = 0;   // 1 when a node was posted since the frame's start took the stacks, or nodes are carried; atomic
             u32 sCarried = 0;  // nodes taken but kept for a later frame, all mods (game thread)
@@ -195,6 +218,7 @@ namespace luma {
                 // Content at run time (services/registry.md 11: 620 to 699, shared by the content services; pages
                 // references.md 6, effects, models, animation, movies 6).
                 {"content", 620, 699}, {"anim", 620, 699},    {"movie", 620, 699},
+                {"inspect", 700, 719}, {"game", 720, 739},
             };
             bool rowBlock(const char* pName, u32* pFirst, u32* pLast) {
                 for (u32 i = 0; i < sizeof(cRowBlocks) / sizeof(cRowBlocks[0]); i++) {
@@ -245,14 +269,98 @@ namespace luma {
                 }
                 const u32 high = __atomic_load_n(&sRecordHigh, __ATOMIC_ACQUIRE);
                 for (u32 i = 0; i < high; i++) {
-                    if (__atomic_load_n(&sRecords[i].mod, __ATOMIC_ACQUIRE) == pMod) {
-                        return &sRecords[i];
+                    if (__atomic_load_n(&sRecords.at(i).mod, __ATOMIC_ACQUIRE) == pMod) {
+                        return &sRecords.at(i);
                     }
                 }
                 return nullptr;
             }
 
             bool isGone(const Record* pRecord) { return __atomic_load_n(&pRecord->gone, __ATOMIC_ACQUIRE) != 0; }
+
+            // A guarded call's needs, with no text made and no record list scanned per call (M-129). Game thread: the
+            // providers call mods' functions only there (kernelCall, kernelCallWords).
+            //
+            // The mod's record: the slot it was last found in, by a hash of its pointer, used when the slot still holds
+            // it (a mod has one record: modBegin refuses a second, so the slot is the one recordOf finds).
+            const u32 kRecordCacheSize = 64u;
+            u32 sRecordCache[kRecordCacheSize];  // slot + 1; 0: none
+            u32 sRecordScans = 0;                // lookups the cache did not answer
+
+            const Record* recordForCall(const LumaMod* pMod) {
+                const uintptr_t key = reinterpret_cast<uintptr_t>(pMod);
+                const u32 line = static_cast<u32>((key >> 4) ^ (key >> 12)) & (kRecordCacheSize - 1u);
+                const u32 cached = sRecordCache[line];
+                if (cached != 0u && __atomic_load_n(&sRecords.at(cached - 1u).mod, __ATOMIC_ACQUIRE) == pMod) {
+                    return &sRecords.at(cached - 1u);
+                }
+                sRecordScans++;
+                const Record* const pRecord = recordOf(pMod);
+                if (pRecord != nullptr) {
+                    sRecordCache[line] = pRecord->slot + 1u;
+                }
+                return pRecord;
+            }
+
+            // What the guard names a fault in the call by (services/registry.md 6.1): "<service> event <kind>", made
+            // once for each service and kind and kept for the session (a guard frame holds the pointer while the call
+            // runs). Found by the service's text as well as its pointer: a provider's name may be another's once it
+            // is gone. A full neighbourhood makes the text in the caller's buffer, as before.
+            const u32 kWhereCount = 256u;
+            const u32 kWhereProbes = 8u;
+            struct Where {
+                const char* service;  // null: free
+                u32 kind;
+                char text[96];
+            };
+            Where sWhere[kWhereCount];
+            u32 sWhereTexts = 0;  // texts made, kept or not
+
+            bool whereNames(const Where& rWhere, const char* pService) {
+                u32 i = 0;
+                while (pService[i] != 0 && rWhere.text[i] == pService[i]) {
+                    i++;
+                }
+                // The whole name and then the " event " the text goes on with, or the text cut at its size.
+                return (pService[i] == 0 && rWhere.text[i] == ' ') || (i == sizeof(rWhere.text) - 1u && rWhere.text[i] == 0);
+            }
+
+            const char* whereOf(const char* pService, u32 kind, char* pScratch, u32 scratchSize) {
+                const uintptr_t key = reinterpret_cast<uintptr_t>(pService) ^ (static_cast<uintptr_t>(kind) * 0x9E3779B1u);
+                u32 line = static_cast<u32>((key >> 3) ^ (key >> 13)) & (kWhereCount - 1u);
+                for (u32 probe = 0; probe < kWhereProbes; probe++, line = (line + 1u) & (kWhereCount - 1u)) {
+                    Where& rWhere = sWhere[line];
+                    if (rWhere.service == nullptr) {
+                        sWhereTexts++;
+                        nebula_snprintf(rWhere.text, sizeof(rWhere.text), "%s event %u", pService, kind);
+                        rWhere.kind = kind;
+                        rWhere.service = pService;
+                        return rWhere.text;
+                    }
+                    if (rWhere.service == pService && rWhere.kind == kind && whereNames(rWhere, pService)) {
+                        return rWhere.text;
+                    }
+                }
+                sWhereTexts++;
+                nebula_snprintf(pScratch, scratchSize, "%s event %u", pService, kind);
+                return pScratch;
+            }
+
+            // In a harness run, once: what the first 1000 guarded calls cost in texts made and records scanned.
+            u32 sGuardedCalls = 0;
+            const u32 kCallsTold = 1000u;
+
+            void countGuardedCall() {
+                if (sGuardedCalls > kCallsTold) {
+                    return;
+                }
+                if (++sGuardedCalls == kCallsTold && luma::modlog::facts()) {
+                    char json[120];
+                    nebula_snprintf(json, sizeof(json), "{\"calls\": %u, \"texts_made\": %u, \"record_scans\": %u}", kCallsTold,
+                                    sWhereTexts, sRecordScans);
+                    luma::modlog::fact("kernel.service_calls", json);
+                }
+            }
 
             // The registry's own rows (services/registry.md 11).
             struct OwnRow {
@@ -399,6 +507,24 @@ namespace luma {
                 return LUMA_OK;
             }
 
+            // fn(a0, a1), the mod's own function, called by the guard with no frame between (the provider has checked
+            // the thread and the arguments).
+            int32_t callGuarded(const LumaMod* pMod, const char* pService, u32 kind, const void* fn, uintptr_t a0, uintptr_t a1) {
+                const Record* const pRecord = recordForCall(pMod);
+                if (pRecord == nullptr || isGone(pRecord)) {
+                    return LUMA_E_CANCELLED;
+                }
+                // Through the guard: a fault in fn is the mod's, caught there and named "<service> event <kind>"
+                // in the mod log (services/registry.md 6.1, J S-7). A mod off after a fault is not called.
+                char scratch[96];
+                const char* const pWhere = whereOf(pService != nullptr ? pService : "a service", kind, scratch, sizeof(scratch));
+                countGuardedCall();
+                if (!guard::run(const_cast<LumaMod*>(pMod), LUMA_GUARD_EVENT, pWhere, fn, a0, a1, 0, 0, nullptr)) {
+                    return LUMA_E_CANCELLED;
+                }
+                return LUMA_OK;
+            }
+
             int32_t kernelCall(const LumaMod* pMod, const char* pService, LumaEventFn fn, void* pUser, const LumaEvent* pEvent) {
                 if (!onGameThread()) {
                     sayCounted(pService, "called a mod's event function off the game thread (a provider bug); not called");
@@ -409,19 +535,99 @@ namespace luma {
                                                        : "called a mod's event function with no event (a provider bug); not called");
                     return LUMA_E_ARGUMENT;
                 }
-                const Record* const pRecord = recordOf(pMod);
-                if (pRecord == nullptr || isGone(pRecord)) {
-                    return LUMA_E_CANCELLED;
+                return callGuarded(pMod, pService, pEvent->kind, reinterpret_cast<const void*>(fn), reinterpret_cast<uintptr_t>(pUser),
+                                   reinterpret_cast<uintptr_t>(pEvent));
+            }
+
+            int32_t kernelCallWords(const LumaMod* pMod, const char* pService, uint32_t kind, const void* fn, uintptr_t a0, uintptr_t a1) {
+                if (!onGameThread()) {
+                    sayCounted(pService, "called a mod's function off the game thread (a provider bug); not called");
+                    return LUMA_E_THREAD;
                 }
-                // Through the guard: a fault in fn is the mod's, caught there and named "<service> event <kind>"
-                // in the mod log (services/registry.md 6.1, J S-7). A mod off after a fault is not called.
-                char where[96];
-                nebula_snprintf(where, sizeof(where), "%s event %u", pService, pEvent->kind);
-                if (!guard::run(const_cast<LumaMod*>(pMod), LUMA_GUARD_EVENT, where, reinterpret_cast<const void*>(fn),
-                                reinterpret_cast<uintptr_t>(pUser), reinterpret_cast<uintptr_t>(pEvent), 0, 0, nullptr)) {
-                    return LUMA_E_CANCELLED;
+                if (fn == nullptr) {
+                    sayCounted(pService, "called a mod's function with no function; not called");
+                    return LUMA_E_ARGUMENT;
                 }
-                return LUMA_OK;
+                return callGuarded(pMod, pService, kind, fn, a0, a1);
+            }
+
+            int32_t kernelCopyIn(const LumaMod* pMod, void* pDest, const void* pSource, uint64_t size) {
+                (void)pMod;
+                if (size == 0) {
+                    return LUMA_OK;
+                }
+                const uintptr_t at = reinterpret_cast<uintptr_t>(pSource);
+                if (pDest == nullptr || pSource == nullptr || at + size < at) {
+                    return LUMA_E_ARGUMENT;
+                }
+                return guard::probe(pDest, pSource, static_cast<uintptr_t>(size)) ? LUMA_OK : LUMA_E_ARGUMENT;
+            }
+
+            int32_t kernelCopyOut(const LumaMod* pMod, void* pDest, const void* pSource, uint64_t size) {
+                (void)pMod;
+                if (size == 0) {
+                    return LUMA_OK;
+                }
+                const uintptr_t at = reinterpret_cast<uintptr_t>(pDest);
+                if (pDest == nullptr || pSource == nullptr || at + size < at) {
+                    return LUMA_E_ARGUMENT;
+                }
+                return guard::probe(pDest, pSource, static_cast<uintptr_t>(size)) ? LUMA_OK : LUMA_E_ARGUMENT;
+            }
+
+            // In pieces that end at a page's end: a text whose 0 comes just before an unmapped page reads whole.
+            int32_t kernelCopyText(const LumaMod* pMod, const char* pText, char* pOut, uint64_t cap, uint64_t* pLength) {
+                (void)pMod;
+                if (pLength != nullptr) {
+                    *pLength = 0;
+                }
+                if (pText == nullptr || pOut == nullptr || cap == 0) {
+                    return LUMA_E_ARGUMENT;
+                }
+                const uint64_t kPage = 4096u;
+                uint64_t done = 0;
+                while (done + 1u < cap) {
+                    const uintptr_t at = reinterpret_cast<uintptr_t>(pText) + static_cast<uintptr_t>(done);
+                    uint64_t piece = kPage - (at & (kPage - 1u));
+                    if (piece > cap - 1u - done) {
+                        piece = cap - 1u - done;
+                    }
+                    if (!guard::probe(pOut + done, pText + done, static_cast<uintptr_t>(piece))) {
+                        pOut[0] = 0;
+                        return LUMA_E_ARGUMENT;
+                    }
+                    for (uint64_t i = 0; i < piece; i++) {
+                        if (pOut[done + i] == 0) {
+                            if (pLength != nullptr) {
+                                *pLength = done + i;
+                            }
+                            return LUMA_OK;
+                        }
+                    }
+                    done += piece;
+                }
+                pOut[cap - 1u] = 0;
+                if (pLength != nullptr) {
+                    *pLength = cap - 1u;
+                }
+                return LUMA_E_TOO_LARGE;
+            }
+
+            int32_t kernelModCode(const LumaMod* pMod, const void* fn) {
+                if (pMod == nullptr || fn == nullptr) {
+                    return 0;
+                }
+                // Its own code first: during its start a mod is in none of the lists modAt reads.
+                const uintptr_t at = reinterpret_cast<uintptr_t>(fn);
+                uintptr_t base = 0;
+                uintptr_t begin = 0;
+                uintptr_t end = 0;
+                modCode(pMod, &base, &begin, &end);
+                if (at >= begin && at < end) {
+                    return 1;
+                }
+                const LumaMod* const pOwner = modAt(at);
+                return pOwner != nullptr && modUsesThrough(pMod, pOwner) ? 1 : 0;
             }
 
             void* kernelAlloc(const LumaMod* pMod, uint64_t size, uint64_t align) { return core()->alloc(pMod, size, align); }
@@ -431,6 +637,7 @@ namespace luma {
             const LumaServiceKernel sKernel = {
                 sizeof(LumaServiceKernel), kernelModId, kernelModOrder, kernelGranted, kernelModLive, kernelGameThread,
                 kernelReport,              kernelPost,  kernelCall,     kernelAlloc,   kernelFree,       kernelUnknownMod,
+                kernelCallWords,           kernelCopyIn, kernelCopyOut, kernelCopyText, kernelModCode,
             };
 
             // Every node of the mod's stack and carried list goes to its drop: the mod is gone (game thread).
@@ -534,7 +741,7 @@ namespace luma {
                 for (const CatalogRow* pRow = cCatalog; pRow->name != nullptr; pRow++) {
                     bool found = false;
                     for (u32 i = 0; i < sEntryCount && !found; i++) {
-                        found = sEntries[i].major == pRow->major && sameText(sEntries[i].provider->name, pRow->name);
+                        found = entryAt(i).major == pRow->major && sameText(entryAt(i).provider->name, pRow->name);
                     }
                     if (!found) {
                         NEBULA_PANIC("LumaCore: the service %s %u.%u has no provider in this build (%s)", pRow->name, pRow->major, pRow->minor,
@@ -579,7 +786,7 @@ namespace luma {
                     NEBULA_PANIC("LumaCore: the test service %s asks for the permission %s, which is not a test one", pName, pProvider->permission);
                 }
                 for (u32 i = 0; i < sEntryCount; i++) {
-                    if (sEntries[i].major == pTable->major && sameText(sEntries[i].provider->name, pName)) {
+                    if (entryAt(i).major == pTable->major && sameText(entryAt(i).provider->name, pName)) {
                         NEBULA_PANIC("LumaCore: the service %s %u was provided twice", pName, pTable->major);
                     }
                 }
@@ -614,10 +821,15 @@ namespace luma {
                         }
                     }
                 }
-                if (sEntryCount == kMostServices) {
-                    NEBULA_PANIC("LumaCore: more than %u services", kMostServices);
+                if (sEntryCount != 0 && sEntryCount % kChunkEntries == 0) {
+                    Chunk* const pChunk = static_cast<Chunk*>(::calloc(1, sizeof(Chunk)));
+                    if (pChunk == nullptr) {
+                        NEBULA_PANIC("LumaCore: no memory for the service %s", pName);
+                    }
+                    __atomic_store_n(&sLastChunk->next, pChunk, __ATOMIC_RELEASE);
+                    sLastChunk = pChunk;
                 }
-                Entry& rEntry = sEntries[sEntryCount];
+                Entry& rEntry = entryAt(sEntryCount);
                 rEntry.provider = pProvider;
                 rEntry.permission = pRow != nullptr ? pRow->permission : pProvider->permission;
                 rEntry.major = pTable->major;
@@ -631,6 +843,15 @@ namespace luma {
                 // frame_start likewise, and only in deterministic mode (the host's test_frame_step): never in play.
                 if (pProvider->size >= offsetof(LumaServiceProvider, frame_start) + sizeof(pProvider->frame_start) &&
                     pProvider->frame_start != nullptr && nebula_host()->test_frame_step != nullptr) {
+                    if (sFrameStartCount == sFrameStartRoom) {
+                        const u32 room = sFrameStartRoom == 0 ? 8u : sFrameStartRoom * 2u;
+                        void* const pGrown = ::realloc(sFrameStarts, room * sizeof(*sFrameStarts));
+                        if (pGrown == nullptr) {
+                            NEBULA_PANIC("LumaCore: no memory for the service %s", pName);
+                        }
+                        sFrameStarts = static_cast<const LumaServiceProvider**>(pGrown);
+                        sFrameStartRoom = room;
+                    }
                     sFrameStarts[sFrameStartCount++] = pProvider;
                 }
                 return 0;
@@ -649,6 +870,7 @@ namespace luma {
         const char* const cPermissions[] = {
             "native",       "fs.exchange",      "net.local",      "net.internet",     "input.inject", "input.devices",
             "audio.microphone", "capture.camera", "system.clipboard", "system.links", "save.game",
+            "inspect.progress",
         };
 
         bool knownPermission(const char* pName) {
@@ -695,6 +917,8 @@ namespace luma {
             (void)provide(luma::anim::provider());
             (void)provide(luma::player::provider());
             (void)provide(luma::coop::provider());
+            (void)provide(luma::inspect::provider());
+            (void)provide(luma::game::provider());
             (void)provide(luma::save::provider());
             (void)provide(luma::save::globalProvider());
             (void)provide(luma::save::gameProvider());
@@ -709,7 +933,7 @@ namespace luma {
             }
             const u32 count = __atomic_load_n(&sEntryCount, __ATOMIC_ACQUIRE);
             for (u32 i = 0; i < count; i++) {
-                const Entry& rEntry = sEntries[i];
+                const Entry& rEntry = entryAt(i);
                 if (rEntry.major == major && rEntry.minor >= minor && sameText(rEntry.provider->name, pName)) {
                     if (ppPermission != nullptr) {
                         *ppPermission = rEntry.permission;
@@ -736,14 +960,27 @@ namespace luma {
             }
             u32 slot = 0;
             const u32 high = __atomic_load_n(&sRecordHigh, __ATOMIC_RELAXED);
-            while (slot < high && sRecords[slot].mod != nullptr) {
+            while (slot < high && sRecords.at(slot).mod != nullptr) {
                 slot++;
             }
-            if (slot == kMostRecords) {
-                NEBULA_PANIC("LumaCore: %s's services cannot begin: all %u slots hold mods that are on or waiting for their end",
-                             pId != nullptr ? pId : "a mod", kMostRecords);
+            if (sRecords.reserve(slot) == nullptr) {
+                NEBULA_PANIC("LumaCore: no memory to begin %s's services", pId != nullptr ? pId : "a mod");
             }
-            Record& rRecord = sRecords[slot];
+            if (sByOrderCount == sByOrderRoom) {
+                const u32 room = sByOrderRoom == 0u ? 16u : sByOrderRoom * 2u;
+                Record** const pOrder = static_cast<Record**>(::realloc(sByOrder, room * sizeof(Record*)));
+                if (pOrder != nullptr) {
+                    sByOrder = pOrder;
+                }
+                Record** const pDeliver = pOrder != nullptr ? static_cast<Record**>(::realloc(sDeliverOrder, room * sizeof(Record*))) : nullptr;
+                if (pDeliver == nullptr) {
+                    NEBULA_PANIC("LumaCore: no memory to begin %s's services", pId != nullptr ? pId : "a mod");
+                }
+                sDeliverOrder = pDeliver;
+                sByOrderRoom = room;
+            }
+            Record& rRecord = sRecords.at(slot);
+            rRecord.slot = slot;
             nebula_snprintf(rRecord.id, sizeof(rRecord.id), "%s", pId != nullptr ? pId : "");
             rRecord.order = order;
             rRecord.granted = nullptr;
@@ -777,7 +1014,7 @@ namespace luma {
             sByOrder[at] = &rRecord;
             sByOrderCount++;
             for (u32 i = 0; i < sEntryCount; i++) {
-                const LumaServiceProvider* const pProvider = sEntries[i].provider;
+                const LumaServiceProvider* const pProvider = entryAt(i).provider;
                 if (pProvider->mod_begin != nullptr) {
                     pProvider->mod_begin(pProvider->user, pMod);
                 }
@@ -796,7 +1033,7 @@ namespace luma {
             removeFromOrder(pRecord);
             // The last registered first, so a service built on another is told before the one it uses.
             for (u32 i = sEntryCount; i-- > 0;) {
-                const LumaServiceProvider* const pProvider = sEntries[i].provider;
+                const LumaServiceProvider* const pProvider = entryAt(i).provider;
                 if (pProvider->mod_gone != nullptr) {
                     pProvider->mod_gone(pProvider->user, pMod);
                 }
@@ -818,7 +1055,7 @@ namespace luma {
             // A post that raced the providers' mod_gone.
             dropAll(pRecord);
             for (u32 i = sEntryCount; i-- > 0;) {
-                const LumaServiceProvider* const pProvider = sEntries[i].provider;
+                const LumaServiceProvider* const pProvider = entryAt(i).provider;
                 if (pProvider->mod_end != nullptr) {
                     pProvider->mod_end(pProvider->user, pMod);
                 }
@@ -846,7 +1083,7 @@ namespace luma {
             }
             const u32 count = __atomic_load_n(&sEntryCount, __ATOMIC_ACQUIRE);
             for (u32 i = 0; i < count; i++) {
-                const LumaServiceProvider* const pProvider = sEntries[i].provider;
+                const LumaServiceProvider* const pProvider = entryAt(i).provider;
                 for (u32 r = 0; r < pProvider->row_count; r++) {
                     if (pProvider->rows[r].code == code) {
                         nebula_snprintf(pId, size, "%s", pProvider->rows[r].id);

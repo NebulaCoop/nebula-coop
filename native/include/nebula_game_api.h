@@ -10,6 +10,8 @@
 #include <stdint.h>
 #include "nebula_frame_list.h"
 
+struct NebulaModelRowSource; /* nebula_model.h */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,7 +28,7 @@ extern "C" {
 
 /* Upstream Nebula's number for this interface. Co-op changes leave it as it is (docs/COOP_PLAN.md "Versions"): the
    host checks the module against the header's fingerprint (nebula_game_api_fingerprint), which the build works out. */
-#define NEBULA_GAME_API_VERSION 163u
+#define NEBULA_GAME_API_VERSION 179u
 
 
 /* The game's fixed step: nebula_game_run's loop runs this many steps a second (frame_wait paces them), whatever the
@@ -55,12 +57,22 @@ enum {
     NEBULA_AUDIO_BUS_EFFECT1,
     NEBULA_AUDIO_BUS_EFFECT2,
     NEBULA_AUDIO_BUS_EFFECT3,
-    NEBULA_AUDIO_BUS_SURROUND_RIGHT, /* matrix-encoded into left and right one subframe later */
+    NEBULA_AUDIO_BUS_SURROUND_RIGHT, /* two channels: matrix-encoded into left and right one subframe later; speakers of
+                                        their own: the rear right (speaker_law.h) */
     NEBULA_AUDIO_BUS_SURROUND_LEFT,
-    NEBULA_AUDIO_BUS_RIGHT_INVERTED, /* subtracted from the right */
+    NEBULA_AUDIO_BUS_RIGHT_INVERTED, /* two channels: subtracted from the right; speakers of their own: added to it */
     NEBULA_AUDIO_BUS_DISCARD,
-    NEBULA_AUDIO_BUS_CENTER, /* both sides at -3 dB */
+    NEBULA_AUDIO_BUS_CENTER, /* two channels: both sides at -3 dB; its own speaker where there is one */
     NEBULA_AUDIO_BUSES
+};
+
+/* What plays a voice (NebulaVoice.panner): its sends, the surround panner (pan, rear, panner_send, panner_volume), or
+   its sends on two channels and the panner where the output has speakers of their own (a note whose sends carry a rear
+   amount: the panner's constant-power law places it there, speaker_law.h). */
+enum {
+    NEBULA_VOICE_SENDS = 0,
+    NEBULA_VOICE_PANNER = 1,
+    NEBULA_VOICE_PLACED = 2,
 };
 
 /* A voice's source (NebulaVoice.format). Wave data is PCM16 in host order (the importer decodes the disc's forms). */
@@ -124,7 +136,7 @@ typedef struct NebulaVoice {
     float fir[8];
     float iir[4];
     NebulaAudioSend sends[6];
-    uint16_t panner;         /* nonzero: the surround panner plays the voice instead of its sends */
+    uint16_t panner;         /* NEBULA_VOICE_*: what plays the voice */
     float pan;               /* 0 left .. 1 right */
     float rear;              /* 0 front .. 1 rear */
     float panner_send;       /* effect send */
@@ -151,7 +163,11 @@ typedef struct NebulaEffectLine {
 } NebulaEffectLine;
 
 /* The stencil a pass tests and changes: every pixel it reaches (always), only where the value is zero, or only where it is
-   not. The operation runs where the test and the depth test pass; add and take stop at the ends. */
+   not. The operation runs where the test and the depth test pass; add and take stop at the ends. Volume: one draw of a
+   closed shape, no face culled: back faces add and front faces take, both wrapping past the ends (the faces of its two
+   saturating passes: add with front faces culled, take with back faces culled). Where the camera is outside every
+   shape and at most 15 overlap a pixel the count is theirs in any order of faces (FRAME-MODEL 2.12, P-143). The count is
+   four bits: the stencil's other four are the renderer's (the fade of its own far scenery, G10.15). */
 enum {
     NEBULA_STENCIL_OFF = 0,
     NEBULA_STENCIL_ALWAYS,
@@ -163,6 +179,7 @@ enum {
     NEBULA_STENCIL_ADD,
     NEBULA_STENCIL_TAKE,
     NEBULA_STENCIL_ZERO,
+    NEBULA_STENCIL_VOLUME,
 };
 /* A light: colour, angle and distance terms, position and direction in view space. */
 typedef struct NebulaLight {
@@ -190,7 +207,7 @@ typedef enum NebulaShaderId {
     NEBULA_SHADER_OCEAN_BOWL = 2, /* OceanBowl: Beach Bowl's sea over the warped screen behind */
     NEBULA_SHADER_SCREEN_BLUR = 3, /* ScreenBlurEffect: the blurred scene where its depth lies beyond a threshold */
     NEBULA_SHADER_FLAT_COLOR = 4,  /* a flat colour (constants: rgba) */
-    NEBULA_SHADER_CLIP_FILL = 5,   /* ClipFieldFillDraw: a colour where the screen alpha mask is set (or clear) */
+    NEBULA_SHADER_RETIRED_5 = 5,   /* none (ClipFieldFillDraw's alpha-mask fill until R8.1); an id is never given again */
     NEBULA_SHADER_BIG_BUBBLE = 6,  /* BigBubbleDrawer: the rainbow bubble over its environment map */
     NEBULA_SHADER_WHIRLPOOL_ACCELERATOR = 7, /* WhirlPoolAccelerator: two colours mixed by the stream's texture */
     NEBULA_SHADER_SPIN_DRIVER_PATH = 8,      /* SpinDriverPathDrawer: a launch star path's colour under its mask */
@@ -226,11 +243,19 @@ typedef enum NebulaShaderId {
     NEBULA_SHADER_MOVIE = 38,      /* MovieDraw (THPDraw): a movie frame's Y, U and V planes to RGB */
     NEBULA_SHADER_WATER_CAMERA = 39, /* WaterCameraFilter: the screen warped and darkened under water */
     NEBULA_SHADER_FRAME_RIPPLE = 40, /* MarioActor's heat and cold ripples: the frame, each row moved by a wave */
-    NEBULA_SHADER_FRAME_DEPTH = 41, /* the frame's depth as the game reads it, averaged over the pass's pixel */
-    NEBULA_SHADER_PARTICLE_INSTANCES = 42, /* the particle material's vertex stage for NEBULA_ITEM_INSTANCES draws */
+    NEBULA_SHADER_RETIRED_41 = 41, /* none (the frame's 8-bit depth until R8.2); an id is never given again */
+    NEBULA_SHADER_RETIRED_42 = 42, /* none (the instanced particle quads until R4.9); an id is never given again */
     NEBULA_SHADER_GLYPH_INSTANCES = 43, /* the font material's vertex stage for CharWriter's instanced glyphs */
     NEBULA_SHADER_FLARE_SIGHT = 44, /* LensFlareDirector: how much of its bright object shows, from the frame's depth */
     NEBULA_SHADER_FLARE_BLEND = 45, /* LensFlareDirector: the frame with the flare and without it, mixed by that share */
+    NEBULA_SHADER_SHAPE_INSTANCES = 46, /* TDDraw's shapes made by the vertex stage from their numbers (NebulaShapeInstance) */
+    NEBULA_SHADER_WARP_TUBE = 47,  /* WarpPod: its tube, turned to the picture's view in the vertex stage */
+    NEBULA_SHADER_SHADOW_OVAL = 48, /* ShadowSurfaceOval: its flattened sphere once, the edge's fade by the place on it */
+    NEBULA_SHADER_PARTICLE_SHAPES = 49, /* the particle material's vertex stage building each shape from the picture's camera */
+    NEBULA_SHADER_FIELD_MASK = 50, /* FallOutFieldDraw: where the field marked the nearest depth, as a mask (the frame's
+                                      depth read by name) */
+    NEBULA_SHADER_FADE_PATTERN = 51, /* the renderer's own, never the game's: the fade's dither steps into the stencil's
+                                        high bits (G10.15, runtime/src/render/core/fade_stencil.h) */
     NEBULA_SHADER_COUNT
 } NebulaShaderId;
 
@@ -285,8 +310,7 @@ enum {
 
 /* The settings the game reads from the player's system (system_setting). */
 enum {
-    NEBULA_SETTING_LANGUAGE = 1,
-    NEBULA_SETTING_SOUND_MODE,
+    NEBULA_SETTING_SOUND_MODE = 2,
     NEBULA_SETTING_WIDESCREEN,
 };
 
@@ -306,18 +330,25 @@ enum {
     NEBULA_BUTTON_C = 1u << 11, /* the Nunchuk's */
     NEBULA_BUTTON_Z = 1u << 12,
 };
+/* What only a real remote measures of its pointer (NebulaInputSample.pointer_measures): without a bit the game uses
+   its own default for the field. */
+enum {
+    NEBULA_POINTER_ROLL = 1u << 0,
+    NEBULA_POINTER_DISTANCE = 1u << 1,
+};
 typedef struct NebulaInputSample {
     uint32_t buttons;       /* NEBULA_BUTTON_* held */
     float stick[2];         /* the move stick, -1..1: right, up */
     float pointer[2];       /* where the player points, -1..1 across the picture: right, down (pointer_on) */
-    float roll[2];          /* the pointer's roll as the screen sees it, a unit vector: (1, 0) level */
-    float distance;         /* from the screen (pointer_on) */
-    float tilt[3];          /* the main hand's tilt in g (1 at rest): x out of its left side, y toward its far end, z up */
-    float sub_tilt[3];      /* the sub hand's, the same axes */
+    float roll[2];          /* NEBULA_POINTER_ROLL: the pointer's roll as the screen sees it, a unit vector: (1, 0) level */
+    float distance;         /* NEBULA_POINTER_DISTANCE: from the screen, in sensor bar units */
+    float lean[3];          /* the main hand's tilt from the player's neutral, a direction (1 at rest): how far it leans
+                               right, how far forward, and what is left upright; (0, 0, 1) at the neutral */
+    float sub_lean[3];      /* the sub hand's, the same */
     uint8_t pointer_on;     /* 1: the player points at the picture */
     uint8_t spin_presses;   /* spins since the last read: the main hand's, then the sub hand's */
     uint8_t sub_spin_presses;
-    uint8_t reserved;
+    uint8_t pointer_measures; /* NEBULA_POINTER_*: the fields of roll and distance that were measured */
 } NebulaInputSample;
 typedef struct NebulaInputDevice {
     uint8_t connected;
@@ -337,7 +368,7 @@ enum {
    it is closed, else the selected answer in bits 0-7 and in bits 8-15 the choice it asks about (0 none: the list,
    whose rows are close, reset and leave; 1 leave or 2 reset: "are you sure?", whose answers are no and yes). */
 enum {
-    NEBULA_HOME_MENU_OPEN = 1, /* value: 1 on a 16:9 screen */
+    NEBULA_HOME_MENU_OPEN = 1, /* value: none */
     NEBULA_HOME_MENU_POLL,
     NEBULA_HOME_MENU_CLOSE,    /* closed at once (a reset or power event) */
     NEBULA_HOME_MENU_VIEW,
@@ -351,7 +382,7 @@ enum {
     NEBULA_HOME_MENU_LAUNCHER_POLL, /* its choice: -1 none yet, 0 play (the boot goes on to the title), 1 quit, 2 the
                                        benchmark (the game quits; the host starts again into it) */
     NEBULA_HOME_MENU_LAUNCHER_TEXT, /* value: bits 16-31 which (0 the update's version, 1 its notes), bits 0-15 a
-                                       position: its UTF-16 unit there, 0 past the end */
+                                       position: its code point there, 0 past the end */
     /* The title's press: 1 when the host shows the update the start's check found, its notice alone over the title (the
        launcher's view, page 1). LAUNCHER_POLL then answers 0 for Later (the game goes on) or 3 for Update. Once a
        session. */
@@ -634,9 +665,42 @@ enum {
     NEBULA_OPTION_DIAGNOSE_SCENE_LOADS, /* --diagnostics scene-loads: 1 logs what each scene change loads */
     NEBULA_OPTION_TOUCH_POINTER,       /* 0 no touch screen, 1 one, 2 the finger has the pointer, 3 and the game is on a
                                           menu: no pointer shows under a finger there */
-    NEBULA_OPTION_GRAPHICS_BACKEND,    /* the renderer's backend, the same all session: 1 D3D12, 2 Vulkan, 3 D3D11 (draw.native) */
+    NEBULA_OPTION_GRAPHICS_BACKEND,    /* the renderer's backend, the same all session: 1 D3D12, 2 Vulkan, 3 D3D11, 4 Metal (draw.native) */
     NEBULA_OPTION_SCENE_TEXTURES,      /* 1 while texture packs' replacements of the textures a loaded scene made are still
                                           loading: the scene starts once this is 0 */
+    NEBULA_OPTION_SCENE_PIPELINES,     /* 1 while pipelines the game has registered are still to make (the workers raised
+                                          meanwhile): the scene starts once this is 0 */
+    NEBULA_OPTION_CHECK_MATERIAL_ROWS, /* --diagnostics material-rows: 1 checks each model's CBLK against the game's own fill
+                                          at load (ModelData.cpp) */
+    /* Once as the game writes a frame's list: which path the groups of a switched step draw by (FRAME-MODEL 2.7.3; a
+       test run's plan line, else 0). 0 main's defaults; 1 every group old; 2 the groups of NEBULA_OPTION_RENDER_PATHS_NEW
+       new too. */
+    NEBULA_OPTION_RENDER_PATHS,
+    NEBULA_OPTION_RENDER_PATHS_NEW,   /* after NEBULA_OPTION_RENDER_PATHS: its groups, bits of RenderPath.hpp's Group */
+    /* 1: G5's switch on (FRAME-MODEL 2.18, a test run's GALAXY_TEST_RUN_ALL): every actor runs, and a rule that asks
+       whether a thing is seen asks one reference view volume, the same on every screen. 0: the judge as before. Read
+       once a scene. */
+    NEBULA_OPTION_RUN_ALL,
+    /* --diagnostics kept-steps: 1 makes every answer the step keeps from the step before (an actor's light area, P-152; a
+       shadow's drop, P-140) again and logs "[kept-steps] differ" where the two disagree, with counts of the kept and the
+       made. Read once. */
+    NEBULA_OPTION_CHECK_KEPT_STEPS,
+    /* The frame counter (runtime settings SHOW FPS, NebulaFrameCounter): 0 off, 1 the frame rate, 2 with the frame time.
+       0 while a benchmark runs and while a test's extension is attached, so no measured or kept picture has it. */
+    NEBULA_OPTION_SHOW_FPS,
+    /* The pictures the window showed a second over the last second (every present), as the renderer measured it, in
+       hundredths; 0 not known yet. */
+    NEBULA_OPTION_PRESENT_RATE,
+    /* The window's safe area (notches, rounded corners, system bars) at its top right: the top inset in thousandths of
+       the window's height in the low 16 bits, the right inset in thousandths of its width in the high 16; 0 none. */
+    NEBULA_OPTION_SAFE_TOP_RIGHT,
+    /* 1 when this start plays on Dev Mode's 120-star preset saves (--dev-save preset:120stars): a save folder with no
+       save yet starts with user file 1 a finished game (NebulaPresetSave); 0 otherwise. The same all session. */
+    NEBULA_OPTION_DEV_PRESET_SAVE,
+    /* Dev Mode's messages reloads asked so far (0 without Dev Mode; CONTRACT-M1-M2 8.3): when it is not the number the
+       game last took, the game reads its messages again from the store as it is now, then reports
+       NEBULA_CONTEXT_DEV_TEXT_READ with it. */
+    NEBULA_OPTION_DEV_TEXT_RELOAD,
 };
 
 /* post_register's result (draw.post, docs/modding/reference/services/draw.md). */
@@ -648,12 +712,14 @@ enum {
 
 /* The movie player's sound (movie_audio_control). */
 enum {
-    NEBULA_MOVIE_AUDIO_OPEN = 1, /* value 1: mono output (both sides their mean at -3 dB) */
-    NEBULA_MOVIE_AUDIO_CLOSE,
-    NEBULA_MOVIE_AUDIO_RESET,    /* the waiting frames dropped, the volume at its target */
-    NEBULA_MOVIE_AUDIO_VOLUME,   /* value 0-127 (the gain is its square), reached over `milliseconds` */
-    NEBULA_MOVIE_AUDIO_RESUME,   /* after a pause: once two frames wait, a 5 ms fade in */
+    NEBULA_MOVIE_AUDIO_CLOSE = 1,
+    NEBULA_MOVIE_AUDIO_RESET,  /* the waiting frames dropped, the gain at its target */
+    NEBULA_MOVIE_AUDIO_RESUME, /* after a pause: a 5 ms fade in; the mixer's next frame is silent unless three wait */
 };
+
+/* The rates a movie's sound may have (movie_audio_open), in Hz. */
+#define NEBULA_MOVIE_AUDIO_LOWEST_RATE 8000u
+#define NEBULA_MOVIE_AUDIO_HIGHEST_RATE 192000u
 
 /* The sound clock (sound_clock). */
 enum {
@@ -661,7 +727,7 @@ enum {
     NEBULA_AUDIO_STOP,
 };
 
-/* One operation on a save file of the game's (by name, e.g. "GameData.bin"), in the player's save folder. */
+/* One operation on a save file of the game's (by name, e.g. "Nebula.sav"), in the player's save folder. */
 enum {
     NEBULA_SAVE_READ = 1,  /* the whole file into buffer (capacity size); *length = its length */
     NEBULA_SAVE_WRITE,     /* buffer (size bytes) as the whole file, replaced atomically */
@@ -707,7 +773,8 @@ enum {
     NEBULA_SETTINGS_ROW_SLIDER = 512,    /* a setting along a range: `slider_steps` from its first value, at `slider_at`;
                                             without CHANGES, a loading bar `slider_at` of `slider_steps` full */
     NEBULA_SETTINGS_ROW_BINDING = 1024,  /* a control's binding: changing it waits for an input */
-    NEBULA_SETTINGS_ROW_SHARED = 2048,   /* a binding with an input another control is bound to as well: shown red */
+    NEBULA_SETTINGS_ROW_SHARED = 2048,   /* shown red: a binding with an input another control is bound to as well, or
+                                            (with MOD_OFF or MOD_ON) a mod with errors */
     NEBULA_SETTINGS_ROW_TEXT = 4096,     /* a text (a name, an address); pressed, it is edited in place */
 };
 
@@ -850,7 +917,8 @@ enum {
                                                 hidden): save: APPLY, every control where the game places it: REVERT,
                                                 cancel: CLOSE */
     NEBULA_SETTINGS_STATUS_MOD_ABOUT,        /* a mod's description and pictures, a page at a time: `long_text` the page's
-                                                text, `picture` its picture (either may be empty), `status_number` its
+                                                text, `picture` its picture (either may be empty; over the text with
+                                                picture_header), `status_number` its
                                                 number from 1, or for a picture page whose picture is not shown
                                                 -(number * 4 + 1 it loads, 2 it can't be read, 3 it is missing);
                                                 next: APPLY, before: REVERT, back: CLOSE */
@@ -906,8 +974,7 @@ enum {
     NEBULA_BENCHMARK_SEND_NOT_MADE = 5,      /* no report could be made from the result */
 };
 /* NEBULA_SETTINGS_STATUS_HDR_CALIBRATION's `status_number`: the step in the low bits, the slider's place and its last
-   place (0 to last) above them, and NEBULA_HDR_SCENE_WAIT while the paper white's reference stage is not yet ready (the
-   screen stays black as at the test box's steps). */
+   place (0 to last) above them. */
 enum {
     NEBULA_HDR_STEP_PEAK = 1,        /* raise until the squares vanish into the box around them */
     NEBULA_HDR_STEP_BLACK = 2,       /* raise until just before the squares show on the black */
@@ -916,7 +983,6 @@ enum {
     NEBULA_HDR_PLACE_SHIFT = 4,
     NEBULA_HDR_LAST_SHIFT = 16,
     NEBULA_HDR_FIELD_MASK = 0xFFF,
-    NEBULA_HDR_SCENE_WAIT = 0x10000000,
 };
 /* The test box: a square of this share of the picture's shorter side, centred across the picture, its middle this share
    of the picture's height from its top. The window goes below it. */
@@ -963,6 +1029,17 @@ typedef struct NebulaMenuFinger {
     float vx, vy;    /* its speed as it was lifted, in the same units a second (0 when it held still first) */
 } NebulaMenuFinger;
 
+/* The most parts a screen's place has (NebulaSettingsView's crumbs). */
+#define NEBULA_SETTINGS_CRUMBS_MAX 3u
+
+/* The settings footer's buttons (NebulaSettingsView's footer). */
+enum {
+    NEBULA_SETTINGS_FOOTER_PAGE = 0, /* Apply (NEBULA_SETTINGS_APPLY) and Back (NEBULA_SETTINGS_CLOSE) */
+    NEBULA_SETTINGS_FOOTER_DONE,     /* one button with Apply's key: NEBULA_SETTINGS_APPLY (an import's result: Done) */
+    NEBULA_SETTINGS_FOOTER_BACK,     /* one button with Back's key: NEBULA_SETTINGS_CLOSE (back, or a question's safe no) */
+    NEBULA_SETTINGS_FOOTER_NONE,     /* none: the screen's answer is on its rows, or nothing is answered (a save written) */
+};
+
 typedef struct NebulaSettingsView {
     uint32_t open;
     uint32_t page;
@@ -1007,10 +1084,32 @@ typedef struct NebulaSettingsView {
     float graph_step_fps;
     uint32_t graph_stage_count;
     const uint32_t* graph_stage_starts;
-    /* 1: the scene plays under the menu (the HDR calibration's reference stage, visited from the title: the game resets,
-       travels and settles there, given no controls), so the menu does not hold it; it holds it again at 0. */
+    /* 1: the scene plays under the menu (a mod's live pause), given no controls, so the menu does not hold it; it holds
+       it again at 0. */
     uint32_t scene_live;
+    /* 1: `picture` is the page's header, over its text (a mod's banner on its first ABOUT page, at most
+       NEBULA_ABOUT_HEADER_ROWS - 1 of the page's rows high, the last row the room under it); 0: it goes under the text. */
+    uint32_t picture_header;
+    /* 1: a question or a screen of its own is up (a window over the page, a mod's page, the mod log, an import's result,
+       a MODS question, a save import): the pages are not turned, by key, button or swipe, until it is answered or left. */
+    uint32_t locked;
+    /* 1: changes wait to be applied: Apply and Undo have something to do. */
+    uint32_t pending;
+    /* A screen of its own: where it is, `crumb_count` parts shown in order in the pages' buttons' place, which do not
+       show ("MODS", "LOG"). Each part is a host text, translated as the rows' are; the last one is a name, shown as is,
+       when `crumb_last_name` is 1. With no parts the pages' buttons show. */
+    uint32_t crumb_count;
+    const char* crumbs[NEBULA_SETTINGS_CRUMBS_MAX];
+    uint32_t crumb_last_name;
+    /* The footer's buttons: NEBULA_SETTINGS_FOOTER_*. */
+    uint32_t footer;
+    /* NEBULA_SETTINGS_FOOTER_DONE's and _BACK's one button: its word, a host text translated as the rows' are (empty:
+       Apply's or Back's own word). */
+    const char* footer_word;
 } NebulaSettingsView;
+
+/* The rows of 18 units (the page's 12-unit letters, 1.5 apart) the ABOUT window's first page keeps for a header. */
+#define NEBULA_ABOUT_HEADER_ROWS 6u
 
 /* What a benchmark step measures (NebulaBenchmarkState). */
 enum {
@@ -1176,12 +1275,18 @@ typedef enum NebulaTargetChannels {
     NEBULA_TARGET_RGB = 3    /* colour, alpha read as one */
 } NebulaTargetChannels;
 
-/* The channels a clear writes (NEBULA_PASS_CLEAR). */
-typedef enum NebulaClearChannels {
-    NEBULA_CLEAR_COLOR = 1u,
-    NEBULA_CLEAR_ALPHA = 2u,
-    NEBULA_CLEAR_DEPTH = 4u
-} NebulaClearChannels;
+/* What the calling thread has spent so far on a load's file and registration work (load_cost; --diagnostics
+   scene-loads reads the difference over each measured phase). */
+typedef struct NebulaLoadCost {
+    uint64_t page_reads;     /* major page faults: pages the system read from the drive (0 where it does not count them
+                                per thread) */
+    uint64_t register_ns;    /* inside model_register, mesh_register and texture_register; counted only under
+                                --diagnostics scene-loads */
+    uint32_t registers;      /* those calls */
+    uint32_t reserved;
+    uint64_t convert_ns;     /* of register_ns: images turned on the CPU into a format the GPU samples (BC1 blocks
+                                where the GPU has no BC1); counted only under --diagnostics scene-loads */
+} NebulaLoadCost;
 
 typedef struct NebulaHostServices {
     uint32_t version;
@@ -1254,13 +1359,21 @@ typedef struct NebulaHostServices {
     void (*voices_setup)(void* user, NebulaVoice* voices, uint32_t count, const NebulaEffectLine* effects);
     void (*voices_mix)(void* user, float gain, uint32_t used); /* `used`: voices past this have never played */
     void (*voices_frame)(void* user);
-    /* The movie player's sound, on the game thread: movie_audio queues one frame's audio record (its stereo sample count,
-       u32, then the samples, PCM16, left and right in turn, of the track played) for the mixer; 0 when the queue is full (null asks only that).
-       sound at 32 kHz; 0 when NEBULA_MOVIE_AUDIO_QUEUE_FRAMES already wait (nothing taken). A null record asks for the frames there is room for.
-       movie_audio_control: NEBULA_MOVIE_AUDIO_*. movie_audio_position: where the output has reached in the sound since the movie opened or was
-       reset, in frames and the fraction of the one being heard. */
+    /* The game's voices grew, on the audio clock between two voices_mix calls: the first `count` of the old array copied to
+       the start of `voices`, which the mixer reads from now on (the device stays open). */
+    void (*voices_grow)(void* user, NebulaVoice* voices, uint32_t count);
+    /* The movie player's sound, on the game thread. movie_audio_open: a movie with sound opens, its samples at `rate` Hz
+       (NEBULA_MOVIE_AUDIO_LOWEST_RATE to NEBULA_MOVIE_AUDIO_HIGHEST_RATE; the mixer resamples them to the output's), `mono` 1
+       for mono output (both sides their mean at -3 dB); the gain is 1. movie_audio queues one frame's audio record (its stereo
+       sample count, u32, then the samples, PCM16, left and right in turn, of the track played) for the mixer: 1, or 0 when
+       NEBULA_MOVIE_AUDIO_QUEUE_FRAMES already wait or the record is malformed (nothing taken); a null record returns the
+       frames there is room for. movie_audio_gain: the sound's gain (linear, 0 to 1), reached in a straight line over
+       `milliseconds` (at most 60000). movie_audio_control: NEBULA_MOVIE_AUDIO_*. movie_audio_position: where the output has
+       reached in the sound since the movie opened or was reset, in frames and the fraction of the one being heard. */
+    void (*movie_audio_open)(void* user, uint32_t rate, uint32_t mono);
     int (*movie_audio)(void* user, const void* record, uint32_t size);
-    void (*movie_audio_control)(void* user, uint32_t what, int32_t value, int32_t milliseconds);
+    void (*movie_audio_gain)(void* user, float gain, uint32_t milliseconds);
+    void (*movie_audio_control)(void* user, uint32_t what);
     double (*movie_audio_position)(void* user);
     void (*sound_clock)(void* user, uint32_t what, uint32_t value);
 
@@ -1344,7 +1457,9 @@ typedef struct NebulaHostServices {
     void (*galaxy_select_name)(void* user, uint32_t index, uint32_t star, const uint16_t* name);
     /* `hd`: a texture record, the image handed over at `image` as the game painted it larger; the renderer draws it in
        that image's place while the image's texels are what they are now (a texture pack's name for them wins). NULL:
-       what was handed over for `texture` goes. The renderer takes a copy. */
+       what was handed over for `texture` goes. The renderer reads it before this returns and keeps no copy: the game may
+       write `hd` again at once, and after a device restart the image is drawn as it is until it is handed over again
+       (texture_hd_lost). */
     void (*texture_hd)(void* user, uint32_t texture, const void* hd);
     /* The Miis in the player's Mii library (any number; nebula_game_mii_changed says when it changed). */
     uint32_t (*mii_count)(void* user);
@@ -1372,12 +1487,16 @@ typedef struct NebulaHostServices {
     /* The image's bytes changed: the renderer takes a copy before this returns. */
     void (*texture_update)(void* user, uint32_t texture, const void* bytes, uint32_t size);
     void (*texture_free)(void* user, uint32_t texture);
-    /* A texture a pass draws into: empty until then. */
+    /* A texture a pass draws into: empty until then. Its id has NEBULA_TEXTURE_TARGET set. */
     uint32_t (*texture_target)(void* user);
     /* The textures a draw reads and how, by what they are. */
     uint32_t (*texture_table)(void* user, const NebulaFrameTexture* list, uint32_t count);
     /* A material's constants that do not change; the renderer takes a copy. */
     uint32_t (*material_register)(void* user, const float (*rows)[4], uint32_t vertex_rows, uint32_t pixel_rows);
+    /* A material form's block and each row's source (CBLK and CROW, FRAME-MODEL 2.11): the slot step 3's new path names,
+       its rows taking the values the list carries where `sources` names them. The renderer takes copies of both. */
+    uint32_t (*material_form_register)(void* user, const float (*rows)[4], const struct NebulaModelRowSource* sources,
+                                       uint32_t vertex_rows, uint32_t pixel_rows);
     /* `desc->input_count` NebulaLayoutInput at `inputs` (any count); the renderer takes copies of both. */
     uint32_t (*pipeline_register)(void* user, const NebulaPipelineDesc* desc, const NebulaLayoutInput* inputs);
     /* The frame's list. The renderer owns it until it sets `released`; nothing waits. */
@@ -1447,6 +1566,47 @@ typedef struct NebulaHostServices {
     /* The finger on a touch screen, for Nebula's menus (NebulaMenuFinger): 1 and `finger` filled while a finger is the
        pointer, 0 while a mouse moved last or none has touched. Game thread. */
     int32_t (*menu_finger)(void* user, NebulaMenuFinger* finger);
+    /* The picture interval in nanoseconds: how often the display takes a picture as the frame pacer leaves it (the
+       vblank grid's slot, or one over the pacer's rate where its own clock runs); 0 with no slot clock (no in-between
+       pictures, an unlimited rate), and on a host with no display. Any thread. */
+    uint64_t (*picture_interval_ns)(void* user);
+    /* The calling thread's load costs so far (NebulaLoadCost). Any thread. */
+    void (*load_cost)(void* user, NebulaLoadCost* cost);
+    /* Reads `size` bytes at `offset` of a file into dst without waiting: returns at once, from any thread, with no lock.
+       The host's own reader thread reads it and then stores *status with release ordering: the bytes read, or
+       NEBULA_READ_FAILED (no such file, past its end, the drive failed). Until then *status is NEBULA_READ_PENDING and dst
+       is the reader's. Reads finish in the order they were made. Load *status with acquire ordering. Returns (and stores)
+       NEBULA_READ_PENDING when the read is queued, NEBULA_READ_BUSY when too many reads wait (nothing is read: ask again
+       later). */
+    int32_t (*asset_read_async)(void* user, int32_t file, uint64_t offset, uint32_t size, void* dst, int32_t* status);
+    /* The language folder the game plays this session, fixed at the first call: the player's language setting as the
+       data holds it (UsEnglish, EuGerman, JpJapanese, a language pack's EuPortuguese). Written into `folder` with its 0;
+       returns its length, 0 when it does not fit in `capacity` bytes. Game thread. */
+    uint32_t (*language_folder)(void* user, char* folder, uint32_t capacity);
+    /* The game step's worker threads (P-040): work(context, first, last) over items [0, count) in ranges of `grain`
+       items (the last may be shorter; a range may also be several of them, or the whole pass), each starting at a multiple
+       of `grain`, on the host's worker threads and on the calling thread, each item once; returns once every item is
+       done, with their writes visible to the caller. Items must be independent: work writes only its own items'
+       results, never allocates, never calls the host and never runs game code with effects (the game applies the
+       results in its own order after). One pass is apart (G3.6 part 2c-3): the frame list's category runs, each
+       recorded by its own writer, whose draws allocate (the game's memory, then under its lock) and call the host's
+       heap and registries (texture, material, pipeline), which take their own locks. A host may run it all on the
+       caller. Game thread. */
+    void (*parallel_for)(void* user, uint32_t count, uint32_t grain,
+                         void (*work)(void* context, uint32_t first, uint32_t last), void* context);
+    /* A file the game will load soon: the host reads its bytes into the system's file cache on its own thread and
+       returns at once, so the later asset_map, asset_map_private or asset_read of it does not wait for the drive. It
+       changes nothing the game reads; a file that is not there is passed over. Any thread. */
+    void (*asset_read_ahead)(void* user, int32_t file);
+    /* How many device restarts have dropped what texture_hd handed over: when it changes, the game hands its larger
+       paintings again. Game thread. */
+    uint32_t (*texture_hd_lost)(void* user);
+    /* A mod's input action (a key option of its luma.json, services/input.md) as the player presses it now, for its
+       keycap: on the controller the button icons show, the player's first binding there, else its default there (the
+       keyboard's key, or its game controls joined by '+'). Short names as Controls shows them ("F5", "W",
+       "MouseMiddle", "Minus+Plus"). Written with its 0 into `text`; returns its length, 0 when the mod has no such
+       action, it has nothing on that controller, or it does not fit in `capacity` bytes. Game thread. */
+    uint32_t (*mod_action_keys)(void* user, const char* mod_id, const char* action, char* text, uint32_t capacity);
     /* Returns once a save_request's `status` has left NEBULA_SAVE_PENDING, the thread asleep meanwhile (an acquire
        load: the request's buffer and length are the host's result). Game thread. */
     void (*save_wait)(void* user, const int32_t* status);
@@ -1465,6 +1625,13 @@ typedef struct NebulaHostServices {
        NebulaCoopPlayer's), 0 for their character's own. Called on the simulation thread. */
     int (*coop_palette_wanted)(void* user, uint8_t* palette);
 } NebulaHostServices;
+
+/* asset_read_async's status while the read waits, and its errors (a done read's status is its bytes, 0 or more). */
+enum {
+    NEBULA_READ_PENDING = -1,
+    NEBULA_READ_FAILED = -2,
+    NEBULA_READ_BUSY = -3,
+};
 
 
 enum {
@@ -1491,8 +1658,11 @@ enum {
                                              top corners (the save select's Quit and Settings), for each: its bottom edge, 0..4095
                                              down the screen. The on-screen controls keep their HOME under them */
     NEBULA_CONTEXT_SCENE_PLAY,            /* each frame: 1 while the scene shows play (its opening tour and Mario's arrival
-                                             over, no movie), whatever is over it: the HDR calibration's reference stage is
-                                             ready */
+                                             over, no movie), whatever is over it */
+    NEBULA_CONTEXT_SCENE_LOADING,         /* each frame: 1 while the scene controller loads a scene (from the old scene's end
+                                             to the new one's start, the title to galaxy load among them), 0 while a scene
+                                             plays: the host's display lead moves only then (render/present_clock.h) */
+    NEBULA_CONTEXT_DEV_TEXT_READ,         /* the NEBULA_OPTION_DEV_TEXT_RELOAD number whose messages the game has read again */
 };
 
 #define NEBULA_MOVIE_AUDIO_QUEUE_FRAMES 20

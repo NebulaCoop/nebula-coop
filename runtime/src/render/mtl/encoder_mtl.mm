@@ -41,13 +41,19 @@ void Encoder::bind_pipeline(Pipeline* pipeline) noexcept {
     if (before == nullptr || before->fill != pipeline->fill) {
         [encoder setTriangleFillMode:static_cast<MTLTriangleFillMode>(pipeline->fill)];
     }
-    if (before == nullptr || before->stencil_reference != pipeline->stencil_reference) {
+    if (before == nullptr || stencil_reference_ != pipeline->stencil_reference) {
         [encoder setStencilReferenceValue:pipeline->stencil_reference];
+        stencil_reference_ = pipeline->stencil_reference;
     }
     if (before == nullptr || before->depth_bias != pipeline->depth_bias || before->depth_slope != pipeline->depth_slope ||
         before->depth_bias_clamp != pipeline->depth_bias_clamp) {
         [encoder setDepthBias:pipeline->depth_bias slopeScale:pipeline->depth_slope clamp:pipeline->depth_bias_clamp];
     }
+}
+
+void Encoder::apply_stencil_reference(std::uint32_t reference) noexcept {
+    [metal(encoder_) setStencilReferenceValue:reference];
+    stencil_reference_ = reference;
 }
 
 void Encoder::flush_constants() noexcept {
@@ -106,6 +112,12 @@ void Encoder::bind_tables(std::uint64_t textures, std::uint64_t samplers) noexce
         const auto* const table = reinterpret_cast<const mtl::BoundSamplers*>(static_cast<std::uintptr_t>(samplers));
         [encoder setFragmentSamplerStates:(__unsafe_unretained id<MTLSamplerState> const*)(void*)table->samplers.data()
                                 withRange:NSMakeRange(0, mtl::kBoundTableSlots)];
+        // The maps' own biases at t18 (program.hlsli TABLE_BIAS): the bound-table form reads no texture lists there.
+        if (table->biased) {
+            [encoder setFragmentBytes:table->lod_bias.data()
+                               length:sizeof(table->lod_bias)
+                              atIndex:mtl::kBufferTextureLists];
+        }
     }
 }
 

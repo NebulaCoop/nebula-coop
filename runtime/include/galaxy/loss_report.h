@@ -1,5 +1,5 @@
 // What the game asked for and the player did not get: a draw with no material or pipeline, a texture drawn blank, a sound read
-// past its memory. Never silent: each kind is logged the first time, every count at exit, and the test harness
+// past its memory, a sound's loop of no samples, a target pass that could not begin, a list naming an id no table holds. Never silent: each kind is logged the first time, every count at exit, and the test harness
 // (luma_test.py, "nothing the game asked for was lost") fails a run where any is above zero.
 #pragma once
 
@@ -12,7 +12,16 @@
 
 namespace galaxy::loss {
 
-enum class Kind : unsigned { DrawNoMaterial, DrawNoPipeline, BlankTexture, SoundRead, Count };
+enum class Kind : unsigned {
+    DrawNoMaterial,
+    DrawNoPipeline,
+    BlankTexture,
+    SoundRead,
+    SoundLoop,
+    TargetPassLost,
+    ListRefused,
+    Count
+};
 
 inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(Kind::Count)> counters{};
 
@@ -22,6 +31,9 @@ inline std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(Kind::Count)
     case Kind::DrawNoPipeline: return "draws-no-pipeline";
     case Kind::BlankTexture: return "textures-blank";
     case Kind::SoundRead: return "sound-reads-missing";
+    case Kind::SoundLoop: return "sound-loops-empty";
+    case Kind::TargetPassLost: return "target-passes-lost";
+    case Kind::ListRefused: return "lists-refused";
     default: return "?";
     }
 }

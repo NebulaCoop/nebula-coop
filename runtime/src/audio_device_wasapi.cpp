@@ -1,14 +1,18 @@
 #define _CRT_SECURE_NO_WARNINGS  // getenv
 // Windows' sound output (audio_device.h): WASAPI shared mode, event driven, on one MMCSS thread that also runs the game's
-// sound (the render callback). The default endpoint is followed; with none, the thread paces itself and retries.
+// sound (the render callback). The default endpoint is followed; with none, the host's clock pulls the sound and the
+// endpoint is tried again each second. The thread is the device's: its destructor stops and joins it.
 #include "galaxy/audio_device.h"
+#include "galaxy/windows_later.h"
+#include "galaxy/audio_pacing.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -29,18 +33,16 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-// The buffer when the system offers no low-latency stream.
+// The buffer when the system offers no low-latency stream, or when the fill needs more periods than a low-latency
+// stream's buffer holds (FillPolicy::wants_bigger_buffer): four 10 ms periods.
 constexpr REFERENCE_TIME kBufferDuration = 400000;  // 40 ms
-// The fill starts at one engine period, the least there is. A wake or a render that took too long of it raises the fill a
-// period at a time, up to this many (or the buffer); ten quiet seconds lower it a period, never under the first one.
-constexpr std::uint32_t kMostFillPeriods = 4u;
-constexpr LONGLONG kQuietSecondsToLower = 10;
-// A stream the engine drains slower than real time while it never ran dry: under this share of a second's frames, this many
-// seconds in a row, is a stalled stream (issue #145).
-constexpr double kSlowDrain = 0.75;
-constexpr int kSlowSeconds = 2;
-// Stalled streams reopened in one run, at most (a plain stream too: the reopen is the stream's own reset).
-constexpr int kMostReopens = 3;
+// No endpoint: the clock pulls this many times a second.
+constexpr std::int64_t kClockStepsPerSecond = 200;
+
+[[nodiscard]] std::int64_t now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 void set_mmcss() {
     using SetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
@@ -109,13 +111,42 @@ public:
         ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         samples_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        std::thread([this] { thread_main(); }).detach();
+        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        thread_ = std::thread([this] { thread_main(); });
         WaitForSingleObject(ready_, INFINITE);
+    }
+
+    // The thread is told to stop (it leaves any wait at once), joined, and has closed its stream and its watch.
+    ~WasapiDevice() override {
+        {
+            std::lock_guard<std::mutex> lock(start_lock_);
+            stopping_ = true;
+        }
+        SetEvent(stop_);
+        start_wake_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        for (const HANDLE handle : {ready_, changed_, samples_, stop_}) {
+            CloseHandle(handle);
+        }
     }
 
     [[nodiscard]] std::uint32_t rate() const override { return rate_.load(std::memory_order_relaxed); }
 
     [[nodiscard]] std::uint32_t queued_frames() const override { return queued_.load(std::memory_order_relaxed); }
+
+    [[nodiscard]] OutputReport report() const override {
+        OutputReport out;
+        out.rate = rate_.load(std::memory_order_relaxed);
+        out.channels = channels_.load(std::memory_order_relaxed);
+        out.buffer_frames = buffer_report_.load(std::memory_order_relaxed);
+        out.period_frames = period_report_.load(std::memory_order_relaxed);
+        out.fill_frames = fill_report_.load(std::memory_order_relaxed);
+        out.underruns = underruns_.load(std::memory_order_relaxed);
+        out.changes = changes_.load(std::memory_order_acquire);
+        return out;
+    }
 
     void start(Render render) override {
         {
@@ -131,33 +162,33 @@ public:
         return std::span<const Speaker>(speakers_.data(), speaker_count_);
     }
 
-    void set_surround(bool on) override {
-        if (surround_.exchange(on, std::memory_order_relaxed) != on) {
+    [[nodiscard]] std::uint8_t reported() const noexcept override { return reported_.load(std::memory_order_relaxed); }
+
+    // The stream is opened again when what it would open changes: the device's whole mask, or the front pair.
+    void set_all_speakers(bool on) override {
+        if (all_.exchange(on, std::memory_order_relaxed) != on &&
+            (reported_.load(std::memory_order_relaxed) & ~galaxy::audio::kSpeakersFront) != 0u) {
             SetEvent(changed_);
         }
     }
 
 private:
-    // The channels of a channel mask, in the order the device takes them.
+    // The 18 speaker positions a channel mask names (SPEAKER_FRONT_LEFT to SPEAKER_TOP_BACK_RIGHT); the reserved bits
+    // and SPEAKER_ALL name no channel.
+    static constexpr DWORD kNamedSpeakers = galaxy::audio::kNamedChannelMask;
+
+    // The channels of a channel mask, in the order the device takes them: the mask's bit order, each named from its
+    // bit (galaxy::audio::speakers_of_channel_mask, tested in speaker_law_tests.cpp).
     void set_speakers(DWORD mask) {
-        speaker_count_ = 0u;
-        for (DWORD bit = 1u; bit != 0u && speaker_count_ < speakers_.size(); bit <<= 1u) {
-            if ((mask & bit) == 0u) {
-                continue;
-            }
-            Speaker speaker = Speaker::Other;
-            switch (bit) {
-            case SPEAKER_FRONT_LEFT: speaker = Speaker::Left; break;
-            case SPEAKER_FRONT_RIGHT: speaker = Speaker::Right; break;
-            case SPEAKER_FRONT_CENTER: speaker = Speaker::Center; break;
-            case SPEAKER_SIDE_LEFT: speaker = Speaker::SideLeft; break;
-            case SPEAKER_SIDE_RIGHT: speaker = Speaker::SideRight; break;
-            case SPEAKER_BACK_LEFT: speaker = Speaker::BackLeft; break;
-            case SPEAKER_BACK_RIGHT: speaker = Speaker::BackRight; break;
-            default: break;
-            }
-            speakers_[speaker_count_++] = speaker;
-        }
+        speaker_count_ = static_cast<std::uint32_t>(
+            galaxy::audio::speakers_of_channel_mask(mask, std::span<Speaker>(speakers_.data(), speakers_.size())));
+    }
+
+    // The speakers a mask names, as kinds (the device's report).
+    [[nodiscard]] static std::uint8_t kinds_of(DWORD mask) noexcept {
+        std::array<Speaker, 18> named{};
+        const std::size_t count = galaxy::audio::speakers_of_channel_mask(mask, std::span<Speaker>(named.data(), named.size()));
+        return galaxy::audio::speaker_kinds(std::span<const Speaker>(named.data(), count));
     }
 
     bool activate(IMMDevice* device) {
@@ -178,13 +209,11 @@ private:
             return false;
         }
         client_ = client;
-        low_latency_ = true;
-        least_frames_ = least;
-        standard_frames_ = standard;
         return true;
     }
 
-    bool initialize(IMMDevice* device, DWORD rate, DWORD mask) {
+    bool initialize(IMMDevice* device, DWORD rate, DWORD mask, bool low_latency) {
+        mask &= kNamedSpeakers;
         const WORD channels = static_cast<WORD>(std::popcount(mask));
         WAVEFORMATEXTENSIBLE format{};
         format.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
@@ -197,8 +226,7 @@ private:
         format.Samples.wValidBitsPerSample = 32;
         format.dwChannelMask = mask;
         format.SubFormat = GUID{0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};  // IEEE float
-        low_latency_ = false;
-        if (!plain_only_ && initialize_low_latency(device, &format.Format)) {
+        if (low_latency && initialize_low_latency(device, &format.Format)) {
             set_speakers(mask);
             return true;
         }
@@ -216,31 +244,44 @@ private:
 
     bool open_endpoint(IMMDeviceEnumerator* endpoints) {
         constexpr DWORD kStereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-        constexpr DWORD kRear = SPEAKER_SIDE_LEFT | SPEAKER_SIDE_RIGHT | SPEAKER_BACK_LEFT | SPEAKER_BACK_RIGHT;
         set_speakers(kStereo);
         ComPtr<IMMDevice> device;
         if (FAILED(endpoints->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !activate(device.Get())) {
             return false;
+        }
+        // Another endpoint than the last (headphones for the speakers): the last one's fill floor and its need of the
+        // larger buffer are its own, not this one's.
+        std::wstring id;
+        LPWSTR name = nullptr;
+        if (SUCCEEDED(device->GetId(&name)) && name != nullptr) {
+            id = name;
+            CoTaskMemFree(name);
+        }
+        if (id != endpoint_id_) {
+            endpoint_id_ = id;
+            larger_buffer_ = false;
+            fill_.forget();
         }
         // The mix format is asked of a plain client; initialize() chooses the stream.
         WAVEFORMATEX* mix = nullptr;
         if (FAILED(client_->GetMixFormat(&mix)) || mix == nullptr) {
             return false;
         }
+        // The device's report: the mix format's channel mask (a plain format of two channels or fewer is the front pair).
         const DWORD rate = mix->nSamplesPerSec;
-        DWORD mask = kStereo;
-        if (surround_.load(std::memory_order_relaxed) && mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-            const DWORD device_mask = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask;
-            if ((device_mask & kRear) != 0u && (device_mask & kStereo) == kStereo) {
-                mask = device_mask;
-            }
-        }
+        const DWORD device_mask = mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE
+                                      ? reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask & kNamedSpeakers
+                                      : kStereo;
         CoTaskMemFree(mix);
+        const bool front = (device_mask & kStereo) == kStereo;
+        reported_.store(front ? kinds_of(device_mask) : galaxy::audio::kSpeakersFront, std::memory_order_relaxed);
+        // Every speaker when a placed layout asks for them; else the front pair, the rest silent.
+        const DWORD mask = all_.load(std::memory_order_relaxed) && front && device_mask != kStereo ? device_mask : kStereo;
         if (rate < 8000u || rate > 192000u) {
             return false;
         }
-        if (!initialize(device.Get(), rate, mask)) {
-            if (mask == kStereo || !activate(device.Get()) || !initialize(device.Get(), rate, kStereo)) {
+        if (!initialize(device.Get(), rate, mask, !larger_buffer_)) {
+            if (mask == kStereo || !activate(device.Get()) || !initialize(device.Get(), rate, kStereo, !larger_buffer_)) {
                 return false;
             }
         }
@@ -259,26 +300,24 @@ private:
             period_frames = engine_format_period;
         }
         CoTaskMemFree(current);
-        period_frames_ = std::max(period_frames, 1u);
-        fill_frames_ = std::min(period_frames_, buffer_frames_);
+        fill_.open(std::max(period_frames, 1u), buffer_frames_, rate);
+        ramp_.set_rate(rate);
         rate_.store(rate, std::memory_order_relaxed);
-        std::cout << "[audio] output " << rate << " Hz, " << speaker_count_ << " channels, buffer " << buffer_frames_
-                  << ", fill " << fill_frames_ << ", period " << period_frames << " frames, ";
-        if (low_latency_) {
-            std::cout << "low-latency stream (least " << least_frames_ << ", standard " << standard_frames_ << " frames)\n";
-        } else {
-            std::cout << "plain stream\n";
-        }
+        channels_.store(static_cast<std::uint32_t>(speaker_count_), std::memory_order_relaxed);
+        buffer_report_.store(buffer_frames_, std::memory_order_relaxed);
+        period_report_.store(std::max(period_frames, 1u), std::memory_order_relaxed);
+        publish_fill();
         return true;
     }
 
-    void raise_fill() {
-        const std::uint32_t raised = std::min({fill_frames_ + period_frames_, period_frames_ * kMostFillPeriods, buffer_frames_});
-        if (raised != fill_frames_) {
-            fill_frames_ = raised;
-            std::cout << "[audio] fill raised to " << fill_frames_ << " frames\n";
-        }
+    // The fill and its under-runs for report(); the log says them from the host's own report, never this thread.
+    void publish_fill() {
+        fill_report_.store(fill_.fill(), std::memory_order_relaxed);
+        underruns_.store(fill_.underruns(), std::memory_order_relaxed);
+        changes_.fetch_add(1u, std::memory_order_release);
     }
+
+    [[nodiscard]] bool stopping() const { return WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0; }
 
     void close_endpoint() {
         if (client_ != nullptr) {
@@ -289,210 +328,206 @@ private:
         set_speakers(SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
     }
 
-    // Until the endpoint fails or the default changes. True when the device gave up (it is reopened); the fill never blocks on
-    // the device: only the render callback's own locks can hold this thread.
+    // The fill needs more periods than this stream's buffer holds: the endpoint is opened again with the larger buffer
+    // (once; a larger buffer that still holds too few is kept, at its most).
+    [[nodiscard]] bool needs_larger_buffer() {
+        if (larger_buffer_ || !fill_.wants_bigger_buffer()) {
+            return false;
+        }
+        larger_buffer_ = true;
+        return true;
+    }
+
+    // Until the endpoint fails, the default changes, the fill outgrows the buffer or the device stops; the fill never
+    // blocks on the device: only the render callback's own locks can hold this thread. The sound rises from silence at
+    // the start, after an under-run and when a pause ends, and falls to silence when a pause begins (GainRamp): one
+    // more wake's sound is made for the fall, so the mixer moves on by that wake (a few milliseconds) into the pause.
     void play() {
-        std::vector<float> first(static_cast<std::size_t>(fill_frames_) * speaker_count_);
-        render_(first.data(), fill_frames_, rate_.load(std::memory_order_relaxed));
+        const std::uint32_t first_frames = fill_.fill();
+        const auto channels = static_cast<std::uint32_t>(speaker_count_);
+        std::vector<float> first(static_cast<std::size_t>(first_frames) * channels);
+        ramp_.from_silence();
+        bool paused = paused_.load(std::memory_order_relaxed);
+        if (paused) {
+            ramp_.toward(false);
+        } else {
+            render_(first.data(), first_frames, rate_.load(std::memory_order_relaxed));
+            ramp_.apply(first.data(), first_frames, channels);
+        }
         BYTE* data = nullptr;
-        if (FAILED(renderer_->GetBuffer(fill_frames_, &data))) {
+        if (FAILED(renderer_->GetBuffer(first_frames, &data))) {
             return;
         }
         std::memcpy(data, first.data(), first.size() * sizeof(float));
-        if (FAILED(renderer_->ReleaseBuffer(fill_frames_, 0)) || FAILED(client_->Start())) {
+        if (FAILED(renderer_->ReleaseBuffer(first_frames, paused ? AUDCLNT_BUFFERFLAGS_SILENT : 0)) || FAILED(client_->Start())) {
             return;
         }
-        const HANDLE waits[2] = {samples_, changed_};
-        LARGE_INTEGER frequency{};
-        QueryPerformanceFrequency(&frequency);
-        const LONGLONG period_ticks = static_cast<LONGLONG>(period_frames_) * frequency.QuadPart / rate_.load(std::memory_order_relaxed);
-        LARGE_INTEGER last_wake{};
-        QueryPerformanceCounter(&last_wake);
-        LARGE_INTEGER last_trouble = last_wake;
-        // What the engine has taken (given less what it still holds), against the clock, a second at a time. A stream the
-        // engine stops taking from while the buffer stays full is reopened (as a plain one for the rest of the run), a few times
-        // a run at most. Seconds it ran dry don't count: that is this thread's fill, not the engine's (the buzz of issue #145
-        // was a fill under one period, above).
-        std::uint64_t written = fill_frames_;
-        LARGE_INTEGER drain_start = last_wake;
-        std::uint64_t drain_taken = 0u;
-        UINT32 drain_least_padding = fill_frames_;
-        UINT32 drain_most_padding = 0u;
-        std::uint32_t drain_wakes = 0u;
-        int slow_seconds = 0;
-        // The device's own clock (IAudioClock), to tell a stream the engine stopped taking from an endpoint that slowed.
-        ComPtr<IAudioClock> clock;
-        UINT64 clock_frequency = 0u;
-        if (FAILED(client_->GetService(__uuidof(IAudioClock), reinterpret_cast<void**>(clock.GetAddressOf()))) ||
-            FAILED(clock->GetFrequency(&clock_frequency)) || clock_frequency == 0u) {
-            clock.Reset();
-        }
-        const auto clock_position = [&clock]() -> UINT64 {
-            UINT64 position = 0u;
-            return clock != nullptr && SUCCEEDED(clock->GetPosition(&position, nullptr)) ? position : 0u;
-        };
-        UINT64 drain_clock = clock_position();
+        fill_.started(now_ns());
+        const HANDLE waits[3] = {samples_, changed_, stop_};
         for (;;) {
-            const DWORD woke = WaitForMultipleObjects(2, waits, FALSE, 500);
-            if (woke == WAIT_OBJECT_0 + 1u) {
+            const DWORD woke = WaitForMultipleObjects(3, waits, FALSE, 500);
+            if (woke == WAIT_OBJECT_0 + 1u || woke == WAIT_OBJECT_0 + 2u) {
                 return;
             }
             UINT32 padding = 0;
             if (FAILED(client_->GetCurrentPadding(&padding))) {
                 return;
             }
-            // This machine cannot keep to the fill: a little more of it, not a gap in the sound.
-            LARGE_INTEGER wake{};
-            QueryPerformanceCounter(&wake);
-            if (wake.QuadPart - last_wake.QuadPart > period_ticks * 3 / 2) {
-                raise_fill();
-                last_trouble = wake;
-            } else if (fill_frames_ > period_frames_ && wake.QuadPart - last_trouble.QuadPart > frequency.QuadPart * kQuietSecondsToLower) {
-                // Never under one period: the engine takes a whole period each pass, so a smaller fill leaves the rest of
-                // every pass empty. That was the buzz (issue #145): a 1056-frame buffer with a 480-frame period was raised
-                // to 1056 (the buffer, not a whole number of periods), lowered to 576 and then to 96, and the engine played
-                // 96 frames of sound and a gap 100 times a second until a hitch raised the fill again.
-                fill_frames_ = std::max(fill_frames_ - period_frames_, period_frames_);
-                std::cout << "[audio] fill lowered to " << fill_frames_ << " frames\n";
-                last_trouble = wake;
+            // A late wake or an empty device: this machine cannot keep to the fill, so more of it (FillPolicy).
+            const std::int64_t wake = now_ns();
+            if (fill_.wake(wake, padding) != FillPolicy::Change::None || padding == 0u) {
+                publish_fill();
             }
-            last_wake = wake;
-            const std::uint64_t taken = written - std::min<std::uint64_t>(padding, written);
-            drain_least_padding = std::min(drain_least_padding, padding);
-            drain_most_padding = std::max(drain_most_padding, padding);
-            ++drain_wakes;
-            if (wake.QuadPart - drain_start.QuadPart >= frequency.QuadPart) {
-                const double seconds = static_cast<double>(wake.QuadPart - drain_start.QuadPart) / static_cast<double>(frequency.QuadPart);
-                const double expected = seconds * rate_.load(std::memory_order_relaxed);
-                const double share = static_cast<double>(taken - drain_taken) / expected;
-                const UINT64 clock_now = clock_position();
-                // The device clock's seconds in this one (1 is real time; 0 with no clock).
-                const double clock_share = clock_frequency != 0u && clock_now >= drain_clock
-                                               ? static_cast<double>(clock_now - drain_clock) / static_cast<double>(clock_frequency) / seconds
-                                               : 0.0;
-                const bool slow = share < kSlowDrain && drain_least_padding > 0u;
-                slow_seconds = slow ? slow_seconds + 1 : 0;
-                // Each slow second of a stall is told (the first 10), with what tells its cause apart: the wakes (this
-                // thread kept to the period), the padding (the buffer stayed full), the device clock (the endpoint itself
-                // slowed: every program's sound, not the game's alone) and the fill.
-                if (slow && slow_seconds <= 10) {
-                    std::cout << "[audio] slow: the engine took " << static_cast<int>(share * 100.0) << "% of a second's sound, device clock "
-                              << static_cast<int>(clock_share * 100.0) << "%, " << drain_wakes << " wakes, padding " << drain_least_padding
-                              << "-" << drain_most_padding << " of " << buffer_frames_ << ", fill " << fill_frames_ << ", "
-                              << (low_latency_ ? "low-latency" : "plain") << " stream" << std::endl;
-                }
-                if (slow_seconds == kSlowSeconds && reopens_ < kMostReopens) {
-                    ++reopens_;
-                    std::cout << "[audio] the stream stalled: reopened " << (low_latency_ ? "as a plain stream" : "afresh") << " ("
-                              << reopens_ << " of " << kMostReopens << ")" << std::endl;
-                    plain_only_ = true;
-                    return;
-                }
-                drain_start = wake;
-                drain_taken = taken;
-                drain_least_padding = padding;
-                drain_most_padding = padding;
-                drain_wakes = 0u;
-                drain_clock = clock_now;
+            if (padding == 0u && !paused) {
+                ramp_.from_silence();  // the device ran dry: what comes next starts after a gap
             }
-            if (padding >= fill_frames_) {
+            if (needs_larger_buffer()) {
+                return;
+            }
+            const std::uint32_t fill = fill_.fill();
+            if (padding >= fill) {
                 continue;
             }
             queued_.store(padding, std::memory_order_relaxed);
-            const UINT32 frames = fill_frames_ - padding;
+            const UINT32 frames = fill - padding;
             if (FAILED(renderer_->GetBuffer(frames, &data))) {
                 return;
             }
-            // Paused: the device plays silence, and the mixer, the game's sound and a movie's place stand still.
-            if (paused_.load(std::memory_order_relaxed)) {
+            // Paused: once the sound has fallen to nothing the device plays silence, and the mixer, the game's sound and a
+            // movie's place stand still.
+            const bool now_paused = paused_.load(std::memory_order_relaxed);
+            if (now_paused != paused) {
+                paused = now_paused;
+                if (paused) {
+                    ramp_.toward(false);
+                } else {
+                    ramp_.from_silence();
+                }
+            }
+            if (paused && ramp_.silent()) {
                 if (FAILED(renderer_->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT))) {
                     return;
                 }
-                written += frames;
                 continue;
             }
             render_(reinterpret_cast<float*>(data), frames, rate_.load(std::memory_order_relaxed));
+            ramp_.apply(reinterpret_cast<float*>(data), frames, channels);
             if (FAILED(renderer_->ReleaseBuffer(frames, 0))) {
                 return;
             }
-            written += frames;
-            LARGE_INTEGER rendered{};
-            QueryPerformanceCounter(&rendered);
-            if (rendered.QuadPart - wake.QuadPart > period_ticks * 3 / 4) {
-                raise_fill();
-                last_trouble = rendered;
+            if (fill_.rendered(wake, now_ns()) != FillPolicy::Change::None) {
+                publish_fill();
+            }
+            if (needs_larger_buffer()) {
+                return;
             }
         }
     }
 
-    // No device: the clock pulls, and each second the default endpoint is tried again.
+    // No endpoint: the host's clock pulls the sound (PullClock: the rate's frames each second, whatever the waits'
+    // grain), and after a second the default endpoint is tried again; a change or the stop ends it at once.
     void wait_for_endpoint() {
         const std::uint32_t rate = rate_.load(std::memory_order_relaxed);
-        const std::uint32_t frames = rate / 100u;
-        std::vector<float> out(static_cast<std::size_t>(frames) * 2u);
-        for (int i = 0; i < 100; i++) {
-            render_(out.data(), frames, rate);
-            if (WaitForSingleObject(changed_, 10) == WAIT_OBJECT_0) {
+        clock_out_.resize(static_cast<std::size_t>(PullClock::most_frames(rate)) * 2u);
+        const HANDLE waits[2] = {changed_, stop_};
+        PullClock clock;
+        const std::int64_t began = now_ns();
+        clock.start(began, rate);
+        std::int64_t next = began;
+        while (next - began < PullClock::kSecondNs) {
+            next += PullClock::kSecondNs / kClockStepsPerSecond;
+            const std::int64_t wait_ns = next - now_ns();
+            const DWORD wait_ms = wait_ns > 0 ? static_cast<DWORD>((wait_ns + 999'999) / 1'000'000) : 0u;
+            if (WaitForMultipleObjects(2, waits, FALSE, wait_ms) != WAIT_TIMEOUT) {
                 return;
+            }
+            const std::uint32_t frames = clock.take(now_ns());
+            if (frames != 0u && !paused_.load(std::memory_order_relaxed)) {
+                render_(clock_out_.data(), frames, rate);
             }
         }
     }
 
     void thread_main() {
         set_audio_thread_name();
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
         set_mmcss();
         // The game's sound is mixed and ticked here: it keeps full speed when the process asks for efficiency (EcoQoS,
         // the window behind another or idle), so its clocks do not run late.
         galaxy::host::set_current_thread_efficiency(false);
         ComPtr<IMMDeviceEnumerator> endpoints;
         CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&endpoints));
+        ComPtr<EndpointWatch> watch;
         if (endpoints != nullptr) {
-            endpoints->RegisterEndpointNotificationCallback(new EndpointWatch(changed_));
+            watch.Attach(new EndpointWatch(changed_));
+            if (FAILED(endpoints->RegisterEndpointNotificationCallback(watch.Get()))) {
+                watch.Reset();
+            }
         }
         bool open = endpoints != nullptr && open_endpoint(endpoints.Get());
         SetEvent(ready_);
+        bool started = false;
         {
             std::unique_lock<std::mutex> lock(start_lock_);
-            start_wake_.wait(lock, [this] { return render_ != nullptr; });
+            start_wake_.wait(lock, [this] { return render_ != nullptr || stopping_; });
+            started = !stopping_;
         }
-        for (;;) {
+        while (started && !stopping()) {
             if (open) {
                 play();
                 close_endpoint();
             } else {
                 wait_for_endpoint();
             }
+            if (stopping()) {
+                break;
+            }
             open = endpoints != nullptr && open_endpoint(endpoints.Get());
             if (!open) {
                 close_endpoint();
             }
+        }
+        close_endpoint();
+        if (watch != nullptr) {
+            endpoints->UnregisterEndpointNotificationCallback(watch.Get());
+        }
+        watch.Reset();
+        endpoints.Reset();
+        if (com) {
+            CoUninitialize();
         }
     }
 
     HANDLE ready_{};
     HANDLE changed_{};
     HANDLE samples_{};
+    HANDLE stop_{};
+    std::thread thread_;
     std::mutex start_lock_;
     std::condition_variable start_wake_;
+    bool stopping_ = false;  // under start_lock_
     Render render_;
+    FillPolicy fill_;
+    GainRamp ramp_;
+    std::wstring endpoint_id_;      // the endpoint last opened (IMMDevice::GetId)
+    bool larger_buffer_ = false;    // that endpoint's fill outgrew a low-latency buffer: kBufferDuration from now on
+    std::vector<float> clock_out_;
+    std::atomic<std::uint32_t> channels_{2u};
+    std::atomic<std::uint32_t> buffer_report_{0u};
+    std::atomic<std::uint32_t> period_report_{0u};
+    std::atomic<std::uint32_t> fill_report_{0u};
+    std::atomic<std::uint64_t> underruns_{0u};
+    std::atomic<std::uint64_t> changes_{0u};
     std::atomic<std::uint32_t> queued_{0u};
     std::atomic<bool> paused_{false};
-    std::atomic<bool> surround_{false};
+    std::atomic<bool> all_{false};
+    std::atomic<std::uint8_t> reported_{galaxy::audio::kSpeakersFront};
     std::atomic<std::uint32_t> rate_{48000u};
     std::array<Speaker, 18> speakers_{Speaker::Left, Speaker::Right};
     std::uint32_t speaker_count_{2u};
     ComPtr<IAudioClient> client_;
     ComPtr<IAudioRenderClient> renderer_;
     UINT32 buffer_frames_{};
-    std::uint32_t fill_frames_{};
-    std::uint32_t period_frames_{1u};
-    // The stream opened: low-latency (IAudioClient3, its least period) or plain; plain only once a low-latency one stalled.
-    bool low_latency_{};
-    bool plain_only_{};
-    int reopens_{};
-    UINT32 least_frames_{};
-    UINT32 standard_frames_{};
 };
 
 }  // namespace
@@ -502,7 +537,7 @@ std::unique_ptr<AudioDevice> open_audio_device() {
 }
 
 void set_audio_thread_name() {
-    SetThreadDescription(GetCurrentThread(), L"Nebula Host Audio");
+    ::galaxy::win::set_thread_description(GetCurrentThread(), L"Nebula Host Audio");
 }
 
 }  // namespace galaxy::host

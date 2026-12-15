@@ -35,7 +35,7 @@ void ClipFieldFillDraw::setModeSubColor() {
 void ClipFieldFillDraw::setUpFillScreen() const {
     Mtx44 projectionMtx;
     NebulaMtxOrtho(projectionMtx, 0.0f, MR::getScreenHeight(), 0.0f, MR::getScreenWidth(), -1.0f, 1.0f);
-    Frame::setOrthographic(projectionMtx);
+    MR::useOrthographic(projectionMtx);
 }
 
 void ClipFieldFillDraw::sendFillScreen(NebulaColor8 color) const {
@@ -51,19 +51,10 @@ void ClipFieldFillDraw::sendFillScreen(NebulaColor8 color) const {
     material.setStencil(mFillInsideVolume ? NEBULA_STENCIL_IF_SET : NEBULA_STENCIL_IF_ZERO, NEBULA_STENCIL_KEEP);
 
     TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
-    VertexPT* vtx = site.vertices< VertexPT >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, 4);
-    {
-        u16 screenWidth = MR::getScreenWidth();
-        u16 screenHeight = MR::getScreenHeight();
-
-        *vtx++ = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-        *vtx++ = {static_cast< f32 >(static_cast< u16 >(screenWidth)), 0.0f, 0.0f, 1.0f, 0.0f};
-
-        *vtx++ = {0.0f, static_cast< f32 >(static_cast< u16 >(screenHeight)), 0.0f, 0.0f, 1.0f};
-
-        *vtx++ = {static_cast< f32 >(static_cast< u16 >(screenWidth)), static_cast< f32 >(static_cast< u16 >(screenHeight)), 0.0f, 1.0f, 1.0f};
-    }
+    // The kept square over the screen (R4.6, kind 1): the screen's size in the matrix, whole (not cut to 16 bits).
+    Mtx place;
+    ScreenQuads::place(place, nullptr, 0.0f, 0.0f, MR::getScreenWidth(), MR::getScreenHeight());
+    ScreenQuads::drawPT(site, place);
 }
 
 void ClipFieldFillDraw::draw() const {
@@ -71,7 +62,6 @@ void ClipFieldFillDraw::draw() const {
     sendFillScreen(mFillColor);
     MR::loadViewMtx();
     MR::loadProjectionMtx();
-    Frame::setZScaleOffset(1.0f, 0.0f);
     MR::clearStencil();
     MR::loadViewMtx();
     MR::loadProjectionMtx();

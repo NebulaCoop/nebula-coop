@@ -9,9 +9,19 @@ it a temporary folder), never in an untracked file inside one work folder:
     landings.tsv      step, commit, finished, seconds, agent, main   (commit: the code's commit on the step's branch; main:
                       the commit main moved to, `-` where it is not known; figures: the speed checks' lines of the landing, `-` when it had none)
     landing-<agent>.tsv   step, branch, tip, time, pid   the landing handed to the gate and not yet answered (one file for each agent)
+    handed.tsv        step, agent, state, tip, time      the written steps their writer has given away (plan.py handin, mend M-053):
+                      `handed` waits to land or lands (the agent writes its next step meanwhile), `refused` is with its fixer
+                      (plan.py hard) until a new commit of it is handed in
     ahead-<agent>.tsv step, after, base, handed, time    the step written ahead while a landing plays (plan.py ahead): its branch is
                       native/<step>, `after` is the item being landed, `base` the commit the step's own commits stand on, `handed`
                       the tip of that item the last landing was given
+    stack-<agent>.tsv step, after, base, time            the steps of a section written before any of them lands (plan.py stack, mend
+                      M-007), in the order written: the branch is native/<step>, `after` the step written before it, `base` the
+                      commit its own commits stand on (the tip of native/<after> when it was made)
+    batch.tsv         step, branch, code, agent, section, time, pid   the batch of written steps in the gate's hands (plan.py batch,
+                      mend M-018): one batch at a time, removed when the gate has answered
+    handoff/<ID>.md   a step's hand-off sheet, written by its writer for its lander and fixer (plan.py handoff)
+    hard/<ID>.md      the report of a failure the lander may not fix, for the fixer (plan.py hard)
     owed.tsv          time, agent, step, text            what only a person or other hardware can check
     repairs.tsv       id, opened, source, kind, check, renderer, step, commit, evidence, row, state, closed, seen, note
     github-pending.tsv  time, commit, branches, candidate, run_folder, rerun   (a landing that moved main before GitHub's jobs
@@ -41,6 +51,9 @@ FAULT_COLUMNS = ["time", "agent", "step", "kind", "check", "test", "first_error"
 LANDING_COLUMNS = ["step", "commit", "finished", "seconds", "agent", "main", "figures"]
 RECORD_COLUMNS = ["step", "branch", "tip", "time", "pid"]
 AHEAD_COLUMNS = ["step", "after", "base", "handed", "time"]
+STACK_COLUMNS = ["step", "after", "base", "time"]
+HANDED_COLUMNS = ["step", "agent", "state", "tip", "time"]
+HANDED, REFUSED = "handed", "refused"
 OWED_COLUMNS = ["time", "agent", "step", "text"]
 REPAIR_COLUMNS = ["id", "opened", "source", "kind", "check", "renderer", "step", "commit", "evidence", "row", "state", "closed",
                   "seen", "note"]
@@ -50,6 +63,9 @@ MEND_STATES = ("open", "closed", "failed", "dropped")     # dropped: the fault n
 MEND_ATTEMPTS = 3      # the helper, a second helper, the agent itself; only then the step is blocked
 REPAIR_SOURCES = ("nightly", "stress", "measure", "github", "flake")
 REPAIR_KINDS = ("fail", "stress", "worse")
+# An open repair of one of these checks is given before every step and every other repair, whatever its kind (the planner's order of
+# 11-30: a drift the nightly speed check finds is placed first). It blocks no landing.
+FIRST_CHECKS = ("speed/anchor",)
 REPAIR_STATES = ("open", "started", "landed", "confirmed", "set-aside")   # confirmed: landed, and a later long run passed its check
 STALE_HOURS = 48
 
@@ -323,6 +339,40 @@ def drop_record(live, agent, step=None):
             record_path(live, agent).unlink(missing_ok=True)
 
 
+# ---- the batch in the gate's hands -----------------------------------------------------------------------------------
+# One batch at a time (`plan.py batch`, mend M-018): a line for each of its steps from before its branches are made until the gate
+# has answered. `branch` and the commits are empty while the branches are being made.
+
+BATCH_COLUMNS = ["step", "branch", "code", "agent", "section", "time", "pid"]
+
+
+def batch_path(live):
+    return pathlib.Path(live) / "batch.tsv"
+
+
+def read_batch(live):
+    return read_rows(batch_path(live), BATCH_COLUMNS)
+
+
+def take_batch(live, rows):
+    """Writes `rows` as the batch when no batch stands: True when written."""
+    with locked(live):
+        if read_batch(live):
+            return False
+        write_rows(batch_path(live), BATCH_COLUMNS, rows)
+        return True
+
+
+def write_batch(live, rows):
+    with locked(live):
+        write_rows(batch_path(live), BATCH_COLUMNS, rows)
+
+
+def drop_batch(live):
+    with locked(live):
+        batch_path(live).unlink(missing_ok=True)
+
+
 # ---- the step written ahead ---------------------------------------------------------------------------------------------
 # One line for each agent: the step whose branch `plan.py ahead` made on top of the item that is being landed. Nothing here
 # changes a step's state; it only says where the branch stands, so that `start`, `land` and `ahead` can find its base again.
@@ -357,6 +407,57 @@ def drop_ahead(live, agent, step=None):
         old = read_ahead(live, agent)
         if old is not None and (step is None or old["step"] == step):
             ahead_path(live, agent).unlink(missing_ok=True)
+
+
+# ---- steps handed in (plan.py handin) --------------------------------------------------------------------------------
+
+def read_handed(live):
+    """{step: {step, agent, state, tip, time}} of the steps handed in or refused, in the order written."""
+    return {r["step"]: r for r in read_rows(pathlib.Path(live) / "handed.tsv", HANDED_COLUMNS) if r["state"] in (HANDED, REFUSED)}
+
+
+def put_handed(live, step, agent, tip, state=HANDED, now=None):
+    with locked(live):
+        rows = read_handed(live)
+        rows.pop(step, None)
+        rows[step] = {"step": step, "agent": str(agent), "state": state, "tip": tip, "time": stamp(now)}
+        write_rows(pathlib.Path(live) / "handed.tsv", HANDED_COLUMNS, list(rows.values()))
+
+
+def drop_handed(live, step):
+    with locked(live):
+        rows = read_handed(live)
+        if rows.pop(step, None) is not None:
+            write_rows(pathlib.Path(live) / "handed.tsv", HANDED_COLUMNS, list(rows.values()))
+
+
+def stack_path(live, agent):
+    return pathlib.Path(live) / ("stack-%s.tsv" % agent)
+
+
+def read_stack(live, agent):
+    """The agent's stack rows, in the order they were written."""
+    return read_rows(stack_path(live, agent), STACK_COLUMNS)
+
+
+def push_stack(live, agent, step, after, base, now=None):
+    with locked(live):
+        rows = [r for r in read_stack(live, agent) if r["step"] != step]
+        rows.append({"step": step, "after": after, "base": base, "time": stamp(now)})
+        write_rows(stack_path(live, agent), STACK_COLUMNS, rows)
+
+
+def drop_stack(live, agent, step):
+    """Removes the stack row of `step`; the file goes when it has none left. The branch is never touched."""
+    with locked(live):
+        rows = read_stack(live, agent)
+        left = [r for r in rows if r["step"] != step]
+        if len(left) == len(rows):
+            return
+        if left:
+            write_rows(stack_path(live, agent), STACK_COLUMNS, left)
+        else:
+            stack_path(live, agent).unlink(missing_ok=True)
 
 
 # ---- what only a person can check ---------------------------------------------------------------------------------------
@@ -477,14 +578,18 @@ def set_repair(live, repair_id, state, closed=None, note=None):
 
 
 def repair_order(rows):
-    """Open repairs of kind `fail` first, then the other open ones, then started, set-aside, landed and confirmed; each group in id order."""
+    """Open repairs of FIRST_CHECKS first, then the open ones of kind `fail`, then the other open ones, then started, set-aside, landed
+    and confirmed; each group in id order."""
     rank = {"open": 0, "started": 1, "set-aside": 2, "landed": 3, "confirmed": 4}
-    return sorted(rows, key=lambda r: (rank.get(r["state"], 9), 0 if r["kind"] == "fail" else 1, r["id"]))
+    return sorted(rows, key=lambda r: (rank.get(r["state"], 9), 0 if r.get("check") in FIRST_CHECKS else 1 if r["kind"] == "fail" else 2,
+                                       r["id"]))
 
 
-def oldest_open_fail(rows):
-    """The repair `next` gives before any step: the oldest `open` one of kind `fail` (None when there is none)."""
-    return next((r for r in rows if r["state"] == "open" and r["kind"] == "fail"), None)
+def repair_given_first(rows):
+    """The repair `next` gives before any step: the oldest `open` one of FIRST_CHECKS, else the oldest `open` one of kind `fail` (None
+    when there is none)."""
+    return next((r for r in rows if r["state"] == "open" and r.get("check") in FIRST_CHECKS), None) or next(
+        (r for r in rows if r["state"] == "open" and r["kind"] == "fail"), None)
 
 
 def repair_what(r):
@@ -568,6 +673,22 @@ def set_mend(live, mend_id, state, commit=None, note=None, now=None, attempts=No
                 if attempts is not None:
                     r["attempts"] = str(attempts)
                 write_rows(path, MEND_COLUMNS, rows)
+                return {k: clean(v) for k, v in r.items()}
+    return None
+
+
+def note_landed(live, mend_id, note):
+    """The note of a mend whose landing has ended, written to the row as it stands now (read again under the lock): the state, the times,
+    the commit and the attempts are not touched, so a mend closed, failed or dropped while it landed stays so. A failed or a dropped
+    mend keeps its note too, which says why it ended. Returns the row or None."""
+    path = pathlib.Path(live) / "mends.tsv"
+    with locked(live):
+        rows = read_mends(live)
+        for r in rows:
+            if r["id"] == mend_id:
+                if r["state"] in ("open", "closed"):
+                    r["note"] = note
+                    write_rows(path, MEND_COLUMNS, rows)
                 return {k: clean(v) for k, v in r.items()}
     return None
 

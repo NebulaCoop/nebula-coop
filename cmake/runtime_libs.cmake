@@ -23,7 +23,8 @@ target_compile_features(galaxy_runtime_abi INTERFACE cxx_std_20)
 add_library(galaxy_atomic_file STATIC ${galaxy_rt}/atomic_file.cpp)
 target_link_libraries(galaxy_atomic_file PUBLIC galaxy_runtime_abi)
 
-add_library(galaxy_asset_store STATIC ${galaxy_rt}/asset_store.cpp)
+# The store and the host's reads that do not wait (async_read.h, asset_read_async).
+add_library(galaxy_asset_store STATIC ${galaxy_rt}/asset_store.cpp ${galaxy_rt}/async_read.cpp)
 target_link_libraries(galaxy_asset_store PUBLIC galaxy_runtime_abi)
 
 add_library(galaxy_save_files STATIC ${galaxy_rt}/save_files.cpp)
@@ -49,7 +50,10 @@ add_library(galaxy_runtime_settings STATIC
     ${galaxy_rt}/runtime_settings.cpp
     ${galaxy_rt}/input_bindings.cpp
     ${galaxy_rt}/input/mod_actions.cpp
+    ${galaxy_rt}/ui/rich_text.cpp
     ${galaxy_rt}/achievements.cpp
+    ${galaxy_rt}/achievement_hook.cpp
+    ${galaxy_rt}/live_pause.cpp
     ${galaxy_rt}/stats.cpp
     ${galaxy_rt}/coop_menu.cpp
     ${galaxy_rt}/coop_saves.cpp)
@@ -112,6 +116,6 @@ target_link_libraries(galaxy_native_input PUBLIC galaxy_runtime_abi)
 galaxy_runtime_lib_options(galaxy_native_input)
 
 # The game's sound mixed natively (audio_mixer.h).
-add_library(galaxy_audio_mixer STATIC ${galaxy_rt}/audio_mixer.cpp ${galaxy_rt}/movie_audio.cpp)
+add_library(galaxy_audio_mixer STATIC ${galaxy_rt}/audio_mixer.cpp ${galaxy_rt}/movie_audio.cpp ${galaxy_rt}/speaker_law.cpp)
 target_include_directories(galaxy_audio_mixer PUBLIC "${galaxy_root}/runtime/include" "${galaxy_root}/native/include")
 galaxy_runtime_lib_options(galaxy_audio_mixer)

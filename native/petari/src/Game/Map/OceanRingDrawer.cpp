@@ -1,5 +1,6 @@
 #include "Game/Map/OceanRingDrawer.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/Render/BandStrips.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Map/OceanRing.hpp"
 #include "Game/Map/WaterAreaHolder.hpp"
@@ -117,7 +118,7 @@ OceanRingPartDrawer::OceanRingPartDrawer(const OceanRing* pRing, int startIndex,
 
 void OceanRingPartDrawer::initMesh(f32* pTexCoordU0, f32* pTexCoordU1, f32* pTexCoordU2) {
     mMesh.init( 2 * mOceanRing->mStride * (mNumPoints - 1));
-    drawGD(pTexCoordU0, pTexCoordU1, pTexCoordU2);
+    writeMesh(pTexCoordU0, pTexCoordU1, pTexCoordU2);
     mMesh.send();
 }
 
@@ -129,7 +130,7 @@ void OceanRingPartDrawer::draw(TypedDraw& rDraw) const {
     }
 }
 
-void OceanRingPartDrawer::drawGD(f32* pTexCoordU0, f32* pTexCoordU1, f32* pTexCoordU2) {
+void OceanRingPartDrawer::writeMesh(f32* pTexCoordU0, f32* pTexCoordU1, f32* pTexCoordU2) {
     VertexPCT3* vtx = nullptr;
     walkPartSegments(
         *this, [&](s32 count) { vtx = mMesh.strip(count); },
@@ -147,23 +148,27 @@ void OceanRingPartDrawer::drawGD(f32* pTexCoordU0, f32* pTexCoordU1, f32* pTexCo
 }
 
 void OceanRingPartDrawer::drawDynamic(TypedDraw& rDraw) const {
+    KeptStrips< VertexPCT3 > strips(rDraw, mNear);
     VertexPCT3* vtx = nullptr;
     walkPartSegments(
-        *this, [&](s32 count) { vtx = rDraw.vertices< VertexPCT3 >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, count); },
+        *this, [&](s32 count) { vtx = strips.strip(count); },
         [&](const WaterPoint* pNear, const OceanRingUV& rNearUV, const WaterPoint* pFar, const OceanRingUV& rFarUV) {
             *vtx++ = makeVertexPCT3(pNear, rNearUV);
             *vtx++ = makeVertexPCT3(pFar, rFarUV);
         });
+    strips.finish();
 }
 
 void OceanRingPartDrawer::drawDynamicBloom(TypedDraw& rDraw) const {
+    KeptStrips< VertexPT2 > strips(rDraw, mNearBloom);
     VertexPT2* vtx = nullptr;
     walkPartSegments(
-        *this, [&](s32 count) { vtx = rDraw.vertices< VertexPT2 >(NEBULA_PRIMITIVE_TRIANGLE_STRIP, count); },
+        *this, [&](s32 count) { vtx = strips.strip(count); },
         [&](const WaterPoint* pNear, const OceanRingUV& rNearUV, const WaterPoint* pFar, const OceanRingUV& rFarUV) {
             *vtx++ = {pNear->mPosition.x, pNear->mPosition.y, pNear->mPosition.z, rNearUV.u0, rNearUV.v01, rNearUV.u1, rNearUV.v01};
             *vtx++ = {pFar->mPosition.x, pFar->mPosition.y, pFar->mPosition.z, rFarUV.u0, rFarUV.v01, rFarUV.u1, rFarUV.v01};
         });
+    strips.finish();
 }
 
 OceanRingDrawer::OceanRingDrawer(const OceanRing* pOceanRing) {
@@ -194,7 +199,7 @@ void OceanRingDrawer::update() {
 
 void OceanRingDrawer::draw() const {
     const SiteMaterial material = loadMaterial();
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
 
     if (mRing->mIsClipped) {
         mMesh.draw(site);
@@ -210,7 +215,7 @@ void OceanRingDrawer::draw() const {
 
 void OceanRingDrawer::drawBloom() const {
     const SiteMaterial material = loadMaterialBloom();
-    TypedDraw site(material, nullptr, MR::getCameraViewMtx());
+    TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
     Vec3f zDir = MR::getCamZdir();
     zDir.scale(::sBloomCameraOffsetZ);
     Vec3f camPos = MR::getCamPos();
@@ -254,13 +259,13 @@ void OceanRingDrawer::initParts() {
 
 void OceanRingDrawer::initMesh() {
     mMesh.init(2 * getRingStripPoints(mRing));
-    drawGD();
+    writeMesh();
     mMesh.send();
 }
 
 // The whole ring as one flat strip between its two edge lines (last and first point across) at rest; V matches the
 // part strips' at those points.
-void OceanRingDrawer::drawGD() {
+void OceanRingDrawer::writeMesh() {
     const s32 numPoints = getRingStripPoints(mRing);
     const s32 lastAcross = mRing->mStride - 1;
     const f32 edgeV01 = cTexStep01 * lastAcross;
@@ -287,7 +292,7 @@ SiteMaterial OceanRingDrawer::loadMaterial() const {
     // the screen behind (texture 1, by texture matrix 3) tinted by color2 and warped by the indirect texture (2, the third
     // scroll) unless the camera is in the water; blended by the vertex alpha where above zero, depth tested and not
     // written, no culling.
-    GameTexture screen(MR::getScreenResTIMG());
+    const GameTexture& screen = MR::getScreenTexture();
     SiteMaterial material;
     material.init(NEBULA_SHADER_OCEAN_RING, SiteMaterial::BLEND_ALPHA, NEBULA_COMPARE_LEQUAL, false,
                        NEBULA_CULL_NONE);

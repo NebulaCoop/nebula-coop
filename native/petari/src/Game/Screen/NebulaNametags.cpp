@@ -173,9 +173,8 @@ void NebulaNametags::control() {
     if (p == nullptr) {
         return;
     }
-    f32 scaleX, width, height;
-    readScreen(&scaleX, &width, &height);
-    p->mRoot->mScale = Vec2f(scaleX, 1.0f);
+    f32 width, height;
+    readScreen(&width, &height);
     // The game's cutscenes are its own: no names over them.
     const bool demo = MR::isDemoActive();
     const s32 copyNum = NebulaRemotePlayer::getCopyNum();
@@ -206,6 +205,6 @@ void NebulaNametags::control() {
             rTag.mRoot->mTranslate = Vec3f(x, y + cHeight * 0.5f * scale, 0.0f);
             rTag.mRoot->mScale = Vec2f(scale, scale);
         }
-        rTag.mRoot->mAlpha = toAlpha(easeOut(static_cast< f32 >(rTag.mFade) / cFadeFrames));
+        rTag.mRoot->SetAlpha(easeOut(static_cast< f32 >(rTag.mFade) / cFadeFrames));
     }
 }

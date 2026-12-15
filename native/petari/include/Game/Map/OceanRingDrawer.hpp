@@ -16,7 +16,7 @@ public:
 
     void initMesh(f32* pTexCoordU0, f32* pTexCoordU1, f32* pTexCoordU2);
     void draw(TypedDraw& rDraw) const;
-    void drawGD(f32* pTexCoordU0, f32* pTexCoordU1, f32* pTexCoordU2);
+    void writeMesh(f32* pTexCoordU0, f32* pTexCoordU1, f32* pTexCoordU2);
     void drawDynamic(TypedDraw& rDraw) const;
     void drawDynamicBloom(TypedDraw& rDraw) const;
 
@@ -30,6 +30,9 @@ public:
     f32 mTexU2;
     // The ring's surface as the renderer draws it from far away.
     SiteMesh< VertexPCT3 > mMesh;
+    // Near the player, its moving water and its bloom (R4.2): kept meshes handed again when the waves move them.
+    mutable SiteStateMesh< VertexPCT3 > mNear;
+    mutable SiteStateMesh< VertexPT2 > mNearBloom;
 };
 
 class OceanRingDrawer {
@@ -41,7 +44,7 @@ public:
     void drawBloom() const;
     void initParts();
     void initMesh();
-    void drawGD();
+    void writeMesh();
     SiteMaterial loadMaterial() const;
     SiteMaterial loadMaterialBloom() const;
 

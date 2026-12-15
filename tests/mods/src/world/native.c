@@ -3,7 +3,8 @@
    2491: k 1 backend ("backend_status", "backend_known": 1 when D3D12, Vulkan or D3D11), a null out ("null_out": E_ARGUMENT),
    point 99 ("bad_point": E_ARGUMENT), its function at PRESENT ("at"): each picture it clears the whole target green
    with the device's own commands (D3D12 ClearRenderTargetView; Vulkan vkCmdClearColorImage between barriers; D3D11
-   ClearRenderTargetView on the immediate context).
+   ClearRenderTargetView on the immediate context; Metal a render pass of loadAction Clear on the frame's command buffer,
+   made through the Objective-C runtime the frame hands over).
    k 2 the function removed ("off"), then what the render thread saw ("calls" at least 1, "same_backend" 1 when every
    frame named backend's backend, "sized" 1 when every frame's size was the struct's, "at_present" 1 when every
    point was PRESENT, "width", "height" the last frame's). */
@@ -14,6 +15,90 @@
 #ifndef CASE
 #error CASE
 #endif
+
+#if CASE == 3 || CASE == 4
+/* fn-late (CASE 3, native) and fn-late-clock (CASE 4, a library) for M-013: fn-late's function at PRESENT, at its
+   first call, says so (entered) and holds the render thread until its mod's stop has run; then it waits there until
+   fn-late-clock's count of LiveActor::calcAnim calls (on the game thread) has moved on (facts late_waited,
+   saw_advance). Both waits are bounded. The take-out must not wait for that call on the game thread, or the count does
+   not move. MR::getRandom(0, 2493) sets it. */
+#define SIG "lumi1:0000000000002493"
+#if CASE == 4
+static volatile int64_t ticks;
+static int32_t count(LumaCall* call, void* user) {
+    (void)call;
+    (void)user;
+    __atomic_add_fetch(&ticks, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+static int64_t tick(void) { return __atomic_load_n(&ticks, __ATOMIC_ACQUIRE); }
+static void gone(const LumaMod* dependent) {
+    (void)dependent;
+    lt_fact("dependent_gone", 1);
+}
+static const LumaExport exports[] = {
+    LUMA_EXPORT_FUNCTION("clock.tick", SIG, tick),
+};
+static const LumaImport imports[] = {
+    LUMA_HOOK_ON("LiveActor::calcAnim", "void()", LUMA_AFTER, count),
+};
+LT_START((void)0)
+LUMA_LIBRARY_MOD(imports, start, 0, exports, gone);
+#else
+static const LumaDrawNativeService* native;
+static const void* tick_fn;
+static volatile int32_t stopped, entered;
+
+static void pause_once(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ volatile("yield");
+#endif
+}
+
+static void late(void* user, const LumaDrawNativeFrame* frame) {
+    (void)user;
+    (void)frame;
+    if (__atomic_exchange_n(&entered, 1, __ATOMIC_ACQ_REL)) return;
+    /* The test takes the mod out once it reads `entered`: the game runs ahead of the render thread until the render
+       queue is full, so its next frames take the mod out while this call is here. */
+    lt_fact("entered", 1);
+    lt_fact("entered_game_thread", lt_core->game_thread());
+    int64_t (*const clock_now)(void) = (int64_t (*)(void))tick_fn;
+    const int64_t entered_at = clock_now();
+    for (uint64_t i = 0; i < (1ull << 27) && !__atomic_load_n(&stopped, __ATOMIC_ACQUIRE); i++) pause_once();
+    lt_fact("stopped_seen", __atomic_load_n(&stopped, __ATOMIC_ACQUIRE));
+    lt_fact("ticks_while_held", (int32_t)(clock_now() - entered_at));
+    if (!__atomic_load_n(&stopped, __ATOMIC_ACQUIRE)) return;
+    int64_t (*const now)(void) = (int64_t (*)(void))tick_fn;
+    const int64_t at = now();
+    int32_t advanced = 0;
+    /* About ten seconds at most. */
+    for (uint64_t i = 0; i < (1ull << 28) && !(advanced = now() > at); i++) pause_once();
+    lt_fact("late_waited", 1);
+    lt_fact("saw_advance", advanced);
+}
+
+static void stop(void) { __atomic_store_n(&stopped, 1, __ATOMIC_RELEASE); }
+
+static int32_t trigger(LumaCall* call, void* user) {
+    (void)user;
+    if (LUMA_ARG(call, 1, int32_t) == 0 && LUMA_ARG(call, 2, int32_t) == 2493) {
+        lt_fact("at", native->at(lt_mod, LUMA_DRAW_PRESENT, late, 0));
+    }
+    return 0;
+}
+
+static const LumaImport imports[] = {
+    LUMA_SERVICE(native, LUMA_DRAW_NATIVE_NAME, "1.0"),
+    LUMA_MOD_FUNCTION(tick_fn, "fn-late-clock/clock.tick", SIG),
+    LUMA_HOOK_ON("MR::getRandom", "s32(s32, s32)", LUMA_AFTER, trigger),
+};
+LT_START((void)0)
+LUMA_MOD(imports, start, stop);
+#endif
+#else
 
 static const LumaDrawNativeService* native;
 static uint32_t backend_now;
@@ -85,6 +170,41 @@ static void clear_vulkan(const LumaDrawNativeVulkan* v) {
     vk_barrier(v->command_buffer, TRANSFER, COLOR_ATTACHMENT_OUTPUT, 0, 0, 0, 0, 0, 1, &back);
 }
 
+/* ---- Metal, through the Objective-C runtime the frame hands over (a mod's library imports nothing, so no
+   objc_msgSend of its own): a render pass descriptor whose first colour
+   attachment is the target, cleared green and stored, in an encoder of the frame's command buffer that ends before
+   the function returns. MTLLoadActionClear is 2, MTLStoreActionStore 1. */
+#if defined(__APPLE__)
+typedef void* SEL_;
+typedef void* ID_;
+
+typedef struct McClearColor {
+    double red, green, blue, alpha;
+} McClearColor;
+
+static void clear_metal(const LumaDrawNativeMetal* m) {
+    /* The host's own runtime, from the frame: this library imports nothing. */
+    SEL_ (*const sel)(const char*) = (SEL_ (*)(const char*))m->sel_register_name;
+    ID_ (*const send)(ID_, SEL_) = (ID_ (*)(ID_, SEL_))m->objc_msg_send;
+    ID_ (*const send_id)(ID_, SEL_, ID_) = (ID_ (*)(ID_, SEL_, ID_))m->objc_msg_send;
+    ID_ (*const send_index)(ID_, SEL_, unsigned long) = (ID_ (*)(ID_, SEL_, unsigned long))m->objc_msg_send;
+    void (*const send_void)(ID_, SEL_) = (void (*)(ID_, SEL_))m->objc_msg_send;
+    void (*const send_set_id)(ID_, SEL_, ID_) = (void (*)(ID_, SEL_, ID_))m->objc_msg_send;
+    void (*const send_set_uint)(ID_, SEL_, unsigned long) = (void (*)(ID_, SEL_, unsigned long))m->objc_msg_send;
+    void (*const send_set_color)(ID_, SEL_, McClearColor) = (void (*)(ID_, SEL_, McClearColor))m->objc_msg_send;
+    ID_ (*const get_class)(const char*) = (ID_ (*)(const char*))m->objc_get_class;
+    ID_ const pass = send(get_class("MTLRenderPassDescriptor"), sel("renderPassDescriptor"));
+    ID_ const attachment = send_index(send(pass, sel("colorAttachments")), sel("objectAtIndexedSubscript:"), 0ul);
+    send_set_id(attachment, sel("setTexture:"), (ID_)m->target);
+    send_set_uint(attachment, sel("setLoadAction:"), 2ul);
+    send_set_uint(attachment, sel("setStoreAction:"), 1ul);
+    const McClearColor green = {0.0, 1.0, 0.0, 1.0};
+    send_set_color(attachment, sel("setClearColor:"), green);
+    ID_ const encoder = send_id((ID_)m->command_buffer, sel("renderCommandEncoderWithDescriptor:"), pass);
+    if (encoder != 0) send_void(encoder, sel("endEncoding"));
+}
+#endif
+
 /* The render thread: counts go to the game thread through atomics, read at k 2. */
 static void paint(void* user, const LumaDrawNativeFrame* frame) {
     (void)user;
@@ -97,6 +217,9 @@ static void paint(void* user, const LumaDrawNativeFrame* frame) {
     if (frame->backend == LUMA_DRAW_NATIVE_D3D12) clear_d3d12(&frame->d3d12);
     if (frame->backend == LUMA_DRAW_NATIVE_VULKAN) clear_vulkan(&frame->vulkan);
     if (frame->backend == LUMA_DRAW_NATIVE_D3D11) clear_d3d11(&frame->d3d11);
+#if defined(__APPLE__)
+    if (frame->backend == LUMA_DRAW_NATIVE_METAL) clear_metal(&frame->metal);
+#endif
 }
 
 static int32_t trigger(LumaCall* call, void* user) {
@@ -106,7 +229,8 @@ static int32_t trigger(LumaCall* call, void* user) {
     if (k == 1) {
         uint32_t b = 0;
         lt_fact("backend_status", native->backend(lt_mod, &b));
-        lt_fact("backend_known", b == LUMA_DRAW_NATIVE_D3D12 || b == LUMA_DRAW_NATIVE_VULKAN || b == LUMA_DRAW_NATIVE_D3D11);
+        lt_fact("backend_known", b == LUMA_DRAW_NATIVE_D3D12 || b == LUMA_DRAW_NATIVE_VULKAN || b == LUMA_DRAW_NATIVE_D3D11 ||
+                                    b == LUMA_DRAW_NATIVE_METAL);
         __atomic_store_n(&backend_now, b, __ATOMIC_RELEASE);
         lt_fact("null_out", native->backend(lt_mod, 0));
         lt_fact("bad_point", native->at(lt_mod, (LumaDrawPoint)99, paint, 0));
@@ -132,3 +256,4 @@ static const LumaImport imports[] = {
 
 LT_START({})
 LUMA_MOD(imports, start, 0);
+#endif

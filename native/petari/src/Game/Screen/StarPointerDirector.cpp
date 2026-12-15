@@ -18,6 +18,7 @@
 StarPointerDirector::StarPointerDirector()
     : mIsUpdateTransHolder(), mIsAllowP1StarPieceShot(), mIsAllowP2StarPieceShot(), mControllers(), mStarPointerLayouts(), mTransHolder(),
       mGuidance(), mNozzleAimPos(0.0f, 0.0f, 0.0f) {
+    mDrawSlot = Frame::newSlot();
     mTransHolder = new StarPointerTransformHolder();
     mControllers = new StarPointerController[StarPointerFunction::getNumStarPointer()];
 
@@ -247,8 +248,8 @@ namespace StarPointerFunction {
         return 2;
     }
 
-    const Vec2f& getNextPastPosition(s32 channel, s32 index) {
-        return getStarPointerDirector()->getStarPointerController(channel)->mNextPastPosition[index];
+    const Vec2f& getNextPastPosition(s32 channel) {
+        return getStarPointerDirector()->getStarPointerController(channel)->mNextPastPosition;
     }
 
     s32 getNextPastPointNum(s32 channel) {

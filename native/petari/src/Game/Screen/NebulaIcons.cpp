@@ -1,3 +1,4 @@
+#include "Game/Screen/IconAButtonPictures.hpp"
 #include "Game/Screen/NebulaIcons.hpp"
 #include <nebula_module.h>
 #include "Game/Render/RenderTexture.hpp"
@@ -1509,7 +1510,7 @@ namespace {
     // The picture font as we extend it.
     struct Font {
         Ui::ResFont* mFont;
-        u16* mSlot[NEBULA_BUTTON_ICONS];  // each icon code's glyph entry (ResFontBase::GlyphSlot)
+        Ui::GlyphIndex* mSlot[NEBULA_BUTTON_ICONS];  // each icon code's glyph entry (ResFontBase::GlyphSlot)
         u8* mSheets;                  // the font's sheets (their records as they were), then ours: records mSheetBytes apart
         s32 mSheetBytes;
         s32 mSheetWidth;
@@ -1530,7 +1531,7 @@ namespace {
         char mKeyNames[NEBULA_BUTTON_ICONS][NEBULA_KEY_NAME_CHARS];
         s32 mGlyphWidth;  // every icon of ours, as A's cell has it
         s32 mGlyphHeight;
-        u16 mOriginal[cMapLast - cMapFirst + 1];  // each code's own glyph
+        Ui::GlyphIndex mOriginal[cMapLast - cMapFirst + 1];  // each code's own glyph
         bool mPainted[cFamilies][cAtlasIcons];
         bool mFamilyDrawn[cFamilies];
     };
@@ -1539,16 +1540,16 @@ namespace {
     s32 sFontState = FontUnread;
     NebulaButtonIcons sShown;  // zero: the game's own
 
-    u16 originalGlyph(s32 icon) {
+    Ui::GlyphIndex originalGlyph(s32 icon) {
         return sFont.mOriginal[cCodes[icon] - cMapFirst];
     }
 
-    u16 atlasGlyph(s32 family, s32 slot) {
-        return static_cast< u16 >((sFont.mFirstSheet + family * sFont.mFamilySheets) * sFont.mCells + slot);
+    Ui::GlyphIndex atlasGlyph(s32 family, s32 slot) {
+        return static_cast< Ui::GlyphIndex >((sFont.mFirstSheet + family * sFont.mFamilySheets) * sFont.mCells + slot);
     }
 
     // A glyph's cell, in its sheet's pixels.
-    void cellOf(u16 glyph, u8** ppSheet, s32* pX, s32* pY) {
+    void cellOf(Ui::GlyphIndex glyph, u8** ppSheet, s32* pX, s32* pY) {
         const s32 cell = glyph % sFont.mCells;
         *ppSheet = sFont.mSheets + (glyph / sFont.mCells) * sFont.mSheetBytes;
         *pX = (cell % sFont.mRow) * (sFont.mCellWidth + 1) + 1;
@@ -1559,6 +1560,8 @@ namespace {
     MR::GrowBuffer< bool > sHdWanted;
     MR::GrowBuffer< bool > sHdDone;
     s32 sHdSheetNum = 0;
+    // NebulaHostServices::texture_hd_lost as last seen: the renderer keeps no copy of a larger painting.
+    u32 sHdLost = 0;
 
     // The picture font gains our sheets, glyphs and codes, once it is loaded: larger copies of its tables (its own
     // first), handed to it. A font whose sheets are not RGBA8 records with cells of a usual size (a mod's, or one not
@@ -1616,7 +1619,7 @@ namespace {
         f.mKeySheets = fixedSheets + (followingCells + f.mCells - 1) / f.mCells;
         const s32 sheets = f.mKeyFirstSheet + f.mKeySheets;
         const u32 glyphs = static_cast< u32 >(sheets * f.mCells);
-        if (glyphs >= Ui::cNoGlyph) {
+        if (sheets > 0xFFFF) {
             return FontUnusable;
         }
         const Ui::CharWidths widths = pFont->GetCharWidths(cCodes[0]);
@@ -1625,25 +1628,17 @@ namespace {
         }
         f.mGlyphWidth = widths.glyphWidth < f.mCellWidth ? widths.glyphWidth : f.mCellWidth;
         f.mGlyphHeight = f.mCellHeight;
-        for (u16 code = cMapFirst; code <= cMapLast; code++) {
+        for (Ui::CharCode code = cMapFirst; code <= cMapLast; code++) {
             f.mOriginal[code - cMapFirst] = pFont->FindGlyphIndex(code);
         }
-        // The pages our codes need that the font lacks: the icons' (cMapFirst on) and the keys' (cKeyCodeFirst on).
-        const u32 keyLast = NebulaIcons::cKeyCodeFirst + cKeyCells - 1;
-        u32 addedPages = 0;
-        for (u32 hi = 0; hi < 256; hi++) {
-            const bool ours = (hi >= (cMapFirst >> 8) && hi <= (cMapLast >> 8)) || (hi >= (NebulaIcons::cKeyCodeFirst >> 8) && hi <= (keyLast >> 8));
-            if (ours && rOld.pPages[hi] == Ui::cNoGlyph) {
-                addedPages++;
-            }
-        }
-        // One block that lasts the game (the permanent arena): the sheets, the glyphs, the pages
-        // and their blocks.
+        // The codes ours need an entry for, whether or not the font has them: the icons' (cMapFirst on) and the keys'
+        // (cKeyCodeFirst on).
+        const Ui::ResFont::CodeSpan spans[2] = {{cMapFirst, cMapLast},
+                                                {NebulaIcons::cKeyCodeFirst, NebulaIcons::cKeyCodeFirst + cKeyCells - 1}};
+        // One block that lasts the game (the permanent arena): the sheets, the glyphs, the code ranges and their entries.
         const u32 sheetsBytes = static_cast< u32 >(sheets * f.mSheetBytes);
         const u32 glyphBytes = glyphs * static_cast< u32 >(sizeof(Ui::FontGlyph));
-        const u32 pageBytes = 256u * sizeof(u16);
-        const u32 blockNum = rOld.pageBlockNum + addedPages;
-        const u32 bytes = sheetsBytes + glyphBytes + pageBytes + blockNum * pageBytes;
+        const u32 bytes = sheetsBytes + glyphBytes + pFont->WidenedCodeBytes(spans, 2);
         u8* pBlock = static_cast< u8* >(NebulaArena::alloc(bytes, 16, Arenas::permanent()));
         memcpy(pBlock, rOld.pSheets, static_cast< size_t >(f.mFirstSheet) * f.mSheetBytes);
         memset(pBlock + f.mFirstSheet * f.mSheetBytes, 0, sheetsBytes - f.mFirstSheet * f.mSheetBytes);
@@ -1660,36 +1655,19 @@ namespace {
             pGlyphs[index].cellX = static_cast< u16 >((cell % f.mRow) * (f.mCellWidth + 1) + 1);
             pGlyphs[index].cellY = static_cast< u16 >((cell / f.mRow) * (f.mCellHeight + 1) + 1);
             pGlyphs[index].widths = widths;
-            pGlyphs[index].reserved = 0;
         }
-        u16* pPages = reinterpret_cast< u16* >(pBlock + sheetsBytes + glyphBytes);
-        u16* pPageBlocks = pPages + 256;
-        memcpy(pPages, rOld.pPages, pageBytes);
-        memcpy(pPageBlocks, rOld.pPageBlocks, rOld.pageBlockNum * pageBytes);
-        u32 nextPage = rOld.pageBlockNum;
-        for (u32 hi = 0; hi < 256; hi++) {
-            const bool ours = (hi >= (cMapFirst >> 8) && hi <= (cMapLast >> 8)) || (hi >= (NebulaIcons::cKeyCodeFirst >> 8) && hi <= (keyLast >> 8));
-            if (ours && pPages[hi] == Ui::cNoGlyph) {
-                pPages[hi] = static_cast< u16 >(nextPage);
-                for (u32 lo = 0; lo < 256; lo++) {
-                    pPageBlocks[nextPage * 256u + lo] = Ui::cNoGlyph;
-                }
-                nextPage++;
-            }
-        }
-        Ui::ResFont::Tables tables;
+        // The code ranges first, from the font's own: then the sheets and glyphs it reads are handed over.
+        pFont->WidenCodes(spans, 2, pBlock + sheetsBytes + glyphBytes);
+        Ui::ResFont::Tables tables = pFont->GetTables();
         tables.pSheets = pBlock;
         tables.sheetNum = static_cast< u16 >(sheets);
         tables.pGlyphs = pGlyphs;
         tables.glyphNum = glyphs;
-        tables.pPages = pPages;
-        tables.pPageBlocks = pPageBlocks;
-        tables.pageBlockNum = blockNum;
         pFont->SetTables(tables);
         // The keys' codes (the menu's own keys) and the icons' (their own glyphs until a family shows).
         for (s32 slot = 0; slot < cKeyCells; slot++) {
-            *pFont->GlyphSlot(static_cast< u16 >(NebulaIcons::cKeyCodeFirst + slot)) =
-                static_cast< u16 >(f.mKeyFirstSheet * f.mCells + f.mKeyCell[keyHasCell(slot) ? slot : cKeyNamed]);
+            *pFont->GlyphSlot(NebulaIcons::cKeyCodeFirst + slot) =
+                static_cast< Ui::GlyphIndex >(f.mKeyFirstSheet * f.mCells + f.mKeyCell[keyHasCell(slot) ? slot : cKeyNamed]);
         }
         for (s32 i = 0; i < NEBULA_BUTTON_ICONS; i++) {
             f.mSlot[i] = pFont->GlyphSlot(cCodes[i]);
@@ -1723,8 +1701,8 @@ namespace {
         sFont.mFamilyDrawn[family] = true;
     }
 
-    u16 keyGlyph(s32 slot) {
-        return static_cast< u16 >(sFont.mKeyFirstSheet * sFont.mCells + sFont.mKeyCell[slot]);
+    Ui::GlyphIndex keyGlyph(s32 slot) {
+        return static_cast< Ui::GlyphIndex >(sFont.mKeyFirstSheet * sFont.mCells + sFont.mKeyCell[slot]);
     }
 
     // Each of our sheets once it has been drawn from, painted eight times larger, a band of rows per update and with
@@ -1741,6 +1719,25 @@ namespace {
     };
     HdPainting sHd = {nullptr, nullptr, -1, 0, 0};
     bool sHdSkippedLogged = false;  // the sheets are too large to repaint at eight times: said once
+    bool sHdNoMemory = false;       // a large painting's memory was refused: none is painted again, said once
+
+    // The memory of a large painting, its record and its band, or false with neither taken (P-216): the icons then stay
+    // at the game's size.
+    bool takeHdMemory(u8** ppRecord, Rgba** ppBand, size_t recordBytes, size_t bandBytes) {
+        u8* pRecord = static_cast< u8* >(malloc(recordBytes));
+        Rgba* pBand = static_cast< Rgba* >(malloc(bandBytes));
+        if (pRecord == nullptr || pBand == nullptr) {
+            free(pRecord);
+            free(pBand);
+            sHdNoMemory = true;
+            nebula_log("NebulaIcons: no memory for a large painting (%u bytes); the icons stay at the game's size\n",
+                       static_cast< unsigned >(recordBytes + bandBytes));
+            return false;
+        }
+        *ppRecord = pRecord;
+        *ppBand = pBand;
+        return true;
+    }
 
     void forgetHdSheet(s32 sheet) {
         if (sheet < sHdSheetNum) {
@@ -1803,6 +1800,9 @@ namespace {
     bool paintHdBand() {
         const s32 width = sFont.mSheetWidth * cHdScale;
         const s32 height = sFont.mSheetHeight * cHdScale;
+        if (sHdNoMemory) {
+            return false;
+        }
         if (width > cHdSheetMax || height > cHdSheetMax) {
             if (!sHdSkippedLogged) {
                 sHdSkippedLogged = true;
@@ -1819,12 +1819,19 @@ namespace {
                 }
             }
             if (sHd.mSheet < 0) {
+                // None waits: the painting's memory goes back (the renderer read each painting when it was handed over).
+                free(sHd.mRecord);
+                free(sHd.mBand);
+                sHd.mRecord = nullptr;
+                sHd.mBand = nullptr;
                 return false;
             }
-            if (sHd.mRecord == nullptr) {
-                const size_t bytes = NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(width, height, cHdLevels, NEBULA_TEXTURE_RGBA8);
-                sHd.mRecord = static_cast< u8* >(malloc(bytes));
-                sHd.mBand = static_cast< Rgba* >(malloc(sizeof(Rgba) * sFont.mGlyphWidth * cHdScale * cHdBandRows));
+            if (sHd.mRecord == nullptr &&
+                !takeHdMemory(&sHd.mRecord, &sHd.mBand,
+                              NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(width, height, cHdLevels, NEBULA_TEXTURE_RGBA8),
+                              sizeof(Rgba) * sFont.mGlyphWidth * cHdScale * cHdBandRows)) {
+                sHd.mSheet = -1;
+                return false;
             }
             nebula_texture_init(sHd.mRecord, static_cast< u16 >(width), static_cast< u16 >(height), cHdLevels, NEBULA_TEXTURE_RGBA8,
                                 0);
@@ -1855,6 +1862,8 @@ namespace {
         }
         makeHdLevels(sHd.mRecord, width, height);
         NebulaHost::textureHd(RenderTexture::idOf(sFont.mSheets + sHd.mSheet * sFont.mSheetBytes), sHd.mRecord);
+        nebula_log("NebulaIcons: sheet %d painted large and handed over (device restarts %u)\n", static_cast< int >(sHd.mSheet),
+                   static_cast< unsigned >(sHdLost));
         sHdDone[sHd.mSheet] = true;
         sHd.mSheet = -1;
         return true;
@@ -1923,7 +1932,7 @@ namespace {
 
     // The glyph icon `icon` shows on the keyboard: its key's (a key without its own icon: the icon's named cell), the
     // Control Pad's four keys, or its own.
-    u16 keyboardGlyph(s32 icon, s32 glyph, s32 place) {
+    Ui::GlyphIndex keyboardGlyph(s32 icon, s32 glyph, s32 place) {
         if (glyph == NEBULA_ICON_KEY && place < NEBULA_KEYS) {
             return keyGlyph(keyHasCell(place) ? place : cKeyNamed + icon);
         }
@@ -1935,7 +1944,7 @@ namespace {
 
     // The glyph icon `icon` shows: ours, the game's icon in its place (Plus, Minus, HOME or the Control Pad, which a Nintendo
     // controller's look like), or its own.
-    u16 shownGlyph(s32 family, s32 icon, s32 glyph, s32 place, s32 model = NEBULA_ICON_MODEL_STANDARD) {
+    Ui::GlyphIndex shownGlyph(s32 family, s32 icon, s32 glyph, s32 place, s32 model = NEBULA_ICON_MODEL_STANDARD) {
         if (family < 0 || glyph == NEBULA_ICON_KEEP) {
             return originalGlyph(icon);
         }
@@ -1958,7 +1967,7 @@ namespace {
     bool sPicturesShown = false;
 
     // The font's glyph `glyph` scaled into the canvas (an icon the style borrows from the game's).
-    void paintFromGlyph(Canvas& rCanvas, u16 glyph) {
+    void paintFromGlyph(Canvas& rCanvas, Ui::GlyphIndex glyph) {
         rCanvas.clear();
         u8* pSheet;
         s32 cellX, cellY;
@@ -2033,10 +2042,12 @@ namespace {
                 continue;
             }
             const s32 size = cPictureSizes[k] * cHdScale;
-            if (rHd.mRecord == nullptr) {
-                rHd.mRecord = static_cast< u8* >(
-                    malloc(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(size, size, cHdLevels, NEBULA_TEXTURE_RGBA8)));
-                rHd.mBand = static_cast< Rgba* >(malloc(sizeof(Rgba) * size * cHdBandRows));
+            if (sHdNoMemory || (rHd.mRecord == nullptr &&
+                                !takeHdMemory(&rHd.mRecord, &rHd.mBand,
+                                              NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(size, size, cHdLevels, NEBULA_TEXTURE_RGBA8),
+                                              sizeof(Rgba) * size * cHdBandRows))) {
+                rHd.mRow = -1;
+                return;
             }
             if (rHd.mRow == 0) {
                 nebula_texture_init(rHd.mRecord, static_cast< u16 >(size), static_cast< u16 >(size), cHdLevels, NEBULA_TEXTURE_RGBA8, 0);
@@ -2056,6 +2067,11 @@ namespace {
                 NebulaHost::textureHd(RenderTexture::idOf(sPictures[k].mRecord), rHd.mRecord);
                 rHd.mDone = true;
                 rHd.mRow = -1;
+                // Read by the renderer as it was handed over: its memory goes back.
+                free(rHd.mRecord);
+                free(rHd.mBand);
+                rHd.mRecord = nullptr;
+                rHd.mBand = nullptr;
             }
             return;
         }
@@ -2075,8 +2091,7 @@ namespace {
     const s32 cJcBand = 16;  // rows painted at once (whole 4 x 4 tiles)
     const s32 cJcPictures = 2 * NebulaIcons::JoyConLooks;
     const s32 cJcOrder[NebulaIcons::JoyConLooks] = {NebulaIcons::JoyConShown, NebulaIcons::JoyConAway, NebulaIcons::JoyConHeld};
-    const s64 cJcRetireMs = 250;  // a set no longer shown keeps its memory this long (frames still drawing it)
-    const s32 cJcSteady = 3;         // a density asked for this many frames running before a set is painted for it
+    const s32 cJcSteady = 3;  // a density asked for this many frames running before a set is painted for it
 
     // One density's pictures, every half in every look (painted in cJcOrder, both halves of a look in turn), in the
     // game's image.
@@ -2092,7 +2107,7 @@ namespace {
         s32 mRow;   // its rows painted
         s64 mSpent;  // nanoseconds
         s32 mCalls;
-        s64 mRetired;  // when the screen stopped showing it (NebulaClock; 0: it never showed)
+        u32 mBytes;  // mBlock's
     };
     JoyConSet sJoyConSets[2];
     s32 sJoyConShown = -1;  // the set whose pictures the screen shows, or -1
@@ -2309,12 +2324,17 @@ namespace {
     // Set `index` made ready for the density asked for, its pictures unpainted records (each a multiple of 8 bytes, the texture record's widest member).
     void startJoyConSet(s32 index) {
         JoyConSet& rSet = sJoyConSets[index];
-        // The pictures of the density before are given up once the new block is taken.
+        // The pictures of the density before are given up once the new block is taken: their textures first, which the
+        // renderer frees once the frames that drew them are done (its frame fence), then their memory, which no frame
+        // reads (P-216).
         u8* const pOld = rSet.mBlock;
+        const u32 oldBytes = rSet.mBytes;
         memset(&rSet, 0, sizeof(rSet));
         const u32 bytes = (NEBULA_TEXTURE_HEADER + static_cast< u32 >(sJoyConWidth * sJoyConHeight * 4) + 7u) & ~7u;
         rSet.mBlock = static_cast< u8* >(NebulaArena::alloc(bytes * cJcPictures, 16, NebulaArena::root()));
+        rSet.mBytes = bytes * cJcPictures;
         if (pOld != nullptr) {
+            RenderTexture::forget(reinterpret_cast< uintptr_t >(pOld), reinterpret_cast< uintptr_t >(pOld) + oldBytes);
             NebulaArena::free(pOld, NebulaArena::root());
         }
         for (s32 i = 0; i < cJcPictures; i++) {
@@ -2365,27 +2385,20 @@ namespace {
         MR::InlineVector< Ui::TexMap, 8 > mSaved;
     };
 
-    void swapPane(Ui::Pane* pPane, Swaps& rSwaps, s32 depth) {
+    void swapPane(Ui::Pane* pPane, Swaps& rSwaps) {
         Ui::Material* pMaterial = pPane->GetMaterial();
         for (u32 i = 0; pMaterial != nullptr && i < pMaterial->GetTextureNum(); i++) {
             Ui::TexMap& rMap = pMaterial->GetTexMapAry()[i];
-            for (s32 k = 0; k < 2; k++) {
-                if (rMap.mWidth == cPictureSizes[k] && rMap.mHeight == cPictureSizes[k] && rMap.GetTexelFormat() == Ui::TexMap::TEXEL_IA4) {
-                    rSwaps.mMaps.push_back(&rMap);
-                    rSwaps.mSaved.push_back(rMap);
-                    rMap.SetImage(sPictures[k].mRecord);
-                    rMap.SetTexelFormat(Ui::TexMap::TEXEL_RGBA8);
-                    rMap.SetMipMap(false);
-                    rMap.SetLOD(0.0f, 0.0f);
-                    break;
-                }
+            const s32 k = aButtonPictureOf(rMap.GetName());
+            if (k < 0) {
+                continue;
             }
-        }
-        if (depth > 16) {
-            return;
-        }
-        for (Ui::Pane* pChild : pPane->GetChildList()) {
-            swapPane(pChild, rSwaps, depth + 1);
+            rSwaps.mMaps.push_back(&rMap);
+            rSwaps.mSaved.push_back(rMap);
+            rMap.SetImage(sPictures[k].mRecord);
+            rMap.SetTexelFormat(Ui::TexMap::TEXEL_RGBA8);
+            rMap.SetMipMap(false);
+            rMap.SetLOD(0.0f, 0.0f);
         }
     }
 };  // namespace
@@ -2406,6 +2419,22 @@ namespace NebulaIcons {
         NebulaButtonIcons now;
         memset(&now, 0, sizeof(now));
         NebulaHost::buttonIcons(&now);
+        // A device restart dropped the larger paintings: each sheet is painted again once it is drawn from, each picture
+        // shown at once.
+        const u32 lost = NebulaHost::textureHdLost();
+        if (lost != sHdLost) {
+            sHdLost = lost;
+            nebula_log("NebulaIcons: a device restart dropped the larger paintings; each is painted again\n");
+            for (s32 sheet = 0; sheet < sHdSheetNum; sheet++) {
+                sHdDone[sheet] = false;
+            }
+            for (s32 k = 0; k < 2; k++) {
+                if (sHdPictures[k].mDone) {
+                    sHdPictures[k].mDone = false;
+                    sHdPictures[k].mRow = 0;
+                }
+            }
+        }
         // The Wii Remote's pictures follow the remote even when the icons cannot be drawn.
         sShown.wii_remote = now.wii_remote;
         if (sFontState == FontReady && !paintHdBand()) {
@@ -2485,9 +2514,9 @@ namespace NebulaIcons {
         JoyConSet& rSet = sJoyConSets[index];
         const s64 start = NebulaClock::nowNs();
         if (!asked(rSet)) {
-            // A density settles over a few frames (the 2D layer's scale follows the window); a set the screen showed is
-            // still being drawn for a few frames after it stops.
-            if (sJoyConAsked < cJcSteady || (rSet.mRetired != 0 && (start - rSet.mRetired) / 1000000 < cJcRetireMs)) {
+            // A density settles over a few frames (the 2D layer's scale follows the window). The set painted over is not
+            // shown: its textures go at the renderer's frame fence (startJoyConSet).
+            if (sJoyConAsked < cJcSteady) {
                 return true;
             }
             startJoyConSet(index);
@@ -2503,9 +2532,6 @@ namespace NebulaIcons {
         nebula_log("NebulaIcons: Joy-Con pictures %d x %d painted in %d us over %d frames\n", static_cast< int >(rSet.mWidth),
                  static_cast< int >(rSet.mHeight), static_cast< int >(rSet.mSpent / 1000),
                  static_cast< int >(rSet.mCalls));
-        if (sJoyConShown >= 0) {
-            sJoyConSets[sJoyConShown].mRetired = NebulaClock::nowNs();
-        }
         sJoyConShown = index;
         return false;
     }
@@ -2523,8 +2549,11 @@ namespace NebulaIcons {
     void drawWithIcons(const LayoutActor* pActor) {
         LayoutManager* pManager = pActor->getLayoutManager();
         Swaps swaps;
-        if (sPicturesShown && pManager != nullptr && pManager->mLayout != nullptr && pManager->mLayout->mpRootPane != nullptr) {
-            swapPane(pManager->mLayout->mpRootPane, swaps, 0);
+        if (sPicturesShown && pManager != nullptr && pManager->mLayout != nullptr) {
+            const Ui::Layout::Order& rOrder = pManager->mLayout->GetOrder();
+            for (u32 i = 0; i < rOrder.mNum; i++) {
+                swapPane(rOrder.mPanes[i], swaps);
+            }
         }
         pActor->LayoutActor::draw();
         // The game's own pictures back: its animation and the next frame see the layout as it was.

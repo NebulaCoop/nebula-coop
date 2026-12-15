@@ -23,42 +23,62 @@ u32 GameDataPlayerStatus::getSignature() const {
     return 'PLAY';
 }
 
-s32 GameDataPlayerStatus::serialize(u8* pBuffer, u32 size) const {
-    SaveWriter stream(pBuffer, size);
-    stream.write(&mStoryProgress, sizeof(mStoryProgress));
-    stream.write(&mStockedStarPiece, sizeof(mStockedStarPiece));
-    // The lives now: on the next load, the lives again (saved lives), or mPlayerLeftSupply (classic).
-    stream.write(&mPlayerLeft, sizeof(mPlayerLeft));
-    return stream.getPosition();
+const char* GameDataPlayerStatus::getRecordName() const {
+    return "player";
 }
 
-s32 GameDataPlayerStatus::deserialize(const u8* pBuffer, u32 size) {
+// The record: the story's progress, the stocked star bits and the lives, u32 each. The lives now: on the next load,
+// the lives again (saved lives), or mPlayerLeftSupply (classic).
+void GameDataPlayerStatus::writeRecord(SaveWriter& rWriter) const {
+    rWriter.writeU32(mStoryProgress);
+    rWriter.writeU32(mStockedStarPiece);
+    rWriter.writeU32(mPlayerLeft);
+}
+
+ChunkRead GameDataPlayerStatus::readRecord(SaveReader& rReader) {
+    const u32 storyProgress = rReader.readU32();
+    mStockedStarPiece = rReader.readU32();
+    const u32 playerLeft = rReader.readU32();
+    // Values the fields hold: this game writes no others.
+    if (playerLeft > 0xFFFF) {
+        return ChunkRead::Damaged;
+    }
+    mStoryProgress = storyProgress;
+    mPlayerLeft = ::cStartingPlayerLeft;
+
+    // Online co-op's Lives rule (NEBULA_COOP_MENU_SAVE_LIVES, saved by default): the lives at the last save come back,
+    // and as they are kept, Peach's letter brings no 1-ups for them. A save left with none (a game over) starts with
+    // the starting lives. Classic, the original game's: they start again, and 10 or more at the last save bring the
+    // letter's 1-ups.
+    if (NebulaHost::coopMenu(NEBULA_COOP_MENU_SAVE_LIVES) == 1 && playerLeft > 0) {
+        mPlayerLeft = MR::clamp(static_cast< s32 >(playerLeft), 1, ::cMaxPlayerLeft);
+        mPlayerLeftSupply = 0;
+    } else {
+        mPlayerLeftSupply = static_cast< u16 >(playerLeft);
+    }
+    return ChunkRead::Ok;
+}
+
+ChunkRead GameDataPlayerStatus::deserialize(const u8* pBuffer, u32 size) {
     initializeData();
 
     SaveReader stream(pBuffer, size);
 
-    stream.read(&mStoryProgress, sizeof(mStoryProgress));
+    // The console's chunk keeps the progress in a byte.
+    u8 storyProgress = 0;
+    stream.read(&storyProgress, sizeof(storyProgress));
+    mStoryProgress = storyProgress;
     stream.read(&mStockedStarPiece, sizeof(mStockedStarPiece));
 
-    mPlayerLeft = ::cStartingPlayerLeft;
-
     if (stream.getAvailable() != 0) {
-        u16 savedLeft = 0;
-        stream.read(&savedLeft, sizeof(savedLeft));
-
-        // Online co-op's Lives rule (NEBULA_COOP_MENU_SAVE_LIVES, saved by default): the lives at the last save come
-        // back, and as they are kept, Peach's letter brings no 1-ups for them. A save left with none (a game over)
-        // starts with the starting lives. Classic, the original game's: they start again, and 10 or more at the last
-        // save bring the letter's 1-ups.
-        if (NebulaHost::coopMenu(NEBULA_COOP_MENU_SAVE_LIVES) == 1 && savedLeft > 0) {
-            mPlayerLeft = MR::clamp(static_cast< s32 >(savedLeft), 1, ::cMaxPlayerLeft);
-            mPlayerLeftSupply = 0;
-        } else {
-            mPlayerLeftSupply = savedLeft;
-        }
+        stream.read(&mPlayerLeftSupply, sizeof(mPlayerLeftSupply));
     }
 
-    return 0;
+    // Read only to convert the file into records: the lives as saved are its lives too, so the record made from it
+    // holds them (a record's load starts the lives again).
+    mPlayerLeft = mPlayerLeftSupply;
+
+    return ChunkRead::Ok;
 }
 
 void GameDataPlayerStatus::initializeData() {

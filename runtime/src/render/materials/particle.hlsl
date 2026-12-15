@@ -2,11 +2,12 @@
 // Particles (Game/Particle: ParticleShape, ParticleResource::setPTev/setCTev): the particle texture (0, or 1
 // for child particles; its lookup moved by the indirect texture 2 when the emitter has one) combined with the
 // emitter's prm and env colours (each particle's or corner's, from the vertex stage) by its colour mode, alpha the
-// texture's by prm's or prm's alone; a second texture (3) multiplied in; the shape's alpha test; fog. The colour
-// registers below are not written (zero) and not read.
+// texture's by prm's or prm's alone; a second texture (3) multiplied in; the shape's alpha test; fog.
 struct MaterialConstants {
-    float4 reg[4];        // the colour registers (layout kept; unused)
-    float4 kcolor[4];
+    float4 prj[4];        // rows 0-2: the emitter's projection of a place in the view (particle_shapes.hlsl, R4.4)
+    float4 coord_anim[4]; // the shape's coordinate animation (particle_shapes.hlsl): rows 0-1 the translation's and
+                          // scale's start and step a frame (s start, s step, t start, t step), row 2 the turn's start
+                          // and step and the tile's centre (s, t)
     float4 mat_color[2];
     float4 amb_color[2];
     float4 ind_mtx[6];    // the indirect matrices (rows 2m, 2m + 1; their scale applied)
@@ -15,7 +16,7 @@ struct MaterialConstants {
     float4 alpha_ref;     // the alpha test's references (0-1)
     float4 params;        // x: the colour mode (ParticleShapeData::mColorMode 0-5), y: the alpha mode (0-1), z: flags (1
                           // indirect, 2 second texture, 4 projected coordinates, 8 child: texture 1), w: an instanced
-                          // draw's first corner place (particle_instances.hlsl kQuadPlace)
+                          // draw's first corner place (particle_quads.hlsli kQuadPlace)
     float4 test;          // x, y: the alpha test's compares 0 and 1, z: its logic (and, or, xor, xnor), w: an instanced
                           // draw's first corner coordinate (kQuadCoord)
 };

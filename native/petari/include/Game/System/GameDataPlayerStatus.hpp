@@ -7,12 +7,14 @@ class GameDataPlayerStatus : public BinaryDataChunkBase {
 public:
     GameDataPlayerStatus();
 
+    virtual const char* getRecordName() const override;
+    virtual void writeRecord(SaveWriter& rWriter) const override;
+    virtual ChunkRead readRecord(SaveReader& rReader) override;
+    virtual void initializeData() override;
     virtual u32 makeHeaderHashCode() const override;
     virtual u32 getSignature() const override;
-    virtual s32 serialize(u8* pBuffer, u32 size) const override;
-    // 0 or 1 on success.
-    virtual s32 deserialize(const u8* pBuffer, u32 size) override;
-    virtual void initializeData() override;
+    // Ok: the chunk is read, or the defaults kept.
+    virtual ChunkRead deserialize(const u8* pBuffer, u32 size) override;
 
     s32 getPlayerLeft() const;
     void addPlayerLeft(int num);
@@ -23,7 +25,8 @@ public:
 
     u16 mPlayerLeft;
     u32 mStockedStarPiece;
-    u8 mStoryProgress;
+    // The story progress table's value reached (its u32; P-192: a u8 was given it in silence).
+    u32 mStoryProgress;
 
 private:
     // The lives from the previous session, with classic lives (0 when they came back as the lives).
