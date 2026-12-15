@@ -39,6 +39,7 @@
 #include "Game/Util/StarPointerUtil.hpp"
 #include "Game/Util/TalkUtil.hpp"
 #include "Game/System/LumaCore.hpp"
+#include "Game/System/NebulaCoopWorld.hpp"
 
 namespace NrvTicoFat {
     NEW_NERVE(TicoFatNrvReaction, TicoFat, Reaction);
@@ -438,7 +439,14 @@ void TicoFat::receiveStarPiece(s32 num) {
         taken = num;
     }
 
-    mCurrentFed -= taken;
+    // Online co-op: star bits another player fed it (played again here) were never in flight from this game.
+    const bool isOtherPlayers = NebulaCoopWorld::isReplayingHit();
+    if (!isOtherPlayers) {
+        mCurrentFed -= taken;
+        if (mCurrentFed < 0) {
+            mCurrentFed = 0;
+        }
+    }
     mStarPieceLeft -= taken;
     addStarPieceSaveData(taken);
     setScale(calcScale());
@@ -451,6 +459,10 @@ void TicoFat::receiveStarPiece(s32 num) {
         setCameraParam();
     }
 
+    if (isOtherPlayers && mStarPieceLeft == 0 && tryCoopFedByOthers()) {
+        return;
+    }
+
     if (isNerve(GET_NERVE(TicoFat, TicoFatNrvEat))) {
         MR::setBckRate(this, MR::calcNerveValue(this, 0, NebulaFrameClock::stepsOfSeconds(3), 1.0f, 1.6f));
     } else {
@@ -460,6 +472,31 @@ void TicoFat::receiveStarPiece(s32 num) {
 
         setNerve(GET_NERVE(TicoFat, TicoFatNrvEat));
     }
+}
+
+// Online co-op: another player's star bits filled it. Its change (the planet, the galaxy, the item) plays once, in the
+// feeder's game; here what it brings is out at once, without the scene, as a boss's outcome is for a player away
+// from the fight. The item it turns into is the feeder's (it isn't given here too). Not while this game's own change
+// of it already plays.
+bool TicoFat::tryCoopFedByOthers() {
+    if (!isNerve(GET_NERVE(TicoFat, TicoFatNrvPrep)) && !isNerve(GET_NERVE(TicoFat, TicoFatNrvWait)) &&
+        !isNerve(GET_NERVE(TicoFat, TicoFatNrvPoint)) && !isNerve(GET_NERVE(TicoFat, TicoFatNrvEat)) &&
+        !isNerve(GET_NERVE(TicoFat, TicoFatNrvChem)) && !isNerve(GET_NERVE(TicoFat, TicoFatNrvReaction))) {
+        return false;
+    }
+
+    if (mIsCameraOn) {
+        mIsCameraOn = false;
+        MR::endGlobalEventCamera("デブチコカメラ", 120, true);
+    }
+
+    mMeter->requestDisappear();
+    BenefitItemObj* pItem = mItem;
+    mItem = nullptr;
+    disappear(true);
+    mItem = pItem;
+    kill();
+    return true;
 }
 
 void TicoFat::startEat() {

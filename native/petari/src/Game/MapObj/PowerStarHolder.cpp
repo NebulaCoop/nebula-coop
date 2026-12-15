@@ -5,6 +5,7 @@
 #include "Game/Util.hpp"
 #include "Game/Util/MemoryUtil.hpp"
 #include "Game/System/LumaCore.hpp"
+#include "Game/System/NebulaCoopWorld.hpp"
 
 PowerStarHolder::PowerStarHolder(const char* pName) : NameObj(pName) {
     lumacore::setClass(this, lumacore::kClassId< PowerStarHolder >);
@@ -24,8 +25,13 @@ void PowerStarHolder::registerPowerStar(PowerStar* pStar, int starNum) {
 }
 
 void PowerStarHolder::requestAppearPowerStar(int starNum, const Vec3f* pPos, bool forceAppear) {
-    NebulaMods::fire(NEBULA_MOD_EVENT_POWER_STAR_APPEAR, starNum);
     PowerStarRequestInfo* info = findPowerStarRequestInfo(starNum);
+    // Online co-op: another player's game made it appear here already (its boss beaten there first): not again, its
+    // scene with it.
+    if (info != nullptr && info->mIsAppear && NebulaCoopWorld::isRoomStar(starNum)) {
+        return;
+    }
+    NebulaMods::fire(NEBULA_MOD_EVENT_POWER_STAR_APPEAR, starNum);
     // A star number no star is placed for (a scenario list longer than the stars) appears nothing.
     if (info == nullptr) {
         return;
@@ -36,6 +42,8 @@ void PowerStarHolder::requestAppearPowerStar(int starNum, const Vec3f* pPos, boo
     if (pPos != nullptr) {
         star->setDemoAppearPos(*pPos);
     }
+    // Online co-op: it appears for the others in the instance too.
+    NebulaCoopWorld::noteStarAppeared(star, starNum);
 
     if (forceAppear) {
         star->mIsForceAppear = true;
@@ -47,11 +55,12 @@ void PowerStarHolder::requestAppearPowerStar(int starNum, const Vec3f* pPos, boo
 
 void PowerStarHolder::appearPowerStarWithoutDemo(int starNum) {
     PowerStarRequestInfo* info = findPowerStarRequestInfo(starNum);
-    if (info == nullptr) {
+    if (info == nullptr || (info->mIsAppear && NebulaCoopWorld::isRoomStar(starNum))) {
         return;
     }
     info->mIsAppear = true;
     PowerStar* star = info->mStar;
+    NebulaCoopWorld::noteStarAppeared(star, starNum);
     star->offAppearDemo();
     star->appear();
 }

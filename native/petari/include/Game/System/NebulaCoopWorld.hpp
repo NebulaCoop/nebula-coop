@@ -10,6 +10,7 @@ class TableIter;
 class LiveActor;
 class NameObj;
 class Nerve;
+class PowerStar;
 
 // Online co-op's shared world (docs/COOP_PLAN.md "Shared world state"): the server decides it, the game reports what
 // its own play did and applies what it is told, as sm64coopdx syncs its levels.
@@ -82,6 +83,14 @@ namespace NebulaCoopWorld {
     bool hasMark(const NameObj* pActor, u32 mark);
     // Whether another player's hit is being played again here (HitSensor messages it sends are its).
     bool isReplayingHit();
+    // PowerStarHolder: a Power Star made appear here, `starNum` its number. It appears in the others' games in the
+    // instance too (sm64coopdx's spawn_star), without its scene, where it ended up here; the instance's record keeps it.
+    void noteStarAppeared(const PowerStar* pStar, s32 starNum);
+    // Whether the room made this star appear here already (the game's own appear of it is then skipped).
+    bool isRoomStar(s32 starNum);
+    // MarioActor::initAfterPlacement: the local player begins on a spot of his own round the start, by his number,
+    // rather than on the others (sm64coopdx's players start on one spot and push apart).
+    void spreadStart(LiveActor* pPlayer);
     // The local player's actor while this scene's objects are followed (in a room), nullptr otherwise.
     const LiveActor* getLocalPlayer();
     // CoinHolder::appearCoin: a coin `pHost` let out (an enemy's drop).
