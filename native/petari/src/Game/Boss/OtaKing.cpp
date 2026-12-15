@@ -153,6 +153,7 @@ void OtaKing::init(const TableIter& rIter) {
 
     MR::tryRegisterDemoCast(this, rIter);
     mScaleController = new AnimScaleController(nullptr);
+    mCoop.init(this, ::cHP);
     initNerve(GET_NERVE(OtaKing, OtaKingNrvWait));
     makeActorAppeared();
 }
@@ -184,6 +185,14 @@ void OtaKing::startAppearDemo() {
 }
 
 void OtaKing::control() {
+    // Online co-op: a hit another player's game gave it (a coconut there) is taken here too, once the fight is on.
+    if (mCoop.isBehind(mHits) && !isDamageNerve() && !isNerve(GET_NERVE(OtaKing, OtaKingNrvWaitOnSwitch)) &&
+        !isNerve(GET_NERVE(OtaKing, OtaKingNrvAppearDemo)) && !isNerve(GET_NERVE(OtaKing, OtaKingNrvWaitStartDemo)) &&
+        !isNerve(GET_NERVE(OtaKing, OtaKingNrvDownDemo)) && !isNerve(GET_NERVE(OtaKing, OtaKingNrvAppearStar)) &&
+        !isNerve(GET_NERVE(OtaKing, OtaKingNrvDead))) {
+        damage();
+    }
+
     if (isNerve(GET_NERVE(OtaKing, OtaKingNrvDown)) || isNerve(GET_NERVE(OtaKing, OtaKingNrvAppearStar)) ||
         isNerve(GET_NERVE(OtaKing, OtaKingNrvDead)) || isNerve(GET_NERVE(OtaKing, OtaKingNrvAppearDemo)) ||
         isNerve(GET_NERVE(OtaKing, OtaKingNrvDownDemo))) {
@@ -511,6 +520,7 @@ void OtaKing::damage() {
     MR::deleteEffectAll(this);
 
     mHits++;
+    mCoop.note(mHits);
 
     if (mHits < ::cHP) {
         MR::startSound(this, "SE_BV_OTAKING_DAMAGE");

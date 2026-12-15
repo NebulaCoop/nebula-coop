@@ -252,6 +252,7 @@ void BossBegoman::init(const TableIter& rIter) {
 
     mOpeningDemoInfo = new ActorCameraInfo(rIter);
     MR::initAnimCamera(this, mOpeningDemoInfo, "OpeningDemo");
+    mCoop.init(this, ::sDefaultLife);
 
     makeActorAppeared();
 }
@@ -283,6 +284,13 @@ bool BossBegoman::isNerveIgnoreAttack() const {
 }
 
 void BossBegoman::control() {
+    // Online co-op: a shock another player's game gave it (thrown into the fence there) is taken here too, once
+    // the fight is on.
+    if (mCoop.isBehind(::sDefaultLife - mHealth) && !isNerveElectricOrJump() && !isNerve(GET_NERVE(BossBegoman, HostTypeNrvPreDemoWait)) &&
+        !isNerve(GET_NERVE(BossBegoman, HostTypeNrvFirstContactDemo)) && !isNerve(GET_NERVE(BossBegoman, HostTypeNrvReady))) {
+        setNerve(GET_NERVE(BossBegoman, HostTypeNrvElectricDeath));
+    }
+
     Vec3f headEdgeScale;
     MR::copyJointScale(mHead, "Edge", &headEdgeScale);
     MR::setShadowVolumeSphereRadius(this, nullptr, ::hShadowRadius * (1.0f - ::hShadowEdgeShrink * (1 - headEdgeScale.x)));
@@ -620,6 +628,7 @@ void BossBegoman::exeElectricDeath() {
         MR::startSound(this, "SE_EM_BEGOMAN_ELEC_DAMAGE");
         MR::invalidateClipping(this);
         mHealth--;
+        mCoop.note(::sDefaultLife - mHealth);
     }
 
     if (MR::isStep(this, ::sElectricDeathStarPieceTime)) {

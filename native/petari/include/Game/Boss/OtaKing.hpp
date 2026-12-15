@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Game/LiveActor/LiveActor.hpp"
+#include "Game/System/NebulaCoopBoss.hpp"
 #include "Game/Util/DemoUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
@@ -108,4 +109,5 @@ public:
     MR::FormattedName mBckRBuffer;
     bool mIsLv2;
     AnimScaleController* mScaleController;
+    NebulaCoopBossHits mCoop;  // online co-op: the hits it takes are the room's
 };
