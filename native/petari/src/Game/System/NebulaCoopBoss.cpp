@@ -102,6 +102,45 @@ bool NebulaCoopBossPhases::isMusicHere(s32 phase) {
     return false;
 }
 
+namespace {
+    // A boss's hits as marks of its own (its phases, NebulaCoopBossPhases, are 1 to its phase count).
+    const u32 cHitMarks = 0x100;
+};  // namespace
+
+NebulaCoopBossHits::NebulaCoopBossHits() : mBoss(nullptr), mMax(0) {
+}
+
+void NebulaCoopBossHits::init(LiveActor* pBoss, s32 max) {
+    mBoss = pBoss;
+    mMax = max;
+}
+
+void NebulaCoopBossHits::note(s32 hits) {
+    if (mBoss == nullptr || !NebulaCoopWorld::sObjectsActive || hits < 1 || hits > mMax) {
+        return;
+    }
+    if (!NebulaCoopWorld::hasMark(mBoss, cHitMarks + static_cast< u32 >(hits))) {
+        nebula_log("[coop] boss %s: hit %d of %d\n", mBoss->mName, static_cast< int >(hits), static_cast< int >(mMax));
+    }
+    NebulaCoopWorld::noteMark(mBoss, cHitMarks + static_cast< u32 >(hits));
+}
+
+s32 NebulaCoopBossHits::getRoomHits() const {
+    if (mBoss == nullptr || !NebulaCoopWorld::sObjectsActive) {
+        return 0;
+    }
+    for (s32 hits = mMax; hits >= 1; hits--) {
+        if (NebulaCoopWorld::hasMark(mBoss, cHitMarks + static_cast< u32 >(hits))) {
+            return hits;
+        }
+    }
+    return 0;
+}
+
+bool NebulaCoopBossHits::isBehind(s32 hits) const {
+    return hits < mMax && !MR::isDemoActive() && getRoomHits() > hits;
+}
+
 namespace NebulaCoopBoss {
     bool isActive() {
         return NebulaCoopWorld::sObjectsActive;

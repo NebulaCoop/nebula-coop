@@ -1,5 +1,6 @@
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/Player/MarioActor.hpp"
+#include "Game/System/NebulaCoopWorld.hpp"
 #include "Game/System/NebulaMods.hpp"
 #include "Game/Animation/XanimeCore.hpp"
 #include "Game/Camera/CameraTargetArg.hpp"
@@ -415,6 +416,10 @@ void MarioActor::declarePlayerCameras() {
 }
 
 void MarioActor::initAfterPlacement() {
+    if (!mExtra) {
+        // Online co-op: on a spot of his own round the start, not on the other players.
+        NebulaCoopWorld::spreadStart(this);
+    }
     updateGravityVec(true, true);
     mMario->mAirGravityVec = mGravityVec;
     mMario->mHeadVec = -mGravityVec;

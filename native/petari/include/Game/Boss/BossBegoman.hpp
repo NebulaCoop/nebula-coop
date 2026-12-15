@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Game/Enemy/BegomanBase.hpp"
+#include "Game/System/NebulaCoopBoss.hpp"
 
 class ActorCameraInfo;
 class BegomanBaby;
@@ -92,4 +93,5 @@ public:
     s32 mHealth;
     f32 mPursueSpeedRate;
     ActorCameraInfo* mOpeningDemoInfo;
+    NebulaCoopBossHits mCoop;  // online co-op: the shocks it takes are the room's
 };

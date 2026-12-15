@@ -19,6 +19,7 @@
 #include "Game/MapObj/CoinGroup.hpp"
 #include "Game/MapObj/StarPiece.hpp"
 #include "Game/MapObj/StarPieceGroup.hpp"
+#include "Game/MapObj/StarPieceDirector.hpp"
 #include "Game/System/GameDataFunction.hpp"
 #include "Game/System/GameDataGalaxyStorage.hpp"
 #include "Game/System/GameDataHolder.hpp"
@@ -39,6 +40,14 @@
 #include "Game/Util/ModelUtil.hpp"
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/SceneUtil.hpp"
+#include "Game/Util/GravityUtil.hpp"
+#include "Game/Util/MapUtil.hpp"
+#include "Game/Util/MtxUtil.hpp"
+#include "Game/LiveActor/LiveActorGroup.hpp"
+#include "Game/MapObj/PowerStarAppearPoint.hpp"
+#include "Game/MapObj/PowerStarHolder.hpp"
+#include "Game/NPC/EventDirector.hpp"
+#include "Game/NPC/StageStateKeeper.hpp"
 #include <math.h>
 #include <cstdio>
 #include <cstring>
@@ -205,6 +214,7 @@ namespace {
     s32 sOtherNum = 0;
 
     u32 sSelf = 0;  // the local player's number
+    u32 sRoomSize = 0;  // players in the room (anywhere), as the scene began
     bool sHost = false;  // the local player hosts the room: this game keeps the observatory's star bit bank
     MarioActor* sMario = nullptr;
 
@@ -291,9 +301,13 @@ namespace {
         return false;
     }
 
+    // A mark came (or was made here): the scene's Power Stars are looked at again (appearRoomStars).
+    bool sStarsDirty = false;
+
     void rememberMark(u32 id) {
         if (sMarkNum < cMaxMarks && !hasMarkId(id)) {
             sMarks[sMarkNum++] = id;
+            sStarsDirty = true;
         }
     }
 
@@ -373,6 +387,18 @@ namespace {
             id &= ~0x00010000u;
         }
         return id;
+    }
+
+    // Power Stars appearing (sm64coopdx's spawn_star packet): a star one game makes appear (a boss beaten, a task
+    // done, a group's star once all are found) appears in the others in the instance too, without its scene, where it
+    // ended up there: its own place, or the appear point of its group it flew to. Each is a one-time mark of the
+    // instance, of the star's number and that point, so a player coming later finds it out too.
+    const u32 cStarKey = 0x53544152u;  // STAR
+    const s32 cMaxStarPoints = 62;
+    u64 sRoomStars = 0;  // stars this game made appear for the room (its own appear of them is then skipped)
+
+    u32 starMarkId(s32 starNum, s32 point) {
+        return markId(cStarKey, (static_cast< u32 >(starNum) << 6) | static_cast< u32 >(point + 1));
     }
 
     // A placement's key: its name, zone, link id and place, as the stage's files have them.
@@ -620,8 +646,10 @@ namespace {
 
     // Where the local player's own attacks (not an enemy's, not a thing's own) reach: these are played again.
     // Shots only the local player makes (a star bit, a fireball): their hits are his, whatever actor carried them.
+    // A star bit fed to a Hungry Luma (or any Luma eating them) is a shot too: played again, it feeds that Luma in
+    // every game, so its count goes down for everyone and it changes for everyone once full.
     bool isSharedShot(u32 msg) {
-        return msg == ACTMES_STAR_PIECE_ATTACK || msg == ACTMES_FIREBALL_ATTACK;
+        return msg == ACTMES_STAR_PIECE_ATTACK || msg == ACTMES_FIREBALL_ATTACK || MR::isMsgStarPieceGift(msg);
     }
 
     bool isSharedHit(u32 msg) {
@@ -681,9 +709,16 @@ namespace {
         LiveActor* pDispatch = sDispatch;
         sDispatch = pActor;
         sReplaying = true;
-        pActor->receiveMessage(rEvent.value, pSender, pReceiver);
+        const bool taken = pActor->receiveMessage(rEvent.value, pSender, pReceiver);
         sReplaying = false;
         sDispatch = pDispatch;
+        if (taken && MR::isMsgStarPieceGift(rEvent.value) && MR::isExistSceneObj(SceneObj_StarPieceDirector)) {
+            // Another player's star bits fed it: counted as fed here too, so this game doesn't send more than it
+            // still wants.
+            if (StarPieceReceiverInfo* pInfo = MR::getStarPieceDirector()->findReceiverInfo(pActor)) {
+                pInfo->mGotCount += static_cast< u32 >(MR::getNumStarPieceGift(rEvent.value));
+            }
+        }
         rEntry.mHitFrames = 0;
         rEntry.mHitByOther = true;
     }
@@ -718,6 +753,14 @@ namespace {
         return length > 3 && (strcmp(pName + length - 3, "/hi") == 0 || strcmp(pName + length - 3, "/lo") == 0);
     }
 
+    // Whether the save has a place for a star of this galaxy: any of its missions, hidden ones too. (The save's own
+    // isExistAccessor counts only the missions the star select lists, so a secret star, numbered after them, was
+    // dropped in every game but the one that got it.)
+    bool hasStarSlot(GameDataHolder* pHolder, const char* pGalaxyName, s32 scenario) {
+        const s32 index = pHolder->mAllGalaxyStorage->findIndex(pGalaxyName);
+        return index >= 0 && scenario >= 1 && pHolder->mAllGalaxyStorage->getGalaxyStorage(index)->hasSlot(scenario - 1);
+    }
+
     void applySave(const NebulaCoopWorldEvent& rEvent) {
         GameDataHolder* pHolder = GameDataFunction::getCurrentGameDataHolder();
         if (pHolder == nullptr) {
@@ -725,8 +768,7 @@ namespace {
         }
         sApplying = true;
         if (rEvent.kind == NEBULA_COOP_WORLD_STAR) {
-            if (pHolder->mAllGalaxyStorage->isExistAccessor(rEvent.name, rEvent.scenario) &&
-                !pHolder->hasPowerStar(rEvent.name, rEvent.scenario)) {
+            if (hasStarSlot(pHolder, rEvent.name, rEvent.scenario) && !pHolder->hasPowerStar(rEvent.name, rEvent.scenario)) {
                 nebula_log("[coop] the room's star: %s %d\n", rEvent.name, static_cast< int >(rEvent.scenario));
                 pHolder->setPowerStar(rEvent.name, rEvent.scenario, true);
                 NebulaCoopDemos::noticeRoomStar(rEvent.name, rEvent.scenario);
@@ -742,7 +784,7 @@ namespace {
             }
         } else if (rEvent.kind == NEBULA_COOP_WORLD_COINS) {
             // The session's most coins for a star, when more than this save's.
-            if (rEvent.scenario > 0 && pHolder->mAllGalaxyStorage->isExistAccessor(rEvent.name, rEvent.scenario)) {
+            if (hasStarSlot(pHolder, rEvent.name, rEvent.scenario)) {
                 pHolder->makeGalaxyScenarioAccessor(rEvent.name, rEvent.scenario).updateMaxCoinNum(static_cast< s32 >(rEvent.value));
             }
         } else if (rEvent.kind == NEBULA_COOP_WORLD_RACE_TIME) {
@@ -1223,6 +1265,66 @@ namespace {
         }
     }
 
+    // The room's Power Stars this game hasn't made appear yet: shown where they ended up in the game that did,
+    // without their scene (a player away from the boss doesn't watch its star rise), once the instance's record has
+    // come and the stage's own setup is done.
+    void appearRoomStars() {
+        if (!sStarsDirty || !sReady || sFrames < cSettleFrames || !MR::isExistSceneObj(SceneObj_EventDirector)) {
+            return;
+        }
+        sStarsDirty = false;
+        PowerStarHolder* pHolder = EventFunction::getPowerStarHolder();
+        if (pHolder == nullptr) {
+            return;
+        }
+        for (s32 i = 0; i < pHolder->mNumInfos; i++) {
+            PowerStarRequestInfo* pInfo = pHolder->mInfos[i];
+            if (pInfo == nullptr || pInfo->mIsAppear || pInfo->mStar == nullptr || pInfo->mStarNum < 1 || pInfo->mStarNum > 63) {
+                continue;
+            }
+            PowerStar* pStar = pInfo->mStar;
+            const LiveActorGroup* pGroup = MR::getGroupFromArray(pStar);
+            s32 pointNum = pGroup != nullptr ? pGroup->getObjNum() : 0;
+            if (pointNum > cMaxStarPoints) {
+                pointNum = cMaxStarPoints;
+            }
+            for (s32 point = -1; point < pointNum; point++) {
+                if (!hasMarkId(starMarkId(pInfo->mStarNum, point))) {
+                    continue;
+                }
+                const LiveActor* pPoint = point >= 0 ? pGroup->getActor(point) : nullptr;
+                if (pPoint != nullptr) {
+                    pStar->mAppearPosition.set(pPoint->mPosition);
+                }
+                pStar->mPosition.set(pStar->mAppearPosition);
+                nebula_log("[coop] star %d appeared in another player's game: shown here\n", static_cast< int >(pInfo->mStarNum));
+                sRoomStars |= 1ull << pInfo->mStarNum;
+                sApplying = true;
+                EventFunction::getStageStateKeeper()->mIsPowerStarAppeared = true;
+                pHolder->appearPowerStarWithoutDemo(pInfo->mStarNum);
+                sApplying = false;
+                break;
+            }
+        }
+    }
+
+    // Where in a ring round the start a player begins (sm64coopdx's players all start on the level's spot and
+    // push apart; here each player's game puts its own player on a spot of its own, by the player's number): the
+    // host on the start, the next six a ring cSpreadRadius out, the next six a ring twice as far, then round again.
+    const f32 cSpreadRadius = 160.0f;
+    const s32 cSpreadRing = 6;
+
+    bool isClearLine(const Vec3f& rFrom, const Vec3f& rTo) {
+        Triangle triangle;
+        return !MR::getFirstPolyOnLineToMap(nullptr, &triangle, rFrom, rTo - rFrom);
+    }
+
+    // Ground under a spot, not far below the start's height (not the floor of a pit).
+    bool hasGroundBelow(const Vec3f& rPos, const Vec3f& rGravity) {
+        Triangle triangle;
+        return MR::getFirstPolyOnLineToMap(nullptr, &triangle, rPos - rGravity * 150.0f, rGravity * 450.0f);
+    }
+
     // A drop just keyed: what the server said of it before it came applies now.
     void applyPending(s32 index) {
         sEntries[index].mAlive = true;
@@ -1258,6 +1360,8 @@ namespace NebulaCoopWorld {
         sLocalSwitches = 0;
         sFlipNum = 0;
         sMarkNum = 0;
+        sStarsDirty = false;
+        sRoomStars = 0;
         memset(sPending, 0, sizeof(sPending));
         sChaseStartPending = -1;
         sChipNum = 0;
@@ -1269,6 +1373,7 @@ namespace NebulaCoopWorld {
         u32 roomSize = 0;
         NebulaHost::coopList(nullptr, 0, &roomSize);
         sInRoom = roomSize != 0;
+        sRoomSize = roomSize;
         if (sInRoom) {
             static NebulaCoopListPlayer players[16];
             const u32 count = NebulaHost::coopList(players, 16, &roomSize);
@@ -1447,6 +1552,7 @@ namespace NebulaCoopWorld {
         }
         updateMotions();
         updateSwitches(sFrames == cSettleFrames && settling);
+        appearRoomStars();
     }
 
     void noticeMiss() {
@@ -1584,7 +1690,9 @@ namespace NebulaCoopWorld {
         Entry& rEntry = sEntries[index];
         rEntry.mHitFrames = 0;
         rEntry.mHitByOther = false;
-        if (rEntry.mLastHit == msg && sClock - rEntry.mLastHitFrame < cHitRepeatFrames) {
+        // The same hit again a few frames on is one hit (a spin touching twice); star bits fed one after another
+        // are each their own.
+        if (!MR::isMsgStarPieceGift(msg) && rEntry.mLastHit == msg && sClock - rEntry.mLastHitFrame < cHitRepeatFrames) {
             return true;
         }
         const s32 sensor = sensorIndex(pActor, pReceiver);
@@ -1698,7 +1806,11 @@ namespace NebulaCoopWorld {
         if (!sObjectsActive || sApplying || sLocalSwitches > 0 || sFrames < cSettleFrames) {
             return;
         }
-        const bool shared = isSharedSwitch(id);
+        // A switch turned off by the game itself (a timer running out, a platform's time up, the local player
+        // leaving) is each player's: sent, it would take the platforms, the bridge or the Launch Star from under the
+        // others still using them. Only the local Mario's own hit (a switch he pressed off) turns one off for
+        // everyone; one the room keeps on goes off in each game by its own timer there.
+        const bool shared = isSharedSwitch(id) && (on || sDispatch != nullptr);
         for (s32 i = 0; i < sTurnedNum; i++) {
             if (sTurned[i].mId == id) {
                 if (shared) {
@@ -1772,6 +1884,72 @@ namespace NebulaCoopWorld {
 
     bool isReplayingHit() {
         return sReplaying;
+    }
+
+    void noteStarAppeared(const PowerStar* pStar, s32 starNum) {
+        if (!sObjectsActive || sApplying || pStar == nullptr || starNum < 1 || starNum > 63) {
+            return;
+        }
+        // Where it ends up: the appear point it flies to (setDemoAppearPos chose it), or its own place.
+        s32 point = -1;
+        const LiveActorGroup* pGroup = MR::getGroupFromArray(pStar);
+        if (pGroup != nullptr && pStar->mCameraActor != nullptr) {
+            for (s32 i = 0; i < pGroup->getObjNum() && i < cMaxStarPoints; i++) {
+                if (pGroup->getActor(i) == static_cast< const LiveActor* >(pStar->mCameraActor)) {
+                    point = i;
+                    break;
+                }
+            }
+        }
+        const u32 id = starMarkId(starNum, point);
+        if (hasMarkId(id)) {
+            return;
+        }
+        rememberMark(id);
+        nebula_log("[coop] star %d appears here: the room's\n", static_cast< int >(starNum));
+        report(NEBULA_COOP_WORLD_SWITCH, id, 1, 0, nullptr);
+    }
+
+    bool isRoomStar(s32 starNum) {
+        return sObjectsActive && starNum >= 1 && starNum <= 63 && (sRoomStars & (1ull << starNum)) != 0;
+    }
+
+    void spreadStart(LiveActor* pPlayer) {
+        if (!sInRoom || sRoomSize < 2 || sSelf < 2 || pPlayer == nullptr) {
+            return;
+        }
+        const s32 slot = static_cast< s32 >((sSelf - 2) % (cSpreadRing * 2));
+        const s32 ring = slot / cSpreadRing;
+        const f32 angle = (static_cast< f32 >(slot % cSpreadRing) + (ring != 0 ? 0.5f : 0.0f)) * (2.0f * PI / cSpreadRing);
+        Vec3f gravity(0.0f, -1.0f, 0.0f);
+        if (!MR::calcGravityVector(pPlayer, pPlayer->mPosition, &gravity, nullptr, nullptr) || MR::normalizeOrZero(&gravity)) {
+            gravity.set(0.0f, -1.0f, 0.0f);
+        }
+        // The start's own sideways and forward, flat to its ground.
+        Mtx rotate;
+        MR::makeMtxRotate(rotate, pPlayer->mRotation);
+        Vec3f side(rotate[0][0], rotate[1][0], rotate[2][0]);
+        MR::vecKillElement(side, gravity, &side);
+        if (MR::normalizeOrZero(&side)) {
+            return;
+        }
+        Vec3f front = gravity.cross(side);
+        if (MR::normalizeOrZero(&front)) {
+            return;
+        }
+        const Vec3f start(pPlayer->mPosition);
+        const Vec3f up = -gravity;
+        // Out as far as the ring, or half as far, where nothing stands between and there is ground below; else the
+        // start itself.
+        for (s32 i = 0; i < 2; i++) {
+            const f32 radius = cSpreadRadius * static_cast< f32 >(ring + 1) * (i == 0 ? 1.0f : 0.5f);
+            const Vec3f to = start + (side * cosf(angle) + front * sinf(angle)) * radius;
+            if (isClearLine(start + up * 60.0f, to + up * 60.0f) && hasGroundBelow(to, gravity)) {
+                pPlayer->mPosition.set(to);
+                nebula_log("[coop] player %u starts %.0f from the start\n", sSelf, radius);
+                return;
+            }
+        }
     }
 
     const LiveActor* getLocalPlayer() {

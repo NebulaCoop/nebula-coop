@@ -25,6 +25,8 @@ public:
     virtual void addStarPieceSaveData(s32);
     virtual void disappear(bool);
     virtual void appearInformation() const;
+    // Online co-op: another player's feeding filled it; true when what it brings came out here (NebulaCoopWorld).
+    bool tryCoopFedByOthers();
 
 
     void setCameraParam();

@@ -53,6 +53,30 @@ private:
     s32 mMusicPhase;
 };
 
+// Online co-op for a boss whose fight is the hits it takes (sm64coopdx's bosses keep their health the room's): each
+// game tells the instance how many hits its own boss has taken (NebulaCoopWorld::noteMark, kept in the instance's
+// record for players coming later), and a boss behind the instance's count takes the hits it missed, one after
+// another, as hits there: hurt, its star bits out, beaten, its star appearing (the star itself the room's too). Two
+// players hitting it in the same moment in their own games count once. Out of a room nothing changes.
+class NebulaCoopBossHits {
+public:
+    NebulaCoopBossHits();
+
+    // `pBoss` the placed boss (its key), `max` the hits that beat it.
+    void init(LiveActor* pBoss, s32 max);
+    // The local fight's boss has taken `hits` now (counted from 1): told to the instance once.
+    void note(s32 hits);
+    // The hits anyone's game in the instance has the boss taken (0 none, or out of a room).
+    s32 getRoomHits() const;
+    // Whether the room's boss has taken more hits than this game's (`hits`) and none holds the local player now:
+    // the boss is to take one here.
+    bool isBehind(s32 hits) const;
+
+private:
+    LiveActor* mBoss;
+    s32 mMax;
+};
+
 namespace NebulaCoopBoss {
     // Whether this game is in a room's scene (the fight is the instance's).
     bool isActive();
