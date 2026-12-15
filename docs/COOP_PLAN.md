@@ -135,6 +135,11 @@ don't. The Comet Observatory (and the other hub/demo stages) is an instance too,
   server. Here, in a room, a game over gives four lives and goes back to the Observatory (or plays the stage again
   where there is none yet), instead of the game's title, where the player would leave the room and a host would close
   it. A joiner's game over doesn't write the save (the host's game writes the room's).
+- **Starting spots.** Each player's game puts its own player on a spot of its own round the stage's start, by the
+  player's number: the host on the start, the next six on a ring 160 units out, the next six on a ring twice as far
+  (a spot with a wall between or no ground under it is half as far, or the start itself). So players entering
+  together, or starting over after a miss, don't stand on each other. sm64coopdx's players start on one spot and
+  push apart.
 - **Free movement.** Nobody is pulled along to another galaxy. Each player picks galaxies and stars from their own
   dome and star select, and leaves an instance by finishing, dying out or exiting.
 - **Who is where.** The dome's galaxy select names the other players in each galaxy under its miniature, and the star
@@ -526,9 +531,17 @@ is its phases in order (its sequence's nerves: the opening, each fight, each sce
   Out of a room nothing changes.
 - **Bosses.** Dino Piranha and Fiery Dino Piranha (`DinoPackunVs1`, `DinoPackunVs2`), Kamella (`BossKameckVs1`,
   `BossKameckVs2`), Bouldergeist (`PoltaActionSequencer`), Bugaboom (`BossStinkBugActionSequencer`: a skipped scene
-  leaves the boss posed as at its end). Not yet: Tarantox (`TombSpider`), King Kaliente (`OtaKing`), Major Burrows
-  (`Dodoryu`), Kingfin (`SkeletalFishBoss`), Topmaniac (`BossBegoman`), Megaleg (`TripodBoss`), Bowser Jr.'s ships
-  (`KoopaJrShip`), Baron Brrr (`IceMerameraKing`), Bowser (`Koopa`): their scenes are still each player's own.
+  leaves the boss posed as at its end).
+- **Hits.** A boss whose fight is the hits it takes rather than a sequence (`NebulaCoopBossHits`): each game tells the
+  instance how many hits its own boss has taken (marks as the phases are, numbered from 0x101), and a boss behind the
+  room's count takes the hits it missed one after another as hits here (hurt, its star bits out, beaten), once its
+  opening is over and no cutscene holds the local player. Two players hitting it in the same moment in their own
+  games count once. King Kaliente (`OtaKing`: hit by a coconut in another game) and Topmaniac (`BossBegoman`:
+  shocked by the fence in another game).
+- **Its Power Star** appears for everyone once any game's boss is beaten ([Shared objects](#shared-objects)).
+- Not yet: Tarantox (`TombSpider`), Major Burrows (`Dodoryu`), Kingfin (`SkeletalFishBoss`), Megaleg (`TripodBoss`),
+  Bowser Jr.'s ships (`KoopaJrShip`), Baron Brrr (`IceMerameraKing`), Bowser (`Koopa`): their fights are still each
+  player's own, but their Power Star comes out for everyone when one player beats them.
 
 ## Player collisions
 
@@ -654,7 +667,7 @@ and tells the players it concerns. It follows sm64coopdx's rules, with Galaxy's 
 | A Star Chip taken (blue or yellow, placed or from a box or a shell) | Gone for everyone in the instance, and counted toward its group for each of them, so the group's Launch Star appears for all | `packet_collect_coin` (red coins) |
 | A 1-Up or Life Mushroom, a Rainbow Star taken | Gone for everyone in the instance; what it gives is its taker's | `packet_collect_item` |
 | A plain enemy defeated | Gone for everyone in the instance, its dead switch turned on in each game (a star waiting on it appears for all), without its drops | an object's death in `packet_object.c`, kept by `packet_level_respawn_info` |
-| A Power Star got, an event flag on | The session's save, for every player | `packet_collect_star`, `packet_save_set_flag` |
+| A Power Star got (a hidden one too), an event flag on | The session's save, for every player | `packet_collect_star`, `packet_save_set_flag` |
 | An event value set (comets, the like) | The host's game's are the session's, for every player; each joiner's stay its own (not race times: below) | |
 | A high score: a star's most coins, a race's best time | The save's, the best of anyone's, for every player | |
 | Star bits banked in the observatory (a stage's taken in, a Luma fed) | One bank, the host's game's: a joiner's change goes to it, and its bank reaches every player | |
@@ -695,7 +708,9 @@ keys from it and their order. Messages 40-42 of `galaxy/coop_world.h`, game API 
 | The Gateway's star bunnies (`RunawayRabbitCollect`) | Moved as enemies are, by the nearest player's game, and run from the nearest player. One caught by a player is caught in every game (its group's other hiding places emptied there too). The catch and its scenes play only for the catcher: holding Mario, the Luma's comment, and with the last one the tower rising. In the other games the bunny's Luma is just out where it was caught, and with the last one the tower has risen (the guide demo's 高楼出現 parts applied without playing them: `DemoFunction::applyDemoPartsWithoutPlaying`), after any scene of their own. A player entering the instance gets the bunnies already caught | `sync_object`, an object's death in `packet_object.c` |
 | The Gateway's guide bunny (`DemoRabbit`) | Its wake-up cutscene and talks are each player's own. Once it runs ahead toward the Luma, the nearest player's game moves it for everyone, and it waits for the nearest player. A game whose copy is still in its cutscene neither moves it for the others nor follows them | `sync_object` |
 | The Gateway's bunny chase starting | The cutscene where the guide bunnies run off and the Luma sends the player after the hiding ones plays once for the instance: when it starts the chase in one game, the others' guide bunnies are gone, their Luma has done its part and their chase begins (after a cutscene of their own that is still playing, such as waking up). A player entering later gets it with the instance's record | the area packet's one-time state |
-| A stage switch | Turned in one game, turned in the others in the instance; the instance's record keeps them, given to a player entering it before it is ready | `packet_level_*`, the respawn info |
+| A stage switch | Turned on in one game, turned on in the others in the instance; the instance's record keeps them, given to a player entering it before it is ready. Turned off by the game itself (a timer running out, a platform's time up) it stays off only in that game, so nobody is left stranded on what it held up; only the local Mario's own hit turns one off for everyone | `packet_level_*`, the respawn info |
+| A Power Star appearing (a boss beaten, a task done, the purple coins found) | Appears in every game in the instance: the game where it happened plays its scene, the others show it where it ended up there (its own place, or the appear point of its group it flew to) without one. A game whose own boss or task makes it appear later doesn't make it appear again. The instance's record keeps it for players coming later (a one-time mark of the star's number and point) | `packet_spawn_star` |
+| A Hungry Luma fed (`TicoFat`, `TicoGalaxy`, the Lumas eating star bits) | Each star bit a player feeds it is played again in the others' games, so its count goes down for everyone (from each feeder's own star bits). Once full, its change (the planet, the galaxy, the 1-Up) plays in the feeder's game; in the others what it brings is out at once, without the scene, and the 1-Up is the feeder's alone | `packet_collect_coin`-like counts |
 | An enemy's coins | Keyed by the enemy and their order, so one taken is gone for everyone (counted for its taker) | spawned objects' sync ids |
 | Star bits a thing lets out (a crystal broken, an enemy defeated) | Keyed by the thing and their order, so one taken is gone for everyone (counted for its taker); one nobody takes falls away in each game alone | spawned objects' sync ids |
 | A "?" block's coin or star bit | Given straight to whoever hit the block: the hit played again in the others' games hops nothing there | |
@@ -709,7 +724,8 @@ keys from it and their order. Messages 40-42 of `galaxy/coop_world.h`, game API 
   game sends is used only on an actor of the class it belongs to.
 - **Local switches.** Switches an area turns while the local player is in it (`SwitchArea` with a player condition,
   `ClipFieldSwitch`) stay each player's; a switch that turns back and forth more than four times in two seconds (a
-  timer's) is made each player's for the scene, so it doesn't flood the room.
+  timer's) is made each player's for the scene, so it doesn't flood the room. A switch the game turns off by itself
+  isn't sent (above).
 - **Not yet.** Hits from thrown things other than star bits and fireballs (a shell, a coconut) aren't played again,
   so bosses hurt by them (Kaliente's coconuts, Kingfin's shells) can differ between games. Holding the pointer on an
   enemy (it stops in place) stays the pointing player's. Bosses get the
