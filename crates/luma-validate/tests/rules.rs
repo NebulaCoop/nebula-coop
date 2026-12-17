@@ -925,7 +925,7 @@ fn the_previous_engines_keys_name_their_replacement() {
     let expected: Vec<String> = got.iter().filter(|(c, _, _)| *c == 220).map(|(_, _, m)| m[m.rfind("write ").unwrap() + 6..].to_string()).collect();
     assert_eq!(expected, ["name (layers/<name>/).", "pre_standard.layers.base.tunables.", "pre_standard.layers.base.when.mods."], "{got:?}");
     // Under pre_standard: a Note per key (read for now, not by a later game); a key the previous engine never had is L202.
-    let got = codes(&[("pre_standard", r#"{"achievements": [], "galaxies": [], "nope": 1, "layers": {"base": {"forms": [], "when": {"not": {}}, "nope": 2}}}"#)]);
+    let got = codes(&[("pre_standard", r#"{"achievements": [], "galaxies": [], "nope": 1, "layers": {"base": {"forms": [], "characters": [], "when": {"not": {}}, "nope": 2}}}"#)]);
     let said: Vec<(u16, &str)> = got.iter().map(|(c, p, _)| (*c, p.as_str())).collect();
     assert_eq!(
         said,
@@ -935,6 +935,7 @@ fn the_previous_engines_keys_name_their_replacement() {
             (221, "/pre_standard/achievements"),
             (221, "/pre_standard/galaxies"),
             (221, "/pre_standard/layers/base/forms"),
+            (221, "/pre_standard/layers/base/characters"),
             (221, "/pre_standard/layers/base/when/not"),
         ],
         "{got:?}"

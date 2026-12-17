@@ -89,6 +89,23 @@ pub fn cooked_source(lower: &str) -> bool {
         || (lower.ends_with(".json") && lower.contains(".arc/jmp/"))
 }
 
+/// A model source outside any archive (`objectdata/rosalina.glb`) is cooked into an archive of its own
+/// (`objectdata/rosalina.arc/rosalina.bmd`, nebula-import cook::overlay::model_place): the archive it makes, so that it
+/// may be new as an archive the game finds by name is (a mod character's model, CHARACTERS.md). None for any other file.
+fn new_model_archive(lower: &str) -> Option<String> {
+    if lower.contains(".arc/") {
+        return None;
+    }
+    let stem = lower.strip_suffix(".glb").or_else(|| lower.strip_suffix(".gltf"))?;
+    let stem = stem.strip_suffix(".bdl").or_else(|| stem.strip_suffix(".bmd")).unwrap_or(stem);
+    let name = stem.rsplit('/').next()?;
+    if name.is_empty() || name.contains('.') {
+        // `.anim.`, `.kcl.`, `.canm.` and the like: not a model of its own.
+        return None;
+    }
+    Some(format!("{stem}.arc"))
+}
+
 /// The game path a file at `layers/<l>/files/<path>` stands at, as kept for L305: lowercase, and a source form with
 /// `.json` added to a file name that has its own ending (`scenariodata.bcsv.json`) is that file, so two mods bringing
 /// one file in either form are named.
@@ -260,7 +277,7 @@ pub(crate) fn check(ctx: &mut Ctx) {
                                 let expected = WHERE.iter().find(|(e, _)| e == ending).map_or("Where.ModelPart", |(_, phrase)| phrase);
                                 ctx.add(304, &item.name, None, None, vec![("kind", t(*ending)), ("found", t(path)), ("expected", p(expected))]);
                             }
-                        } else if !store.may_be_new(&lower) {
+                        } else if !store.may_be_new(&lower) && !new_model_archive(&lower).is_some_and(|arc| store.may_be_new(&arc)) {
                             // A pure asset pack built for an earlier release loses only this file (L310, a Note): the
                             // game's later release no longer has it. Anything else, or a mod built for this release,
                             // names a path the game never had: L302.
@@ -278,5 +295,22 @@ pub(crate) fn check(ctx: &mut Ctx) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod new_model_tests {
+    use super::new_model_archive;
+
+    #[test]
+    fn a_model_outside_an_archive_stands_for_the_archive_the_cook_makes_of_it() {
+        assert_eq!(new_model_archive("objectdata/rosalina.glb").as_deref(), Some("objectdata/rosalina.arc"));
+        assert_eq!(new_model_archive("objectdata/rosalinaface.gltf").as_deref(), Some("objectdata/rosalinaface.arc"));
+        assert_eq!(new_model_archive("objectdata/rosalina.bdl.glb").as_deref(), Some("objectdata/rosalina.arc"));
+        // In an archive, or not a model of its own: the file's own path decides.
+        assert_eq!(new_model_archive("objectdata/rosalina.arc/rosalina.glb"), None);
+        assert_eq!(new_model_archive("objectdata/walk.anim.glb"), None);
+        assert_eq!(new_model_archive("objectdata/floor.kcl.glb"), None);
+        assert_eq!(new_model_archive("objectdata/rosalina.png"), None);
     }
 }
