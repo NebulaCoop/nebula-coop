@@ -30,9 +30,9 @@ const PRE_STANDARD_ROWS: [&str; 13] = [
     "change_area", "star_bits", "text", "comet_schedule", "map_position",
 ];
 const PRE_STANDARD_TOP: [&str; 2] = ["achievements", "save"];
-const PRE_STANDARD_LAYER: [&str; 13] = [
+const PRE_STANDARD_LAYER: [&str; 14] = [
     "object_changes", "comet_time_limits", "player_constants", "tunables", "sound_effects", "player_animations",
-    "object_classes", "forms", "objects", "scripts", "switches", "materials", "when",
+    "object_classes", "forms", "objects", "scripts", "switches", "materials", "when", "characters",
 ];
 const PRE_STANDARD_WHEN: [&str; 4] = ["mods", "version", "not", "any"];
 
