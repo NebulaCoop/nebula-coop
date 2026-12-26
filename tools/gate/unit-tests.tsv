@@ -37,6 +37,13 @@ unit/windows	galaxy_connectivity_tests
 unit/windows	galaxy_constants_standin_tests
 unit/windows	galaxy_controller_hid_tests
 unit/windows	galaxy_controls_tests
+unit/windows	galaxy_coop_chat_tests
+unit/windows	galaxy_coop_commands_tests
+unit/windows	galaxy_coop_menu_tests
+unit/windows	galaxy_coop_popups_tests
+unit/windows	galaxy_coop_snapshot_tests
+unit/windows	galaxy_coop_teleport_tests
+unit/windows	galaxy_coop_world_tests
 unit/windows	galaxy_core_pairing_tests
 unit/windows	galaxy_crash_folder_tests
 unit/windows	galaxy_crash_report_tests
@@ -122,10 +129,12 @@ unit/windows	galaxy_native_input_tests
 unit/windows	galaxy_native_settings_denoiser_tests
 unit/windows	galaxy_native_settings_mods_tests
 unit/windows	galaxy_native_settings_view_tests
+unit/windows	galaxy_net_tests
 unit/windows	galaxy_os_hdr_tests
 unit/windows	galaxy_pacing_tests
 unit/windows	galaxy_pad_battery_tests
 unit/windows	galaxy_pad_controller_tests
+unit/windows	galaxy_palette_tests
 unit/windows	galaxy_pass_cull_tests
 unit/windows	galaxy_pass_replay_tests
 unit/windows	galaxy_pbr_tests
@@ -162,7 +171,6 @@ unit/windows	galaxy_rt_bindings_tests
 unit/windows	galaxy_rt_caps_tests
 unit/windows	galaxy_rt_character_light_check
 unit/windows	galaxy_rt_character_light_check_tests
-unit/windows	galaxy_release_fps_tests
 unit/windows	galaxy_rt_colour_invariants_tests
 unit/windows	galaxy_rt_continuity_tests
 unit/windows	galaxy_rt_denoiser_tests

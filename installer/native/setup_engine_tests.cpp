@@ -374,7 +374,7 @@ void Denoiser(const World& w) {
     expect(w.Run(L"", L"uninstall", root) == 0 && !fs::exists(root), "the uninstall takes them away");
 
     at = "the denoiser the game downloaded";
-    const fs::path data = w.base / "local" / "Nebula" / "plugins" / "nrd";
+    const fs::path data = w.base / "local" / paths::kProductName / "plugins" / "nrd";
     for (const auto& [name, text] : parts) Put(data / name, text);
     g_denoiser = true;
     expect(w.Run(L"", L"install", root, true) == 0 && whole(root) && server.requests() == 2, "it is used in place of a download");
@@ -440,7 +440,7 @@ std::string Listed(const std::vector<std::string>& values) {
 // A copy before every update or repair, not once for a version; the last three stay.
 void CopiesKept(const World& w) {
     at = "the copies of the saves before updates";
-    const fs::path data = w.base / "local" / "Nebula", root = w.Root("copies");
+    const fs::path data = w.base / "local" / paths::kProductName, root = w.Root("copies");
     fs::remove_all(data / "update-backup");
     fs::remove(data / "saves/GameData.bin");
     expect(w.Run(L"", L"install", root, true) == 0, "installed");
@@ -457,7 +457,7 @@ void CopiesKept(const World& w) {
 // An older Setup over a newer Nebula changes nothing unless the player said yes; going back copies the saves first.
 void OlderOverNewer(const World& w) {
     at = "an older Setup over a newer Nebula";
-    const fs::path data = w.base / "local" / "Nebula", root = w.Root("older");
+    const fs::path data = w.base / "local" / paths::kProductName, root = w.Root("older");
     fs::remove_all(data / "update-backup");
     expect(w.Run(w.other, L"install", root, true) == 0 && Version(root) == "2.1.0", "2.1.0 installed");
     Put(data / "saves/GameData.bin", "saved by 2.1.0");
@@ -499,13 +499,15 @@ void Shortcuts(const World& w) {
         expect(saved, "the shortcut " + at_.filename().string() + " is made");
     };
     const auto remove = [&] { integration::RemoveShortcuts(menu.wstring(), desktop.wstring(), root.wstring()); };
-    shortcut(menu / "Nebula.lnk", root / "Nebula.exe");
+    // NebulaCoop: the Start menu's own shortcut is named for the product (paths::kProductName), not "Nebula".
+    const fs::path own = menu / (std::wstring(paths::kProductName) + L".lnk");
+    shortcut(own, root / "Nebula.exe");
     shortcut(menu / "LumaLink.lnk", base / "install-2/Nebula.exe");
     shortcut(menu / "mine.lnk", root / "Nebula.exe");
     Put(menu / "Nebula Setup.lnk", "not a shortcut");
     shortcut(desktop, base / "other/Nebula.exe");
     remove();
-    expect(!fs::exists(menu / "Nebula.lnk"), "the Start menu's own shortcut goes");
+    expect(!fs::exists(own), "the Start menu's own shortcut goes");
     expect(fs::exists(menu / "LumaLink.lnk"), "one of that name that leads to another folder stays");
     expect(fs::exists(menu / "mine.lnk") && fs::exists(menu / "Nebula Setup.lnk"), "another name, and a file that is no shortcut, stay");
     expect(fs::exists(desktop), "a desktop shortcut of that name that leads elsewhere stays");

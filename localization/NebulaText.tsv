@@ -2712,13 +2712,13 @@ S.NOT_IN_THIS_VERSION	Not in this version		Absent de cette version	Absent de cet
 S.NEEDS_NVIDIA_STREAMLINE	needs NVIDIA Streamline		nécessite NVIDIA Streamline	nécessite NVIDIA Streamline	requiere NVIDIA Streamline	requiere NVIDIA Streamline	braucht NVIDIA Streamline	richiede NVIDIA Streamline	vereist NVIDIA Streamline	requer NVIDIA Streamline	NVIDIA Streamline が必要	NVIDIA Streamline 필요	需要 NVIDIA Streamline	需要 NVIDIA Streamline
 L.NEBULA_SETUP_IS_SWITCHING_VERSIONS_IT_TAKES_A_MOMENT_6037	Nebula Setup is switching versions. It takes a moment.		Nebula Setup change de version. Cela prend un instant.	Nebula Setup change de version. Cela prend un instant.	Nebula Setup está cambiando de versión. Tardará un momento.	Nebula Setup está cambiando de versión. Tardará un momento.	Nebula Setup wechselt die Version. Das dauert einen Moment.	Nebula Setup sta cambiando versione. Ci vuole un momento.	Nebula Setup wisselt van versie. Dit duurt even.	O Nebula Setup está trocando de versão. Isso leva um momento.	Nebula Setup がバージョンを切り替えています。少しお待ちください。	Nebula Setup이 버전을 전환하는 중입니다. 잠시만 기다려 주세요.	Nebula Setup 正在切换版本，请稍候。	Nebula Setup 正在切換版本，請稍候。
 L.NEBULA_NEEDS_THE_UNIVERSAL_C_RUNTIME_UPDATE_FOR_WINDOWS_KB2_BE5D	Nebula needs the Universal C Runtime update for Windows (KB2999226). Install it from Windows Update, then run Setup again.		Nebula a besoin de la mise à jour Universal C Runtime pour Windows (KB2999226). Installez-la depuis Windows Update, puis relancez le programme d'installation.	Nebula a besoin de la mise à jour Universal C Runtime pour Windows (KB2999226). Installez-la depuis Windows Update, puis relancez le programme d'installation.	Nebula necesita la actualización Universal C Runtime para Windows (KB2999226). Instálala desde Windows Update y vuelve a ejecutar el instalador.	Nebula necesita la actualización Universal C Runtime para Windows (KB2999226). Instálala desde Windows Update y vuelve a ejecutar el instalador.	Nebula benötigt das Update Universal C Runtime für Windows (KB2999226). Installiere es über Windows Update und starte Setup dann erneut.	Nebula richiede l'aggiornamento Universal C Runtime per Windows (KB2999226). Installalo da Windows Update, poi esegui di nuovo l'installazione.	Nebula heeft de update Universal C Runtime voor Windows (KB2999226) nodig. Installeer deze via Windows Update en start Setup daarna opnieuw.	O Nebula precisa da atualização Universal C Runtime para Windows (KB2999226). Instale-a pelo Windows Update e execute o instalador novamente.	Nebula には Windows 用の更新プログラム Universal C Runtime (KB2999226) が必要です。Windows Update からインストールしてから、セットアップをもう一度実行してください。	Nebula를 실행하려면 Windows용 Universal C Runtime 업데이트(KB2999226)가 필요합니다. Windows 업데이트에서 설치한 후 설치 프로그램을 다시 실행하세요.	Nebula 需要 Windows 的 Universal C Runtime 更新 (KB2999226)。请通过 Windows 更新安装，然后重新运行安装程序。	Nebula 需要 Windows 的 Universal C Runtime 更新 (KB2999226)。請透過 Windows Update 安裝，然後重新執行安裝程式。
-S.ADVANCED_COLOURS	Advanced colours
+S.ADVANCED_COLOURS	Advanced colors	Advanced colours
 S.ALLOW_CHEATS	Allow cheats
 S.BLUE	Blue
 S.BUBBLE_ON_DEATH	Bubble on death
 S.CAP	Cap
 S.CHEATS	Cheats
-S.COLOURS	Colours
+S.COLOURS	Colors	Colours
 S.EMBLEM	Emblem
 S.FRIENDLY_FIRE	Friendly fire
 S.FRIENDLY_FIRE'S_RULES:_CLASSIC,_OR_REVAMPED_(WHICH_ATTACKS_BEAT_WHICH)	Friendly fire's rules: classic, or revamped (which attacks beat which)
@@ -2735,11 +2735,11 @@ S.KNOCKBACK_STRENGTH	Knockback strength
 S.LIVES	Lives
 S.MAX_PLAYERS	Max players
 S.NON-SOLID	Non-solid
-S.NON-SOLID:_PLAYERS_PASS_THROUGH._SOLID:_THEY_BUMP_AND_KNOCK_BACK._FRIENDLY_FIRE:_ATTACKS_HURT	Non-solid: players pass through. Solid: they bump and knock back. Friendly fire: attacks hurt
+S.NON-SOLID:_PLAYERS_PASS_THROUGH._SOLID:_THEY_BUMP_AND_KNOCK_BACK._FRIENDLY_FIRE:_ATTACKS_HURT	Non-solid: players pass through. Solid: they bump and knock back. Friendly fire: attacks hurt.
 S.NORMAL	Normal
 S.ON:_A_PLAYER_WHO_DIES_NEAR_ANOTHER_FLOATS_TO_THEM_IN_A_BUBBLE,_FOR_A_LIFE,_INSTEAD_OF_A_MISS	On: a player who dies near another floats to them in a bubble, for a life, instead of a miss
-S.ON:_EVERYONE_IN_THE_ROOM_MAY_USE_THE_CHEATS_BELOW,_ONCE_APPLIED._OFF:_THEY_DO_NOTHING	On: everyone in the room may use the cheats below, once applied. Off: they do nothing
-S.ONLY_IN_A_GAME._THE_ROOM_IS_SET_ON_THE_MAIN_MENU'S_HOST_PAGE	Only in a game. The room is set on the main menu's host page
+S.ON:_EVERYONE_IN_THE_ROOM_MAY_USE_THE_CHEATS_BELOW,_ONCE_APPLIED._OFF:_THEY_DO_NOTHING	On: everyone in the room may use the cheats below, once applied. Off: they do nothing.
+S.ONLY_IN_A_GAME._THE_ROOM_IS_SET_ON_THE_MAIN_MENU'S_HOST_PAGE	Only in a game. The room is set on the main menu's host page.
 S.OVERALLS	Overalls
 S.OWN	Own
 S.PART	Part
@@ -2751,21 +2751,21 @@ S.REVAMPED	Revamped
 S.ROOM	Room
 S.ROOM_CODE	Room code
 S.SAVED	Saved
-S.SAVED:_THE_SAVE_KEEPS_YOUR_LIVES_FOR_NEXT_TIME._CLASSIC:_EVERY_GAME_STARTS_WITH_#_LIVES,_AS_THE_ORIGINAL._FROM_THE_SAVE'S_NEXT_LOAD;_PLAYERS_WHO_JOIN_START_WITH_#_EITHER_WAY	Saved: the save keeps your lives for next time. Classic: every game starts with {0} lives, as the original. From the save's next load; players who join start with {1} either way
+S.SAVED:_THE_SAVE_KEEPS_YOUR_LIVES_FOR_NEXT_TIME._CLASSIC:_EVERY_GAME_STARTS_WITH_#_LIVES,_AS_THE_ORIGINAL._FROM_THE_SAVE'S_NEXT_LOAD;_PLAYERS_WHO_JOIN_START_WITH_#_EITHER_WAY	Saved: the save keeps your lives for next time. Classic: every game starts with {0} lives, as the original. From the save's next load; players who join start with {1} either way.
 S.SET	Set
 S.SHIRT	Shirt
 S.SHOES	Shoes
 S.SKIN	Skin
 S.SOLID	Solid
-S.THE_COLOURS_YOU_WEAR:_CUSTOM_(YOUR_OWN_EDIT,_KEPT_FOR_NEXT_TIME),_YOUR_CHARACTER'S_OWN,_ANOTHER_CHARACTER'S_OR_A_SET._CHANGING_ANY_COLOUR_BELOW_MAKES_IT_CUSTOM._OTHER_PLAYERS_SEE_THEM_TOO	The colours you wear: custom (your own edit, kept for next time), your character's own, another character's or a set. Changing any colour below makes it custom. Other players see them too
+S.THE_COLOURS_YOU_WEAR:_CUSTOM_(YOUR_OWN_EDIT,_KEPT_FOR_NEXT_TIME),_YOUR_CHARACTER'S_OWN,_ANOTHER_CHARACTER'S_OR_A_SET._CHANGING_ANY_COLOUR_BELOW_MAKES_IT_CUSTOM._OTHER_PLAYERS_SEE_THEM_TOO	The colors you wear: custom (your own edit, kept for next time), your character's own, another character's or a set. Changing any color below makes it custom. Other players see them too.	The colours you wear: custom (your own edit, kept for next time), your character's own, another character's or a set. Changing any colour below makes it custom. Other players see them too.
 S.THE_HOST'S_SETTING:_ONLY_THE_HOST_CHANGES_THE_ROOM	The host's setting: only the host changes the room
 S.THE_PART_THE_RED,_GREEN_AND_BLUE_BELOW_CHANGE	The part the red, green and blue below change
 S.THE_PLAYERS_IN_THE_ROOM_NOW,_YOU_INCLUDED	The players in the room now, you included
 S.THE_ROOM'S_CHEATS_ARE_OFF:_TURN_THEM_ON_ABOVE_AND_APPLY	The room's cheats are off: turn them on above and apply
-S.THIS_PART'S_COLOUR:_YOUR_CHARACTER'S_OWN_OR_ANOTHER._OTHER_PLAYERS_SEE_IT_TOO	This part's colour: your character's own or another. Other players see it too
+S.THIS_PART'S_COLOUR:_YOUR_CHARACTER'S_OWN_OR_ANOTHER._OTHER_PLAYERS_SEE_IT_TOO	This part's color: your character's own or another. Other players see it too.	This part's colour: your character's own or another. Other players see it too.
 S.TOO_MUCH	Too much
 S.WEAK	Weak
-S.WHO_YOU_PLAY_AS,_IN_ANY_SAVE,_MODS'_CHARACTERS_TOO._CHANGED_IN_A_GALAXY,_YOUR_SPOT_RELOADS_AS_THEM_AT_ONCE_(IN_A_COMET,_AT_THE_NEXT_START),_AND_OTHER_PLAYERS_SEE_YOU_AS_THEM	Who you play as, in any save, mods' characters too. Changed in a galaxy, your spot reloads as them at once (in a comet, at the next start), and other players see you as them
+S.WHO_YOU_PLAY_AS,_IN_ANY_SAVE,_MODS'_CHARACTERS_TOO._CHANGED_IN_A_GALAXY,_YOUR_SPOT_RELOADS_AS_THEM_AT_ONCE_(IN_A_COMET,_AT_THE_NEXT_START),_AND_OTHER_PLAYERS_SEE_YOU_AS_THEM	Who you play as, in any save, mods' characters too. Changed in a galaxy, your spot reloads as them at once (in a comet, at the next start), and other players see you as them.
 L.COPY_SAVES_AND_SETTINGS_FROM_NEBULA_NEBULA_IS_LEFT_AS_IT_IS_056A	Copy saves and settings from Nebula (Nebula is left as it is)
 L.COPY_THE_GAME_SAVES_AND_SETTINGS_FROM_NEBULA_NEBULA_IS_LEFT_AS_IT_IS_DD6B	Copy the game, saves and settings from Nebula (Nebula is left as it is)
 L.COPYING_THE_GAME_FILES_1F5F	Copying the game files

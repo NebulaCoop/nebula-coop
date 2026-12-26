@@ -244,7 +244,8 @@ int main(int argc, char** argv) {
 
     ids();
     places();
-    for (const char* step : {"", "menu", "menu|9", "menu|mods", "select|jc-none", "select|mod|", "press", "press|", "answer|maybe",
+    // NebulaCoop: pages 9 and 10 are ONLINE and PLAYER (ui/settings_tabs.h), so 11 is the first page there is not.
+    for (const char* step : {"", "menu", "menu|11", "menu|mods", "select|jc-none", "select|mod|", "press", "press|", "answer|maybe",
                              "wait", "wait|screen", "wait|screen|mod page", "wait|closed|now", "shown|all", "key|space"}) {
         wrong(step);
     }

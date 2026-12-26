@@ -365,10 +365,17 @@ jobs:
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
       SCCACHE_GHA_ENABLED: "true"
     steps:
+      # Upstream's source checks read files byte for byte (a "\n" in what they look for), as its own clones are made
+      # (core.autocrlf=false): the Windows runner's git would check out CRLF.
+      - name: Check out with the repository's line endings
+        run: git config --global core.autocrlf false
       - uses: actions/Checkout@v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
+      # tools/rt_colour_invariants_test.py reads its captures with numpy.
+      - name: Python packages for the tests
+        run: python -m pip install --disable-pip-version-check numpy
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -444,6 +451,10 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       LLVM_VERSION: '22.1.6'
     steps:
+      # Upstream's source checks read files byte for byte (a "\n" in what they look for), as its own clones are made
+      # (core.autocrlf=false): the Windows runner's git would check out CRLF.
+      - name: Check out with the repository's line endings
+        run: git config --global core.autocrlf false
       - uses: actions/Checkout@v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
