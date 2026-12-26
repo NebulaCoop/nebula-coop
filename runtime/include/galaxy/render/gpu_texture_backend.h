@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -78,6 +79,8 @@ public:
     // A texture create_texture made in CPU-visible memory: it is never uploaded again in place.
     [[nodiscard]] static bool direct_written(ID3D12Resource* texture) noexcept;
     [[nodiscard]] static bool supports_bc1() noexcept { return true; }
+    // Every Direct3D 12 device samples BC7 (feature level 11_0 and up).
+    [[nodiscard]] static bool supports_bc7() noexcept { return true; }
     [[nodiscard]] static bool supports_astc4x4() noexcept { return false; }
     [[nodiscard]] static bool supports_rgb565() noexcept { return false; }
     // A texture made by create_texture that the pool may hand out again for the same extent.

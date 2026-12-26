@@ -1,7 +1,9 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // PostProcessor: the Direct3D 11 presentation chain (post_process_d3d11.h), pass for pass the D3D12 one (post_process.cpp).
 #include "galaxy/render/d3d11/post_process_d3d11.h"
 #include "galaxy/render/idle_clock.h"
+#include "galaxy/render/upscaler_status.h"
 #include "galaxy/render/release_worker.h"
 
 #include <algorithm>
@@ -33,7 +35,6 @@
 #include "post_smaa_blend_ps.h"
 #include "post_smaa_blend_keep_ps.h"
 #include "post_fsr_easu_ps.h"
-#include "post_fsr_easu_half_ps.h"
 #include "post_fsr_rcas_ps.h"
 #include "post_fsr_rcas_scaled_ps.h"
 #include "post_resample_ps.h"
@@ -69,15 +70,6 @@ bool make(ID3D11Device* device, ShaderBytes code, ComPtr<ID3D11VertexShader>& ou
 
 bool make(ID3D11Device* device, ShaderBytes code, ComPtr<ID3D11PixelShader>& out) {
     return SUCCEEDED(device->CreatePixelShader(code.data, code.size, nullptr, &out));
-}
-
-// EASU in its packed 16-bit form where the device runs min16float at 16 bits in the pixel stage, else at 32.
-ShaderBytes easu_shader(ID3D11Device* device) noexcept {
-    D3D11_FEATURE_DATA_SHADER_MIN_PRECISION_SUPPORT precision{};
-    const bool half = SUCCEEDED(device->CheckFeatureSupport(D3D11_FEATURE_SHADER_MIN_PRECISION_SUPPORT, &precision,
-                                                            sizeof(precision))) &&
-                      (precision.PixelShaderMinPrecision & D3D11_SHADER_MIN_PRECISION_16_BIT) != 0;
-    return half ? bytes(g_post_fsr_easu_half_ps) : bytes(g_post_fsr_easu_ps);
 }
 
 template <std::size_t N>
@@ -179,7 +171,9 @@ bool PostProcessor::initialize(ID3D11Device* device, ID3D11DeviceContext* contex
         SUCCEEDED(device_->CreateSamplerState(&point, &point_)) &&
         SUCCEEDED(device_->CreateRasterizerState(&rd, &rasterizer_)) &&
         make(device_, bytes(g_post_fullscreen_vs), fullscreen_vs_) &&
-        make(device_, easu_shader(device_), easu_) &&
+        // EASU at 32 bits on every device: NVIDIA's Direct3D 11 driver runs its 16-bit form wrongly and shows the darkest of the
+        // four nearest texels, where its Direct3D 12 driver runs the same bytecode right.
+        make(device_, bytes(g_post_fsr_easu_ps), easu_) &&
         make(device_, bytes(g_post_fsr_rcas_ps), rcas_) &&
         make(device_, bytes(g_post_fsr_rcas_scaled_ps), rcas_scaled_) &&
         make(device_, bytes(g_post_resample_ps), resample_) &&
@@ -279,6 +273,7 @@ void PostProcessor::shutdown() noexcept {
     stencil_ = {};
     antialiased_ = {};
     scaled_ = {};
+    internal_ = {};
     traded_.reset();
     device_ = nullptr;
 }
@@ -311,7 +306,7 @@ void PostProcessor::release_target(Target& target) {
 }
 
 void PostProcessor::trim_idle_targets() noexcept {
-    for (Target* target : {&edges_, &weights_, &stencil_, &antialiased_, &scaled_}) {
+    for (Target* target : {&edges_, &weights_, &stencil_, &antialiased_, &scaled_, &internal_}) {
         if (target->texture && idle_since(target->used)) {
             try {
                 release_target(*target);
@@ -463,6 +458,37 @@ AaRun PostProcessor::record_scene_aa(ID3D11DeviceContext* context, const Texture
     }
     run_aa(context, pass, source, out, width, height, part_width, part_height, traded);
     return pass;
+}
+
+bool PostProcessor::record_finish(ID3D11DeviceContext* context, const Texture& source, Extent scene, Extent target,
+                                  ID3D11RenderTargetView* output_target, Extent output) {
+    if (!ready_ || !resample_ || !easu_ || output_target == nullptr || !source.view) {
+        return false;
+    }
+    bind_passes(context);
+    ID3D11ShaderResourceView* image = source.view.Get();
+    Extent size = scene;
+    const bool enlarges = target != output && plan_post_process(scene.first, scene.second, target.first, target.second, settings_,
+                                                                status_.smaa_ok, status_.fxaa_ok).easu;
+    if (enlarges && ensure_target(internal_, target.first, target.second, source.format)) {
+        note_spatial_upscale(1u, scene.second, target.second);
+        PostConstants e{};
+        set_post_input_size(e, scene.first, scene.second);
+        set_fsr_easu_constants(e, static_cast<float>(scene.first), static_cast<float>(scene.second),
+                               static_cast<float>(target.first), static_cast<float>(target.second));
+        ID3D11RenderTargetView* const made = internal_.texture->target.Get();
+        context->OMSetRenderTargets(1, &made, nullptr);
+        draw(context, fullscreen_vs_.Get(), easu_.Get(), {image}, whole_viewport(target.first, target.second), e);
+        image = internal_.texture->view.Get();
+        size = target;
+    }
+    PostConstants r{};
+    set_post_input_size(r, size.first, size.second);
+    set_post_resample_sizes(r, size, output);
+    context->OMSetRenderTargets(1, &output_target, nullptr);
+    draw(context, fullscreen_vs_.Get(), resample_.Get(), {image}, whole_viewport(output.first, output.second), r);
+    unbind(context);
+    return true;
 }
 
 void PostProcessor::self_test(ID3D11DeviceContext* context) {
@@ -617,6 +643,7 @@ void PostProcessor::record(ID3D11DeviceContext* context, const Texture& source, 
     };
 
     if (plan.easu) {
+        note_spatial_upscale(1u, source_height, target_height);
         PostConstants e = c;
         set_fsr_easu_constants(e, static_cast<float>(source_width), static_cast<float>(source_height),
                                static_cast<float>(target_width), static_cast<float>(target_height));

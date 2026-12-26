@@ -1,4 +1,4 @@
-# Archive reading for the mods importer (zip, 7z, RAR4/RAR5, tar): libarchive with zlib and liblzma, all three from
+# Archive reading for the mods importer (zip, 7z, RAR4/RAR5 only): libarchive with zlib and liblzma, all three from
 # third_party/ (see THIRD-PARTY-NOTICES.md). They are built and installed into the build tree at configure time with
 # their own build systems, once per build tree: libarchive's configure checks need real library files, which in-tree
 # targets are not. The result is the `nebula_archive` target (static libraries, no DLLs).
@@ -8,6 +8,7 @@
 set(NEBULA_ARCHIVE_SOURCES "${CMAKE_SOURCE_DIR}/third_party/archive" CACHE PATH
     "zlib, xz and libarchive sources for the mods importer")
 set(NEBULA_ARCHIVE_PREFIX "${CMAKE_BINARY_DIR}/archive-deps")
+set(nebula_archive_built)     # the libraries built so far: a later one is built on them
 set(nebula_archive_android_include "${CMAKE_CURRENT_LIST_DIR}/android")
 
 function(nebula_archive_dep name source)
@@ -28,10 +29,26 @@ function(nebula_archive_dep name source)
     if(CMAKE_OSX_DEPLOYMENT_TARGET)
         list(APPEND toolchain "-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
-    # The stamp names the source, the compiler, the toolchain (the Android API level, the Mac's target) and the
-    # options: a change in any builds the library again.
-    string(REPLACE ";" " " options "${toolchain};${ARGN}")
-    set(built "${source}\n${CMAKE_C_COMPILER}\n${options}\n")
+    # The stamp names the source, by its path and by the content of every file of it, the compiler, the toolchain (the Android API level,
+    # the Mac's target) and the options: a change in any builds the library again. A kept build folder would otherwise go on linking the
+    # library it built before an update of third_party (D-46). The libraries a library is built on are named by their stamps.
+    string(REPLACE ";" " " options "${toolchain};${ARGN};${nebula_archive_component}")
+    file(GLOB_RECURSE files LIST_DIRECTORIES false RELATIVE "${source}" "${source}/*")
+    list(SORT files)
+    set(content "")
+    foreach(file IN LISTS files)
+        file(SHA256 "${source}/${file}" hash)
+        string(APPEND content "${file} ${hash}\n")
+        # A build looks at them too: an edited one configures again, and the library is built again.
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}/${file}")
+    endforeach()
+    foreach(before IN LISTS nebula_archive_built)
+        file(SHA256 "${NEBULA_ARCHIVE_PREFIX}/${before}.built" hash)
+        string(APPEND content "${before} ${hash}\n")
+    endforeach()
+    string(SHA256 content "${content}")
+    set(nebula_archive_built ${nebula_archive_built} ${name} PARENT_SCOPE)
+    set(built "${source}\n${content}\n${CMAKE_C_COMPILER} ${CMAKE_C_COMPILER_VERSION}\n${options}\n")
     if(EXISTS "${stamp}")
         file(READ "${stamp}" was)
         if(was STREQUAL built)
@@ -68,7 +85,12 @@ function(nebula_archive_dep name source)
     if(NOT result EQUAL 0)
         message(FATAL_ERROR "Building ${name} failed:\n${output}\n${errors}")
     endif()
-    execute_process(COMMAND "${CMAKE_COMMAND}" --install "${build}" --config Release
+    # One component when the caller names it (nebula_archive_component): zlib's Docs need the doc/ folder, which is not vendored.
+    set(component)
+    if(nebula_archive_component)
+        set(component --component "${nebula_archive_component}")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" --install "${build}" --config Release ${component}
                     RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE errors)
     if(NOT result EQUAL 0)
         message(FATAL_ERROR "Installing ${name} failed:\n${errors}")
@@ -77,7 +99,8 @@ function(nebula_archive_dep name source)
 endfunction()
 
 if(WIN32)
-    set(nebula_zlib_library "${NEBULA_ARCHIVE_PREFIX}/lib/zlibstatic.lib")
+    # zlib 1.4 names its static library libzs.lib under MSVC (libz.a elsewhere).
+    set(nebula_zlib_library "${NEBULA_ARCHIVE_PREFIX}/lib/libzs.lib")
     set(nebula_lzma_library "${NEBULA_ARCHIVE_PREFIX}/lib/lzma.lib")
     set(nebula_archive_library "${NEBULA_ARCHIVE_PREFIX}/lib/archive.lib")
 else()
@@ -86,7 +109,9 @@ else()
     set(nebula_archive_library "${NEBULA_ARCHIVE_PREFIX}/lib/libarchive.a")
 endif()
 
-nebula_archive_dep(zlib "${NEBULA_ARCHIVE_SOURCES}/zlib" -DZLIB_BUILD_EXAMPLES=OFF)
+set(nebula_archive_component Development)   # the static library, its headers and CMake files
+nebula_archive_dep(zlib "${NEBULA_ARCHIVE_SOURCES}/zlib" -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_SHARED=OFF)
+set(nebula_archive_component)
 nebula_archive_dep(xz "${NEBULA_ARCHIVE_SOURCES}/xz"
     -DXZ_NLS=OFF -DXZ_DOC=OFF -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF
     -DXZ_TOOL_SCRIPTS=OFF -DXZ_TOOL_SYMLINKS=OFF -DXZ_TOOL_SYMLINKS_LZMA=OFF -DBUILD_TESTING=OFF)
@@ -105,9 +130,9 @@ nebula_archive_dep(libarchive "${NEBULA_ARCHIVE_SOURCES}/libarchive" ${nebula_li
     -DENABLE_TEST=OFF -DENABLE_TAR=OFF -DENABLE_CPIO=OFF -DENABLE_CAT=OFF -DENABLE_UNZIP=OFF
     -DENABLE_INSTALL=ON -DENABLE_WERROR=OFF
     -DENABLE_OPENSSL=OFF -DENABLE_MBEDTLS=OFF -DENABLE_NETTLE=OFF -DENABLE_CNG=OFF -DENABLE_LIBB2=OFF
-    -DENABLE_LZ4=OFF -DENABLE_LZO=OFF -DENABLE_ZSTD=OFF -DENABLE_BZip2=OFF -DENABLE_LIBXML2=OFF
-    -DENABLE_EXPAT=OFF -DENABLE_PCREPOSIX=OFF -DENABLE_PCRE2POSIX=OFF -DENABLE_LIBGCC=OFF -DENABLE_ICONV=OFF
-    -DENABLE_ACL=OFF -DENABLE_XATTR=OFF -DENABLE_ZLIB=ON -DENABLE_LZMA=ON -DENABLE_WIN32_XMLLITE=OFF
+    -DENABLE_LZ4=OFF -DENABLE_LZO=OFF -DENABLE_ZSTD=OFF -DENABLE_BZip2=OFF -DENABLE_LIBXML2=OFF -DENABLE_MD=OFF
+    -DENABLE_EXPAT=OFF -DENABLE_BSDXML=OFF -DENABLE_PCREPOSIX=OFF -DENABLE_PCRE2POSIX=OFF -DENABLE_LIBGCC=OFF
+    -DENABLE_ICONV=OFF -DENABLE_ACL=OFF -DENABLE_XATTR=OFF -DENABLE_ZLIB=ON -DENABLE_LZMA=ON -DENABLE_WIN32_XMLLITE=OFF
     -DPOSIX_REGEX_LIB=NONE
     "-DZLIB_INCLUDE_DIR=${NEBULA_ARCHIVE_PREFIX}/include" "-DZLIB_LIBRARY=${nebula_zlib_library}"
     "-DLIBLZMA_INCLUDE_DIR=${NEBULA_ARCHIVE_PREFIX}/include" "-DLIBLZMA_LIBRARY=${nebula_lzma_library}")

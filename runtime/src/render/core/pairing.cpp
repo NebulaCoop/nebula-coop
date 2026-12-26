@@ -1,5 +1,8 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "render/core/frame_core.h"
+
+#include "galaxy/render/frame_snapshot.h"
 
 
 #include <algorithm>
@@ -16,6 +19,18 @@ Affine34 affine_of(const float (*rows)[4]) noexcept {
     Affine34 out;
     std::memcpy(out.data(), rows, 12u * sizeof(float));
     return out;
+}
+
+// The pose of camera `camera` of `list` as its scene's (F3): its view matrix with the lens of a perspective view a pass
+// names it the scene camera with. False where no pass does, or the matrix is no rigid pose.
+bool scene_camera_pose(const NebulaFrameList& list, std::uint32_t camera, const Affine34& view, CameraPose& pose) noexcept {
+    for (std::uint32_t p = 0; p < list.pass_count; ++p) {
+        const NebulaFramePass& pass = list.passes[p];
+        if (pass.scene_camera != camera || pass.scene_view >= list.view_count) continue;
+        const NebulaFrameView& lens = list.views[pass.scene_view];
+        if (lens.orthographic == 0u && camera_pose_from_view(view, lens.fov_y, lens.near_z, lens.far_z, pose)) return true;
+    }
+    return false;
 }
 
 // Whether the lights two sets share (the first of each, as many as the smaller set holds) follow the camera alike.
@@ -238,8 +253,12 @@ void Pairing::pair(ListData& now, const ListData* before) {
             const NebulaFrameItem& other = last.items[pair];
             // The textures may differ: they are discrete (a flipbook's next picture, an effect's texture pattern), shown as
             // this frame's between frames while the item's place, colours and vertices move.
-            if (item.pipeline != other.pipeline || item.mesh != other.mesh || item.matrix != other.matrix ||
-                item.flags != other.flags || item.source_hash != other.source_hash || now.block_before[item.block] != other.block) {
+            // A kept shape that changed is a new mesh that names the one before (NEBULA_ITEM_BEFORE_MESH): the same draw
+            // whether it moved this step, the step before, or neither.
+            const bool moved = (item.flags & NEBULA_ITEM_BEFORE_MESH) != 0u && (item.flags & NEBULA_ITEM_RING) == 0u && item.ring_count == other.mesh;
+            if (item.pipeline != other.pipeline || (item.mesh != other.mesh && !moved) || item.matrix != other.matrix ||
+                ((item.flags ^ other.flags) & ~static_cast<std::uint32_t>(NEBULA_ITEM_BEFORE_MESH)) != 0u ||
+                item.source_hash != other.source_hash || now.block_before[item.block] != other.block) {
                 continue;
             }
             if (((item.flags | other.flags) & NEBULA_ITEM_DISCRETE_VERTICES) != 0u) {
@@ -278,7 +297,11 @@ void Pairing::prepare_motion(ListData& now, const ListData& before) {
     const NebulaFrameList& list = *now.list;
     const NebulaFrameList& last = *before.list;
 
-    static const CameraCutLimits limits{};
+    // Lists some steps apart (the ones between not drawn, or never made) are read over as many steps of motion.
+    const std::uint32_t steps = list.game_frame > last.game_frame ? std::min(list.game_frame - last.game_frame, kMostStepsApart) : 1u;
+    const float step_count = static_cast<float>(steps);
+    const CameraCutLimits limits = camera_limits_over(CameraCutLimits{}, steps);
+    const float move_before = camera_move_ * step_count;
     now.camera_motion.assign(list.camera_count, CameraMotion{});
     for (std::uint32_t c = 0; c < list.camera_count; ++c) {
         const Affine34 b = affine_of(list.cameras[c].view);
@@ -288,12 +311,22 @@ void Pairing::prepare_motion(ListData& now, const ListData& before) {
         }
         const Affine34 a = affine_of(last.cameras[now.camera_before[c]].view);
         const bool scene = list.cameras[c].role == NEBULA_CAMERA_SCENE;
-        camera_motion(&a, &b, scene ? camera_move_ : 0.0f, limits, now.camera_motion[c]);
+        camera_motion(&a, &b, scene ? move_before : 0.0f, limits, now.camera_motion[c]);
+        if (scene && now.camera_motion[c].known) {
+            // F3: the scene camera's cut is the snapshot's reading of its step (classify_camera_step: a turn past 30
+            // degrees, a roll past 45 or across a pole, or a jump), one definition for the snapshot's shot and the motion.
+            // A view that is no rigid pose, or one no pass gives a lens, keeps the motion's own reading of the matrices.
+            CameraPose pose_a, pose_b;
+            if (scene_camera_pose(last, now.camera_before[c], a, pose_a) && scene_camera_pose(list, c, b, pose_b)) {
+                now.camera_motion[c].cut =
+                    classify_camera_step(pose_a, pose_b, move_before, limits).reason != CutReason::None;
+            }
+        }
         if (now.cut && now.camera_motion[c].known) {
             now.camera_motion[c].cut = true;
         }
         if (scene) {
-            camera_move_ = now.camera_motion[c].known && !now.cut ? now.camera_motion[c].moved : 0.0f;
+            camera_move_ = now.camera_motion[c].known && !now.cut ? now.camera_motion[c].moved / step_count : 0.0f;
             if (now.camera_motion[c].cut) {
                 ++camera_cuts;
                 game_cuts += now.cut ? 1u : 0u;
@@ -322,15 +355,32 @@ void Pairing::prepare_motion(ListData& now, const ListData& before) {
             }
             static const CameraMotion kNoCamera{};
             const CameraMotion& motion = camera != NEBULA_NONE32 ? now.camera_motion[camera] : kNoCamera;
+            const auto eye_first = static_cast<std::uint32_t>(now.eye_motions.size());
+            bool snapped = false, flipped = false;
             for (std::uint32_t j = 0; j < block.joint_count; ++j) {
                 const Affine34 bb = affine_of(block.joints + 3u * j);
                 const Affine34 a = other != nullptr ? affine_of(other->joints + 3u * j) : bb;
                 EyeMotion eye;
                 eye_motion(other != nullptr ? &a : nullptr, bb, motion, camera == NEBULA_NONE32, eye);
-                teleports += eye.snapped ? 1u : 0u;
-                flips += eye.flipped ? 1u : 0u;
+                snapped = snapped || eye.snapped;
+                flipped = flipped || eye.flipped;
                 now.joint_motion.push_back(static_cast<std::uint32_t>(now.eye_motions.size()));
                 now.eye_motions.push_back(eye);
+            }
+            // One verdict for the skeleton (A1.5): a joint that alone reads as a teleport (or a flip) is read so for every
+            // joint of its block, or a fast spin or a Fluff ride tears a limb from the body that carries it.
+            for (std::uint32_t k = eye_first; k < now.eye_motions.size(); ++k) {
+                EyeMotion& eye = now.eye_motions[k];
+                if (snapped && !eye.snapped && !eye.still) {
+                    affine_motion(eye.world.b, eye.world.b, eye.world);
+                    eye.still = true;
+                    eye.snapped = true;
+                } else if (!snapped && flipped && !eye.flipped && !eye.still) {
+                    take_rotation_of_b(eye.world);
+                    eye.flipped = true;
+                }
+                teleports += eye.snapped ? 1u : 0u;
+                flips += eye.flipped ? 1u : 0u;
             }
             now.motion_first[b] = first;
             continue;
@@ -339,8 +389,13 @@ void Pairing::prepare_motion(ListData& now, const ListData& before) {
         if (other == nullptr || (now.camera_motion[block.camera].known && now.camera_motion[block.camera].cut)) {
             continue;
         }
-        bool any = false;
-        for (std::uint32_t j = 0; j < block.joint_count; ++j) {
+        // Each changed joint's motion and verdict, then one verdict for the skeleton (A1.5): a teleport of any joint (a
+        // respawn, a reused slot, a warp) shows every joint at b, and a flip of any (a turn past 150 degrees in a step)
+        // gives every moving joint b's rotation. Read joint by joint, a fast spin or a Fluff ride that carries one limb
+        // past a limit snaps that limb while its parent and children still move: the skeleton tears for a picture.
+        const auto motions_first = static_cast<std::uint32_t>(now.motions.size());
+        bool teleported = false, flipped = false;
+        for (std::uint32_t j = 0; j < block.joint_count && !teleported; ++j) {
             const float (*jb)[4] = block.joints + 3u * j;
             const float (*ja)[4] = other->joints + 3u * j;
             if (std::memcmp(ja, jb, 12u * sizeof(float)) == 0) {
@@ -356,24 +411,24 @@ void Pairing::prepare_motion(ListData& now, const ListData& before) {
             const float y = v[1][0] * jb[0][3] + v[1][1] * jb[1][3] + v[1][2] * jb[2][3] + v[1][3];
             const float z = v[2][0] * jb[0][3] + v[2][1] * jb[1][3] + v[2][2] * jb[2][3] + v[2][3];
             const Plausibility plausible = plausibility(motion, std::sqrt(x * x + y * y + z * z));
-            if (plausible == Plausibility::teleport) {
-                ++teleports;
-                now.joint_motion.push_back(NEBULA_NONE32);
-                continue;
-            }
-            if (plausible == Plausibility::flip) {
-                ++flips;
-                take_rotation_of_b(motion);
-            }
+            teleported = plausible == Plausibility::teleport;
+            flipped = flipped || plausible == Plausibility::flip;
             now.joint_motion.push_back(static_cast<std::uint32_t>(now.motions.size()));
             now.motions.push_back(motion);
-            any = true;
         }
-        if (any) {
-            now.motion_first[b] = first;
-        } else {
+        const auto moving = static_cast<std::uint32_t>(now.motions.size()) - motions_first;
+        if (teleported || moving == 0u) {
+            // The whole skeleton shows b: no joint of the block moves.
+            teleports += teleported ? moving : 0u;
+            now.motions.resize(motions_first);
             now.joint_motion.resize(first);
+            continue;
         }
+        if (flipped) {
+            for (std::uint32_t k = motions_first; k < now.motions.size(); ++k) take_rotation_of_b(now.motions[k]);
+            flips += moving;
+        }
+        now.motion_first[b] = first;
     }
 }
 

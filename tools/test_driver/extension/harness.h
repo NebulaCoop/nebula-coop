@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The proof harness's host half (docs/modding/how-tos/testing-a-mod.md): reads the plan the runner
 // (tools/lumacore/luma_test.py) wrote, keeps the test clock, drives the controls and menu keys, keeps the pictures
@@ -24,6 +25,10 @@ void join_threads();
 void frame(std::uint64_t game_frames);
 // Game thread: the input the plan holds now.
 void controls(std::uint64_t game_frames, NebulaExtensionControls* out);
+// The plan's own controllers and mouse (0: it has no `controller` or `mouse` step, the machine's are played), and the
+// motor of player 2's.
+std::uint32_t devices(std::uint64_t game_frames, NebulaExtensionDevices* out);
+void pad_motor(std::uint32_t controller, std::uint8_t strength);
 // Render thread: the file for a picture the plan asks for at this present, or null.
 const char* picture_path(std::uint64_t game_frame, std::uint32_t kind);
 // Game thread, as the game writes game frame `game_frame`'s list: the plan's `paths` (NEBULA_EXT_PATHS_*, the groups

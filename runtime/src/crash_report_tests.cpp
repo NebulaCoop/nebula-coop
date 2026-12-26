@@ -1,11 +1,17 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Crash reports: each kind of failure gets its code, the mod read last is named when it is recent, and the report
 // text carries the session's mods.
 
 #include "galaxy/crash_report.h"
+#include "galaxy/input/crash_choice.h"
+#include "galaxy/input_bindings.h"
 #include "galaxy/render/mtl/command_buffer_failure.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <cwchar>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -55,7 +61,153 @@ void allocation_failures() {
     expect(code_of(facts) == "NEB-G01", "a device loss that could not be borne is reported as one");
 }
 
+// ST13: a crash path's text in fixed buffers, whole or refused; dump names a millisecond and a count apart.
+void fixed_buffers() {
+    wchar_t path[16];
+    std::size_t at = 0;
+    expect(append_whole(path, 16u, &at, L"C:\\crashes") && append_whole(path, 16u, &at, L"\\") && at == 11u &&
+               std::wcscmp(path, L"C:\\crashes\\") == 0,
+           "appended whole");
+    expect(!append_whole(path, 16u, &at, L"nebula.dmp") && at == 15u && path[15] == L'\0',
+           "a text that does not fit is refused, the buffer ended");
+    std::size_t full = 16u;
+    expect(!append_whole(path, 16u, &full, L"x"), "a buffer already full refuses");
+    char utf8[16];
+    expect(utf8_of_wide(L"Ren\u00e9e \u65e5", utf8, sizeof(utf8)) && std::strcmp(utf8, "Ren\xC3\xA9" "e \xE6\x97\xA5") == 0,
+           "wide text as UTF-8");
+    const wchar_t astral[] = {static_cast<wchar_t>(sizeof(wchar_t) == 2u ? 0xD83Du : 0x1F600u),
+                              static_cast<wchar_t>(sizeof(wchar_t) == 2u ? 0xDE00u : 0u), 0};
+    expect(utf8_of_wide(astral, utf8, sizeof(utf8)) && std::strcmp(utf8, "\xF0\x9F\x98\x80") == 0, "a character past U+FFFF");
+    char small[5];
+    expect(!utf8_of_wide(L"ab\u65e5", small, sizeof(small)) && std::strcmp(small, "ab") == 0,
+           "UTF-8 that does not fit ends after the last whole character");
+    const DumpStamp when{2026, 12, 13, 9, 5, 7, 42};
+    wchar_t name[64], other[64];
+    expect(dump_file_name(name, 64u, L"nebula-hang", when, 4242u, 1u, L".dmp") &&
+               std::wcscmp(name, L"nebula-hang-20261213-090507-042-4242-1.dmp") == 0,
+           "a dump's name: date, time, milliseconds, process and count");
+    expect(dump_file_name(other, 64u, L"nebula-hang", when, 4242u, 2u, L".dmp") && std::wcscmp(name, other) != 0,
+           "two dumps in one millisecond are two files");
+    expect(!dump_file_name(name, 20u, L"nebula-hang", when, 4242u, 1u, L".dmp") && name[0] == L'\0',
+           "a name that does not fit is refused");
+}
+
+// ST12: the stage the game thread names is read whole by another thread (the crash handler's), never torn.
+void shared_text() {
+    SharedText stage;
+    char out[SharedText::kSize];
+    expect(stage.read(out, sizeof(out)) && out[0] == '\0', "nothing written: an empty text");
+    stage.write("CosmosGardenGalaxy");
+    expect(stage.read(out, sizeof(out)) && std::strcmp(out, "CosmosGardenGalaxy") == 0, "the text written");
+    stage.write(std::string(100u, 'x'));
+    expect(stage.read(out, sizeof(out)) && std::strlen(out) == SharedText::kSize - 1u, "a long text is cut to 63");
+    char tiny[4];
+    expect(stage.read(tiny, sizeof(tiny)) && std::strcmp(tiny, "xxx") == 0, "a short buffer is cut and ended");
+    // One thread writes two texts by turns, the other reads: every read is one of them whole. Counted, not timed: the
+    // reader reads until it has seen each text many times. The writer writes 15 at a run, then waits for one whole read,
+    // so the text it rests on is the other each time (a writer that never rested left a Mac's reader 225 reads of one text
+    // in 4 million, and none in another run, 12-18). A reader that meets a write lets the writer's thread run: one stopped
+    // mid-write by the system is met millions of times in 20 ms. The minute only ends a run that would never end.
+    const std::string a(SharedText::kSize - 1u, 'a'), b(SharedText::kSize - 1u, 'b');
+    stage.write(a);
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> whole{0u};
+    std::thread writer([&] {
+        for (unsigned n = 1u; !stop.load(std::memory_order_relaxed); ++n) {
+            stage.write((n & 1u) != 0u ? b : a);
+            if (n % 15u == 0u) {
+                const unsigned before = whole.load(std::memory_order_relaxed);
+                while (whole.load(std::memory_order_relaxed) == before && !stop.load(std::memory_order_relaxed)) std::this_thread::yield();
+            }
+        }
+    });
+    unsigned seen_a = 0, seen_b = 0, torn = 0, busy = 0;
+    const auto last = std::chrono::steady_clock::now() + std::chrono::minutes(1);
+    while ((seen_a < 20000u || seen_b < 20000u) && std::chrono::steady_clock::now() < last) {
+        if (!stage.read(out, sizeof(out), 4u)) {
+            ++busy;
+            std::this_thread::yield();
+            continue;
+        }
+        whole.fetch_add(1u, std::memory_order_relaxed);
+        if (a == out) {
+            ++seen_a;
+        } else if (b == out) {
+            ++seen_b;
+        } else {
+            ++torn;
+        }
+    }
+    stop.store(true);
+    writer.join();
+    std::cout << "shared text: " << seen_a << " + " << seen_b << " whole reads, " << torn << " torn, " << busy << " met a write\n";
+    expect(torn == 0u, "no read is torn");
+    expect(seen_a >= 20000u && seen_b >= 20000u, "both texts were read many times while the writer ran");
+}
+
+// ST5: a player's dump never holds the process's private memory unless they asked, and never the modules' folders.
+void dump_policy() {
+    constexpr unsigned kBase = 0x1u, kPrivate = 0x2u, kFilter = 0x4u;
+    expect(dump_type(kBase, kPrivate, kFilter, true, {}) == (kBase | kFilter),
+           "a player's dump of a driver fault: no private memory, the module paths filtered");
+    expect(dump_type(kBase, kPrivate, kFilter, true, {false, true}) == (kBase | kPrivate | kFilter),
+           "a player who opted in: the private memory too, the paths still filtered");
+    expect(dump_type(kBase, kPrivate, kFilter, false, {false, true}) == (kBase | kFilter),
+           "a fault in Nebula's own code never needs the private memory");
+    expect(dump_type(kBase, kPrivate, kFilter, true, {true, false}) == (kBase | kPrivate),
+           "a test run's driver fault: the private memory and the module paths (for the symbols)");
+    expect(dump_type(kBase, kPrivate, kFilter, false, {true, false}) == kBase, "a test run's own fault: the base dump");
+}
+
+// The codes for a hang, a window that did not open and game content that could not be read.
+void stall_and_start_codes() {
+    Facts hang;
+    hang.kind = Facts::Kind::Hang;
+    hang.text = "the game made no frame for 10 s at frame 4242";
+    const Report report = classify(hang);
+    expect(std::string(report.code) == "NEB-N05" && std::string(report.detail).find("frame 4242") != std::string::npos,
+           "a hang is NEB-N05 with what the watch saw");
+    Facts window;
+    window.kind = Facts::Kind::Startup;
+    window.text = "the renderer did not start: the window did not open in 10000 ms: the system's window creation did not return";
+    expect(code_of(window) == "NEB-S07", "a window that did not open is NEB-S07, though the renderer's line names it");
+    window.text = "the renderer did not start: no adapter";
+    expect(code_of(window) == "NEB-S04", "another renderer start failure stays NEB-S04");
+    Facts data;
+    data.kind = Facts::Kind::Fault;
+    data.in_game = true;
+    data.game_data_unreadable = true;
+    data.mods_change_game = true;
+    expect(code_of(data) == "NEB-S08", "an in-page error in the game content is NEB-S08, before the game's own codes");
+
+    // Their words in every language the crash dialog reads (C. rows of NebulaText.tsv), and the stall dialog's
+    // (host_main.cpp hang_offer: its question and its caption).
+    window.text = "the renderer did not start: the window did not open in 10000 ms: the system's window creation did not return";
+    const Report reports[] = {report, classify(window), classify(data)};
+    const std::string_view dialog[] = {
+        "NEB-N05: No new frame has been rendered for 10 seconds.\n\nRestart Nebula? Your progress up to the last save is safe. "
+        "A crash report has been saved.",
+        "Nebula stopped responding"};
+    for (const char* language : {"UsFrench", "EuFrench", "UsSpanish", "EuSpanish", "EuGerman", "EuItalian", "EuDutch",
+                                 "UsPortuguese", "JpJapanese", "KrKorean", "CnSimpChinese", "TwTradChinese"}) {
+        for (const Report& r : reports) {
+            expect(galaxy::crash::translated(r.title, language) != r.title &&
+                       galaxy::crash::translated(r.advice, language) != r.advice,
+                   "NEB-N05, NEB-S07 and NEB-S08: the title and advice are translated");
+        }
+        expect(galaxy::crash::translated(reports[2].detail, language) != reports[2].detail,
+               "NEB-S08: the detail is translated");
+        for (const std::string_view text : dialog) {
+            expect(galaxy::crash::translated(text, language) != text, "the stall dialog's words are translated");
+        }
+    }
+}
+
 int main() {
+    fixed_buffers();
+    shared_text();
+    stall_and_start_codes();
+    dump_policy();
     allocation_failures();
     metal_command_buffer_failures();
     expect(galaxy::crash::translated("The game crashed", "EuGerman") == "Das Spiel ist abgest\xC3\xBCrzt", "a row in a language");
@@ -242,6 +394,39 @@ int main() {
     expect(report.find("Technical details:\nexception 0x40000005") != std::string::npos, "the technical line");
     char tiny[8];
     expect(format_report(named, "", tiny, sizeof(tiny)) == 7u && tiny[7] == '\0', "a short buffer is cut");
+
+    {
+        // The crash and stall dialogs from a controller (galaxy/input/crash_choice.h).
+        namespace sp = galaxy::input::settings_pad;
+        using galaxy::input::CrashAnswer;
+        using galaxy::input::CrashChoice;
+        using galaxy::input::crash_choice_step;
+        CrashChoice choice;
+        expect(crash_choice_step(choice, sp::kA) == CrashAnswer::None, "A held as the dialog opens answers nothing");
+        expect(crash_choice_step(choice, sp::kA) == CrashAnswer::None, "nor while it stays held");
+        expect(crash_choice_step(choice, 0u) == CrashAnswer::None, "letting go answers nothing");
+        expect(crash_choice_step(choice, sp::kA) == CrashAnswer::Yes, "A answers the default, Yes");
+        CrashChoice moved;
+        (void)crash_choice_step(moved, 0u);
+        expect(crash_choice_step(moved, sp::kRight) == CrashAnswer::None && !moved.yes_focused, "right moves to No");
+        expect(crash_choice_step(moved, 0u) == CrashAnswer::None, "the d-pad let go");
+        expect(crash_choice_step(moved, sp::kA) == CrashAnswer::No, "A answers No once No is chosen");
+        (void)crash_choice_step(moved, 0u);
+        expect(crash_choice_step(moved, sp::kUp) == CrashAnswer::None && moved.yes_focused, "up moves back to Yes");
+        (void)crash_choice_step(moved, 0u);
+        expect(crash_choice_step(moved, sp::kStart) == CrashAnswer::Yes, "Start answers as A does");
+        CrashChoice back;
+        (void)crash_choice_step(back, 0u);
+        expect(crash_choice_step(back, sp::kB) == CrashAnswer::No, "B answers No whatever is chosen");
+        CrashChoice both;
+        (void)crash_choice_step(both, 0u);
+        expect(crash_choice_step(both, sp::kA | sp::kB) == CrashAnswer::No, "A and B together: No, the safe answer");
+        CrashChoice nintendo;
+        (void)crash_choice_step(nintendo, 0u);
+        const std::uint16_t confirm = galaxy::input::settings_pad_buttons(
+            galaxy::input::ControlScheme::SwitchPro, galaxy::input::pad::bit(galaxy::input::pad::kEastBit));
+        expect(crash_choice_step(nintendo, confirm) == CrashAnswer::Yes, "a Nintendo controller's A (east) confirms");
+    }
 
     if (failures != 0) {
         std::cerr << failures << " crash report test(s) failed\n";

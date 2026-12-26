@@ -1,3 +1,4 @@
+#include "Game/System/DisplayShape.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/Screen/LayoutManager.hpp"
 #include "Game/Screen/LayoutAspect.hpp"
@@ -18,6 +19,7 @@
 #include "Game/Render/GameTexture.hpp"
 #include <cstdio>
 #include <cstring>
+#include <nebula_module.h>
 #include <Game/Ui/Group.hpp>
 #include <Game/Ui/Layout.hpp>
 #include <Game/Ui/Material.hpp>
@@ -407,8 +409,9 @@ void LayoutManager::calcAnimWithoutLocationAdjust(const Ui::DrawInfo& rDrawInfo)
 
 void LayoutManager::copyPaneMtxRef(const Ui::Pane* pPane, MtxPtr pMtxRef) {
     NebulaMtxCopy(pPane->mGlbMtx, pMtxRef);
-    // Across in screen units, the pane effects' projection (ParticleDrawExecutor), at every shape.
-    pMtxRef[0][3] *= MR::getScreenWidth() / MR::getLayoutCanvasWidth();
+    // In the pane effects' space (ParticleDrawExecutor::draw2D, DisplayShape::effectUnitsAcross): the canvas's place,
+    // across in that space's units. It grows with the canvas, so an effect keeps its pane's place and size on every shape.
+    pMtxRef[0][3] *= DisplayShape::effectUnitsAcross(MR::getDisplay());
 }
 
 void LayoutManager::copyPaneMtxRefs() {
@@ -439,7 +442,9 @@ void LayoutManager::initArc(const char* pArchiveName, const char* pLayoutName) {
     void* pLayoutRes = mLayoutHolder->GetResource('blyt', layoutResName.c_str(), &layoutBytes);
 
     mLayout = new Ui::Layout();
-    mLayout->Build(pLayoutRes, layoutBytes, mLayoutHolder);
+    if (!mLayout->Build(pLayoutRes, layoutBytes, mLayoutHolder)) {
+        nebula_log("layout: %s of the archive %s could not be read: the screen is empty\n", layoutResName.c_str(), pArchiveName);
+    }
 
     if (mLayoutHolder->mAnimRes.mCount != 0) {
         mAnimTransList = new Ui::AnimTransform*[mLayoutHolder->mAnimRes.mCount];

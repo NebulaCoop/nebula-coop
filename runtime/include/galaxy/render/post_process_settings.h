@@ -1,9 +1,12 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // Presentation post-processing as the settings and the overlay see it, for every renderer: the settings, the plan a
 // frame runs, the passes' constants and start-up self-test, the status the overlay reports and its menu text. The
 // chains are post_process.h (D3D12) and vk/post_process_vk.h (Vulkan), both running post_process.hlsl.
+
+#include "galaxy/render/render_config.h"
 
 #include <array>
 #include <cstdint>
@@ -66,7 +69,8 @@ struct PostConstants {
     std::int32_t origin[4];
     // turn[0]: the target turned by 0-3 quarter turns clockwise (a pre-rotated Vulkan swap chain image), so the passes
     // turn its pixels back to the picture's; turn[1..2]: the picture's width and height (every last write's, set_post_output);
-    // turn[3]: 1 where the last write draws the HDR calibration's still (hdr_still_picture), else 0.
+    // turn[3]: bit 0 where the last write draws the HDR calibration's still (hdr_still_picture); above it the player's colour
+    // filter (colour_assist_word).
     std::int32_t turn[4];
 };
 // 128 bytes: Vulkan's least push constant size.
@@ -78,6 +82,8 @@ void set_post_input_size(PostConstants& constants, unsigned width, unsigned heig
 // (dynamic resolution); their reads stay in it. After set_post_input_size.
 void set_post_input_part(PostConstants& constants, unsigned width, unsigned height) noexcept;
 // FsrEasuCon with the input viewport equal to the input resource.
+// The resample pass: its whole source and its whole target, in pixels. After set_post_input_size.
+void set_post_resample_sizes(PostConstants& constants, Extent source, Extent target) noexcept;
 void set_fsr_easu_constants(PostConstants& constants, float in_width, float in_height, float out_width,
                             float out_height) noexcept;
 // FsrRcasCon: sharpness 0-100 (100 strongest).
@@ -85,7 +91,7 @@ void set_fsr_rcas_constants(PostConstants& constants, unsigned sharpness_percent
 // HDR10 output. The last write of the chain encodes the display-referred picture either for an 8-bit window (the SDR path,
 // untouched by HDR) or, with HDR on and a display in HDR mode, as HDR10: the picture's gamma 2.2 decoded, BT.709 to
 // BT.2020, scaled so that 1.0 is the paper white, highlights above it rolled off to the display's peak by the BT.2390 curve,
-// PQ encoded and dithered to 10 bits. post_process.hlsl's FinalWriteHdr does that per pixel; hdr10_encode is the same on
+// PQ encoded and blue-noise quantized to 10 bits. post_process.hlsl's FinalWriteHdr does that per pixel; hdr10_encode is the same on
 // the CPU (tests, and the proof of what the shader computes).
 inline constexpr unsigned kPaperWhiteMin = 80u;
 inline constexpr unsigned kPaperWhiteMax = 500u;
@@ -222,6 +228,7 @@ struct PostOutput {
     HdrPattern pattern = HdrPattern::None;
     bool still = false;   // the calibration's still over the test box's rows (turn[3])
     bool ten_bit = false;  // an SDR window of 10 bits a channel (RenderConfig::ten_bit_output): origin[2] 3
+    bool capture = false;  // a picture kept, not shown: without the player's colour filter
     friend bool operator==(const PostOutput&, const PostOutput&) = default;
 };
 // What the display reports and what the renderer made of it: published by the renderer for the settings page and the logs.
@@ -229,7 +236,6 @@ struct DisplayHdr {
     bool available = false;        // the display is in HDR mode and this renderer can write HDR10 to it
     bool switchable = false;       // the display takes HDR but Windows has it off: the game turns it on (os_hdr.h)
     bool active = false;           // the swap chain is HDR10 now
-    bool held_sdr = false;         // HDR is on in the settings but frame generation keeps the picture SDR
     bool ten_bit = false;          // the SDR swap chain is 10 bits a channel now (RenderConfig::ten_bit_output)
     unsigned peak_nits = 0;        // the output's MaxLuminance (0: not reported)
     unsigned full_frame_nits = 0;  // MaxFullFrameLuminance
@@ -248,7 +254,8 @@ void set_display_hdr(const DisplayHdr& display);
 // A capture of an HDR picture: its SDR picture drawn again, with the calibration's test box as its HDR10 signal's levels
 // in grey (a star at 325 nits a mid grey in the white box, at 0.5 nits a dark grey on black), so the picture shows it.
 // `highlights` (an HDR picture without a test box): the capture shows its light past white (HdrPattern::Highlights) instead.
-// The calibration's still is drawn in the capture too, its light past white held at white.
+// The calibration's still is drawn in the capture too, its light past white held at white; the player's colour filter is not:
+// a picture kept is for other eyes too.
 [[nodiscard]] PostOutput capture_output(const PostOutput& shown, bool highlights = false) noexcept;
 // Sets origin[2] and origin[3] for the chain's last write (the SDR window write for output.hdr false, at 10 bits for
 // output.ten_bit; its origin[3] is the

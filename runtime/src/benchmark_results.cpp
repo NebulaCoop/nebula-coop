@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // benchmark_results.h: the results folder, a result read back, and the frame-time graph.
 #include "galaxy/benchmark_results.h"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <ctime>
 #include <fstream>
+#include <limits>
 #include <system_error>
 
 namespace galaxy::bench {
@@ -103,8 +105,19 @@ bool bool_at(const Value* v, std::string_view key) {
     return item != nullptr && item->type == Value::Bool && item->boolean;
 }
 
+std::optional<bool> known_bool(const Value* v, std::string_view key) {
+    const Value* item = v != nullptr ? v->find(key) : nullptr;
+    return item != nullptr && item->type == Value::Bool ? std::optional<bool>(item->boolean) : std::nullopt;
+}
+
+std::optional<unsigned> known_whole(const Value* v, std::string_view key) {
+    const Value* item = v != nullptr ? v->find(key) : nullptr;
+    return item != nullptr && item->type == Value::Number ? std::optional<unsigned>(whole_at(v, key)) : std::nullopt;
+}
+
 SettingsView settings_of(const Value* s) {
     SettingsView view;
+    view.known = s != nullptr && s->type == Value::Object;
     view.internal_height = whole_at(s, "internal_height");
     view.upscaler = whole_at(s, "upscaler");
     view.msaa_samples = std::max(1u, whole_at(s, "msaa_samples"));
@@ -113,8 +126,83 @@ SettingsView settings_of(const Value* s) {
     view.bloom = whole_at(s, "bloom");
     view.aspect_mode = whole_at(s, "aspect_mode");
     view.ambient_occlusion = bool_at(s, "ambient_occlusion");
+    view.ambient_occlusion_ssao = known_bool(s, "ambient_occlusion_ssao");
     view.enhanced_lighting = bool_at(s, "enhanced_lighting");
+    view.vsync_interval = whole_at(s, "vsync_interval");
+    view.frame_generation = whole_at(s, "frame_generation");
+    if (const Value* most = s != nullptr ? s->find("max_fps") : nullptr; most != nullptr) {
+        if (most->type == Value::Null) view.max_fps = std::numeric_limits<double>::infinity();
+        if (most->type == Value::Number) view.max_fps = most->number_or(0.0);
+    }
+    view.look = text_at(s, "look");
+    view.upscaler_chosen = text_at(s, "upscaler_chosen");
+    view.present_mode = text_at(s, "present_mode");
+    view.reflex = text_at(s, "reflex");
+    view.rt_preset = text_at(s, "rt_preset");
+    view.rt_denoiser = text_at(s, "rt_denoiser");
+    view.render_scale = known_whole(s, "render_scale");
+    view.temporal_quality = known_whole(s, "temporal_quality");
+    view.spatial_quality = known_whole(s, "spatial_quality");
+    view.anisotropic_filtering = known_whole(s, "anisotropic_filtering");
+    view.sharpness = known_whole(s, "sharpness");
+    view.dynamic_resolution = known_bool(s, "dynamic_resolution");
+    view.hdr = known_bool(s, "hdr");
+    view.curved_surfaces = known_bool(s, "curved_surfaces");
+    if (const Value* levels = s != nullptr ? s->find("rt_levels") : nullptr; levels != nullptr && levels->type == Value::Array) {
+        for (const Value& level : levels->items) {
+            view.rt_levels.push_back(static_cast<unsigned>(std::clamp(level.number_or(0.0), 0.0, 255.0)));
+        }
+    }
     return view;
+}
+
+// What one stage ran.
+ObservedView observed_of(const Value* o) {
+    ObservedView view;
+    if (o == nullptr || o->type != Value::Object) return view;
+    view.known = true;
+    if (const Value* size = o->find("scene_size"); size != nullptr && size->items.size() == 2u) {
+        view.scene_width = static_cast<unsigned>(std::clamp(size->items[0].number_or(0.0), 0.0, 65535.0));
+        view.scene_height = static_cast<unsigned>(std::clamp(size->items[1].number_or(0.0), 0.0, 65535.0));
+    }
+    if (const Value* share = o->find("resolution_share"); share != nullptr && share->type == Value::Object) {
+        view.resolution_share = number_at(share, "average", 1.0);
+    }
+    view.msaa_samples = whole_at(o, "msaa_samples");
+    view.upscaler = text_at(o, "upscaler");
+    view.denoiser = text_at(o, "denoiser");
+    view.dynamic_resolution = known_bool(o, "dynamic_resolution");
+    view.ray_tracing = known_bool(o, "ray_tracing");
+    view.frame_generation = known_bool(o, "frame_generation");
+    view.hdr = known_bool(o, "hdr");
+    view.waits_for_refresh = known_bool(o, "waits_for_refresh");
+    return view;
+}
+
+// `all` with one more stage's: what differs between them is no longer given.
+void add_observed(ObservedView& all, const ObservedView& one) {
+    if (!one.known) return;
+    if (!all.known) {
+        all = one;
+        return;
+    }
+    const auto same = [&](auto& kept, const auto& seen) {
+        if (kept == seen) return;
+        kept = {};
+        all.varied = true;
+    };
+    if (all.scene_width != one.scene_width || all.scene_height != one.scene_height) {
+        all.scene_width = all.scene_height = 0u;
+        all.varied = true;
+    }
+    same(all.msaa_samples, one.msaa_samples);
+    same(all.upscaler, one.upscaler);
+    same(all.denoiser, one.denoiser);
+    same(all.dynamic_resolution, one.dynamic_resolution);
+    same(all.ray_tracing, one.ray_tracing);
+    same(all.frame_generation, one.frame_generation);
+    same(all.hdr, one.hdr);
+    same(all.waits_for_refresh, one.waits_for_refresh);
 }
 
 // A per-frame cost's average, or -1 for null.
@@ -138,11 +226,14 @@ PartView part_of(const Value& run) {
     part.steps_per_s = number_at(steps, "average_per_s");
     part.steps_low_1 = number_at(steps, "low_1_per_s");
     part.limiter = text_at(summary, "limiter");
+    part.limiter_basis = text_at(summary, "limiter_basis");
+    part.simulation = text_at(summary, "simulation");
+    part.frame_limited = bool_at(summary, "frame_limited");
     part.display_limited = bool_at(summary, "display_limited");
     part.settings = settings_of(run.find("measured_with"));
     const Value* scenes = run.find("scenes");
-    double game = 0.0, render = 0.0, audio = 0.0;
-    unsigned game_n = 0u, render_n = 0u, audio_n = 0u;
+    double game = 0.0, render = 0.0, audio = 0.0, share = 0.0;
+    unsigned game_n = 0u, render_n = 0u, audio_n = 0u, share_n = 0u;
     if (scenes != nullptr && scenes->type == Value::Array) {
         for (const Value& scene : scenes->items) {
             StageView stage;
@@ -155,6 +246,12 @@ PartView part_of(const Value& run) {
             stage.steps_per_s = number_at(scene.find("game_steps"), "average_per_s");
             stage.steps_low_1 = number_at(scene.find("game_steps"), "low_1_per_s");
             stage.settings_held = bool_at(&scene, "settings_held");
+            const ObservedView seen = observed_of(scene.find("observed"));
+            add_observed(part.observed, seen);
+            if (seen.resolution_share) {
+                share += *seen.resolution_share;
+                ++share_n;
+            }
             stage.load_ms = number_at(scene.find("load"), "ms");
             stage.gpu_ms = average_of(scene.find("gpu_ms"));
             const Value* cpu = scene.find("cpu_ms");
@@ -193,6 +290,7 @@ PartView part_of(const Value& run) {
         for (auto& pass : part.gpu_passes) pass.second /= static_cast<double>(part.stages.size());
         std::sort(part.gpu_passes.begin(), part.gpu_passes.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
     }
+    if (share_n != 0u) part.observed.resolution_share = share / static_cast<double>(share_n);
     part.game_ms = game_n != 0u ? game / static_cast<double>(game_n) : -1.0;
     part.render_ms = render_n != 0u ? render / static_cast<double>(render_n) : -1.0;
     part.audio_ms = audio_n != 0u ? audio / static_cast<double>(audio_n) : -1.0;
@@ -200,6 +298,55 @@ PartView part_of(const Value& run) {
 }
 
 }  // namespace
+
+std::vector<std::pair<std::string, std::string>> settings_fields(const SettingsView& s) {
+    std::vector<std::pair<std::string, std::string>> out;
+    if (!s.known) return out;
+    const auto whole = [&](const char* name, unsigned value) { out.emplace_back(name, std::to_string(value)); };
+    const auto flag = [&](const char* name, bool value) { out.emplace_back(name, value ? "true" : "false"); };
+    const auto text = [&](const char* name, const std::string& value) {
+        if (!value.empty()) out.emplace_back(name, value);
+    };
+    const auto maybe = [&](const char* name, const std::optional<unsigned>& value) {
+        if (value) whole(name, *value);
+    };
+    const auto maybe_flag = [&](const char* name, const std::optional<bool>& value) {
+        if (value) flag(name, *value);
+    };
+    text("look", s.look);
+    maybe("render_scale", s.render_scale);
+    whole("internal_height", s.internal_height);
+    maybe_flag("dynamic_resolution", s.dynamic_resolution);
+    text("upscaler_chosen", s.upscaler_chosen);
+    whole("upscaler", s.upscaler);
+    maybe("temporal_quality", s.temporal_quality);
+    maybe("spatial_quality", s.spatial_quality);
+    maybe("sharpness", s.sharpness);
+    whole("msaa_samples", s.msaa_samples);
+    whole("aa", s.aa);
+    whole("smaa_quality", s.smaa_quality);
+    maybe("anisotropic_filtering", s.anisotropic_filtering);
+    flag("ambient_occlusion", s.ambient_occlusion);
+    maybe_flag("ambient_occlusion_ssao", s.ambient_occlusion_ssao);
+    flag("enhanced_lighting", s.enhanced_lighting);
+    whole("bloom", s.bloom);
+    maybe_flag("curved_surfaces", s.curved_surfaces);
+    text("rt_preset", s.rt_preset);
+    if (!s.rt_levels.empty()) {
+        std::string levels;
+        for (const unsigned level : s.rt_levels) levels += (levels.empty() ? "" : " ") + std::to_string(level);
+        out.emplace_back("rt_levels", levels);
+    }
+    text("rt_denoiser", s.rt_denoiser);
+    text("present_mode", s.present_mode);
+    whole("vsync_interval", s.vsync_interval);
+    if (s.max_fps) out.emplace_back("max_fps", std::isfinite(*s.max_fps) ? std::to_string(std::lround(*s.max_fps)) : "unlimited");
+    whole("frame_generation", s.frame_generation);
+    text("reflex", s.reflex);
+    maybe_flag("hdr", s.hdr);
+    whole("aspect_mode", s.aspect_mode);
+    return out;
+}
 
 bool parse_result(std::string_view text, ResultView& out) {
     out = ResultView{};
@@ -234,8 +381,17 @@ bool parse_result(std::string_view text, ResultView& out) {
             }
         }
     }
+    out.test_mode = text_at(&root, "test_mode");
+    out.settings = settings_of(root.find("settings"));
     const Value* summary = root.find("summary");
     out.verdict = text_at(summary, "verdict");
+    // A result written before the run said so itself tells it by its stages.
+    if (const std::optional<bool> one = known_bool(summary, "one_configuration")) {
+        out.one_configuration = *one;
+    } else {
+        out.one_configuration = std::all_of(out.yours.stages.begin(), out.yours.stages.end(),
+                                            [](const StageView& stage) { return stage.settings_held; });
+    }
     out.spare_percent = number_at(summary, "spare_percent");
     if (const Value* rec = root.find("recommendation"); rec != nullptr && rec->type == Value::Object) {
         if (const Value* rows = rec->find("settings"); rows != nullptr && rows->type == Value::Array) {
@@ -263,205 +419,67 @@ bool read_result(const std::filesystem::path& file, ResultView& out) {
 
 // ---- the graph -----------------------------------------------------------------------------------------------------
 
-namespace {
-
-struct Color {
-    std::uint8_t r, g, b, a;
-};
-
-// The settings menu's palette (NebulaSettingsMenu.cpp), for a picture that sits in its white window: a pale panel, its
-// rules, the game's blues, a green and an amber for the 60 and 30 FPS lines, its warning red.
-constexpr Color kCard{238, 243, 251, 255};
-constexpr Color kGrid{180, 194, 222, 140};
-constexpr Color kSeparator{180, 194, 222, 255};
-constexpr Color kSpan{111, 166, 234, 80};
-constexpr Color kLine{47, 111, 208, 255};
-constexpr Color kSixty{46, 150, 90, 255};
-constexpr Color kThirty{214, 140, 30, 255};
-constexpr Color kStutter{200, 64, 46, 255};
-
-class Canvas {
-public:
-    Canvas(unsigned width, unsigned height) : image_{width, height, std::vector<std::uint8_t>(std::size_t{width} * height * 4u, 0u)} {}
-
-    void blend(int x, int y, Color c) {
-        if (x < 0 || y < 0 || x >= static_cast<int>(image_.width) || y >= static_cast<int>(image_.height) || c.a == 0u) return;
-        std::uint8_t* p = &image_.rgba[(static_cast<std::size_t>(y) * image_.width + static_cast<std::size_t>(x)) * 4u];
-        const unsigned a = c.a, keep = 255u - a;
-        const unsigned out_a = a + p[3] * keep / 255u;
-        if (out_a == 0u) return;
-        const auto mix = [&](std::uint8_t src, std::uint8_t dst) {
-            return static_cast<std::uint8_t>((src * a + dst * p[3] * keep / 255u) / out_a);
-        };
-        p[0] = mix(c.r, p[0]);
-        p[1] = mix(c.g, p[1]);
-        p[2] = mix(c.b, p[2]);
-        p[3] = static_cast<std::uint8_t>(out_a);
-    }
-
-    void fill(int x0, int y0, int x1, int y1, Color c) {
-        for (int y = std::max(0, y0); y < std::min<int>(y1, static_cast<int>(image_.height)); ++y) {
-            for (int x = std::max(0, x0); x < std::min<int>(x1, static_cast<int>(image_.width)); ++x) blend(x, y, c);
-        }
-    }
-
-    // A rounded rectangle (corners `radius`), each corner pixel by how much of it lies inside.
-    void rounded(int x0, int y0, int x1, int y1, int radius, Color c) {
-        for (int y = y0; y < y1; ++y) {
-            for (int x = x0; x < x1; ++x) {
-                const double dx = std::max({0.0, static_cast<double>(x0 + radius) - (x + 0.5), (x + 0.5) - (x1 - radius)});
-                const double dy = std::max({0.0, static_cast<double>(y0 + radius) - (y + 0.5), (y + 0.5) - (y1 - radius)});
-                const double cover = std::clamp(static_cast<double>(radius) + 0.5 - std::hypot(dx, dy), 0.0, 1.0);
-                if (cover > 0.0) blend(x, y, {c.r, c.g, c.b, static_cast<std::uint8_t>(c.a * cover)});
-            }
-        }
-    }
-
-    // A horizontal line `thickness` pixels high centred on y; dashed with `dash` pixels on and off when not 0.
-    void hline(int x0, int x1, int y, Color c, int thickness, int dash = 0) {
-        for (int x = x0; x < x1; ++x) {
-            if (dash == 0 || ((x - x0) / dash) % 2 == 0) fill(x, y - thickness / 2, x + 1, y - thickness / 2 + thickness, c);
-        }
-    }
-
-    // A vertical line `thickness` pixels wide from y0 to y1 (either order) at column x.
-    void vline(int x, int y0, int y1, Color c, int thickness) {
-        fill(x - thickness / 2, std::min(y0, y1), x - thickness / 2 + thickness, std::max(y0, y1) + 1, c);
-    }
-
-    Image take() { return std::move(image_); }
-
-private:
-    Image image_;
-};
-
-}  // namespace
-
-double graph_step(double top) noexcept {
-    constexpr double kBases[] = {1.0, 2.0, 2.5, 5.0};
-    for (double power = 1.0; power <= 1e7; power *= 10.0) {
-        for (const double base : kBases) {
-            if (top / (base * power) <= 6.0 + 1e-9) return base * power;
-        }
-    }
-    return top / 6.0;
-}
-
-double graph_top(double fps) noexcept {
-    const double wanted = std::isfinite(fps) ? std::max(fps, kGraphLeastTopFps) : kGraphLeastTopFps;
-    const double step = graph_step(wanted);
-    return std::ceil(wanted / step - 1e-9) * step;
-}
-
-FrameGraph draw_frame_graph(const std::vector<FrameList>& lists, unsigned part, unsigned width, unsigned height) {
-    std::vector<const FrameList*> shown;
-    std::size_t frames = 0u;
+FrameGraph frame_graph(const std::vector<FrameList>& lists, unsigned part, unsigned count) {
+    // The stages with their frames that took time, and how long each took.
+    struct Stage {
+        std::vector<float> ms;
+        double total = 0.0;
+    };
+    std::vector<Stage> stages;
+    double total = 0.0;
     for (const FrameList& list : lists) {
-        if (list.part == part && !list.frame_ms.empty()) {
-            shown.push_back(&list);
-            frames += list.frame_ms.size();
+        if (list.part != part) continue;
+        Stage stage;
+        for (const double ms : list.frame_ms) {
+            if (!std::isfinite(ms) || ms <= 0.0) continue;
+            stage.ms.push_back(static_cast<float>(ms));
+            stage.total += ms;
         }
+        if (stage.ms.empty()) continue;
+        total += stage.total;
+        stages.push_back(std::move(stage));
     }
     FrameGraph graph;
-    if (shown.empty() || width < kGraphMinWidth || height < kGraphMinHeight || width > kGraphMaxSide || height > kGraphMaxSide) {
-        return graph;
-    }
+    if (stages.empty() || count < kGraphLeastColumns || count > kGraphMostColumns || stages.size() > count) return graph;
 
-    // Lines and the panel's corners grow with the picture: about a pixel for every 340 of its width.
-    const int unit = std::max(1, static_cast<int>(std::lround(static_cast<double>(width) / 340.0)));
-    Canvas canvas(width, height);
-    const int w = static_cast<int>(width), h = static_cast<int>(height);
-    canvas.rounded(0, 0, w, h, 5 * unit, kCard);
-    const int pad = 4 * unit;
-    graph.left = static_cast<unsigned>(pad);
-    graph.top = static_cast<unsigned>(pad);
-    graph.right = static_cast<unsigned>(w - pad);
-    graph.bottom = static_cast<unsigned>(h - pad);
-    const int left = pad, right = w - pad, above = pad, below = h - pad;
-    const int plot_w = right - left, plot_h = below - above;
-
-    // Each column's frames: their rate (frames over their time), the rate of the slowest, and whether it stuttered.
-    struct Column {
-        std::size_t count = 0u;
-        double fps = 0.0, slowest_fps = 0.0;
-        bool stutter = false;
-    };
-    std::vector<Column> columns(static_cast<std::size_t>(plot_w));
-    const double per_column = static_cast<double>(frames) / static_cast<double>(plot_w);
-    std::size_t index = 0u;
-    std::size_t next_start = 0u;
-    std::size_t list = 0u, in_list = 0u;
-    double fastest = 0.0;
-    for (int column = 0; column < plot_w; ++column) {
-        const auto end = std::min(frames, static_cast<std::size_t>(std::llround((column + 1) * per_column)));
-        Column& c = columns[static_cast<std::size_t>(column)];
-        double high = 0.0, sum = 0.0;
-        for (; index < end; ++index) {
-            if (index == next_start) {
-                graph.stage_starts.push_back(static_cast<unsigned>(left + column));
-                next_start += shown[list]->frame_ms.size();
+    graph.mean_ms.reserve(count);
+    graph.longest_ms.reserve(count);
+    double before = 0.0;
+    unsigned start = 0u;
+    for (std::size_t s = 0u; s < stages.size(); ++s) {
+        const Stage& stage = stages[s];
+        before += stage.total;
+        // Its end by the time so far, a column for it and for each stage after it.
+        const unsigned after = static_cast<unsigned>(stages.size() - 1u - s);
+        const auto share = static_cast<unsigned>(std::lround(before / total * count));
+        const unsigned end = after == 0u ? count : std::clamp(share, start + 1u, count - after);
+        graph.stage_starts.push_back(start);
+        const unsigned columns = end - start;
+        std::size_t at = 0u;       // the next frame
+        double ended = 0.0;        // when the frames before it ended
+        for (unsigned column = 0u; column < columns; ++column) {
+            const double until = column + 1u == columns ? std::numeric_limits<double>::infinity() : stage.total * (column + 1u) / columns;
+            double sum = 0.0;
+            float longest = 0.0f;
+            std::size_t frames = 0u;
+            while (at < stage.ms.size() && ended + stage.ms[at] <= until) {
+                ended += stage.ms[at];
+                sum += stage.ms[at];
+                longest = std::max(longest, stage.ms[at]);
+                ++frames;
+                ++at;
             }
-            const double ms = shown[list]->frame_ms[in_list];
-            if (++in_list == shown[list]->frame_ms.size()) {
-                in_list = 0u;
-                ++list;
+            if (frames == 0u) {
+                // Inside one long frame (or past the last one, by rounding): that frame's time.
+                longest = stage.ms[std::min(at, stage.ms.size() - 1u)];
+                sum = longest;
+                frames = 1u;
             }
-            high = std::max(high, ms);
-            sum += ms;
-            ++c.count;
-            c.stutter = c.stutter || ms > kStutterMs;
+            graph.mean_ms.push_back(static_cast<float>(sum / static_cast<double>(frames)));
+            graph.longest_ms.push_back(longest);
         }
-        if (c.count == 0u || sum <= 0.0) {
-            c.count = 0u;
-            continue;
-        }
-        c.fps = 1000.0 * static_cast<double>(c.count) / sum;
-        c.slowest_fps = high > 0.0 ? 1000.0 / high : c.fps;
-        fastest = std::max(fastest, c.fps);
+        start = end;
     }
-    graph.top_fps = graph_top(fastest * 1.05);
-    graph.step_fps = graph_step(graph.top_fps);
-    const auto y_of = [&](double fps) {
-        return below - static_cast<int>(std::lround(std::clamp(fps / graph.top_fps, 0.0, 1.0) * plot_h));
-    };
-
-    // The scale's lines (the game writes their values beside the picture).
-    for (double fps = graph.step_fps; fps < graph.top_fps - 1e-6; fps += graph.step_fps) {
-        canvas.hline(left, right, y_of(fps), kGrid, unit);
-    }
-
-    // The frames: each column's band from its rate down to its slowest frame's (red where that frame stuttered), and the
-    // line through the rates. A column with no frame (fewer frames than columns) repeats the one before it.
-    std::vector<int> averages(static_cast<std::size_t>(plot_w), -1);
-    int previous_y = -1;
-    for (int column = 0; column < plot_w; ++column) {
-        const Column& c = columns[static_cast<std::size_t>(column)];
-        if (c.count == 0u) {
-            averages[static_cast<std::size_t>(column)] = previous_y;
-            continue;
-        }
-        const int x = left + column;
-        canvas.fill(x, y_of(c.fps), x + 1, y_of(c.slowest_fps) + 1, c.stutter ? kStutter : kSpan);
-        previous_y = y_of(c.fps);
-        averages[static_cast<std::size_t>(column)] = previous_y;
-    }
-    // The average over the bands: each column joined to the one before it, so steep steps stay one line.
-    for (int column = 0; column < plot_w; ++column) {
-        const int y = averages[static_cast<std::size_t>(column)];
-        if (y < 0) continue;
-        const int before = column > 0 ? averages[static_cast<std::size_t>(column - 1)] : -1;
-        canvas.vline(left + column, before >= 0 ? before : y, y, kLine, unit + 1);
-    }
-
-    // The 60 and 30 FPS lines over the frames, dashed (the game names them).
-    canvas.hline(left, right, y_of(60.0), kSixty, unit + 1, 6 * unit);
-    canvas.hline(left, right, y_of(30.0), kThirty, unit + 1, 6 * unit);
-
-    // Each stage after the first: a line at its start (the game numbers the stages over the picture).
-    for (std::size_t s = 1; s < graph.stage_starts.size(); ++s) {
-        canvas.vline(static_cast<int>(graph.stage_starts[s]), above, below, kSeparator, unit);
-    }
-    graph.image = canvas.take();
     return graph;
 }
 

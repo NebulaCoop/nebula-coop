@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "galaxy/ui/settings_model.h"
@@ -51,7 +52,8 @@ enum class BenchmarkSend : unsigned {
     Failed,
 };
 enum class BenchmarkApply : unsigned {
-    NoResult,      // no finished run with recommended settings
+    NoResult,      // the last run did not finish
+    NotMeasured,   // it finished and recommends nothing: it measured the player's settings alone (no row)
     OtherGpu,      // the last result is from another graphics card
     OtherRenderer, // the last result is from another renderer: its costs and limits are not this one's
     InUse,         // the settings in use (with the changes waiting) are the recommended ones
@@ -65,6 +67,13 @@ struct BenchmarkView {
     BenchmarkApply apply = BenchmarkApply::NoResult;
     BenchmarkSend send = BenchmarkSend::Hidden;
     std::function<void()> run, view, recommend, send_report;
+};
+
+// CAPTURE WHILE HIDDEN: whether a mod that may capture goes on while the window is minimised. `toggle` empty: no row (a
+// build without mods).
+struct CaptureView {
+    bool while_hidden = false;
+    std::function<void()> toggle;
 };
 
 // The RENDERER row: the renderer this program runs; on Windows, the renderer the next start takes (config.ini
@@ -84,5 +93,6 @@ struct RendererPickerView {
 std::vector<SettingsRow> system_page(const render::RenderFeatureCaps& caps, std::string post_process,
                                      void (*record_diagnostics)(), const GpuTimingView* timing = nullptr,
                                      const GpuPickerView* gpus = nullptr, const UpdatesView* updates = nullptr,
-                                     const BenchmarkView* benchmark = nullptr, const RendererPickerView* renderers = nullptr);
+                                     const BenchmarkView* benchmark = nullptr, const RendererPickerView* renderers = nullptr,
+                                     const CaptureView* capture = nullptr);
 }  // namespace galaxy::ui

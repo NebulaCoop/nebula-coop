@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // What update.cpp asks of a platform (update_transport_*.cpp, update_install_*.cpp) and what the tests replace.
 #pragma once
@@ -85,6 +86,13 @@ enum class BodyPlace {
     return BodyPlace::Nothing;
 }
 
+// The waits between an install's tries that bring nothing, one for each, in milliseconds (the tests shorten them), and the
+// free space of a folder's disk (UINT64_MAX when it does not say).
+std::vector<unsigned> install_waits();
+void set_install_waits_for_tests(std::vector<unsigned> milliseconds);
+[[nodiscard]] std::uint64_t free_space(const std::filesystem::path& folder);
+void set_free_space_for_tests(std::uint64_t bytes);  // UINT64_MAX: ask the disk again
+
 // The release asset this build installs ("" for none: the check is off), and the platform's install step.
 std::string platform_asset(bool beta);
 bool platform_can_install() noexcept;
@@ -106,6 +114,15 @@ Manifest parse_manifest(std::string_view text);
 // same asset name (a manifest of another platform's or channel's package, or one without a name, is refused).
 bool manifest_takes(const Manifest& manifest, std::string_view version, std::string_view installed, std::string_view asset);
 
+// Before every update outside Windows: the saves, the settings and the mods' small files copied to
+// <data>/update-backup/<version>_<yyyyMMdd-HHmmss>, the version that runs now and when, whole or not at all. The three newest copies
+// stay, and the log names them; a copy with the same bytes as the one before it takes that one's place. A copy that fails is said in
+// the log and stops nothing.
+void keep_player_data(const std::filesystem::path& data, std::string_view version);
+// A file or folder, and a folder with all in it, on the disk (fsync). False when one could not be.
+bool flush_path(const std::filesystem::path& path) noexcept;
+bool flush_tree(const std::filesystem::path& folder);
+
 // A folder install in the layout installer/linux/install.sh makes (P-125): the program in `<root>/versions/<version>`,
 // the version to start named by `<root>/current.json`, started by `<root>/nebula-launch`. The root of `program` (the
 // running program's folder), or empty when it is not one.
@@ -114,6 +131,7 @@ std::filesystem::path versioned_root(const std::filesystem::path& program);
 // support/uninstall.sh) put in `root` as install.sh would update it, beside the running version `running`, which is
 // kept and becomes current.json's "previous": the program copied to versions/<version>.new and renamed into place, the
 // two scripts replaced each by one rename, then current.json written atomically; the versions other than these two go.
+// Each version folder holds the list of its files (nebula-files.txt); only listed files are ever removed.
 // Before current.json is written a failure leaves the install as it was (the running version still the one started).
 bool install_versioned(const std::filesystem::path& root, const std::filesystem::path& unpacked, std::string_view running,
                        std::string& error);

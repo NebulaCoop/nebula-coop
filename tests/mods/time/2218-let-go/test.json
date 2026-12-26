@@ -1,7 +1,7 @@
 {
   "harness": 1,
   "name": "2218-let-go",
-  "about": "LET GO on the mod's Mods page: from the next frame its hold is gone (holders 0), the Note Time.LetGo (code 121) in the mod log",
+  "about": "LET GO on the mod's Mods page: from the next frame its hold is gone (holders 0), the Note Time.LetGo (code 121) in the mod log; the hold is checked on the mod's page just before LET GO (frames 13-19 held it once, but the menu now reaches LET GO by frame 16)",
   "proves": [
     "services.time"
   ],
@@ -32,74 +32,29 @@
       ]
     },
     {
-      "at": 20,
-      "settings": "mods"
+      "menu": "mods"
     },
     {
-      "at": 80,
-      "key": "up"
+      "select": {
+        "mod": "tm-hold"
+      }
     },
     {
-      "at": 140,
-      "key": "up"
+      "press": "S.DETAILS"
     },
     {
-      "at": 200,
-      "key": "up"
+      "wait": {
+        "screen": "mod_page"
+      }
     },
     {
-      "at": 260,
-      "key": "down"
+      "expect": {
+        "fact": "mod.tm-hold.holders",
+        "is": 1
+      }
     },
     {
-      "at": 320,
-      "key": "down"
-    },
-    {
-      "at": 380,
-      "key": "down"
-    },
-    {
-      "at": 440,
-      "key": "left"
-    },
-    {
-      "at": 500,
-      "key": "left"
-    },
-    {
-      "at": 560,
-      "key": "left"
-    },
-    {
-      "at": 620,
-      "key": "left"
-    },
-    {
-      "at": 680,
-      "key": "right"
-    },
-    {
-      "at": 740,
-      "key": "right",
-      "systems": [
-        "windows",
-        "linux",
-        "macos",
-        "ios"
-      ]
-    },
-    {
-      "at": 800,
-      "key": "space"
-    },
-    {
-      "at": 860,
-      "key": "down"
-    },
-    {
-      "at": 920,
-      "key": "space"
+      "press": "S.LET_GO"
     },
     {
       "at": 1000,
@@ -110,15 +65,6 @@
     {
       "fact": "mod.tm-hold.hold",
       "is": 0
-    },
-    {
-      "fact": "mod.tm-hold.holders",
-      "is": 1,
-      "when": "all",
-      "frames": [
-        13,
-        19
-      ]
     },
     {
       "fact": "mod.tm-hold.holders",

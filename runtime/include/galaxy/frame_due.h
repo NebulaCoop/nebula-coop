@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The game's frame wait keeps its due moments on the runtime's own clock (platform_time.h qpc_now), in nanoseconds, from
 // its first reading to its last. No std::chrono::steady_clock value ever enters it: on Apple steady_clock is
@@ -19,6 +20,12 @@ public:
     // than a period or two; 250 ms is a game at 4 frames a second. Anything further is a fault of the clock, not a wait.
     static constexpr std::int64_t kMostFrames = 8;
     static constexpr std::int64_t kMostNs = 250'000'000;
+    // The shortest period a frame is waited for: a thousand frames a second. A period of 0 or less (a fault of the
+    // caller's) would leave every frame due at once, the steps run back to back without end; it waits this long.
+    static constexpr std::int64_t kLeastPeriodNs = 1'000'000;
+    [[nodiscard]] static constexpr std::int64_t period_of(std::int64_t period_ns) noexcept {
+        return period_ns > kLeastPeriodNs ? period_ns : kLeastPeriodNs;
+    }
 
     // The moment the next frame is due, from `now_ns` (the runtime's clock in nanoseconds) and the period that holds now.
     // `cut` is set when the moment kept was further ahead than allowed: it is then replaced by one period from now, and
@@ -30,6 +37,7 @@ public:
     };
 
     [[nodiscard]] Due due(std::int64_t now_ns, std::int64_t period_ns) noexcept {
+        period_ns = period_of(period_ns);
         if (!started_) {
             next_ns_ = now_ns + period_ns;
             started_ = true;
@@ -52,14 +60,14 @@ public:
     // while the game waits (a load's slice, the new scene's first frame), and the steps it missed are dropped: the game
     // takes up from the moment its picture can show again, so no run of steps back to back follows the black.
     [[nodiscard]] static constexpr std::int64_t catch_up_limit(bool covered, std::int64_t period_ns) noexcept {
-        return covered ? period_ns : kCatchUpNs;
+        return covered ? period_of(period_ns) : kCatchUpNs;
     }
 
     // The wait ended at `now_ns`: the next frame is one period after the one just due (catch_up). Returns the time
     // dropped, 0 when none.
     [[nodiscard]] std::int64_t waited(std::int64_t now_ns, std::int64_t period_ns,
                                       std::int64_t limit_ns = kCatchUpNs) noexcept {
-        next_ns_ += period_ns;
+        next_ns_ += period_of(period_ns);
         return catch_up(now_ns, period_ns, limit_ns);
     }
 
@@ -69,8 +77,8 @@ public:
     [[nodiscard]] std::int64_t catch_up(std::int64_t now_ns, std::int64_t period_ns,
                                         std::int64_t limit_ns = kCatchUpNs) noexcept {
         const std::int64_t behind = now_ns - next_ns_;
-        if (behind <= limit_ns) return 0;
-        next_ns_ = now_ns + period_ns;
+        if (behind <= std::max<std::int64_t>(0, limit_ns)) return 0;
+        next_ns_ = now_ns + period_of(period_ns);
         return behind;
     }
 

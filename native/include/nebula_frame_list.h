@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 #include "nebula_limits.h"
+#include "nebula_screen_lens_record.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,12 +39,21 @@ typedef struct NebulaFrameView {
     uint8_t orthographic;
     uint8_t reserved[3];
     uint32_t move;     /* 1 + the index of its move in the list's moves; 0: drawn where the step put it */
+    /* A plane in the view's eye space (a x + b y + c z + d >= 0 kept) the projection's near plane lies on (an oblique
+       near plane: the mirror's view, W4b), or all 0: none. Only the projection's depth row moved onto it: its w row is
+       the eye distance as before, so fog and anything reading the eye distance from w stay linear, while the depth
+       buffer's values no longer follow near_z and far_z (no depth of such a view may be turned back into a distance by
+       them). */
+    float clip_plane[4];
 } NebulaFrameView;
 
 /* What a view's draws follow at the picture's moment, not the step's (P-078, P-163): the render thread moves them by the
    newest pointer's (or finger's) distance from `from`, on the axes `axes` names, the newest first held to `least`..`most`.
    Positions are the input sample's pointer terms, -1..1 across the picture, right and down; `units`: the view's own units
-   (before its projection) per one of them, across and down. The game's rules keep the step's position. */
+   (before its projection) per one of them, across and down. With NEBULA_MOVE_WEIGHTED each vertex moves by that distance
+   times weight . (x, y, z, 1), its place in the view's units (A2.6): (0, 0, 1, 0) moves a vertex by its depth (a trail drawn
+   with its head at depth 1 and the rest at 0), a plane 0 at one end of a line and 1 at the other stretches the line (a
+   tether held at its object); without it the whole view moves. The game's rules keep the step's position. */
 enum {
     NEBULA_MOVE_POINTER = 0, /* player 1's pointer */
     NEBULA_MOVE_FINGER = 1,  /* the finger on a touch screen, as Nebula's menus take it */
@@ -51,6 +61,7 @@ enum {
 enum {
     NEBULA_MOVE_ACROSS = 1u << 0,
     NEBULA_MOVE_DOWN = 1u << 1,
+    NEBULA_MOVE_WEIGHTED = 1u << 2, /* each vertex by `weight` (above) */
 };
 typedef struct NebulaFrameMove {
     uint32_t source; /* NEBULA_MOVE_POINTER, NEBULA_MOVE_FINGER */
@@ -59,6 +70,7 @@ typedef struct NebulaFrameMove {
     float least[2];
     float most[2];
     float units[2];
+    float weight[4]; /* NEBULA_MOVE_WEIGHTED: x, y, z and 1's terms of the share of the move a vertex takes */
 } NebulaFrameMove;
 
 /* A light of a light set, as the shaders read it (program.hlsli light_term): colour as 0-255 floats, attenuation terms,
@@ -93,6 +105,7 @@ enum {
     NEBULA_BLOCK_AT_CAMERA = 1u << 4,  /* calc mode 0, centred on each picture's camera (a sky): base's column 3 is the
                                           place the game centred it on, which its joints' places less turn with the
                                           picture's camera alone; its world rows stay the game's */
+    NEBULA_BLOCK_REACH = 1u << 5,      /* a volume that marks how far a thing reaches, through walls too: no lamp's light */
 };
 
 /* One model's or one draw site's world matrices for this frame, under a camera. Identity is `slot` and `generation`.
@@ -190,6 +203,8 @@ enum {
     NEBULA_ITEM_REFLECT_AO = 1u << 2,  /* writes depth and colour before the opaque end: an object for occlusion */
     NEBULA_ITEM_PLAIN_MESH = 1u << 3,  /* never the curved form of its mesh */
     NEBULA_ITEM_NO_CULL = 1u << 4,     /* not culled by its bounds */
+    NEBULA_ITEM_TRACED = 1u << 5,      /* draw.native's shape for the tracer: drawn only in a picture the tracer lights; in
+                                          every other the mod's own commands draw it */
     NEBULA_ITEM_DISCRETE_VERTICES = 1u << 6, /* regenerated or sorted topology: vertex ordinals have no identity */
     NEBULA_ITEM_INSTANCES = 1u << 7,   /* `ring_count` instances of `mesh` rows each from row `ring_at` of the list's
                                           `instance_rows`, `count` vertices each: the pipeline's vertex stage reads them */
@@ -209,6 +224,10 @@ enum {
     NEBULA_ITEM_PATTERN = 1u << 12,    /* ring vertices drawn by a registered index list of quads, strips or fans
                                           (FRAME-MODEL 2.12): `first` its mesh id, `count` indices from its start, counted
                                           from the item's first vertex; with NEBULA_ITEM_RING, never NEBULA_ITEM_INDEXED */
+    NEBULA_ITEM_FADE = 1u << 28,       /* a solid draw the game fades in place of blending it (the player as the camera nears his
+                                          head, traced: Game/Render/LookChoices.hpp): bits NEBULA_ITEM_FAR_NEAR_SHIFT and up
+                                          are its whole share, in steps of 1 / NEBULA_ITEM_FADE_STEPS, whatever the detail
+                                          level. Never with NEBULA_ITEM_FAR */
     NEBULA_ITEM_CATEGORY_SHIFT = 16,   /* bits 16-23: the item's category, NEBULA_CATEGORY_* */
     NEBULA_ITEM_CATEGORY_MASK = 0xFFu << 16,
 };
@@ -259,9 +278,10 @@ enum {
     NEBULA_CATEGORY_GAME_SHADOW = 127, /* a shadow the game draws itself: a drop shadow's volume and its fill, the
                                           player's alpha shadow, a shadow surface */
     NEBULA_CATEGORY_DRAW = 128, /* + the game's MR::DrawType (those under 128) */
+    NEBULA_CATEGORY_DRAW_PLAYER = NEBULA_CATEGORY_DRAW + 30, /* MR::DrawType_Player: the player's body */
 };
 
-/* A particle the particle material's shapes program draws (particle_shapes.hlsl, R4.4): five rows of four, in the world.
+/* A particle the particle material's shapes program draws (particle_shapes.hlsl, R4.4): eight rows of four, in the world.
    The program builds its shape from the camera of the picture drawn, by kind (`kind`'s low byte):
    - NEBULA_PARTICLE_WORLD: the material's quad (two, crossed) on the shape's planes, its corner `now + a x + b y + c z`
      (a, b, c the shape's matrix's columns, scaled).
@@ -272,7 +292,7 @@ enum {
    - NEBULA_PARTICLE_POINT: a point widened by c[0] lines of the 456-line picture (the draw's point scale).
    - NEBULA_PARTICLE_LINE: from now to a (a game frame ago: before and b), widened by c[0] lines (the line scale).
    - NEBULA_PARTICLE_STRIPE: a stripe's two corners now and a (before and b), joined to the next instance's as the old
-     strip's two triangles; c[0] their t.
+     strip's two triangles; c[0] their t, c[1] how many pieces the curve to the next one is cut into.
    Bits 8-9: the coordinates: the corner's own; NEBULA_PARTICLE_COORD_ROWS, the shape's animation at `frame`;
    NEBULA_PARTICLE_COORD_PROJECTION, the emitter's projection of the corner's place in the view. Colours
    R << 24 | G << 16 | B << 8 | A. */
@@ -285,7 +305,10 @@ enum NebulaParticleKind {
     NEBULA_PARTICLE_LINE = 5,
     NEBULA_PARTICLE_STRIPE = 6,
     NEBULA_PARTICLE_COORD_ROWS = 1u << 8,
-    NEBULA_PARTICLE_COORD_PROJECTION = 2u << 8
+    NEBULA_PARTICLE_COORD_PROJECTION = 2u << 8,
+    NEBULA_PARTICLE_STRIPE_FIRST = 1u << 10, /* no particle of the stripe is before this one */
+    NEBULA_PARTICLE_STRIPE_LAST = 1u << 11,  /* none is after the next one */
+    NEBULA_PARTICLE_IN_AIR = 1u << 12        /* a bubble's particle clear of every water (the tracer: a sphere over a sea) */
 };
 
 typedef struct NebulaParticleShape {
@@ -298,7 +321,16 @@ typedef struct NebulaParticleShape {
     float b[3];
     float frame;     /* NEBULA_PARTICLE_COORD_ROWS: the animation's frame */
     float c[3];
-    uint32_t reserved;
+    uint32_t colour_mode; /* the material's colour mode (particle.hlsl params.x) plus one; 0 not given. The shapes
+                             program does not read it: the tracer lights by an effect's particles in the colour they show */
+    /* a, b, c (a stripe's and a line's a and b aside), the colours and the frame a game frame ago: a picture between
+       two game frames shows the particle's size, turn, way, colours and coordinates between theirs. */
+    float a_before[3];
+    uint32_t prm_before;
+    float b_before[3];
+    uint32_t env_before;
+    float c_before[3];
+    float frame_before;
 } NebulaParticleShape;
 
 /* A glyph a NEBULA_ITEM_INSTANCES draw places (glyph_instances.hlsl, Ui::CharWriter's runs): three rows of four. Its
@@ -419,6 +451,7 @@ typedef enum NebulaPassKind {
    fade never switches it between two pictures (G10.15). */
 #define NEBULA_ITEM_FAR_NEAR_SHIFT 24u
 #define NEBULA_ITEM_FAR_NEAR_STEPS 12u
+#define NEBULA_ITEM_FADE_STEPS 16u
 
 /* draw.native (services/draw.md): what a native call is given, valid only during it (one struct with the mods'). */
 typedef LumaDrawNativeFrame NebulaFrame;
@@ -483,6 +516,7 @@ enum {
 enum {
     NEBULA_FRAME_HAS_SCENE = 1u << 1,  /* draws a 3D scene */
     NEBULA_FRAME_HOLD = 1u << 2,       /* nothing new to show: the picture shown stays */
+    NEBULA_FRAME_CAMERA_IN_WATER = 1u << 3, /* the scene's camera is inside a body of water (the game's water areas) */
 };
 
 /* Draws the game orders far to near at a camera (FRAME-MODEL 2.15, R7.2): a run of `entry_count` entries from
@@ -502,6 +536,46 @@ typedef struct NebulaFrameSortRun {
     uint32_t camera;
     uint32_t first_entry, entry_count;
 } NebulaFrameSortRun;
+
+/* A print pressed into a surface in the enhanced and traced looks (W4d: FootPrint), put on the surface before any light
+   reaches it (runtime/shaders/pbr/surface_decal_core.hlsli): `to_box`, rows of a 3x4 matrix taking a point of the scene
+   camera's eye space to the unit box (x across the print, y heel to toe, z out of the surface; inside where each is
+   within 1); `look`: x the share of the colour taken at the print's floor, y the roughness added there (negative:
+   smoother), z the dent's depth in units, w its strength (0 to 1). The original look records none. */
+#define NEBULA_SURFACE_DECALS_MOST 256u
+typedef struct NebulaSurfaceDecal {
+    float to_box[3][4];
+    float look[4];
+} NebulaSurfaceDecal;
+
+/* A body that moves through a water surface this step (RB-04, GAME-009: Game/Map/WaterContacts): the middle of its body
+   at the step before (`last`) and now (`now`), world space, and its radius, units. One whose sphere reaches both into
+   and out of the stage's water (MR::isInWater: the water areas and the oceans) is listed, the player not (the renderer
+   has him), nearest to the camera first, at most NEBULA_WATER_CONTACTS_MOST; a body just come is listed with `last`
+   one step's velocity back. Only a list made after a world step has any: none while the world is held. */
+#define NEBULA_WATER_CONTACTS_MOST 64u
+typedef struct NebulaWaterContact {
+    float last[3];
+    float now[3];
+    float radius;
+    uint32_t reserved;
+} NebulaWaterContact;
+
+/* A zone the stage holds in the chosen scenario, and the layers of it the game placed (RB-28: what a cooked record of a
+   zone's layer, a water body first, belongs to). `zone_hash`: FNV-1a (32 bits, offset 2166136261, prime 16777619) of
+   the zone's name as the stage's StageObjInfo names it (its archive, "HeavensDoorGalaxy"), ASCII letters lower-cased.
+   `layers`: bit i set when the zone's layer i was placed: 0 Common, 1 LayerA, 2 LayerB ... 16 LayerP ... 31 LayerAE
+   (the scenario's ScenarioData row for the zone, and Common). `zone_id`: the game's number of the zone (0 the stage
+   itself). `placement`: the zone's frame in the world, row-major 3x4, game units (the stage's own: identity). Set once
+   the scenario is chosen and kept until the stage ends: every list in between carries the same zones. */
+#define NEBULA_ZONES_MOST 64u
+typedef struct NebulaZoneLayers {
+    uint32_t zone_hash;
+    uint32_t layers;
+    int32_t zone_id;
+    uint32_t reserved;
+    float placement[3][4];
+} NebulaZoneLayers;
 
 /* The list. */
 typedef struct NebulaFrameList {
@@ -527,11 +601,18 @@ typedef struct NebulaFrameList {
     uint32_t camera_epoch;     /* the game's camera cuts so far: two lists with different ones blend nothing between them */
     float sky_up[3];           /* the player's up, unit length, in eye space of the scene's view */
     uint32_t sky_up_known;
+    /* A point of the still surface of the water the scene's camera is in (NEBULA_FRAME_CAMERA_IN_WATER) or a little over, and the
+       way out of the water there, unit length, world space; no way (all 0): no water by it. Where a picture passes the surface
+       (frame_core.h eye_in_water). */
+    float water_point[3];
+    float water_up[3];
     uint32_t game_frame;       /* set by the host: the game frame that made the list */
     /* Set by the renderer when it no longer reads this list: written with nebula_frame_list_release, read with
        nebula_frame_list_released (the game's other writes come before submit_frame). */
     volatile uint32_t released;
-    uint32_t reserved;
+    /* The steps the stage's world has moved since the stage began (luma::time::worldSteps): none while the pause menu, the
+       settings, a warning or a mod holds it. What the renderer moves by itself, the traced water, goes by it. */
+    uint32_t world_steps;
     const NebulaCall* native_calls; /* NEBULA_PASS_NATIVE's calls */
     uint32_t native_call_count;
     uint32_t reserved_native;
@@ -551,6 +632,26 @@ typedef struct NebulaFrameList {
     const NebulaFrameSortEntry* sort_entries; /* the sort runs' entries */
     const NebulaFrameSortRun* sort_runs;      /* draws ordered at a camera, in list order */
     uint32_t sort_entry_count, sort_run_count;
+    /* The step's screen effects for the enhanced and traced pictures' lens (W4b): what the original look draws with
+       copies of the frame, which those pictures take from their own light and depth (galaxy/render/pbr/hdr_post.h
+       post_lens_of). All zero in the original look. */
+    NebulaScreenLens screen_lens;
+    /* The step's decals on the scene's surfaces (W4d), in the scene camera's eye space; none in the original look. */
+    const NebulaSurfaceDecal* surface_decals;
+    uint32_t surface_decal_count;
+    uint32_t reserved_decals;
+    /* The bodies moving through the water at the step that made the list (NebulaWaterContact). */
+    const NebulaWaterContact* water_contacts;
+    uint32_t water_contact_count;
+    uint32_t reserved_contacts;
+    /* The stage's zones and their placed layers in this scenario (NebulaZoneLayers), none outside a stage. `scenario`:
+       the chosen scenario's number (1 the first; 0 none). `zones_stamp` moves only when the zones or the scenario do:
+       a reader keeps what it made of them while it stands. */
+    const NebulaZoneLayers* zones;
+    uint32_t zone_count;
+    uint32_t scenario;
+    uint32_t zones_stamp;
+    uint32_t reserved_zones;
 } NebulaFrameList;
 
 /* A pipeline: two programs named by their texts' hashes, or for a written shader NEBULA_PROGRAM_SITE | shader number << 1

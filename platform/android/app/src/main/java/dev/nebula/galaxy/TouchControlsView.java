@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy;
 
@@ -7,13 +8,19 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PorterDuff;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.os.SystemClock;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewParent;
 import android.view.WindowInsets;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -34,7 +41,7 @@ final class TouchControlsView extends View {
         /** The held buttons and the stick (-1..1, up positive) changed. */
         void onControls(int buttons, float stickX, float stickY);
 
-        /** A finger on the picture: 0 down, 1 moved, 2 up; x, y in pixels. */
+        /** A finger on the picture: 0 down, 1 moved, 2 up, 3 cancelled (no tap); x, y in pixels. */
         void onPointer(int action, int id, float x, float y);
 
         /** The game is on a pointer screen: only the stick's own circle is the stick. */
@@ -67,8 +74,8 @@ final class TouchControlsView extends View {
     private static final int HOME_BUTTON = 6;
     private static final int TWO_BUTTON = 9;
     // Places in a saved layout: the buttons', then these.
-    private static final int ITEM_STICK = 10;
-    private static final int ITEM_DPAD = 11;
+    static final int ITEM_STICK = 10;
+    static final int ITEM_DPAD = 11;
     private static final float SIZE_MIN = 0.4f;
     private static final float SIZE_MAX = 2.0f;
 
@@ -233,13 +240,15 @@ final class TouchControlsView extends View {
         home.x = corner ? buttons.get(TWO_BUTTON).x : homeX;
         home.y = corner ? buttons.get(TWO_BUTTON).y : homeY;
         if (corner && getWidth() > 0 && getHeight() > 0) {
-            // 8 canvas units clear of the game's own buttons.
+            // 8 canvas units clear of the game's own buttons. A unit of the layouts' square canvas (MR::getLayoutCanvasWidth):
+            // narrower than 16:9 the canvas is 16:9's 810.67 units across the screen's width (it grows taller), from 16:9
+            // up it is 456 down the screen's height (it grows wider).
             final float aspect = (float) getWidth() / getHeight();
-            final float unit = aspect < 4.0f / 3.0f ? getWidth() / 608.0f : getHeight() / 456.0f;
+            final float unit = aspect < 16.0f / 9.0f ? getWidth() / (608.0f * 4.0f / 3.0f) : getHeight() / 456.0f;
             final float gap = 8.0f * unit;
-            // The file card (FileInfo: 286 canvas units either side, its foot 110 under the canvas's top) spans a screen
-            // narrower than 16:9 at the top: HOME goes under its foot.
-            if (home.x - home.radius < getWidth() / 2.0f + 286.0f * unit) {
+            // The file card (FileInfo: 286 of the layout's authored units either side, each 4/3 of a canvas unit across,
+            // its foot 110 under the canvas's top) spans a screen narrower than 16:9 at the top: HOME goes under its foot.
+            if (home.x - home.radius < getWidth() / 2.0f + 286.0f * (4.0f / 3.0f) * unit) {
                 home.y = Math.max(home.y, 110.0f * unit + gap + home.radius);
             }
             // The save select's Quit and Settings hold the top corners: HOME goes under them.
@@ -396,6 +405,7 @@ final class TouchControlsView extends View {
             return;
         }
         collectOverlayRects();
+        accessibleMaybeChanged();
         final int width = getWidth();
         final int count = overlayRects.size();
         if (overlayPieces.length < count * 6) {
@@ -451,23 +461,8 @@ final class TouchControlsView extends View {
         return Math.max(0.55f, Math.min(1.1f, shortest / 400.0f));
     }
 
-    private void layoutControls(int width, int height) {
-        if (width <= 0 || height <= 0) {
-            return;
-        }
-        final String key = TouchLayouts.key(width, height, dp);
-        if (!key.equals(layoutKey)) {
-            if (arranging && layoutKey != null) {
-                layouts.save(layoutKey, layout);
-            }
-            layoutKey = key;
-            layout = layouts.load(key);
-            selected = -1;
-            layoutLoaded = true;
-        } else {
-            layoutLoaded = false;
-        }
-        scale = Float.isNaN(layout.size) ? startingSize(width, height) : layout.size;
+    // Every control at its own place for this screen, at the scale.
+    private void placeAtSize(int width, int height) {
         final float u = dp * scale;
         final float left = Math.max(safeLeft, 0) + 20 * dp;
         final float right = width - Math.max(safeRight, 0) - 20 * dp;
@@ -511,6 +506,45 @@ final class TouchControlsView extends View {
         stickRestY = bottom - stickRadius;
         dpadX = left + dpadRadius;
         dpadY = height > width ? stickRestY - stickRadius - dpadRadius - 28 * u : top + dpadRadius + 8 * u;
+    }
+
+    private boolean placesOverlap() {
+        for (int i = 0; i < TouchLayouts.ITEMS; ++i) {
+            for (int j = i + 1; j < TouchLayouts.ITEMS; ++j) {
+                if (!layout.moved(i) && !layout.moved(j)
+                        && Math.hypot(itemX(i) - itemX(j), itemY(i) - itemY(j)) < itemRadius(i) + itemRadius(j)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void layoutControls(int width, int height) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        final String key = TouchLayouts.key(width, height, dp);
+        if (!key.equals(layoutKey)) {
+            if (arranging && layoutKey != null) {
+                layouts.save(layoutKey, layout);
+            }
+            layoutKey = key;
+            layout = layouts.load(key);
+            selected = -1;
+            layoutLoaded = true;
+        } else {
+            layoutLoaded = false;
+        }
+        // The size asked for, or as near it as the controls at their own places stand clear of each other (two the player
+        // put on each other are theirs): on a small phone the largest sizes had C over 2, or upright B and Z over the stick.
+        scale = Float.isNaN(layout.size) ? startingSize(width, height) : layout.size;
+        placeAtSize(width, height);
+        while (scale > SIZE_MIN && placesOverlap()) {
+            scale = Math.max(SIZE_MIN, scale - 0.02f);
+            placeAtSize(width, height);
+        }
+        final float u = dp * scale;
         stickZoneRight = width * 0.46f;
         stickZoneTop = dpadY + dpadRadius + 12 * u;
         text.setTextSize(20 * u);
@@ -715,13 +749,13 @@ final class TouchControlsView extends View {
             if (id == dragPointer) {
                 dragPointer = -1;
             } else {
-                up(id, event.getX(index), event.getY(index));
+                up(id, event.getX(index), event.getY(index), false);
             }
             return;
         case MotionEvent.ACTION_CANCEL:
             dragPointer = -1;
             for (int i = 0; i < event.getPointerCount(); ++i) {
-                up(event.getPointerId(i), event.getX(i), event.getY(i));
+                up(event.getPointerId(i), event.getX(i), event.getY(i), true);
             }
             return;
         default:
@@ -763,6 +797,206 @@ final class TouchControlsView extends View {
         place(button, (float) (centre.x + reach * Math.cos(angle)), (float) (centre.y - reach * Math.sin(angle)), radius);
     }
 
+    // What a screen reader is told (C-35). The game draws every control, so each is a virtual view of this one, by its
+    // place in a saved layout (the ten buttons, ITEM_STICK, ITEM_DPAD): its name in the player's language, its circle's
+    // bounds. With TalkBack on, a double tap on the focused button presses it (ACTION_CLICK, for CLICK_MS), and TalkBack's
+    // double tap and hold reaches this view as a held touch on it, so the stick and a held button still play. (No app may
+    // ask TalkBack to pass touches straight through: only an accessibility service sets that region.)
+    private static final int NODE_HOST = AccessibilityNodeProvider.HOST_VIEW_ID;
+    private static final long CLICK_MS = 150;
+    private int hoveredNode = NODE_HOST;
+    private int focusedNode = NODE_HOST;
+    private long accessibleSignature;
+    private int clickBits;
+    private AccessibilityNodeProvider accessibleNodes;
+
+    /** Whether item `id` is on screen now: as collectOverlayRects draws them. */
+    private boolean accessibleShown(int id) {
+        if (id < 0 || id >= TouchLayouts.ITEMS || (!arranging && !shown)) {
+            return false;
+        }
+        return !pointerScreen || arranging || id == HOME_BUTTON;
+    }
+
+    private String accessibleName(int id) {
+        final Context c = getContext();
+        if (id == ITEM_STICK) {
+            return c.getString(R.string.TouchStick);
+        }
+        if (id == ITEM_DPAD) {
+            return c.getString(R.string.TouchDpad);
+        }
+        final int bit = buttons.get(id).bit;
+        return bit == SHAKE ? c.getString(R.string.TouchShake) : bit == MINUS ? c.getString(R.string.TouchMinus)
+                : bit == PLUS ? c.getString(R.string.TouchPlus) : bit == HOME ? c.getString(R.string.TouchHome)
+                : c.getString(R.string.TouchButton, buttons.get(id).label);
+    }
+
+    private boolean accessibilityOn() {
+        final AccessibilityManager manager = (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
+        return manager != null && manager.isEnabled();
+    }
+
+    @Override
+    public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+        if (accessibleNodes == null) {
+            accessibleNodes = new AccessibilityNodeProvider() {
+                @Override
+                public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
+                    return accessibleNode(id);
+                }
+
+                @Override
+                public boolean performAction(int id, int action, android.os.Bundle arguments) {
+                    return accessibleAction(id, action);
+                }
+            };
+        }
+        return accessibleNodes;
+    }
+
+    private AccessibilityNodeInfo accessibleNode(int id) {
+        if (id == NODE_HOST) {
+            final AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(this);
+            onInitializeAccessibilityNodeInfo(info);
+            info.setContentDescription(getContext().getString(R.string.TouchControlsName));
+            for (int i = 0; i < TouchLayouts.ITEMS; ++i) {
+                if (accessibleShown(i)) {
+                    info.addChild(this, i);
+                }
+            }
+            return info;
+        }
+        if (!accessibleShown(id)) {
+            return null;
+        }
+        final AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(this, id);
+        final boolean button = id < buttons.size();
+        info.setPackageName(getContext().getPackageName());
+        info.setClassName(button ? "android.widget.Button" : View.class.getName());
+        info.setParent(this);
+        info.setSource(this, id);
+        info.setContentDescription(accessibleName(id));
+        info.setEnabled(true);
+        info.setVisibleToUser(true);
+        final float x = itemX(id), y = itemY(id), r = itemRadius(id);
+        final Rect bounds = new Rect((int) Math.floor(x - r), (int) Math.floor(y - r), (int) Math.ceil(x + r), (int) Math.ceil(y + r));
+        info.setBoundsInParent(bounds);
+        final int[] at = new int[2];
+        getLocationOnScreen(at);
+        bounds.offset(at[0], at[1]);
+        info.setBoundsInScreen(bounds);
+        info.setAccessibilityFocused(focusedNode == id);
+        info.addAction(focusedNode == id ? AccessibilityNodeInfo.AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                : AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
+        if (button && !arranging) {
+            info.setClickable(true);
+            info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+        }
+        return info;
+    }
+
+    private boolean accessibleAction(int id, int action) {
+        if (id == NODE_HOST) {
+            return performAccessibilityAction(action, null);
+        }
+        if (!accessibleShown(id)) {
+            return false;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) {
+            if (focusedNode == id) {
+                return false;
+            }
+            if (focusedNode != NODE_HOST) {
+                sendNodeEvent(focusedNode, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+            }
+            focusedNode = id;
+            sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS) {
+            if (focusedNode != id) {
+                return false;
+            }
+            focusedNode = NODE_HOST;
+            sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+            return true;
+        }
+        if (action == AccessibilityNodeInfo.ACTION_CLICK && id < buttons.size() && !arranging) {
+            final int bit = buttons.get(id).bit;
+            clickBits |= bit;
+            recompute();
+            postDelayed(() -> {
+                clickBits &= ~bit;
+                recompute();
+            }, CLICK_MS);
+            sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_CLICKED);
+            return true;
+        }
+        return false;
+    }
+
+    private void sendNodeEvent(int id, int type) {
+        final ViewParent parent = getParent();
+        if (parent == null || !accessibilityOn()) {
+            return;
+        }
+        final AccessibilityEvent event = AccessibilityEvent.obtain(type);
+        event.setPackageName(getContext().getPackageName());
+        event.setClassName(id < buttons.size() ? "android.widget.Button" : View.class.getName());
+        event.setContentDescription(accessibleName(id));
+        event.setEnabled(true);
+        event.setSource(this, id);
+        parent.requestSendAccessibilityEvent(this, event);
+    }
+
+    // Touch exploration (TalkBack before a control asks for its touches): a finger moving over a control names it.
+    @Override
+    protected boolean dispatchHoverEvent(MotionEvent event) {
+        final AccessibilityManager manager = (AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (manager == null || !manager.isTouchExplorationEnabled()) {
+            return super.dispatchHoverEvent(event);
+        }
+        int id = NODE_HOST;
+        if (event.getActionMasked() != MotionEvent.ACTION_HOVER_EXIT) {
+            final int item = itemAt(event.getX(), event.getY());
+            id = accessibleShown(item) ? item : NODE_HOST;
+        }
+        if (id != hoveredNode) {
+            final int was = hoveredNode;
+            hoveredNode = id;
+            if (was != NODE_HOST) {
+                sendNodeEvent(was, AccessibilityEvent.TYPE_VIEW_HOVER_EXIT);
+            }
+            if (id != NODE_HOST) {
+                sendNodeEvent(id, AccessibilityEvent.TYPE_VIEW_HOVER_ENTER);
+            }
+        }
+        return id != NODE_HOST || super.dispatchHoverEvent(event);
+    }
+
+    // After the overlay is collected: a screen reader hears of controls that came, went or moved.
+    private void accessibleMaybeChanged() {
+        long signature = arranging ? 1 : 0;
+        for (int i = 0; i < TouchLayouts.ITEMS; ++i) {
+            if (accessibleShown(i)) {
+                signature = signature * 1000003L + i * 7919L + Math.round(itemX(i)) * 31L + Math.round(itemY(i)) * 17L
+                        + Math.round(itemRadius(i));
+            }
+        }
+        if (signature == accessibleSignature) {
+            return;
+        }
+        accessibleSignature = signature;
+        if (focusedNode != NODE_HOST && !accessibleShown(focusedNode)) {
+            focusedNode = NODE_HOST;
+        }
+        final ViewParent parent = getParent();
+        if (parent != null && accessibilityOn()) {
+            parent.notifySubtreeAccessibilityStateChanged(this, this, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+        }
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (arranging) {
@@ -789,12 +1023,12 @@ final class TouchControlsView extends View {
         case MotionEvent.ACTION_UP:
         case MotionEvent.ACTION_POINTER_UP: {
             final int index = event.getActionIndex();
-            up(event.getPointerId(index), event.getX(index), event.getY(index));
+            up(event.getPointerId(index), event.getX(index), event.getY(index), false);
             break;
         }
         case MotionEvent.ACTION_CANCEL:
             for (int i = 0; i < event.getPointerCount(); ++i) {
-                up(event.getPointerId(i), event.getX(i), event.getY(i));
+                up(event.getPointerId(i), event.getX(i), event.getY(i), true);
             }
             break;
         default:
@@ -852,14 +1086,16 @@ final class TouchControlsView extends View {
         update(id, x, y);
     }
 
-    private void up(int id, float x, float y) {
+    // A finger lifted, or taken back by the system (cancelled: a call, a system gesture): a cancelled one on the
+    // picture is no tap, action 3 (nativePointer).
+    private void up(int id, float x, float y, boolean cancelled) {
         final int target = id >= 0 && id < MAX_POINTERS ? targets[id] : TARGET_NONE;
         if (target == TARGET_NONE) {
             return;
         }
         targets[id] = TARGET_NONE;
         if (target == TARGET_POINTER) {
-            listener.onPointer(2, id, x, y);
+            listener.onPointer(cancelled ? 3 : 2, id, x, y);
             return;
         }
         pointerBits[id] = 0;
@@ -907,7 +1143,7 @@ final class TouchControlsView extends View {
     }
 
     private void recompute() {
-        int bits = 0;
+        int bits = clickBits;
         for (int held : pointerBits) {
             bits |= held;
         }

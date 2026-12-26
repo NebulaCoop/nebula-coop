@@ -1,6 +1,7 @@
 #include "Game/Screen/StaffRoll.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/LiveActor/Nerve.hpp"
+#include "Game/Scene/GameSceneFunction.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
 #include "Game/Screen/InformationMessage.hpp"
 #include "Game/System/GameSequenceFunction.hpp"
@@ -40,8 +41,8 @@ namespace {
     };
 
     static const StaffRollParam sStaffRollParamTable[] = {
-        // Jp, Us, Eu
-        {0.8f, 0.5f, 27.5f, 36.0f},  {0.8f, 0.5f, 24.5f, 29.5f}, {0.8f, 0.5f, 23.5f, 30.5f},
+        // Jp, Us, Eu, Kr
+        {0.8f, 0.5f, 27.5f, 36.0f},  {0.8f, 0.5f, 24.5f, 29.5f}, {0.8f, 0.5f, 23.5f, 30.5f}, {0.8f, 0.5f, 24.0f, 30.5f},
     };
     static const PictureTiming sPictureTimingTable[] = {
         {1100, 0, 2, 0},   {1900, 0, 2, 1},   {2000, 1, 1, 0},   {2800, 1, 1, 1},   {2900, 2, 0, 0},   {3700, 2, 0, 1},   {3800, 3, 3, 0},
@@ -113,6 +114,10 @@ namespace {
             return &::sStaffRollParamTable[2];
         }
 
+        if (MR::isEqualString(pRegionPrefix, "Kr")) {
+            return &::sStaffRollParamTable[3];
+        }
+
         // A region the table lacks rolls as the US one (every caller reads the answer).
         return &::sStaffRollParamTable[1];
     }
@@ -156,8 +161,24 @@ namespace NrvStaffRollPicture {
     NEW_NERVE(StaffRollPictureNrvWork, StaffRollPicture, Work);
 };  // namespace NrvStaffRollPicture
 
+void StaffRollMusic::start() {
+    mPlace = 0;
+    mPlayed = MR::getStageBgmPlayedSteps();
+}
+
+s32 StaffRollMusic::step() {
+    const s32 played = MR::getStageBgmPlayedSteps();
+    if (played < 0) {
+        mPlace++;
+    } else if (mPlayed >= 0) {
+        mPlace += played - mPlayed;
+    }
+    mPlayed = played;
+    return mPlace;
+}
+
 StaffRollPicture::StaffRollPicture(const char* pName)
-    : LayoutActor(pName, true), mReplaceTexture(), mMusicAtStart(0), mMusicTaken(-1) {
+    : LayoutActor(pName, true), mReplaceTexture(), mMusic(), mMusicTaken(-1) {
     lumacore::setClass(this, lumacore::kClassId< StaffRollPicture >);
 }
 
@@ -175,13 +196,12 @@ void StaffRollPicture::init(const TableIter& /*rIter*/) {
 
 // The pictures placed from the music (P-206): a timing is the music's steps from the first step the pictures work.
 void StaffRollPicture::exeWork() {
-    const s32 music = MR::getStageBgmPlayedSteps();
     if (MR::isFirstStep(this)) {
-        mMusicAtStart = music;
+        mMusic.start();
         mMusicTaken = -1;
     }
-    const s32 now = music - mMusicAtStart;
-    if (music < 0 || now <= mMusicTaken) {
+    const s32 now = MR::isFirstStep(this) ? 0 : mMusic.step();
+    if (now <= mMusicTaken) {
         return;
     }
     const s32 from = mMusicTaken;
@@ -270,7 +290,7 @@ namespace NrvStaffRoll {
 
 StaffRoll::StaffRoll(const char* pName)
     : LayoutActor(pName, true), mInfo(), mLine(), mLineNum(), mLineRoom(), mPicture(), mMsg(), mMsgLineNum(), mMsgLine(), mTitleLogoPos(0.0f, 0.0f), mEndLogoPos(0.0f, 0.0f),
-      mLineStep(-1), mBgmFrame() {
+      mLineStep(-1), mMusic() {
     lumacore::setClass(this, lumacore::kClassId< StaffRoll >);
 }
 
@@ -359,18 +379,19 @@ void StaffRoll::exePrepareBgm() {
         MR::startStageBGM("STM_STAFF_ROLL", true);
     }
 
-    if (!MR::isPreparedStageBgm()) {
+    if (!MR::isPreparedStageBgm() && !MR::isStageBgmGone()) {
         return;
     }
 
     if (MR::isGreaterStep(this, ::sStepForTitleLogoAppear)) {
         MR::unlockStageBGM();
-        mBgmFrame = MR::getStageBgmPlayedSteps();
+        mMusic.start();
         setNerve(GET_NERVE(StaffRoll, StaffRollNrvTitleLogoAppear));
     }
 }
 
 void StaffRoll::exeTitleLogoAppear() {
+    mMusic.step();
     if (MR::isFirstStep(this)) {
         MR::showPane(this, ::cPaneNameTitleLogo);
         MR::startPaneAnim(this, ::cPaneNameTitleLogo, "TitleLogoAppear", 0);
@@ -382,6 +403,7 @@ void StaffRoll::exeTitleLogoAppear() {
 }
 
 void StaffRoll::exeTitleLogoScroll() {
+    mMusic.step();
     if (MR::isFirstStep(this)) {
         MR::startPaneAnim(this, ::cPaneNameTitleLogo, "TitleLogoWait", 0);
         mPicture->appear();
@@ -402,8 +424,7 @@ void StaffRoll::exeLineScroll() {
     s32 hasRemainder = MR::mod(screenHeight - ::sEndLogoPosY, pParam->mScrollSpeed) != 0.0f;
     s32 scrollSteps = (MR::getScreenHeight() - ::sEndLogoPosY) / ::getStaffRollParam()->mScrollSpeed;
     // The end logo from the music's place (P-206): its steps played since it was let go.
-    const s32 music = MR::getStageBgmPlayedSteps() - mBgmFrame;
-    if (music >= 14211 - (hasRemainder + scrollSteps)) {
+    if (mMusic.step() >= 14211 - (hasRemainder + scrollSteps)) {
         setNerve(GET_NERVE(StaffRoll, StaffRollNrvEndLogoScroll));
     }
 }
@@ -717,6 +738,18 @@ StaffRollLine* StaffRoll::addLineLayout() {
 namespace MR {
     StaffRoll* getStaffRoll() {
         return MR::getSceneObj< StaffRoll >(SceneObj_StaffRoll);
+    }
+
+    bool startStaffRoll() {
+        if (!MR::isExistSceneObj(SceneObj_StaffRoll)) {
+            return false;
+        }
+        GameSceneFunction::requestStaffRoll();
+        MR::deactivateDefaultGameLayout();
+        MR::offPlayerControl();
+        MR::openWipeFade();
+        getStaffRoll()->appear();
+        return true;
     }
 };  // namespace MR
 

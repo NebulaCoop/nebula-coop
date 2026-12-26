@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/host_extension.h"
 #include "galaxy/path_text.h"
@@ -7,7 +8,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <cctype>
 #include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,6 +22,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "galaxy/windows_paths.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -32,6 +38,7 @@ std::array<NebulaHostExtension, kMostExtensions> g_extensions{};
 std::size_t g_count = 0u;
 std::uint32_t g_flags = 0u;
 bool g_controls = false;
+bool g_devices = false;
 bool g_pictures = false;
 bool g_sound = false;
 bool g_motor = false;              // an extension takes the motor (NEBULA_EXT_CONTROLS_PAD and `motor`)
@@ -39,6 +46,9 @@ std::uint8_t g_motor_given = 0u;   // the strength it was last given
 std::uint32_t g_vram_budget_mb = 0u;
 std::uint32_t g_disc_read_delay_us = 0u;
 std::uint32_t g_read_ahead_delay_steps = 0u;
+// The ends of the names an extension makes unreadable (NebulaHostExtension.unreadable_files), in small letters; set while
+// extensions attach, before any read, then only read.
+std::vector<std::string> g_unreadable;
 std::uint32_t g_save_write_delay_us = 0u;
 std::uint32_t g_worker_threads = 0u;
 std::uint32_t g_device_rebuild_delay_ms = 0u;
@@ -46,8 +56,8 @@ std::uint32_t g_run_all = 0u;
 
 void* load_library(const std::filesystem::path& file, std::string& error) {
 #if defined(_WIN32)
-    // Its own folder first for what it loads, as a mod plugin's.
-    HMODULE library = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    // Its own folder first for what it loads, as a mod plugin's; a path of any length (library_path).
+    HMODULE library = LoadLibraryExW(::galaxy::windows::library_path(file.wstring()).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (library == nullptr) {
         error = "it did not load (error " + std::to_string(GetLastError()) + ")";
     }
@@ -120,6 +130,7 @@ bool attach(std::span<const std::filesystem::path> files, const NebulaHostForExt
         g_extensions[g_count++] = kept;
         g_flags |= kept.flags;
         g_controls = g_controls || kept.controls != nullptr;
+        g_devices = g_devices || kept.devices != nullptr;
         g_pictures = g_pictures || kept.picture_path != nullptr;
         g_sound = g_sound || kept.sound != nullptr;
         g_motor = g_motor || ((kept.flags & NEBULA_EXT_CONTROLS_PAD) != 0u && kept.motor != nullptr);
@@ -128,6 +139,16 @@ bool attach(std::span<const std::filesystem::path> files, const NebulaHostForExt
         }
         g_disc_read_delay_us = std::max(g_disc_read_delay_us, kept.disc_read_delay_us);
         g_read_ahead_delay_steps = std::max(g_read_ahead_delay_steps, kept.read_ahead_delay_steps);
+        if (kept.unreadable_files != nullptr) {  // zero when the extension's struct ends before it
+            std::string_view list(kept.unreadable_files);
+            while (!list.empty()) {
+                const std::size_t cut = list.find(';');
+                std::string end(list.substr(0, cut));
+                std::transform(end.begin(), end.end(), end.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (!end.empty()) g_unreadable.push_back(std::move(end));
+                list = cut == std::string_view::npos ? std::string_view{} : list.substr(cut + 1u);
+            }
+        }
         g_save_write_delay_us = std::max(g_save_write_delay_us, kept.save_write_delay_us);
         if (kept.worker_threads != 0u && (g_worker_threads == 0u || kept.worker_threads < g_worker_threads)) {
             g_worker_threads = kept.worker_threads;
@@ -156,6 +177,20 @@ std::uint32_t disc_read_delay_us() noexcept {
 
 std::uint32_t read_ahead_delay_steps() noexcept {
     return g_read_ahead_delay_steps;
+}
+
+bool unreadable(const char* name) noexcept {
+    if (g_unreadable.empty() || name == nullptr) return false;
+    const std::size_t length = std::strlen(name);
+    for (const std::string& end : g_unreadable) {
+        if (end.size() > length) continue;
+        bool same = true;
+        for (std::size_t i = 0; i < end.size() && same; ++i) {
+            same = static_cast<char>(std::tolower(static_cast<unsigned char>(name[length - end.size() + i]))) == end[i];
+        }
+        if (same) return true;
+    }
+    return false;
 }
 
 std::uint32_t save_write_delay_us() noexcept {
@@ -287,6 +322,28 @@ bool controls(const NebulaExtensionFrame& frame, NebulaExtensionControls& contro
         }
     }
     return true;
+}
+
+bool devices(const NebulaExtensionFrame& frame, NebulaExtensionDevices& devices) noexcept {
+    devices = {};
+    if (!g_devices) {
+        return false;
+    }
+    for (std::size_t i = 0; i < g_count; ++i) {
+        if (g_extensions[i].devices != nullptr && g_extensions[i].devices(g_extensions[i].user, &frame, &devices) != 0u) {
+            return true;
+        }
+        devices = {};
+    }
+    return false;
+}
+
+void pad_motor(std::uint32_t number, std::uint8_t strength) noexcept {
+    for (std::size_t i = 0; i < g_count; ++i) {
+        if (g_extensions[i].devices != nullptr && g_extensions[i].pad_motor != nullptr) {
+            g_extensions[i].pad_motor(g_extensions[i].user, number, strength);
+        }
+    }
 }
 
 bool keeps_pictures() noexcept {

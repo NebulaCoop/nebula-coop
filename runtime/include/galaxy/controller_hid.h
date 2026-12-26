@@ -29,6 +29,8 @@ inline constexpr std::size_t kMaxHidPads = 256;
 
 struct HidPadState {
     bool connected = false;
+    // A report has been read: until then there is nothing to play with (a raw stick's 0 is its far corner).
+    bool reported = false;
     input::ControlScheme scheme = input::ControlScheme::SwitchPro;
     input::switch_hid::DecodedState decoded{};
     // Switch sticks are raw and calibrated here; the other families arrive
@@ -37,6 +39,10 @@ struct HidPadState {
     input::switch_hid::StickCal right{};
     // Every button down in a report since the last consuming read (P-075); read_hid_pads adds them to decoded.buttons.
     std::uint32_t pressed = 0;
+    // CT7: the triggers (left, right) since the last consuming read: pulled at all (digital triggers) and their deepest
+    // pull (normalised pads, 0..1); apply_trigger_latch adds them to decoded.
+    std::array<bool, 2> trigger_pulled{};
+    std::array<float, 2> trigger_peak{};
     // Motion shake held until this steady-clock microsecond (0: none).
     std::uint64_t shake_until_us = 0;
     // Pointer movement from the gyro since the previous consuming read
@@ -63,6 +69,35 @@ struct HidPadState {
     // Worker slot of this controller.
     std::uint32_t slot = 0;
 };
+
+// One report into the state the game reads: what is down now, and every press and trigger pull since the last consuming read
+// (P-075, CT7: one made and let go between two reads is there for the next; the reader's own threshold sees a trigger's
+// deepest pull). A pad that reports 1000 times a second loses none of them to a game that reads 60 times.
+inline void keep_hid_report(HidPadState& state, const input::switch_hid::DecodedState& decoded) noexcept {
+    state.decoded = decoded;
+    state.pressed |= decoded.buttons;
+    state.trigger_pulled[0] = state.trigger_pulled[0] || decoded.left_trigger;
+    state.trigger_pulled[1] = state.trigger_pulled[1] || decoded.right_trigger;
+    if (decoded.normalized) {
+        const float left = decoded.axes[static_cast<std::size_t>(input::PadAxis::LeftTrigger)];
+        const float right = decoded.axes[static_cast<std::size_t>(input::PadAxis::RightTrigger)];
+        state.trigger_peak[0] = state.trigger_peak[0] > left ? state.trigger_peak[0] : left;
+        state.trigger_peak[1] = state.trigger_peak[1] > right ? state.trigger_peak[1] : right;
+    }
+}
+
+// CT7: a pad's latched triggers into its decoded state: a digital trigger pulled since the last read is pulled, a
+// normalised trigger reads at least its deepest pull since then (a tap shorter than a step is not lost).
+inline void apply_trigger_latch(HidPadState& state) noexcept {
+    state.decoded.left_trigger = state.decoded.left_trigger || state.trigger_pulled[0];
+    state.decoded.right_trigger = state.decoded.right_trigger || state.trigger_pulled[1];
+    if (state.decoded.normalized) {
+        float& left = state.decoded.axes[static_cast<std::size_t>(input::PadAxis::LeftTrigger)];
+        float& right = state.decoded.axes[static_cast<std::size_t>(input::PadAxis::RightTrigger)];
+        left = left > state.trigger_peak[0] ? left : state.trigger_peak[0];
+        right = right > state.trigger_peak[1] ? right : state.trigger_peak[1];
+    }
+}
 
 // Vibration: the game's rumble strength (rumble.h) at the controller in use.
 // The game thread publishes the game's state with every
@@ -93,15 +128,43 @@ void stop_all_rumble() noexcept;
 
 // Starts the worker on first use; later calls are free.
 void ensure_controller_hid_started() noexcept;
-// Replaces `out` with every connected pad; `consume_gyro` clears the gyro and
-// touch accumulators. Returns the number written. Never blocks on device I/O.
-std::size_t read_hid_pads(std::vector<HidPadState>& out, bool consume_gyro) noexcept;
+// How the pads are read.
+enum class HidRead : std::uint8_t {
+    Take,     // with every press, trigger pull and movement since the last taking read, which start again
+    Restart,  // the first one after a time not read (another window was in front): what was kept meanwhile is dropped
+    Look,     // as they are in their last reports; nothing is taken
+};
+// One pad read so: the state to play with; `kept` starts again where `how` takes.
+[[nodiscard]] inline HidPadState read_hid_pad(HidPadState& kept, HidRead how) noexcept {
+    const auto clear = [&kept] {
+        kept.pressed = 0u;
+        kept.trigger_pulled = {};
+        kept.trigger_peak = {};
+        kept.gyro_x = 0.0f;
+        kept.gyro_y = 0.0f;
+        kept.touch_dx = 0.0f;
+        kept.touch_dy = 0.0f;
+    };
+    if (how == HidRead::Restart) clear();
+    HidPadState read = kept;
+    if (how == HidRead::Take) {
+        // A press that came and went between two reads is down for this one (P-075); a trigger pulled meanwhile too (CT7).
+        read.decoded.buttons |= kept.pressed;
+        apply_trigger_latch(read);
+        clear();
+    }
+    return read;
+}
+// Replaces `out` with every pad that has sent a report. Returns the number written. Never blocks on device I/O.
+std::size_t read_hid_pads(std::vector<HidPadState>& out, HidRead how) noexcept;
 // Steady-clock microseconds, the time base of shake_until_us.
 [[nodiscard]] std::uint64_t controller_hid_now_us() noexcept;
 
 // The HID controllers attached now, by model name (settings UI, button icons). With the worker running these are its
 // devices and slots; without it, the presence thread's list (made at its start and at each device change), numbered in
 // order. Never enumerates or opens a device on the caller's thread.
+// The battery of the controller in an XInput slot, as the presence thread last read it.
+[[nodiscard]] input::PadBattery xinput_battery(std::uint32_t slot) noexcept;
 std::size_t hid_controllers(std::span<input::ControllerInfo> out) noexcept;
 
 // XInput user slots with a controller (bit per slot), as the presence thread last found them: it asks every slot every
@@ -135,5 +198,13 @@ void set_joycon_pairing(bool on) noexcept;
                                                            std::span<const std::uint16_t> products);
 // A hidden start (launch_args.h started_hidden, a test): it drives no motor and takes no Wii Remote.
 [[nodiscard]] bool hidden_test_session() noexcept;
+
+#if defined(_WIN32)
+namespace detail {
+// Tests: before the worker starts, the one controller it is to have: `reader` (a HANDLE opened for overlapped reads and writes,
+// taken over) gives a DualSense's USB reports. No controller of the computer's is listed, opened or written to.
+void set_only_hid_pad_for_tests(void* reader) noexcept;
+}  // namespace detail
+#endif
 
 }  // namespace galaxy::host

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy
 
@@ -40,6 +41,12 @@ class LauncherActivity : ComponentActivity() {
         // A DolphinBar plugged in (the manifest's USB filter): its permission is granted by now. A running game takes
         // the bar itself (WiimoteUsb), so the game stays in front.
         if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED && (!isTaskRoot || SaveTransfer.gameRunning(this))) {
+            finish()
+            return
+        }
+        // A Home screen shortcut (DirectLaunch): straight into the game when it is set up; else setup, as the icon would.
+        // An import under way keeps the game closed: the launcher shows, and says why.
+        if (savedInstanceState == null && intent?.action == DirectLaunch.ACTION && model.install != null && model.launchGame(this)) {
             finish()
             return
         }

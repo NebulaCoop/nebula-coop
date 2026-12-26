@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "galaxy/ui/settings_model.h"
@@ -37,10 +38,16 @@ void save_import_step(SaveImportTargets& targets, unsigned file, int delta);
 
 struct GeneralPageState {
     ButtonIcons auto_icons = ButtonIcons::Game;
-    GameLanguage display_language = "English";
-    std::vector<GameLanguage> languages;
+    // LANGUAGE: the column Nebula's texts would be in with these settings, and what the settings that run say.
+    std::string_view column = "UsEnglish";
     GameLanguage saved_language;  // empty: Auto
-    GameLanguage resolved_saved_language = "English";
+    std::string_view saved_column = "UsEnglish";
+    // The columns the row offers, in kTextLanguages' order: those the disc's fonts draw (text_language_drawn). Empty: all.
+    std::vector<std::string_view> drawn_columns;
+    std::string language_help;  // which language the story is in, in the played language already
+    // STORY LANGUAGE: the languages the game's data has, and "Auto (English)" in the played language.
+    std::vector<GameLanguage> story_languages;
+    std::string story_auto;
     std::string mii_status;
     bool choosing_miis = false;
     int mii_count = 0;
@@ -49,6 +56,7 @@ struct GeneralPageState {
     bool discord_offered = false;     // Discord's desktop IPC exists here (galaxy::discord::supported)
     // SAVES: where the game has a save folder (save_transfer).
     bool saves_offered = false;
+    bool saves_of_mod = false;  // the save in play is a mod's own: export and import act on it, and say so
     SavesStep saves_step = SavesStep::Idle;
     bool saves_replace = false;      // Confirm: the import replaces a save that is there
     std::string saves_import_status;  // the last import's result, shown as the row's help

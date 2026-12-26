@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // TextureStore's Metal side (texture_backend_mtl.h).
 #include "galaxy/render/gpu_texture_backend.h"
@@ -28,8 +29,10 @@ id<MTLDevice> device() noexcept {
 mtl::Format format_of(TexelFormat format) noexcept {
     return format == TexelFormat::R8    ? mtl::Format::R8
            : format == TexelFormat::Rg8 ? mtl::Format::Rg8
+           : format == TexelFormat::R16 ? mtl::Format::R16
            : format == TexelFormat::Bc1 ? mtl::Format::Bc1
            : format == TexelFormat::Astc4x4 ? mtl::Format::Astc4x4
+           : format == TexelFormat::Bc7 ? mtl::Format::Bc7
                                         : mtl::Format::Rgba8;
 }
 
@@ -70,7 +73,9 @@ bool TextureBackend::initialize(gpu::Device*, std::uint32_t view_capacity) {
     loose_.clear();
     array_.reset();
     array_slots_ = 0u;
-    if (context.caps().texture_arrays) {
+    // The draws' array, or the tracer's alone where the draws bind tables (texture_backend_mtl.h).
+    draws_read_array_ = context.caps().texture_arrays;
+    if (context.caps().texture_arrays || context.caps().argument_buffers_tier2) {
         const std::uint32_t slots = std::max(view_capacity + 2u, kFirstArraySlots);
         array_ = context.create_buffer(std::uint64_t{slots} * 8u, mtl::Storage::Shared, "texture array");
         if (!array_) {
@@ -81,7 +86,9 @@ bool TextureBackend::initialize(gpu::Device*, std::uint32_t view_capacity) {
         std::fill(ids, ids + slots, null_id_);
     }
     std::fprintf(stderr, "[textures] %s; uploads: staged copies\n",
-                 array_ ? "one array of every texture (resource ids)" : "a table of sixteen a draw");
+                 draws_read_array_ ? "one array of every texture (resource ids)"
+                 : array_          ? "a table of sixteen a draw; the array of every texture for the tracer"
+                                   : "a table of sixteen a draw");
     return true;
 }
 
@@ -89,6 +96,7 @@ void TextureBackend::shutdown() {
     views_.clear();
     loose_.clear();
     array_.reset();
+    draws_read_array_ = false;
     array_slots_ = 0u;
     null_texture_.reset();
     null_view_ = nullptr;
@@ -125,9 +133,15 @@ void TextureBackend::write_view(std::uint32_t index, mtl::Texture* texture, unsi
     views_[index] = texture->view();
     if (texture->heap != nullptr) {
         loose_.erase(index);
+        if (open_pass_ != nullptr && draws_read_array_) {
+            // The open pass named the heaps there were when it began; this one may be a load worker's, made since. Named here,
+            // by the thread that records the pass, before any draw of it can read the slot (an encoder takes one thread's
+            // calls; named again where the pass had it already, which Metal allows).
+            [(__bridge id<MTLRenderCommandEncoder>)open_pass_ useHeap:(__bridge id<MTLHeap>)texture->heap stages:MTLRenderStageFragment];
+        }
     } else {
         loose_[index] = views_[index];
-        if (open_pass_ != nullptr && array_) {
+        if (open_pass_ != nullptr && draws_read_array_) {
             [(__bridge id<MTLRenderCommandEncoder>)open_pass_ useResource:(__bridge id<MTLTexture>)views_[index]
                                                                     usage:MTLResourceUsageRead
                                                                    stages:MTLRenderStageFragment];
@@ -141,7 +155,7 @@ void TextureBackend::write_view(std::uint32_t index, mtl::Object texture) {
     views_[index] = texture;
     if (texture != nullptr) {
         loose_[index] = texture;
-        if (open_pass_ != nullptr && array_) {
+        if (open_pass_ != nullptr && draws_read_array_) {
             id<MTLTexture> const view = (__bridge id<MTLTexture>)texture;
             id<MTLRenderCommandEncoder> const pass = (__bridge id<MTLRenderCommandEncoder>)open_pass_;
             [pass useResource:view usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
@@ -249,6 +263,30 @@ void TextureBackend::use_textures(mtl::Object render_encoder, const mtl::Object*
     }
 }
 
+void TextureBackend::use_textures_compute(mtl::Object compute_encoder) const {
+    if (compute_encoder == nullptr) {
+        return;
+    }
+    id<MTLComputeCommandEncoder> const encoder = (__bridge id<MTLComputeCommandEncoder>)compute_encoder;
+    {
+        const std::lock_guard<std::mutex> lock(heaps_mutex_);
+        if (!heap_list_.empty()) {
+            [encoder useHeaps:(__unsafe_unretained id<MTLHeap> const*)(void*)heap_list_.data() count:heap_list_.size()];
+        }
+    }
+    if (null_view_ != nullptr) {
+        [encoder useResource:(__bridge id<MTLTexture>)null_view_ usage:MTLResourceUsageRead];
+    }
+    for (const auto& [slot, texture] : loose_) {
+        // A channel view with the texture whose memory it reads, as the draws name them (use_textures).
+        id<MTLTexture> const picture = (__bridge id<MTLTexture>)texture;
+        [encoder useResource:picture usage:MTLResourceUsageRead];
+        if (picture.parentTexture != nil) {
+            [encoder useResource:picture.parentTexture usage:MTLResourceUsageRead];
+        }
+    }
+}
+
 TextureBackend::UploadChunk TextureBackend::create_upload_chunk(std::uint64_t size) {
     UploadChunk chunk{};
     chunk.resource = mtl::Context::get().create_buffer(size, mtl::Storage::Shared, "texture upload arena");
@@ -266,6 +304,11 @@ void TextureBackend::release_upload_chunk(UploadChunk& chunk) noexcept {
 }
 
 bool TextureBackend::supports_bc1() {
+    return mtl::Context::get().caps().bc_textures;
+}
+
+// BC7 comes with BC1 on a Mac (MTLDevice supportsBCTextureCompression: every Mac GPU, Apple silicon's included).
+bool TextureBackend::supports_bc7() {
     return mtl::Context::get().caps().bc_textures;
 }
 
@@ -323,10 +366,7 @@ mtl::Object TextureBackend::allocate(void* descriptor, mtl::Object& heap_out) {
     heap.single = single;
     heaps_.push_back(heap);
     heap_list_.push_back(heap.heap);
-    if (open_pass_ != nullptr && array_) {
-        // The pass that is open named the heaps there were when it began.
-        [(__bridge id<MTLRenderCommandEncoder>)open_pass_ useHeap:fresh stages:MTLRenderStageFragment];
-    }
+    // Not named to the open pass here: this may be a load worker's thread (write_view names it).
     ++placed_;
     heap_out = heap.heap;
     return (__bridge_retained void*)made;
@@ -390,7 +430,8 @@ void TextureBackend::record_upload(mtl::Texture* texture, bool, const UploadChun
     id<MTLBlitCommandEncoder> const blit = (__bridge id<MTLBlitCommandEncoder>)upload_list_;
     id<MTLBuffer> const source = (__bridge id<MTLBuffer>)staging.resource->buffer;
     id<MTLTexture> const target = (__bridge id<MTLTexture>)texture->texture;
-    const bool blocks = texture->format == mtl::Format::Bc1 || texture->format == mtl::Format::Astc4x4;
+    const bool blocks =
+        texture->format == mtl::Format::Bc1 || texture->format == mtl::Format::Astc4x4 || texture->format == mtl::Format::Bc7;
     for (unsigned level = 0; level < levels; ++level) {
         const std::uint32_t level_width = std::max<std::uint32_t>(1u, width >> level);
         const std::uint32_t level_height = std::max<std::uint32_t>(1u, height >> level);

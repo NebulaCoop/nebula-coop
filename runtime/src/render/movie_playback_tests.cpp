@@ -1,9 +1,12 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // HD movie replacements: the planes' layout, the JPEG YCbCr of known colours and the file lookup.
 
 #include "galaxy/render/movie_playback.h"
+#include "galaxy/crash_report.h"
 #include "galaxy/test_temp.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -13,7 +16,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -200,6 +205,49 @@ std::vector<std::uint8_t> cooked_movie(std::uint32_t frames) {
     return out;
 }
 
+// Ten-bit pictures: HDR10's codes as they are in 16 bits; BT.709's in bytes, the steps between two bytes kept by noise.
+void test_ten_bits() {
+    std::array<std::uint64_t, 3> offsets{};
+    std::array<std::uint32_t, 3> pitches{};
+    constexpr std::uint32_t w = 256u, h = 130u;
+    std::vector<std::uint16_t> y(static_cast<std::size_t>(w) * h), c(static_cast<std::size_t>(w / 2u) * (h / 2u), 512u);
+    for (std::size_t i = 0; i < y.size(); ++i) y[i] = static_cast<std::uint16_t>(i % 1024u);
+    c[5] = 1023u;
+    const auto bytes = [](const std::vector<std::uint16_t>& v) { return reinterpret_cast<const std::uint8_t*>(v.data()); };
+    std::vector<std::uint8_t> out(movie_plane_layout(w, h, offsets, pitches, 2u), 0u);
+    expect(pitches[0] >= w * 2u && pitches[1] >= w, "two bytes a texel");
+    copy_hdr10_to_movie_planes(bytes(y), w * 2u, bytes(c), bytes(c), w, w, h, out.data(), offsets, pitches);
+    bool same = true;
+    for (std::uint32_t row = 0; row < h; ++row) {
+        const auto* line = reinterpret_cast<const std::uint16_t*>(out.data() + offsets[0] + static_cast<std::size_t>(row) * pitches[0]);
+        for (std::uint32_t x = 0; x < w; ++x) same &= std::lround(line[x] * 1023.0 / 65535.0) == y[static_cast<std::size_t>(row) * w + x];
+    }
+    expect(same, "HDR10: every ten-bit code, whole");
+    expect(reinterpret_cast<const std::uint16_t*>(out.data() + offsets[2])[5] == 65535u, "code 1023 is 1");
+
+    const MovieYuvTransform hd = movie_yuv_transform(true, false);
+    std::vector<std::uint8_t> planes(movie_plane_layout(w, h, offsets, pitches), 0u);
+    c[5] = 512u;
+    for (const std::uint16_t code : {std::uint16_t{64}, std::uint16_t{401}, std::uint16_t{402}, std::uint16_t{403}, std::uint16_t{404}, std::uint16_t{940}}) {
+        std::fill(y.begin(), y.end(), code);
+        convert_i420_10_to_movie_planes(bytes(y), w * 2u, bytes(c), bytes(c), w, w, h, hd, 3u, planes.data(), offsets, pitches);
+        double sum = 0.0;
+        int least = 255, most = 0;
+        for (std::uint32_t row = 0; row < 128u; ++row) {
+            for (std::uint32_t x = 0; x < w; ++x) {
+                const int v = planes[offsets[0] + static_cast<std::size_t>(row) * pitches[0] + x];
+                sum += v;
+                least = std::min(least, v);
+                most = std::max(most, v);
+            }
+        }
+        const double want = (code - 64) / 876.0 * 255.0;
+        expect(std::abs(sum / (128.0 * w) - want) < 0.02 + (code == 940 ? 0.5 : 0.0) && most - least <= 1,
+               "a ten-bit grey's mean is its own between two bytes");
+        expect(planes[offsets[1]] == 128u && planes[offsets[2] + 7u] == 128u, "grey stays grey");
+    }
+}
+
 void test_index() {
     const std::vector<std::uint8_t> movie = cooked_movie(3);
     const CookedMovieIndex index = index_cooked_movie(movie.data(), movie.size());
@@ -238,7 +286,10 @@ void test_index() {
                                  : av1_index.empty(),
            "an AV1 movie: a table only where the build decodes AV1");
     av1[0x28] = 2;
-    expect(index_cooked_movie(av1.data(), av1.size()).empty(), "an AV1 movie's colour word past 1: no table");
+    const CookedMovieIndex hdr = index_cooked_movie(av1.data(), av1.size());
+    expect(movie_av1_supported() ? hdr.hdr10 && !hdr.bt709_limited && hdr.frames == 3u : hdr.empty(), "colour word 2: HDR10");
+    av1[0x28] = 3;
+    expect(index_cooked_movie(av1.data(), av1.size()).empty(), "an AV1 movie's colour word past 2: no table");
     // I420 in JPEG's own YCbCr: the planes are its bytes.
     {
         std::uint8_t y[4 * 2] = {10, 20, 30, 40, 50, 60, 70, 80};
@@ -339,13 +390,215 @@ void test_index() {
 #endif
 }
 
+#if defined(_WIN32)
+// One frame of `mark` from `playback`, asked until it shows (10 s at most).
+const MovieFrame* frame_shown(MoviePlayback& playback, const MovieFrameMark& mark) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (const MovieFrame* shown = playback.frame(mark)) return shown;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return nullptr;
+}
+#endif
+
+// The movie thread may be done with the job before the call that gave it comes back: even then the decoder ends there.
+void test_ended_in_the_job() {
+    struct Decoder {
+        std::thread::id* ended_on;
+        ~Decoder() { *ended_on = std::this_thread::get_id(); }
+    };
+    std::thread::id ended_on, movie_thread;
+    galaxy::render::end_in_job(std::unique_ptr<Decoder>(new Decoder{&ended_on}), [&](std::function<void()> job) {
+        std::thread other([&] {
+            movie_thread = std::this_thread::get_id();
+            job();
+            job = nullptr;
+        });
+        other.join();
+    });
+    expect(ended_on == movie_thread && ended_on != std::this_thread::get_id(),
+           "ST9: a closed movie's decoder ends on the movie thread, however fast its job is done");
+}
+
+// ST9: the render thread never waits on the movie's file work. A closed movie's decoder ends on the movie thread: with
+// its decoder stuck in an upload buffer, closing the movie (and opening the next) returns at once, where the old close
+// joined the decoder's thread on the render thread. The replacement folders are read and the .nmov is read whole on
+// the movie thread too: the frames come once they are, and the render thread's calls meanwhile return at once.
+// ST10: a crash while the disc's own movie decodes names no replacement file; one while a replacement decodes names it.
+void test_movie_thread() {
+#if defined(_WIN32)
+    const std::vector<std::uint8_t> movie = cooked_movie(3);
+    std::vector<std::unique_ptr<std::vector<std::uint8_t>>> buffers;
+    std::mutex buffers_mutex;
+    std::condition_variable buffers_open;
+    bool held = false;
+    std::atomic<int> stuck{0};
+    galaxy::crash::Activity seen = galaxy::crash::Activity::None;
+    std::string seen_file;
+    const std::function<TextureBackend::UploadChunk(std::uint64_t)> stager = [&](std::uint64_t size) {
+        std::unique_lock<std::mutex> lock(buffers_mutex);
+        char file[260] = {};
+        seen = galaxy::crash::current_activity(file, sizeof(file));  // the decoder's thread: what a crash here names
+        seen_file = file;
+        if (held) {
+            ++stuck;
+            buffers_open.wait(lock, [&] { return !held; });
+        }
+        buffers.push_back(std::make_unique<std::vector<std::uint8_t>>(size));
+        TextureBackend::UploadChunk chunk{};
+        chunk.cpu_base = buffers.back()->data();
+        chunk.size = size;
+        return chunk;
+    };
+    const auto release = [&] {
+        {
+            std::lock_guard<std::mutex> lock(buffers_mutex);
+            held = false;
+        }
+        buffers_open.notify_all();
+    };
+    MovieFrameMark mark{};
+    const char name[] = "/MovieData/Test.thp";
+    std::memcpy(mark.name.data(), name, sizeof(name));
+    mark.frame_rate = 30.0f;
+    mark.data = movie.data();
+    mark.size = movie.size();
+    mark.width = 16;
+    mark.height = 16;
+    mark.frame = 0;
+    {
+        MoviePlayback playback;
+        playback.configure({}, stager);
+        expect(frame_shown(playback, mark) != nullptr, "the disc's own movie plays");
+        {
+            std::lock_guard<std::mutex> lock(buffers_mutex);
+            expect(seen == galaxy::crash::Activity::None && seen_file.empty(),
+                   "ST10: the disc's own movie decoding names no replacement for a crash");
+        }
+        // The decoder stuck in its next upload buffer (a new movie's first frame), then the movie closed under it.
+        {
+            std::lock_guard<std::mutex> lock(buffers_mutex);
+            held = true;
+        }
+        const char other[] = "/MovieData/Other.thp";
+        std::memcpy(mark.name.data(), other, sizeof(other));
+        (void)playback.frame(mark);
+        const auto stuck_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (stuck.load() == 0 && std::chrono::steady_clock::now() < stuck_by) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        expect(stuck.load() > 0, "the decoder is held in its upload buffer");
+        // A guard: the decoder released after 3 s, so a close that waits for it ends (and fails) rather than hangs.
+        std::thread guard([&] {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            release();
+        });
+        mark.frame = MovieFrameMark::kNone;
+        const auto asked = std::chrono::steady_clock::now();
+        expect(playback.frame(mark) == nullptr, "closed: no frame");
+        std::memcpy(mark.name.data(), name, sizeof(name));
+        mark.frame = 0;
+        (void)playback.frame(mark);  // the next movie opens while the closed one's decoder is still stuck
+        const auto took = std::chrono::steady_clock::now() - asked;
+        expect(took < std::chrono::milliseconds(500),
+               "ST9: closing a movie whose decoder is stuck returns at once (its thread ends on the movie thread)");
+        guard.join();
+        expect(frame_shown(playback, mark) != nullptr, "the next movie plays once the stuck decoder is let go");
+        playback.shutdown();
+    }
+    // A .nmov replacement: found and read on the movie thread; a crash while it decodes names it.
+    {
+        const std::filesystem::path root = galaxy::test_temp_path("nebula-movie-thread");
+        std::filesystem::remove_all(root);
+        std::filesystem::create_directories(root);
+        std::ofstream(root / "Test.nmov", std::ios::binary).write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        MoviePlayback playback;
+        playback.configure({root}, stager);
+        mark.frame = 0;
+        bool replaced = false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!replaced && std::chrono::steady_clock::now() < deadline) {
+            (void)playback.frame(mark);
+            replaced = playback.stats().opened == 1u;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(replaced, "ST9: the .nmov found and read on the movie thread, then opened");
+        expect(frame_shown(playback, mark) != nullptr, "the .nmov plays");
+        {
+            std::lock_guard<std::mutex> lock(buffers_mutex);
+            expect(seen == galaxy::crash::Activity::Movie && seen_file.find("Test.thp") != std::string::npos,
+                   "ST10: a replacement decoding names it for a crash");
+        }
+        playback.shutdown();
+        std::filesystem::remove_all(root);
+    }
+#endif
+}
+
+// A movie that runs on faster than its decoder keeps up: each picture asks for a frame ten on, past the decoder's reach, so
+// the frame asked for is never the one there. The newest frame decoded shows, never one after the frame asked for and never
+// one before the last shown; the old decoder threw each away at the jump and the screen stayed black.
+void test_overtaken() {
+#if defined(_WIN32)
+    constexpr std::int32_t kFrames = 2000;
+    const std::vector<std::uint8_t> movie = cooked_movie(kFrames);
+    std::vector<std::unique_ptr<std::vector<std::uint8_t>>> buffers;
+    std::mutex buffers_mutex;
+    MoviePlayback playback;
+    playback.configure({}, [&](std::uint64_t size) {
+        std::lock_guard<std::mutex> lock(buffers_mutex);
+        buffers.push_back(std::make_unique<std::vector<std::uint8_t>>(static_cast<std::size_t>(size)));
+        TextureBackend::UploadChunk chunk{};
+        chunk.cpu_base = buffers.back()->data();
+        chunk.size = size;
+        return chunk;
+    });
+    MovieFrameMark mark{};
+    const char name[] = "/MovieData/Test.thp";
+    std::memcpy(mark.name.data(), name, sizeof(name));
+    mark.frame_rate = 30.0f;
+    mark.data = movie.data();
+    mark.size = movie.size();
+    mark.width = 16;
+    mark.height = 16;
+    std::int32_t last = -1;
+    int pictures = 0;
+    bool in_order = true;
+    for (std::int32_t wanted = 0; wanted < kFrames / 2; wanted += 10) {
+        mark.frame = wanted;
+        if (const MovieFrame* shown = playback.frame(mark)) {
+            in_order &= shown->frame <= wanted && shown->frame >= last;
+            pictures += shown->frame != last ? 1 : 0;
+            last = shown->frame;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    expect(pictures >= 10, "a movie ahead of its decoder shows the newest frames decoded, not black");
+    expect(in_order, "those frames never run ahead of the movie and never go back");
+    // Back to the start: no frame from before the jump shows as if it came first.
+    mark.frame = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const MovieFrame* shown = nullptr;
+    while (std::chrono::steady_clock::now() < deadline) {
+        shown = playback.frame(mark);
+        if (shown != nullptr && shown->frame == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    expect(shown != nullptr && shown->frame == 0, "a jump back starts again at its frame");
+    playback.shutdown();
+#endif
+}
+
 }  // namespace
 
 int main() {
     test_colours();
     test_nv12();
     test_find();
+    test_ten_bits();
     test_index();
+    test_ended_in_the_job();
+    test_movie_thread();
+    test_overtaken();
     if (failures == 0) std::cout << "movie playback tests passed\n";
     return failures == 0 ? 0 : 1;
 }

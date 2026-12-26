@@ -1,5 +1,9 @@
 #include "Game/Util/CameraUtil.hpp"
+#include "Game/Player/MarioAccess.hpp"
+#include "Game/Util/DemoUtil.hpp"
+#include "Game/LiveActor/ReferenceVolume.hpp"
 #include "Game/Render/FrameList.hpp"
+#include "Game/System/CameraFrame.hpp"
 #include "Game/Camera/CameraAnim.hpp"
 #include "Game/Camera/CameraCalc.hpp"
 #include "Game/Camera/CameraContext.hpp"
@@ -39,6 +43,15 @@ namespace {
     }
 
 };  // namespace
+
+namespace {
+    // The view is the scene's player's: an object that runs for an extra player starts no camera, but in a demo the whole
+    // scene watches.
+    bool isCameraTaken() {
+        return MarioAccess::getActingExtra() != nullptr && !MR::isDemoActive();
+    }
+
+}  // namespace
 
 namespace MR {
     bool calcScreenPosition(Vec2f* pScreenPos, const Vec3f& rPos) {
@@ -129,7 +142,26 @@ namespace MR {
     Frame::View cameraView() {
         const CameraContext* pContext = ::getCameraContext();
         Frame::View view = Frame::view();
-        view.perspective(pContext->mProjection, pContext->getNearZ(), pContext->getFarZ(), pContext->getRenderFovy());
+        // A1.6: on a picture wider than 16:9 the near plane is pulled in to stay inside the camera's wall ball
+        // (NebulaCameraFrame::pictureNear); only its depth rows change (makePerspective's), the shake's offset kept.
+        const f32 nearZ = pContext->getNearZ();
+        const f32 farZ = pContext->getFarZ();
+        f32 across = 0.0f;
+        f32 up = 0.0f;
+        f32 ballAcross = 0.0f;
+        f32 ballUp = 0.0f;
+        ReferenceVolume::pictureTangents(pContext->mFovy, pContext->getAspect(), &across, &up);
+        ReferenceVolume::pictureTangents(pContext->mFovy, ReferenceVolume::cWallBallAspect, &ballAcross, &ballUp);
+        const f32 pictureNearZ = NebulaCameraFrame::pictureNear(nearZ, across, up, ballAcross, ballUp);
+        if (pictureNearZ < nearZ && farZ > pictureNearZ) {
+            Proj3f picture = pContext->mProjection;
+            const f32 scale = 1.0f / (farZ - pictureNearZ);
+            picture.mMtx[2][2] = -pictureNearZ * scale;
+            picture.mMtx[2][3] = -(farZ * pictureNearZ) * scale;
+            view.perspective(picture, pictureNearZ, farZ, pContext->getRenderFovy());
+            return view;
+        }
+        view.perspective(pContext->mProjection, nearZ, farZ, pContext->getRenderFovy());
         return view;
     }
 
@@ -412,6 +444,9 @@ namespace MR {
     }
 
     void endLauncherCamera() {
+        if (isCameraTaken()) {
+            return;
+        }
         endGlobalEventCamera(::sLauncherCameraName, -1, true);
     }
 
@@ -451,6 +486,9 @@ namespace MR {
     }
 
     void endLauncherFlightCamera() {
+        if (isCameraTaken()) {
+            return;
+        }
         endGlobalEventCamera(::sLauncherFlightCameraName, -1, true);
     }
 
@@ -646,10 +684,16 @@ namespace MR {
     }
 
     void setGameCameraTarget(const CameraTargetArg& rCamTarget) {
+        if (isCameraTaken()) {
+            return;
+        }
         rCamTarget.setTarget();
     }
 
     void changeEventCameraTarget(const ActorCameraInfo* /*pInfo*/, const char* /*pEvetName*/, const CameraTargetArg& rCamTarget) {
+        if (isCameraTaken()) {
+            return;
+        }
         rCamTarget.setTarget();
     }
 
@@ -664,6 +708,9 @@ namespace MR {
     }
 
     void startEventCamera(const ActorCameraInfo* pInfo, const char* pName, const CameraTargetArg& rCamTarget, s32 frame) {
+        if (isCameraTaken()) {
+            return;
+        }
         getCameraDirector()->startEvent(pInfo->mZoneID, pName, rCamTarget, frame);
     }
 
@@ -678,6 +725,9 @@ namespace MR {
     }
 
     void startGlobalEventCamera(const char* pName, const CameraTargetArg& rCamTarget, s32 frame) {
+        if (isCameraTaken()) {
+            return;
+        }
         getCameraDirector()->startEvent(0, pName, rCamTarget, frame);
     }
 

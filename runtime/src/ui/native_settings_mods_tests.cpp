@@ -1,25 +1,39 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The MODS page with Official Dev Mode's toolkit (--mandatory-mod): its row says it is the Dev toolkit and always on,
 // the player's mod it stands in for says it is off while Dev Mode runs, and the toolkit's page offers neither REMOVE nor
 // BLOCK (both shown unavailable), as the menu's view gives them to the game.
+#include "galaxy/asset_store.h"
+#include "galaxy/launch_args.h"
+#include "galaxy/luma_capture_service.h"
+#include "galaxy/luma_mods_service.h"
 #include "galaxy/mod_import.h"
 #include "galaxy/mod_log.h"
 #include "galaxy/mods.h"
 #include "galaxy/native_settings_pad.h"
+#include "galaxy/picked_files.h"
+#include "galaxy/render/renderer_check.h"
 #include "galaxy/render_api.h"
 #include "galaxy/test_temp.h"
+#include "galaxy/test_wait.h"
+#include "galaxy/ui/device_sign.h"
 #include "galaxy/ui/settings_threads.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <cstring>
 #include <functional>
+#include <luma_capture.h>
 #include <luma_modlog.h>
+#include <luma_service_provider.h>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -151,6 +165,55 @@ void export_with_a_change(int buttons) {
     expect(view().status != galaxy::render::NativeSettingsStatus::Pending, "and the change is undone");
 }
 
+// The rows the player changed are marked, on a page and in the mods' lists, and leaving with them lists each with its
+// value before and now, whatever page shows; staying keeps them, undoing takes the marks away.
+void changes_marked_and_listed() {
+    const auto marked = [] {
+        std::string rows;
+        for (const auto& r : view().rows) rows += r.changed ? r.label + "=" + r.value + ";" : std::string();
+        return rows;
+    };
+    NativeSettingsView v = view();
+    const unsigned mods = v.page;
+    expect(marked().empty(), "no mod is marked before a change");
+    const int helper = row_of(v, "Helper Mod");
+    galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, helper);
+    galaxy::render::native_settings_input(NativeSettingsInput::MoveMod, 2 << 16);
+    expect(marked().rfind("Helper Mod", 0) == 0, "a mod turned on is marked in its list");
+    int audio = -1;
+    for (std::size_t i = 0; i < v.pages.size(); ++i) audio = v.pages[i] == "AUDIO" ? static_cast<int>(i) : audio;
+    galaxy::render::native_settings_input(NativeSettingsInput::SelectPage, audio);
+    v = view();
+    expect(marked().empty(), "nothing on AUDIO is marked yet");
+    int row = -1;
+    for (std::size_t i = 0; i < v.rows.size() && row < 0; ++i) row = !v.rows[i].heading && v.rows[i].changes && v.rows[i].slider_steps > 1u ? static_cast<int>(i) : -1;
+    expect(row >= 0, "AUDIO has a level to change");
+    const std::string label = v.rows[static_cast<std::size_t>(row)].label;
+    const std::string before = v.rows[static_cast<std::size_t>(row)].value;
+    galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, row);
+    galaxy::render::native_settings_input(NativeSettingsInput::Change, v.rows[static_cast<std::size_t>(row)].slider_at == 0u ? 1 : -1);
+    v = view();
+    const std::string now = v.rows[static_cast<std::size_t>(row)].value;
+    expect(now != before && marked() == label + "=" + now + ";", "the level changed is the one row marked");
+    galaxy::render::native_settings_input(NativeSettingsInput::Close, 0);
+    v = view();
+    expect(v.status == galaxy::render::NativeSettingsStatus::Leave && v.open, "leaving with changes asks");
+    expect((v.status_number & 0xffff) >= 2 && (v.status_number >> 16 & 0xff) == 0 && (v.status_number >> 24 & 0x7f) == 1,
+           "it counts them and their pages");
+    expect(v.long_text.find("0\t" + label + "\t" + before + "\t" + now) != std::string::npos, "it lists the level before and now");
+    expect(v.long_text.find("1\tHelper Mod\tOFF\tON") != std::string::npos, "it lists the mod turned on");
+    if (v.long_text.empty() || s_failures != 0) std::fprintf(stderr, "  listed: %s\n", v.long_text.c_str());
+    galaxy::render::native_settings_input(NativeSettingsInput::Change, 1);
+    expect(view().status_number == v.status_number, "one page turns to itself");
+    galaxy::render::native_settings_input(NativeSettingsInput::Close, 0);
+    v = view();
+    expect(v.open && v.status != galaxy::render::NativeSettingsStatus::Leave && marked() == label + "=" + now + ";", "staying keeps the changes");
+    galaxy::render::native_settings_input(NativeSettingsInput::Revert, 0);
+    expect(marked().empty(), "undoing takes the marks away");
+    galaxy::render::native_settings_input(NativeSettingsInput::SelectPage, static_cast<int>(mods));
+    expect(marked().empty() && view().page == mods, "in the mods' lists too");
+}
+
 // EXPORT AS MODPACK's members (MODQA-051): a .luma the start's check refused, or one that could not be read, is left
 // out and named; what is no .luma is counted; the rest goes in, in order.
 void export_choice() {
@@ -210,6 +273,33 @@ void fault_marks(int toolkit) {
     expect(toolkit >= 0 && !v.rows[static_cast<std::size_t>(toolkit)].shared, "a mod without errors is not");
 }
 
+// DELETE PROFILE asks first: its file goes only once the player says yes.
+void delete_asks(int row) {
+    const auto saved = [] { return galaxy::mods::mod_profiles(); };
+    const auto press = [row](const char* word) {
+        const NativeSettingsView now = view();
+        int at = -1;
+        int place = -1;
+        if (!button_of(now, word, at, place) || at != row) return false;
+        galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, row);
+        galaxy::render::native_settings_input(NativeSettingsInput::Press, place);
+        return true;
+    };
+    const auto before = saved();
+    expect(press("SAVE AS PROFILE") && saved().size() == before.size() + 1u, "SAVE AS PROFILE keeps the list");
+    const auto kept = saved();
+    const auto asking = [] {
+        const NativeSettingsView now = view();
+        return now.status == galaxy::render::NativeSettingsStatus::ModForgetAsk && now.status_number == 1;
+    };
+    expect(press("DELETE PROFILE") && asking() && saved() == kept, "DELETE PROFILE asks first and deletes nothing");
+    galaxy::render::native_settings_input(NativeSettingsInput::Close, 0);
+    expect(!asking() && saved() == kept, "no keeps it");
+    expect(press("DELETE PROFILE") && asking(), "DELETE PROFILE asks again");
+    galaxy::render::native_settings_input(NativeSettingsInput::Apply, 0);
+    expect(!asking() && saved() == before, "yes deletes it");
+}
+
 void profile_buttons() {
     NativeSettingsView v = view();
     int row = -1;
@@ -255,8 +345,10 @@ void profile_buttons() {
     expect(before > 3 && vanilla < before, "PROFILE moves on to Vanilla: the mods off");
     if (vanilla >= before) std::fprintf(stderr, "  on before %d, after %d\n", static_cast<int>(before), static_cast<int>(vanilla));
     export_with_a_change(row);
+    changes_marked_and_listed();
     for (int turn = 0; turn < 8 && on() != before; ++turn) next_profile();
     expect(on() == before, "and round again to the player's list");
+    delete_asks(row);
     expect(view().status != galaxy::render::NativeSettingsStatus::ModsRestartAsk, "with no question left up");
 }
 
@@ -344,11 +436,85 @@ void log_open() {
     galaxy::modlog::begin(nullptr, 0u);
 }
 
+// FORGET on the log's REMOVED MODS line (services/mods.md 8) drops a removed mod's kept data only once the player says yes:
+// pressing it asks; a held key's repeats and Escape keep everything; Enter on a fresh press forgets, once.
+std::vector<std::string> s_forgotten;
+void forget_asks_first() {
+    galaxy::luma_mods::set_save_half({[](std::vector<std::string>& out) { out = {"gone-mod"}; },
+                                      [](std::string_view id) -> std::uint64_t { return id == "gone-mod" ? 4096u : 0u; },
+                                      [](std::string_view id) { s_forgotten.emplace_back(id); }});
+    // The page reads what removed mods keep once a visit: RESCAN reads it again, as a player's would.
+    expect(press("RESCAN"), "the lists offer RESCAN");
+    const auto open_log = [] {
+        NativeSettingsView v = view();
+        bool pressed = false;
+        for (std::size_t r = 0; r < v.rows.size() && !pressed; ++r) {
+            if (!v.rows[r].buttons) continue;
+            int at = 0;
+            for (std::size_t from = 0;; ++at) {
+                const std::size_t bar = v.rows[r].value.find('|', from);
+                if (v.rows[r].value.compare(from, 3, "LOG") == 0) {
+                    galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, static_cast<int>(r));
+                    galaxy::render::native_settings_input(NativeSettingsInput::Press, at);
+                    pressed = true;
+                    break;
+                }
+                if (bar == std::string::npos) break;
+                from = bar + 1u;
+            }
+        }
+        if (!pressed) return false;
+        v = view();
+        for (std::size_t r = 0; r < v.rows.size(); ++r) {
+            // Its words are the log's table's (none loaded here): the line is the REMOVED MODS line's one FORGET.
+            if (v.rows[r].buttons && v.rows[r].value == "FORGET") {
+                galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, static_cast<int>(r));
+                galaxy::render::native_settings_input(NativeSettingsInput::Press, 0);
+                return true;
+            }
+        }
+        dump(v);
+        return false;
+    };
+    const auto asking = [] { return view().status == galaxy::render::NativeSettingsStatus::ModForgetAsk; };
+    expect(open_log(), "the log lists the removed mod with FORGET");
+    expect(asking() && s_forgotten.empty(), "FORGET asks first and forgets nothing");
+    (void)galaxy::render::native_settings_handle_window_key(0x0Du, true);  // Enter held from before: a repeat
+    expect(asking() && s_forgotten.empty(), "a held key's repeat answers nothing");
+    (void)galaxy::render::native_settings_handle_window_key(0x1Bu, false);  // Escape
+    expect(!asking() && s_forgotten.empty(), "Escape keeps what the mod kept");
+    (void)galaxy::render::native_settings_handle_window_key(0x08u, false);  // Backspace: off the log
+    expect(open_log() && asking(), "FORGET asks again");
+    (void)galaxy::render::native_settings_handle_window_key(0x08u, false);  // Backspace
+    expect(!asking() && s_forgotten.empty(), "Backspace keeps it too");
+    (void)galaxy::render::native_settings_handle_window_key(0x08u, false);
+    expect(open_log() && asking(), "and FORGET asks once more");
+    (void)galaxy::render::native_settings_handle_window_key(0x0Du, false);  // Enter, pressed now
+    expect(!asking() && s_forgotten.size() == 1u && s_forgotten.front() == "gone-mod", "Enter on a fresh press forgets it, once");
+    if (view().locked) (void)leave(kBack);
+    galaxy::luma_mods::set_save_half({});
+}
+
+// What the import told the host of each file handed to it (galaxy::imported_file): iOS lets its copy in Documents/Imported
+// go only for a mod the import took.
+std::mutex s_ended_mutex;
+std::vector<std::pair<std::filesystem::path, bool>> s_ended;  // under s_ended_mutex
+void import_ended(const std::filesystem::path& handed, bool imported) {
+    const std::lock_guard<std::mutex> lock(s_ended_mutex);
+    s_ended.emplace_back(handed, imported);
+}
+
 // An import's result page (MODQA-012): a finding's row has OPEN, which shows the whole of it, its file first. A mod
-// dropped here is refused with a finding (no mod checker beside the tests), on the import's own thread.
+// dropped here is refused with a finding (no mod checker beside the tests), on the import's own thread. The host is told
+// once, with the path it handed over, that the import did not take it (C-32: iOS keeps such a mod in Imported).
 void import_finding_open(const std::filesystem::path& folder) {
     write(folder / "luma.json", R"({"format":"1.0","id":"drop-mod","name":"Drop Mod","version":"1.0.0","game":{"id":"RMG"}})");
     std::filesystem::create_directories(folder / "layers" / "layer");
+    {
+        const std::lock_guard<std::mutex> lock(s_ended_mutex);
+        s_ended.clear();
+    }
+    galaxy::set_imported_file_hook(&import_ended);
     galaxy::render::native_settings_files_dropped({folder});
     NativeSettingsView v;
     int found = -1;
@@ -363,6 +529,13 @@ void import_finding_open(const std::filesystem::path& folder) {
         }
     }
     expect(found >= 0, "an import's finding has OPEN");
+    {
+        const std::lock_guard<std::mutex> lock(s_ended_mutex);
+        expect(s_ended.size() == 1u && s_ended.front().first == folder && !s_ended.front().second,
+               "the host is told once, with the path it handed, that the refused mod was not imported");
+        if (s_ended.size() != 1u) std::fprintf(stderr, "  told %zu times\n", s_ended.size());
+    }
+    galaxy::set_imported_file_hook(nullptr);
     if (found < 0) {
         dump(v);
         return;
@@ -723,7 +896,10 @@ void lock_matrices(const std::filesystem::path& dropped) {
                     galaxy::modlog::begin(&fake_symbol, 1u);  // the log's button shows while it has an entry
                     int row = -1;
                     int place = -1;
-                    if (!button_of(view(), "LOG (1)", row, place)) return false;
+                    if (!button_of(view(), "LOG (1)", row, place)) {
+                        dump(view());  // what it says instead
+                        return false;
+                    }
                     galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, row);
                     galaxy::render::native_settings_input(NativeSettingsInput::Press, place);
                     return true;
@@ -792,6 +968,8 @@ void code_question(const std::filesystem::path& root) {
     std::filesystem::create_directories(root / "mods" / "code-q" / "layers" / "base");
     expect(press("RESCAN"), "the code question: RESCAN is offered");
     const std::vector<std::string> asked = {"MODS", "PERMISSIONS"};
+    // The folder is read behind the page, which shows the list as it was until then.
+    (void)galaxy::test_wait([&] { return view().crumbs == asked; }, std::chrono::milliseconds(5), std::chrono::milliseconds(20000));
     NativeSettingsView v = view();
     expect(v.locked && v.crumbs == asked, "the code question: a mod with code found at a rescan is asked about");
     if (!(v.locked && v.crumbs == asked)) {
@@ -827,10 +1005,130 @@ void code_question(const std::filesystem::path& root) {
     expect(!view().locked, "the code question: the restart question after it goes with Escape");
 }
 
-int main() {
+// A mod that opens the microphone or the camera has its line over the lists while the device is open, by the mod's own
+// title, and the player's selection stays on its mod as lines come and go. The devices are this test's.
+namespace devices {
+namespace capture = galaxy::luma_capture;
+
+const LumaServiceKernel& kernel() {
+    static const LumaServiceKernel k = [] {
+        LumaServiceKernel out{};
+        out.size = sizeof(out);
+        out.mod_id = [](const LumaMod* mod) { return reinterpret_cast<const char*>(mod); };
+        out.mod_order = [](const LumaMod*) -> std::int32_t { return 0; };
+        out.granted = [](const LumaMod*, const char*) -> std::int32_t { return 1; };
+        out.mod_live = [](const LumaMod*) -> std::int32_t { return 1; };
+        out.game_thread = []() -> std::int32_t { return 1; };
+        out.report = [](const LumaMod*, const char*, std::uint32_t, const char* const*, std::uint32_t) {};
+        out.post = [](LumaEventNode* node) -> std::int32_t {
+            node->drop(node);  // the mod's events are the capture service's own tests
+            return LUMA_OK;
+        };
+        out.call = [](const LumaMod*, const char*, LumaEventFn, void*, const LumaEvent*) -> std::int32_t { return LUMA_OK; };
+        out.unknown_mod = [](const char*) {};
+        out.copy_in = [](const LumaMod*, void* dest, const void* source, std::uint64_t size) -> std::int32_t {
+            std::memcpy(dest, source, static_cast<std::size_t>(size));
+            return LUMA_OK;
+        };
+        out.copy_out = out.copy_in;
+        out.mod_code = [](const LumaMod*, const void*) -> std::int32_t { return 1; };
+        return out;
+    }();
+    return k;
+}
+
+int lines_with(const NativeSettingsView& v, const std::string& part) {
+    return static_cast<int>(std::count_if(v.rows.begin(), v.rows.end(), [&](const auto& r) { return r.heading && r.label.find(part) != std::string::npos; }));
+}
+
+// The log's words of a row: here the row's own name and the mod it was given.
+std::uint32_t row_and_mod(const LumaModLogEntry* values, const char* row, char* out, std::uint32_t size) {
+    std::string words = row;
+    if (values->mod != nullptr && values->mod[0] != '\0') words += std::string(" mod=") + values->mod;  // {mod}, as the game's
+    for (std::uint32_t i = 0; i < values->count; ++i) words += std::string(" ") + values->names[i] + "=" + values->values[i];
+    const auto bytes = std::min<std::uint32_t>(static_cast<std::uint32_t>(words.size()), size);
+    std::memcpy(out, words.data(), bytes);
+    return bytes;
+}
+
+void shown_on_the_page() {
+    galaxy::modlog::begin([](const char* name) -> void* {
+        return std::strcmp(name, "luma_modlog_row_words") == 0 ? reinterpret_cast<void*>(&row_and_mod) : nullptr;
+    }, 1u);
+    const LumaAudioMicrophoneService* microphone = nullptr;
+    const LumaCaptureCameraService* camera = nullptr;
+    for (const LumaServiceProvider* provider : capture::providers(nullptr)) {
+        provider->registered(provider->user, &kernel());
+        const std::string name = provider->name;
+        if (name == LUMA_AUDIO_MICROPHONE_NAME) microphone = reinterpret_cast<const LumaAudioMicrophoneService*>(provider->table);
+        if (name == LUMA_CAPTURE_CAMERA_NAME) camera = reinterpret_cast<const LumaCaptureCameraService*>(provider->table);
+    }
+    expect(microphone != nullptr && camera != nullptr, "the capture services are there");
+    if (microphone == nullptr || camera == nullptr) return;
+    capture::set_test_device([](const capture::TestDevice& device) -> std::int32_t {
+        device.opened();
+        while (!device.leave()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return LUMA_OK;
+    });
+    // The sign takes the names of the mods this run started with: here the one that listens.
+    const galaxy::assets::AssetStore no_game;
+    std::vector<galaxy::mods::ModInfo> started = galaxy::mods::scan_mods();
+    std::erase_if(started, [](const galaxy::mods::ModInfo& mod) { return mod.id != "Loser"; });
+    (void)galaxy::mods::plan_mod_changes(no_game, "RMGE01", "UsEnglish", started);
+    const auto who = [](const char* id) { return reinterpret_cast<const LumaMod*>(id); };
+    const auto quiet = [](void*, const LumaEvent*) {};
+    const auto in_use = [](std::size_t n) {
+        return galaxy::test_wait([&] { return capture::devices_in_use().size() == n; }, std::chrono::milliseconds(5), std::chrono::milliseconds(20000));
+    };
+    NativeSettingsView v = view();
+    const int lines = static_cast<int>(v.rows.size());
+    const int row = row_of(v, "Winner");
+    expect(row >= 0 && lines_with(v, "Mods.Uses") == 0, "nobody listens or watches: no line says so");
+    galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, row);
+
+    LumaAudioMicrophoneDesc hear{};
+    hear.size = sizeof(hear);
+    hear.channels = 1u;
+    LumaHandle heard = 0;
+    expect(microphone->open(who("Loser"), &hear, quiet, nullptr, &heard) == LUMA_OK && in_use(1u), "a mod opens the microphone");
+    LumaCaptureCameraDesc see{};
+    see.size = sizeof(see);
+    LumaHandle seen = 0;
+    expect(camera->open(who("test-pack"), &see, quiet, nullptr, &seen) == LUMA_OK && in_use(2u), "another the camera");
+    v = view();
+    const bool both = static_cast<int>(v.rows.size()) == lines + 2 && v.rows[0].heading && v.rows[0].label == "Mods.UsesMicrophone mod=Loser Mod" &&
+                      v.rows[1].heading && v.rows[1].label == "Mods.UsesCamera mod=test-pack";
+    expect(both, "each has its line over the lists, with the mod's own name");
+    if (!both) dump(v);
+    expect(v.selected == static_cast<unsigned>(row + 2) && v.rows[v.selected].label.rfind("Winner", 0) == 0, "the mod that was selected still is");
+    // The sign over the picture (M-16): a line for each device, the mod's own name in it, none past the last.
+    expect(galaxy::ui::device_sign(0u) == "Mods.UsesMicrophone mod=Loser Mod" && galaxy::ui::device_sign(1u) == "Mods.UsesCamera mod=test-pack" &&
+               galaxy::ui::device_sign(2u).empty(),
+           "the sign names both");
+
+    expect(microphone->close(who("Loser"), heard) == LUMA_OK && in_use(1u), "the microphone closes");
+    v = view();
+    expect(static_cast<int>(v.rows.size()) == lines + 1 && v.rows[0].label == "Mods.UsesCamera mod=test-pack", "its line goes and the other's stays");
+    expect(galaxy::ui::device_sign(0u) == "Mods.UsesCamera mod=test-pack" && galaxy::ui::device_sign(1u).empty(), "the sign too");
+    expect(v.rows[v.selected].label.rfind("Winner", 0) == 0, "with the selection where it was");
+    expect(camera->close(who("test-pack"), seen) == LUMA_OK && in_use(0u), "the camera closes");
+    v = view();
+    expect(static_cast<int>(v.rows.size()) == lines && v.rows[v.selected].label.rfind("Winner", 0) == 0, "and no line is left");
+    expect(galaxy::ui::device_sign(0u).empty(), "and no sign");
+    capture::set_test_device(nullptr);
+    galaxy::modlog::begin([](const char*) -> void* { return nullptr; }, 0u);
+}
+}  // namespace devices
+
+int main(int argc, char** argv) {
+    // The menu asks which renderers start by starting this program again: no answer here, and no second test.
+    if (argc > 1 && std::strcmp(argv[1], galaxy::render::kRendererCheckSwitch) == 0) return 1;
     const std::filesystem::path root = galaxy::test_temp_path("nebula_settings_mods_toolkit");
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+    // Its own data folder: the player's holds the data of their own mods, and LOG counts those that are not installed here.
+    galaxy::g_launch_args.data = root / "data";
+    std::filesystem::create_directories(galaxy::g_launch_args.data, ec);
     write(root / "mods" / "Alpha" / "StageData" / "AlphaGalaxy" / "AlphaGalaxyScenario.arc", "a");
     write(root / "mods" / "kit" / "StageData" / "KitGalaxy" / "KitGalaxyScenario.arc", "player");
     write(root / "session" / "kit" / "StageData" / "KitGalaxy" / "KitGalaxyScenario.arc", "session");
@@ -950,7 +1248,9 @@ int main() {
     needs_and_overlaps();
     pack_contents();
     card();
+    devices::shown_on_the_page();
     log_open();
+    forget_asks_first();
     import_finding_open(root / "dropped" / "drop-mod");
     lock_matrices(root / "dropped" / "drop-mod");
     code_question(root);

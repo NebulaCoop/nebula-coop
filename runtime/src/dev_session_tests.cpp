@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Official Dev Mode's session file (dev_session.h): its form, its parent, its age, its place, and the start's take.
 #include "galaxy/dev_session.h"
 #include "galaxy/test_temp.h"
+#if defined(_WIN32)
+#include "galaxy/windows_api.h"
+#endif
 
 #include <cstdio>
 #include <ctime>
@@ -9,6 +13,10 @@
 #include <iterator>
 #include <optional>
 #include <string>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -99,6 +107,7 @@ void place_and_age() {
     fs::create_directories(base / "other");
     ds::Facts facts;
     facts.parent_pid = 4242;
+    facts.parent_started = kCreated - 3600;
     facts.now = kCreated + 30;
     facts.folders = {base / "allowed"};
     const std::string text = session(4242);
@@ -112,6 +121,14 @@ void place_and_age() {
     ds::Facts unknown = facts;
     unknown.parent_pid = 0;
     check(!ds::check(base / "allowed" / "s.json", session(0), unknown).ok, "an unknown parent matches nothing");
+    // The parent's number may have been another process's when the session was written.
+    ds::Facts reused = facts;
+    reused.parent_started = kCreated + ds::kParentSlackSeconds + 1;
+    check(!ds::check(base / "allowed" / "s.json", text, reused).ok, "a session older than the parent");
+    reused.parent_started = kCreated + 1;
+    check(ds::check(base / "allowed" / "s.json", text, reused).ok, "one written in the parent's first second");
+    reused.parent_started = 0;
+    check(!ds::check(base / "allowed" / "s.json", text, reused).ok, "a parent whose start cannot be read");
     ds::Facts late = facts;
     late.now = kCreated + ds::kMostAgeSeconds + 1;
     check(!ds::check(base / "allowed" / "s.json", text, late).ok, "older than 120 s");
@@ -127,6 +144,7 @@ void take() {
     // The start's own facts: its temporary folder is allowed; the session names this process's parent and now.
     const ds::Facts facts = ds::this_start();
     check(facts.parent_pid != 0, "this process's parent is known");
+    check(facts.parent_started > facts.now - 400 * 86400 && facts.parent_started <= facts.now, "and when it started");
     check(!facts.folders.empty(), "the temporary folder is allowed");
     const fs::path base = galaxy::test_temp_path("nebula-dev-take");
     std::error_code error;
@@ -160,6 +178,29 @@ void take() {
     write(large, std::string(ds::kMostBytes + 1, ' '));
     check(!ds::take(large).ok, "a file over 64 KiB is refused");
     check(!ds::take(base / "absent.json").ok, "an absent file is refused");
+
+    const fs::path exact = base / "exact.json";
+    const std::string mine = session(facts.parent_pid, "", stamp);
+    write(exact, mine + std::string(ds::kMostBytes - mine.size(), ' '));
+    std::string why;
+    check(ds::read_own(exact, why).value_or("").size() == ds::kMostBytes && why.empty(), "64 KiB exactly is read whole");
+    write(large, mine + std::string(ds::kMostBytes + 1 - mine.size(), ' '));
+    check(!ds::read_own(large, why) && why == "it is larger than 64 KiB", "one byte more is not");
+    check(!ds::read_own(base, why) && why.find("a folder") != std::string::npos, "a folder is no session");
+#if !defined(_WIN32)
+    const fs::path shared = base / "shared.json";
+    write(shared, mine);
+    fs::permissions(shared, fs::perms::others_write, fs::perm_options::add);
+    check(!ds::take(shared).ok && !ds::read_own(shared, why) && why == "other users can write to it", "a file others can write to is refused");
+    check(fs::exists(shared) && !fs::exists(base / "shared.json.ack"), "and left, with no .ack");
+    fs::permissions(shared, fs::perms::owner_read | fs::perms::owner_write);
+    const fs::path linked = base / "linked.json";
+    fs::create_symlink(shared, linked);
+    check(!ds::take(linked).ok && !ds::read_own(linked, why) && why.find("a link") != std::string::npos, "a link to this user's own session is refused");
+    if (geteuid() != 0) {
+        check(!ds::read_own("/etc/passwd", why) && why == "it is another user's file", "another user's file is refused");
+    }
+#endif
 
     const fs::path good = base / "good.json";
     write(good, session(facts.parent_pid, R"(,"dev_mods":["my-mod"])", stamp));
@@ -245,7 +286,67 @@ void played_in_place() {
     check(!ds::mandatory_played_in_place(ds::Session{}, "lumakit-dev-toolkit"), "no mods in development: it is loaded");
 }
 
-int main() {
+// With one argument it is the taker LumaLink's handshake test starts (dev.rs the_games_own_reader_takes_the_session,
+// LUMALINK_SESSION_TAKER, the gate's lumalink check): the game start's own step on that file, exit 0 when taken.
+#if defined(_WIN32)
+// Starts `program` with `arguments` and waits for it. False: it did not start or did not end with 0.
+bool ran(const fs::path& program, const std::wstring& arguments) {
+    std::wstring command = L"\"" + program.wstring() + L"\" " + arguments;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) return false;
+    DWORD code = 1;
+    const bool waited = WaitForSingleObject(process.hProcess, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(process.hProcess, &code) != FALSE;
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return waited && code == 0;
+}
+
+// The AVX2 program runs its x86-64-v2 build in its place on an older CPU: that build's start is the one above both.
+void started_in_place() {
+    const fs::path base = galaxy::test_temp_path("nebula-dev-baseline");
+    std::error_code error;
+    fs::remove_all(base, error);
+    fs::create_directories(base);
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const fs::path program = base / "t.exe", baseline = base / "t-x86-64-v2.exe", other = base / "u-x86-64-v2.exe", said = base / "parent.txt";
+    for (const fs::path& copy : {program, baseline, other}) fs::copy_file(self, copy, error);
+    const auto parent_said = [&said] {
+        std::ifstream in(said);
+        std::uint64_t parent = 0;
+        in >> parent;
+        return parent;
+    };
+    const std::wstring out = L"\"" + said.wstring() + L"\"";
+    check(ran(program, L"--run \"" + baseline.wstring() + L"\" " + out) && parent_said() == GetCurrentProcessId(),
+          "the x86-64-v2 build started by its program: the start is that program's");
+    fs::remove(said, error);
+    check(ran(program, L"--run \"" + other.wstring() + L"\" " + out) && parent_said() != GetCurrentProcessId() && parent_said() != 0,
+          "another program's x86-64-v2 build: its parent stays its parent");
+    fs::remove_all(base, error);
+}
+#endif
+
+int main(int argc, char** argv) {
+#if defined(_WIN32)
+    // The copies started_in_place runs: one says its start's parent, one starts another and waits.
+    if (argc == 3 && std::string(argv[1]) == "--say-parent") {
+        std::ofstream(argv[2]) << ds::this_start().parent_pid;
+        return 0;
+    }
+    if (argc == 4 && std::string(argv[1]) == "--run") {
+        return ran(argv[2], L"--say-parent \"" + fs::path(argv[3]).wstring() + L"\"") ? 0 : 1;
+    }
+#endif
+    if (argc == 2) {
+        const ds::Verdict verdict = ds::take(argv[1]);
+        if (!verdict.ok) {
+            std::fprintf(stderr, "dev session not taken: %s\n", verdict.why.c_str());
+        }
+        return verdict.ok ? 0 : 1;
+    }
     form();
     times();
     place_and_age();
@@ -253,6 +354,9 @@ int main() {
     saves();
     reload_requests();
     played_in_place();
+#if defined(_WIN32)
+    started_in_place();
+#endif
     if (failed != 0) {
         std::fprintf(stderr, "%d dev session check(s) failed\n", failed);
         return 1;

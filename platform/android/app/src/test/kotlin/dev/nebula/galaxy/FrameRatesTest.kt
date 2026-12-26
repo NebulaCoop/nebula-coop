@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy
 
@@ -31,6 +32,14 @@ class FrameRatesTest {
         assertEquals(0.0f, saved("max_fps=0\n", 60.0f))
         assertEquals(Float.POSITIVE_INFINITY, saved("max_fps=unlimited\n", 60.0f))
         assertEquals(30.0f, saved("max_fps= 30 \n", 50.0f))
+    }
+
+    @Test
+    fun evenRatesShowAWholeNumberOfRefreshes() {
+        for (rate in floatArrayOf(60.0f, 59.94f, 60.000004f, 120.0f, 119.88f, 240.0f)) assertTrue(FrameRates.even(rate, 60.0f))
+        for (rate in floatArrayOf(90.0f, 144.0f, 48.0f, 30.0f, 24.0f, 61.0f)) assertFalse(FrameRates.even(rate, 60.0f))
+        assertTrue(FrameRates.even(50.0f, 50.0f))
+        assertFalse(FrameRates.even(60.0f, 50.0f))
     }
 
     @Test

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // RendererMtl: the draws' textures and samplers, parallel recording, test captures, and the temporal
 // scene. As vk/renderer_vk_frame.cpp's second half.
@@ -300,8 +301,9 @@ bool RendererMtl::make_texture_list_chunk(std::uint32_t pairs, std::uint32_t*& m
 
 gpu::TextureArrays RendererMtl::draw_texture_arrays(gpu::Address lists) {
     gpu::TextureArrays arrays;
+    // The draws read the array only in its form (bindless_); where they bind tables it is the tracer's alone.
     arrays.textures = gpu::Table{reinterpret_cast<std::uint64_t>(
-        mirrored_store_ != nullptr ? mirrored_store_->backend().texture_array() : nullptr)};
+        bindless_ && mirrored_store_ != nullptr ? mirrored_store_->backend().texture_array() : nullptr)};
     arrays.samplers = gpu::Table{reinterpret_cast<std::uint64_t>(sampler_array_ ? sampler_array_->buffer : nullptr)};
     arrays.lists = lists;
     return arrays;
@@ -714,7 +716,45 @@ bool RendererMtl::motion_pass_only() const {
     return upscaler == kUpscalerMetalFx && temporal_ && temporal_kind_ == kUpscalerMetalFx && !temporal_->reads_reactive();
 }
 
+bool RendererMtl::denoiser_takes_light() const { return rt::rt_active() && rt_denoiser_ahead(); }
+
+bool RendererMtl::rt_denoiser_ahead() const {
+    const RenderConfig cfg = get_render_config();
+    rt::DenoiserCaps caps;
+    caps.api = rt::DenoiserApi::Metal;
+    caps.metalfx_denoised = rt::metalfx_denoised_scaler_available() && !denoised_refused_;
+    caps.player_chose_metalfx = cfg.upscaler == kUpscalerMetalFx;
+    caps.choice = static_cast<std::uint8_t>(cfg.ray_tracing_denoiser);
+    return rt::select_denoiser_tier(rt_caps(), caps) == rt::DenoiserTier::MetalFxDenoised;
+}
+
+const char* RendererMtl::rt_denoiser_refusal() const {
+    const RenderConfig cfg = get_render_config();
+    if (!rt::rt_active() || cfg.upscaler != kUpscalerMetalFx || !cfg.ray_tracing_denoiser_allows_rr()) {
+        return nullptr;
+    }
+    if (!rt::metalfx_denoised_scaler_available()) {
+        return "this system or this GPU has none (macOS 26, iOS 26)";
+    }
+    if (denoised_refused_) {
+        return "it takes no picture of these sizes";
+    }
+    if (temporal_pending_.valid()) {
+        return "it is being made";
+    }
+    return temporal_ && temporal_->denoiser() != nullptr ? nullptr : "MetalFX upscaling is not running yet";
+}
+
 void RendererMtl::prepare_temporal_upscaler() {
+    const auto made_by_now = [](const std::future<std::unique_ptr<mtl::TemporalUpscaler>>& made) {
+        return made.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    };
+    std::erase_if(temporal_dropped_, made_by_now);
+    const auto drop_pending = [this] {
+        if (temporal_pending_.valid()) {
+            temporal_dropped_.push_back(std::move(temporal_pending_));
+        }
+    };
     // The scaler's largest render size: the scene targets' (dynamic resolution's steps are within it).
     const FrameMap render_map = scene_extent_;
     const FrameMap output_map = upscale_output_;
@@ -723,6 +763,8 @@ void RendererMtl::prepare_temporal_upscaler() {
         if (temporal_) {
             retire_ring_.retire(frame_slot_, std::move(temporal_));
         }
+        drop_pending();
+        temporal_denoises_ = false;
         temporal_render_w_ = temporal_render_h_ = 0u;
         temporal_output_w_ = temporal_output_h_ = 0u;
         temporal_history_valid_ = false;
@@ -736,10 +778,26 @@ void RendererMtl::prepare_temporal_upscaler() {
     const unsigned kind = cfg.upscaler;
     const unsigned quality = std::min(cfg.temporal_quality, 5u);
     // A failed creation is not retried until its sizes or mode change.
-    if (rw == temporal_render_w_ && rh == temporal_render_h_ && ow == temporal_output_w_ && oh == temporal_output_h_ &&
-        kind == temporal_kind_) {
+    const bool same_sizes = rw == temporal_render_w_ && rh == temporal_render_h_ && ow == temporal_output_w_ && oh == temporal_output_h_;
+    if (!same_sizes) {
+        denoised_refused_ = false;
+    }
+    const bool denoises = denoiser_takes_light();
+    // The scene's own format: a denoiser that takes light has it in half floats (apply_window_size, before this).
+    const mtl::Format color = light_scene_ ? draw_layout_.wide_color : draw_layout_.scene_color;
+    if (same_sizes && kind == temporal_kind_ && denoises == temporal_denoises_ && color == temporal_color_) {
+        if (temporal_pending_.valid() && made_by_now(temporal_pending_)) {
+            std::unique_ptr<mtl::TemporalUpscaler> made = temporal_pending_.get();
+            denoised_refused_ = made == nullptr;  // the next frame's denoiser_takes_light: the plain scaler goes on alone
+            if (made) {
+                made->take_plain(std::move(temporal_));
+                temporal_ = std::move(made);
+                std::cout << "[Renderer] " << temporal_->name() << " " << rw << "x" << rh << " -> " << ow << "x" << oh << "\n";
+            }
+        }
         return;
     }
+    drop_pending();
     if (temporal_) {
         retire_ring_.retire(frame_slot_, std::move(temporal_));
     }
@@ -750,13 +808,38 @@ void RendererMtl::prepare_temporal_upscaler() {
     temporal_output_h_ = oh;
     temporal_kind_ = kind;
     temporal_quality_ = quality;
+    temporal_denoises_ = denoises;
+    temporal_color_ = color;
     temporal_ = kind == kUpscalerSgsr2
         ? mtl::create_sgsr2_upscaler(rw, rh, ow, oh, draw_layout_.scene_color)
-        : mtl::create_metalfx_upscaler(rw, rh, ow, oh, draw_layout_.scene_color, draw_layout_.scene_color);
+        : mtl::create_metalfx_upscaler(rw, rh, ow, oh, color, draw_layout_.scene_color);
     if (temporal_) {
         std::cout << "[Renderer] " << temporal_->name() << " " << rw << "x" << rh << " -> " << ow << "x" << oh
                   << " reactive=" << (temporal_->reads_reactive() ? 1 : 0) << "\n";
     }
+    if (denoises) {
+        temporal_pending_ = std::async(std::launch::async, [rw, rh, ow, oh] { return mtl::create_metalfx_denoised_upscaler(rw, rh, ow, oh); });
+    }
+}
+
+void RendererMtl::report_upscaler() {
+    const RenderConfig cfg = get_render_config();
+    const bool sized = !upscale_output_.empty();
+    upscaler_report_.frame(cfg.upscaler, temporal_mode() ? cfg.upscaler : 0u, temporal_ != nullptr, false || !sized,
+                           !sized || scene_extent_.width <= upscale_output_.width);
+    if (!rt::rt_active()) {
+        scene_denoised_ = false;
+        upscaler_report_.denoiser(TracedDenoiser::None, TracedDenoiser::None, UpscalerReason::None);
+        return;
+    }
+    const bool refused = rt_denoiser_refusal() != nullptr;
+    const TracedDenoiser wanted = refused || denoiser_takes_light() ? TracedDenoiser::MetalFx : TracedDenoiser::Own;
+    const bool seen = upscaler_status().state == UpscalerState::Running;
+    const TracedDenoiser ran = !seen && !refused ? TracedDenoiser::None : scene_denoised_ ? TracedDenoiser::MetalFx : TracedDenoiser::Own;
+    upscaler_report_.denoiser(ran, wanted, temporal_pending_.valid() ? UpscalerReason::BeingMade
+                                           : denoised_refused_       ? UpscalerReason::NotMade
+                                           : refused                 ? UpscalerReason::NotHere
+                                                                     : UpscalerReason::None);
 }
 
 bool RendererMtl::scene_temporal_begin(float& jitter_x, float& jitter_y) {
@@ -791,6 +874,9 @@ void RendererMtl::trim_idle_effect_targets() {
     if (capture_target_ && idle_since(capture_used_step_)) {
         retire(std::move(capture_target_));
     }
+    if (upscaled_ && idle_since(upscaled_used_step_)) {
+        retire(std::move(upscaled_));
+    }
     if (motion_.motion && !layer_window_ && idle_since(motion_used_step_)) {
         retire(std::move(motion_.motion));
         retire(std::move(motion_.reactive));
@@ -798,6 +884,11 @@ void RendererMtl::trim_idle_effect_targets() {
         retire(std::move(motion_.layer_trans));
         reactive_scene_ = false;
         motion_.map = FrameMap{};
+        retire_vis_targets();
+    }
+    // The tracer stopped: its visibility targets go (a scene draws none until it runs again).
+    if (motion_.vis && !rt::rt_active() && !rt::rt_warming() && !vis_scene_) {
+        retire_vis_targets();
     }
     // The output set and the wide set are the live scene target while a swap holds them; between scenes they are idle
     // sets of their own.
@@ -813,7 +904,8 @@ void RendererMtl::trim_idle_effect_targets() {
 
 bool RendererMtl::ensure_motion_targets() {
     motion_used_step_ = idle_clock();
-    if (motion_.motion && motion_.map == *live_extent_) {
+    const bool traced = rt::rt_active();  // the tracer's pass adds to the reactive mask (rt_reactive_begin)
+    if (motion_.motion && motion_.map == *live_extent_ && (!traced || (motion_.reactive->use & mtl::kUseWrite) != 0u)) {
         return true;
     }
     retire(std::move(motion_.motion));
@@ -828,7 +920,8 @@ bool RendererMtl::ensure_motion_targets() {
     const std::uint32_t height = live_->color->height;
     const std::uint32_t use = mtl::kUseTarget | mtl::kUseSample;
     gpu::TextureRef motion = context.create_texture(width, height, 1u, draw_layout_.motion, use, mtl::Storage::Private, "motion vectors");
-    gpu::TextureRef reactive = context.create_texture(width, height, 1u, draw_layout_.reactive, use, mtl::Storage::Private, "reactive mask");
+    gpu::TextureRef reactive = context.create_texture(width, height, 1u, draw_layout_.reactive, use | (traced ? mtl::kUseWrite : 0u),
+                                                      mtl::Storage::Private, "reactive mask");
     if (!motion || !reactive) {
         std::cerr << "[Renderer] motion targets " << width << 'x' << height << " allocation failed\n";
         return false;
@@ -869,13 +962,117 @@ bool RendererMtl::begin_motion_scene() {
     const bool cleared = std::exchange(motion_cleared_, false);
     reactive_scene_ = false;
     layer_window_ = false;
-    if (!scene_motion_ || !ensure_motion_targets()) {
+    vis_scene_ = false;
+    water_vis_drawn_ = false;
+    // The tracer reads the raster's visibility buffer, drawn in the motion pass: while it runs the scene has one, with a
+    // temporal upscaler or without (the motion target then drawn for the tracer alone).
+    const bool vis = rt::rt_active() && live_->samples <= 1u;
+    if (rt::rt_warming() && live_->samples <= 1u) {
+        // The tracer starts soon: what its first frame draws into is made in the frames before, one part a frame.
+        const bool motion_made = motion_.motion && motion_.map == *live_extent_;
+        if (ensure_motion_targets() && motion_made) {
+            (void)ensure_vis_targets();
+        }
+    }
+    if ((!scene_motion_ && !vis) || !ensure_motion_targets()) {
         return false;
     }
     if (!cleared) {
         clear_motion_targets();
     }
     reactive_scene_ = !motion_pass_only();
+    if (vis && ensure_vis_targets()) {
+        end_scene_pass("begin_motion_scene");
+        clear_vis_word(*motion_.vis);
+        vis_scene_ = true;
+    }
+    return true;
+}
+
+bool RendererMtl::ensure_vis_targets() {
+    if (motion_.vis && motion_.water_vis && motion_.water_depth && motion_.vis_map == *live_extent_) {
+        return true;
+    }
+    retire_vis_targets();
+    mtl::Context& context = mtl::Context::get();
+    const std::uint32_t width = live_->color->width;
+    const std::uint32_t height = live_->color->height;
+    const std::uint32_t use = mtl::kUseTarget | mtl::kUseSample;
+    gpu::TextureRef vis = context.create_texture(width, height, 1u, draw_layout_.vis, use, mtl::Storage::Private, "visibility buffer");
+    gpu::TextureRef water_vis = context.create_texture(width, height, 1u, draw_layout_.vis, use, mtl::Storage::Private,
+                                                       "visibility buffer: the clear layer's first interface");
+    gpu::TextureRef water_depth = context.create_texture(width, height, 1u, draw_layout_.water_depth, mtl::kUseTarget,
+                                                         mtl::Storage::Private, "visibility buffer: the first interface's depth");
+    if (!vis || !water_vis || !water_depth) {
+        std::cerr << "[Renderer] visibility targets " << width << 'x' << height << " allocation failed\n";
+        return false;
+    }
+    motion_.vis = std::move(vis);
+    motion_.water_vis = std::move(water_vis);
+    motion_.water_depth = std::move(water_depth);
+    motion_.vis_map = *live_extent_;
+    return true;
+}
+
+void RendererMtl::retire_vis_targets() {
+    retire(std::move(motion_.vis));
+    retire(std::move(motion_.water_vis));
+    retire(std::move(motion_.water_depth));
+    motion_.vis_map = FrameMap{};
+    vis_scene_ = false;
+    water_vis_drawn_ = false;
+}
+
+// (0, kVisNoPrimitive): an integer target's clear colour is its value (a double holds 2^32 - 1 exactly).
+void RendererMtl::clear_vis_word(const mtl::Texture& target) {
+    @autoreleasepool {
+        MTLRenderPassDescriptor* const descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+        descriptor.colorAttachments[0].texture = texture_of(target);
+        descriptor.colorAttachments[0].loadAction = MTLLoadActionClear;
+        descriptor.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 4294967295.0, 0.0, 0.0);
+        descriptor.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> const pass = [commands_of(commands_) renderCommandEncoderWithDescriptor:descriptor];
+        pass.label = @"visibility clear";
+        [pass endEncoding];
+    }
+}
+
+bool RendererMtl::rt_water_vis_begin() {
+    if (!vis_scene_ || !motion_.water_vis || !motion_.water_depth) {
+        return false;
+    }
+    end_scene_pass("rt_water_vis_begin");
+    clear_vis_word(*motion_.water_vis);
+    // Reversed depth: 0 the farthest.
+    @autoreleasepool {
+        MTLRenderPassDescriptor* const descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+        descriptor.depthAttachment.texture = texture_of(*motion_.water_depth);
+        descriptor.depthAttachment.loadAction = MTLLoadActionClear;
+        descriptor.depthAttachment.clearDepth = 0.0;
+        descriptor.depthAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> const pass = [commands_of(commands_) renderCommandEncoderWithDescriptor:descriptor];
+        pass.label = @"visibility first interface depth clear";
+        [pass endEncoding];
+    }
+    water_vis_drawn_ = true;
+    return true;
+}
+
+void RendererMtl::rt_water_vis_end() {
+    end_scene_pass("rt_water_vis_end");  // the scene's pass begins again at the next draw
+}
+
+bool RendererMtl::rt_vis_begin(rt::TextureView& vis, rt::TextureView& water_vis) {
+    vis = {};
+    water_vis = {};
+    if (!vis_scene_ || !motion_.vis) {
+        return false;
+    }
+    end_scene_pass("rt_vis_begin");
+    vis = {motion_.vis->texture, 0u};
+    if (water_vis_drawn_) {
+        water_vis = {motion_.water_vis->texture, 0u};
+    }
     return true;
 }
 
@@ -951,12 +1148,25 @@ bool RendererMtl::ensure_output_set(const FrameMap& output, bool storage) {
     return true;
 }
 
-bool RendererMtl::record_temporal_upscale(const FrameMap& output) {
+bool RendererMtl::ensure_upscaled(const FrameMap& map, bool storage) {
+    upscaled_used_step_ = idle_clock();
+    const std::uint32_t use = mtl::kUseTarget | mtl::kUseSample | (storage ? mtl::kUseWrite : 0u);
+    if (upscaled_ && upscaled_->width == map.width && upscaled_->height == map.height && (upscaled_->use & use) == use) {
+        return true;
+    }
+    retire(std::move(upscaled_));  // frames in flight may still read it
+    upscaled_ = mtl::Context::get().create_texture(map.width, map.height, 1u, draw_layout_.scene_color, use, mtl::Storage::Private,
+                                                   "upscaled scene");
+    return upscaled_ != nullptr;
+}
+
+bool RendererMtl::record_temporal_upscale(const mtl::Texture& picture, const FrameMap& output) {
+    const rt::LightBack light_back = std::exchange(rt_light_back_, nullptr);
     end_scene_pass();
     const GpuPassScope scope{*this, GpuPass::Upscale};
     // The scene's rectangle within the scaler's render size (dynamic resolution's step: the upscale names the size it
     // reads).
-    if (!temporal_ || !motion_.motion || !live_->color || !alt_scene_.color || live_extent_->width != temporal_render_w_ ||
+    if (!temporal_ || !motion_.motion || !live_->color || live_extent_->width != temporal_render_w_ ||
         live_extent_->height != temporal_render_h_ || live_map_->width > temporal_render_w_ ||
         live_map_->height > temporal_render_h_ || live_map_->empty() || output.width != temporal_output_w_ ||
         output.height != temporal_output_h_ || live_->wide) {
@@ -969,7 +1179,7 @@ bool RendererMtl::record_temporal_upscale(const FrameMap& output) {
     in.depth = live_->depth.get();
     in.motion = motion_.motion.get();
     in.reactive = motion_.reactive.get();
-    in.output = alt_scene_.color.get();
+    in.output = &picture;
     in.camera_near = scene_lens_[0];
     in.camera_far = scene_lens_[1];
     in.fov_y = scene_lens_[2];
@@ -987,9 +1197,20 @@ bool RendererMtl::record_temporal_upscale(const FrameMap& output) {
     in.frame_ms = temporal_last_upscale_us_ != 0 ? static_cast<float>(now_us - temporal_last_upscale_us_) * 0.001f : 0.0f;
     temporal_last_upscale_us_ = now_us;
     in.reset = !temporal_history_valid_;
-    const bool recorded = temporal_->evaluate(in);
+    bool recorded = temporal_->evaluate(in);
+    if (recorded && light_back) {
+        // The denoiser gave light: shown in the upscaler's picture, where the rest of the frame goes on.
+        rt::ScenePicture scene{};
+        scene.picture = {picture.texture, 0u};
+        scene.width = scene.image_width = scene.output_width = output.width;
+        scene.height = scene.image_height = scene.output_height = output.height;
+        const RtCommands commands = rt_commands_begin();
+        recorded = light_back(commands.commands, commands.descriptors, scene);
+    }
     reset_draw_bindings();
     temporal_history_valid_ = recorded;
+    scene_denoised_ = recorded && light_back;
+    upscaler_report_.scene(recorded, in.render_height, in.output_height);
     return recorded;
 }
 
@@ -1006,35 +1227,53 @@ bool RendererMtl::begin_output_scene(bool resolve_msaa_only) {
     if (output_scene_active_) {
         return false;
     }
+    const FrameMap output = content_output_.empty() ? output_frame_for_window() : content_output_;
+    if (output.empty()) {
+        temporal_history_valid_ = temporal_history_valid_ && !temporal;
+        return false;
+    }
+    const FrameMap target = upscale_output_.empty() ? output : upscale_output_;
+    const RenderConfig cfg = get_render_config();
     if (temporal) {
-        const FrameMap upscaled_map(temporal_output_w_, temporal_output_h_);
-        if (!upscaled_map.empty() && upscaled_map.width >= live_map_->width &&
-            ensure_output_set(upscaled_map, temporal_ && temporal_->writes_output()) && record_temporal_upscale(upscaled_map)) {
-            swap_scene_sets();
-            bind_scene();
-            clear_scene(0u, false, true);
-            return true;
+        // The upscaler makes the internal resolution: in the output set itself where the two are one size, else in a picture
+        // of its own, which is fitted to the output before the 2D layer.
+        const FrameMap made(temporal_output_w_, temporal_output_h_);
+        const bool storage = temporal_ && temporal_->writes_output();
+        if (!made.empty() && made.width >= live_map_->width) {
+            if (made == output) {
+                if (ensure_output_set(output, storage) && record_temporal_upscale(*alt_scene_.color, made)) {
+                    swap_scene_sets();
+                    bind_scene();
+                    clear_scene(0u, false, true);
+                    return true;
+                }
+            } else if (ensure_upscaled(made, storage) && record_temporal_upscale(*upscaled_, made) &&
+                       enter_output_scene(output, OutputPicture::Upscaled)) {
+                return true;
+            }
         }
         temporal_history_valid_ = false;
     }
-    const FrameMap output = temporal && !upscale_output_.empty() ? upscale_output_ : output_frame_for_window();
     // Nebula's screens with small text are drawn at the window's resolution whatever the HUD's. Dynamic resolution's
     // rectangle: the rest of the frame (post AA's result, the 2D layer, the display picture) at the output's size,
     // whatever the step (the HUD never follows it).
     const bool rectangle = *live_map_ != *live_extent_;
-    const bool full = temporal || rectangle || render_hud_at_output(get_render_config()) || sharp_2d_requested();
-    if (!full || output.empty() || (output.width < live_map_->width && !rectangle) ||
-        (!temporal && !rectangle && output.width == live_map_->width)) {
+    const SceneExtents sizes{{target.width, target.height}, {live_map_->width, live_map_->height}};
+    const bool full = temporal || rectangle || render_hud_at_output(cfg, {output.width, output.height}, sizes) || sharp_2d_requested();
+    if (!full || (!temporal && !rectangle && output == *live_map_)) {
         return false;
     }
-    return enter_output_scene(output);
+    // A scene larger than the output is averaged down, and a spatial upscaler makes the internal resolution first.
+    const bool finished = !rectangle && (output.width < live_map_->width || output.height < live_map_->height ||
+                                         (cfg.upscaler != 0u && target != output));
+    return enter_output_scene(output, finished ? OutputPicture::Finished : OutputPicture::Converted);
 }
 
 // The output scene target takes the scene target's place, its pass opening cleared (colour, depth to the far plane,
 // stencil) with the whole scene target resampled into it as the first draw, with the display copy's identity settings
 // (no filter, gamma 1.0, alpha kept; record_conversion_blit's shaders and constants). The resampled picture stays in
 // tile memory for the 2D layer, where a copy pass of its own stored it and the scene pass loaded it.
-bool RendererMtl::enter_output_scene(const FrameMap& output) {
+bool RendererMtl::enter_output_scene(const FrameMap& output, OutputPicture from) {
     if (!ensure_output_set(output, false)) {
         return false;
     }
@@ -1051,16 +1290,33 @@ bool RendererMtl::enter_output_scene(const FrameMap& output) {
     samples_end_ = live_->samples > 1u && scene_color_fresh_ && !samples_kept_;
     end_scene_pass("enter_output_scene");
     samples_end_ = false;
+    mtl::PostProcessor::FinishStep step{};
+    const Extent shown{output.width, output.height};
+    if (from == OutputPicture::Upscaled) {
+        // It is the internal resolution already: nothing is left to enlarge to it.
+        const Extent made{upscaled_->width, upscaled_->height};
+        step = post_.prepare_finish(commands_, *upscaled_, made, made, shown);
+        if (step.pipeline == nullptr) {
+            return false;
+        }
+    } else if (from == OutputPicture::Finished) {
+        step = post_.prepare_finish(commands_, *live_->color, {live_map_->width, live_map_->height},
+                                    {upscale_output_.width, upscale_output_.height}, shown);
+    }
     swap_scene_sets();
     bind_scene();
     const SceneClearValues clear = make_scene_clear_values(0x000000FFu);
     begin_scene_pass(&clear, "enter_output_scene");
-    utility_draw(pass_,
-                 scene_pass_pipeline(display_filter ? mtl::UtilityShader::DisplayFilterPs : mtl::UtilityShader::SceneConversionPs,
-                                     static_cast<std::uint8_t>(kWriteAll)),
-                 DepthUse::None, pass_width_, pass_height_,
-                 gpu::rect(0, 0, static_cast<std::int32_t>(pass_width_), static_cast<std::int32_t>(pass_height_)), &constants,
-                 sizeof(constants), alt_scene_.color->texture);
+    if (step.pipeline != nullptr) {
+        post_.finish_scene(pass_, step);
+    } else {
+        utility_draw(pass_,
+                     scene_pass_pipeline(display_filter ? mtl::UtilityShader::DisplayFilterPs : mtl::UtilityShader::SceneConversionPs,
+                                         static_cast<std::uint8_t>(kWriteAll)),
+                     DepthUse::None, pass_width_, pass_height_,
+                     gpu::rect(0, 0, static_cast<std::int32_t>(pass_width_), static_cast<std::int32_t>(pass_height_)), &constants,
+                     sizeof(constants), alt_scene_.color->texture);
+    }
     reset_draw_bindings();
     bind_scene();
     return true;

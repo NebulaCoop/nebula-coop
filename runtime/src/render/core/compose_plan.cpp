@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "render/core/compose_plan.h"
 
@@ -111,7 +112,7 @@ std::size_t compose_inputs_bound(const NebulaFrameList& list, const std::vector<
         jobs += matrices * 3u;  // its eye job, its world job and a shared normal job (normal_source) for each
         records += block.joint_count;
         motions += std::size_t{block.joint_count} * compose::kMotionRows;
-        bases += 6u;
+        bases += 3u + compose::kMotionRows;
         if (model != nullptr) {
             for (const NebulaModelDrawMatrix& matrix : model->draw_matrices) {
                 if (matrix.weighted != 0u && matrix.index < model->envelopes.size()) {
@@ -178,7 +179,7 @@ void pack_compose(ListData& now, const ListData* before, bool moving, const std:
         inverses = inverses || (block.calc_mode == 1u && now.block_world_wanted[b] != 0u);
         records += block.joint_count;
         if (block.calc_mode == 2u || at_camera(block)) {
-            bases += base_pair(now, before, moves(b), b) != nullptr ? 6u : 3u;
+            bases += base_pair(now, before, moves(b), b) != nullptr ? 3u + compose::kMotionRows : 3u;
         }
         for (std::uint32_t j = 0; j < block.joint_count; ++j) {
             motions += motion_rows(joint_motion_of(now, block, b, j, moves(b)));
@@ -205,6 +206,7 @@ void pack_compose(ListData& now, const ListData* before, bool moving, const std:
     const std::uint32_t inverses_at = list.camera_count * 3u;
     now.compose_jobs = jobs;
     now.compose_inverses = inverses;
+    const std::uint32_t sky_cameras_at = list.camera_count * (inverses ? 6u : 3u);  // write_compose_cameras
     now.compose_inputs.assign(std::size_t{inputs_end} * 4u, 0.0f);
     auto* out = reinterpret_cast<float (*)[4]>(now.compose_inputs.data());
     auto* job_out = reinterpret_cast<compose::Job*>(now.compose_inputs.data());
@@ -221,7 +223,8 @@ void pack_compose(ListData& now, const ListData* before, bool moving, const std:
         const NebulaFrameBlock& block = list.blocks[b];
         const ModelTables* model = models[b];
         const std::uint32_t camera = now.block_camera[b];
-        // A calc-mode-2 block's base at the step, then the paired step's (draw_walker.cpp's base mix); a sky's centre the
+        // A calc-mode-2 block's base at the step, then where the block is paired and moving the motion from the paired
+        // step's base to it (taken at t as a joint's: turned on the sphere, not mixed on a line, A1.4); a sky's centre the
         // same way.
         std::uint32_t base_row = compose::kNone;
         bool base_moving = false;
@@ -230,8 +233,13 @@ void pack_compose(ListData& now, const ListData* before, bool moving, const std:
             std::memcpy(out[base], block.base, 48u);
             base += 3u;
             if (const NebulaFrameBlock* pair = base_pair(now, before, moves(b), b); pair != nullptr) {
-                std::memcpy(out[base], pair->base, 48u);
-                base += 3u;
+                Affine34 from{}, to{};
+                std::memcpy(from.data(), pair->base, 48u);
+                std::memcpy(to.data(), block.base, 48u);
+                AffineMotion turn;
+                affine_motion(from, to, turn);
+                compose::pack_motion(turn, out + base);
+                base += compose::kMotionRows;
                 base_moving = true;
             }
         }
@@ -289,6 +297,7 @@ void pack_compose(ListData& now, const ListData* before, bool moving, const std:
             if (at_camera(block)) {
                 eye.base_row = base_row;
                 eye.flags |= compose::kJobAtCamera;
+                eye.camera_row = sky_cameras_at + block.camera * 3u;
             }
             if (!weighted && model != nullptr && model->has_billboard) {
                 const std::uint8_t kind = model->joints[index].billboard;
@@ -403,13 +412,22 @@ float view_stretch(const Affine34& view) noexcept {
 }
 
 std::size_t compose_camera_rows(const ListData& now) noexcept {
-    return std::size_t{now.list->camera_count} * (now.compose_inverses ? 6u : 3u);
+    return std::size_t{now.list->camera_count} * (now.compose_inverses ? 9u : 6u);
 }
 
-void write_compose_cameras(const ListData& now, const std::vector<Affine34>& cameras, float (*out)[4]) noexcept {
+void write_compose_cameras(const ListData& now, const std::vector<Affine34>& cameras, float (*out)[4], const float* sky_tilt) noexcept {
     const std::uint32_t count = now.list->camera_count;
+    const std::uint32_t sky_cameras_at = count * (now.compose_inverses ? 6u : 3u);
     for (std::uint32_t c = 0; c < count; ++c) {
         std::memcpy(out[c * 3u], cameras[c].data(), 48u);
+        Affine34 sky = cameras[c];
+        for (unsigned r = 0; sky_tilt != nullptr && r < 3u; ++r) {
+            for (unsigned k = 0; k < 3u; ++k) {
+                sky[r * 4u + k] = cameras[c][r * 4u] * sky_tilt[k] + cameras[c][r * 4u + 1u] * sky_tilt[3u + k] +
+                                  cameras[c][r * 4u + 2u] * sky_tilt[6u + k];
+            }
+        }
+        std::memcpy(out[sky_cameras_at + c * 3u], sky.data(), 48u);
     }
     if (!now.compose_inverses) {
         return;

@@ -1,10 +1,13 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // What both renderers share (renderer_common.h).
 
 #include "galaxy/render/renderer_common.h"
 #include "galaxy/render/post_process_settings.h"
 #include "galaxy/platform_time.h"
+#include "galaxy/benchmark.h"
 #include "galaxy/precise_wait.h"
+#include "galaxy/render/display_wait.h"
 #include "galaxy/render/present_clock.h"
 
 #if defined(_WIN32)
@@ -16,6 +19,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <condition_variable>
@@ -187,6 +191,24 @@ float main(float4 pos : SV_Position) : SV_Target {
     return depth.Load(int3(int2(at), 0));
 }
 )HLSL";
+// What the tracer multiplies the scene's colour by, or adds to it, one pixel to one from the scene's corner: a light in a word of 32 bits
+// (runtime/shaders/rt/rt_words.hlsli rt_light_of).
+constexpr char kTracedPs[] = R"HLSL(
+Texture2D<uint> traced : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    const uint light = traced.Load(int3(int2(pos.xy), 0));
+    const float3 channels = float3(light & 511u, (light >> 9u) & 511u, (light >> 18u) & 511u);
+    return float4(channels * asfloat((103u + (light >> 27u)) << 23u), 1.0);
+}
+)HLSL";
+// The clear layer's colour (rt_clear.hlsl), one pixel to one from the scene's corner too: under dynamic resolution its texture is
+// larger than the part the tracer drew. Vulkan and Metal take it by scene_conversion_shader_source.
+constexpr char kOverPs[] = R"HLSL(
+Texture2D over : register(t0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    return over.Load(int3(int2(pos.xy), 0));
+}
+)HLSL";
 
 }  // namespace
 
@@ -198,6 +220,13 @@ std::string_view depth_copy_pixel_shader_source() noexcept {
     return {kDepthCopyPs, sizeof(kDepthCopyPs) - 1u};
 }
 
+std::string_view traced_pixel_shader_source() noexcept {
+    return {kTracedPs, sizeof(kTracedPs) - 1u};
+}
+
+std::string_view over_pixel_shader_source() noexcept {
+    return {kOverPs, sizeof(kOverPs) - 1u};
+}
 
 std::string_view blit_vertex_shader_source() noexcept {
     return {kBlitVs, sizeof(kBlitVs) - 1u};
@@ -417,6 +446,8 @@ double PresentPacer::pace(unsigned vsync_interval, float max_fps, bool hold) {
         now + static_cast<std::int64_t>(
                   (static_cast<double>(frequency_) * kSmoothPresentMaxWaitUs) /
                   1'000'000.0);
+    const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::PacingSleep);
+    const DisplayWait waits;
     if (hold && now < target) {
         galaxy::PreciseWait::for_this_thread().until(target);
         now = galaxy::qpc_now();
@@ -453,7 +484,7 @@ bool RefreshAnswer::update(double mode_hz, bool can_vary, bool ask, RefreshKind 
     if (ask || std::abs(mode_hz - asked_mode_hz_) >= 0.5) {
         // A new question, and point 2's margin measured again on the display it is now on.
         asked_mode_hz_ = mode_hz;
-        question_.ask(held_period(mode_hz, galaxy::qpc_frequency()));
+        question_.ask(held_period(mode_hz, galaxy::qpc_frequency()), held_period(kRangeLowestHz, galaxy::qpc_frequency()));
         galaxy::PreciseWait::for_this_thread().lateness().reset();
         proved_ = RefreshKind::kUnknown;
     }
@@ -508,6 +539,17 @@ std::string dxgi_driver_version(IDXGIAdapter* adapter) {
            std::to_string(low & 0xffffu);
 }
 #endif
+
+void say_capture_sizes(unsigned drawn_width, unsigned drawn_height, unsigned width, unsigned height, unsigned window_width,
+                       unsigned window_height) {
+    static std::array<unsigned, 6> said{};
+    const std::array<unsigned, 6> now{drawn_width, drawn_height, width, height, window_width, window_height};
+    if (now != said) {
+        said = now;
+        std::cout << "[capture] drawn " << now[0] << 'x' << now[1] << ", picture " << now[2] << 'x' << now[3] << ", window " << now[4] << 'x'
+                  << now[5] << '\n';
+    }
+}
 
 void write_ppm_async(std::string path, std::vector<std::uint8_t> rgb, unsigned width, unsigned height) {
     const auto write = [](const std::string& to, const std::vector<std::uint8_t>& pixels, unsigned w, unsigned h) {

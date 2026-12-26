@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy
 
@@ -187,7 +188,7 @@ object Updates {
     // A text field of the listing or the cache: "" when absent or JSON null (optString would give "null").
     private fun JSONObject.text(name: String): String = if (isNull(name)) "" else optString(name)
 
-    fun isBeta(version: String?): Boolean = version != null && version.contains("-beta.", ignoreCase = true)
+    fun isBeta(version: String?): Boolean = version != null && version.contains('-')
 
     /** Updater.CompareVersions: major.minor.patch, a release after its pre-releases, then the pre-release's number. */
     fun compareVersions(a: String?, b: String?): Int {
@@ -376,9 +377,13 @@ object Updates {
             }
             if (!resumed && code != HttpURLConnection.HTTP_OK) throw UpdateException(UpdateFailure.Download, "HTTP $code")
             if (!resumed) from = 0L
-            // What is still to come (a 206's length is the rest), with room to spare for the installer's copy.
+            // What is still to come (a 206's length is the rest), and room for the installer's copy: install() writes the
+            // whole package into its session (openWrite) before the system installs it, so a second copy of it, and
+            // 64 MiB to spare (C-30).
             val remaining = connection.contentLengthLong
-            if (remaining > 0L && context.cacheDir.usableSpace < remaining + (64L shl 20)) throw UpdateException(UpdateFailure.NoRoom, "room")
+            if (remaining > 0L && context.cacheDir.usableSpace < remaining + (from + remaining) + (64L shl 20)) {
+                throw UpdateException(UpdateFailure.NoRoom, "room")
+            }
             var written = from
             java.io.FileOutputStream(partial, resumed).use { out ->
                 connection.inputStream.use { input ->

@@ -301,9 +301,13 @@ fn a_placed_folder_is_checked_as_its_luma() {
     let strip = |f: &Vec<(u32, u32, Option<String>, String, u32, u32, Option<String>, String, String)>| -> Vec<(u32, Option<String>)> { f.iter().map(|r| (r.0, r.6.clone())).collect() };
     assert_eq!(strip(&got.findings), strip(&rust_call(&luma, "windows-x64")));
     assert!(!got.findings.is_empty());
-    // A kept report never stands for a folder: every rule runs again.
+    // A kept report stands for a folder as it does for a .luma: until a byte of one of its files is another (M-9).
     let again = c_call(Some(&call.input(Some(&got.kept))));
-    assert_eq!((again.state, again.findings), (0, got.findings));
+    assert_eq!((again.state, &again.findings), (1, &got.findings));
+    let mut changed = fixture("pe-x64/missing.dll");
+    *changed.last_mut().unwrap() ^= 1;
+    write(&placed.join("code/windows-x64"), "mod.dll", &changed);
+    assert_eq!(c_call(Some(&call.input(Some(&got.kept)))).state, 0);
 }
 
 #[test]
@@ -949,5 +953,30 @@ trait CloneMember {
 impl CloneMember for nebula_import::export_c::LumaExportMember {
     fn clone_member(&self) -> Self {
         nebula_import::export_c::LumaExportMember { ..*self }
+    }
+}
+
+/// A mod's table gives its rows' keys through C, each once, and -1 for a table with a fault or a file that is none.
+#[test]
+fn a_table_gives_its_rows_keys() {
+    unsafe extern "C" fn take(context: *mut c_void, key: *const c_char) {
+        (*context.cast::<Vec<String>>()).push(CStr::from_ptr(key).to_str().unwrap().to_string());
+    }
+    let rows = |path: &str, text: &[u8]| {
+        let path = CString::new(path).unwrap();
+        let mut keys: Vec<String> = Vec::new();
+        let count = unsafe { luma_table_rows(path.as_ptr(), text.as_ptr(), text.len() as u64, Some(take), (&mut keys as *mut Vec<String>).cast()) };
+        (count, keys)
+    };
+    let glow = "only\tcolour\tcandela\nLamp\town\t5\nfire\town\t9\n";
+    assert_eq!(rows("nebuladata/glow.tsv", glow.as_bytes()), (2, vec!["NebulaData/Glow.tsv\u{1f}fire".to_string(), "NebulaData/Glow.tsv\u{1f}lamp".to_string()]));
+    assert_eq!(rows("nebuladata/glow.tsv", b"only\tsparkle\nlamp\t5\n"), (-1, vec![]));
+    assert_eq!(rows("nebuladata/glow.tsv", b"\xff\xfe").0, -1);
+    assert_eq!(rows("objectdata/things.tsv", glow.as_bytes()).0, -1);
+    unsafe {
+        assert_eq!(luma_table_rows(null(), glow.as_ptr(), glow.len() as u64, Some(take), std::ptr::null_mut()), -1);
+        let path = CString::new("NebulaData/Glow.tsv").unwrap();
+        assert_eq!(luma_table_rows(path.as_ptr(), null(), 4, Some(take), std::ptr::null_mut()), -1);
+        assert_eq!(luma_table_rows(path.as_ptr(), glow.as_ptr(), glow.len() as u64, None, std::ptr::null_mut()), 2, "counted without a sink");
     }
 }

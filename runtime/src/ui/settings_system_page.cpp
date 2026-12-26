@@ -1,6 +1,8 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/ui/settings_system_page.h"
 
+#include "galaxy/benchmark_plan.h"
 #include "galaxy/ui/gpu_pass_label.h"
 
 #include <algorithm>
@@ -43,7 +45,7 @@ const char* refusal_text(render::RendererRefusal refusal) {
     case RendererRefusal::kConstantBufferOffsets: return "NEEDS CONSTANT BUFFER OFFSETS";
     case RendererRefusal::kVulkanVersion: return "NEEDS VULKAN 1.1";
     case RendererRefusal::kNoSwapchain:
-    case RendererRefusal::kNoPresentQueue: return "CANNOT SHOW PICTURES IN A WINDOW";
+    case RendererRefusal::kNoPresentQueue: return "CANNOT DISPLAY IN A WINDOW";
     default: return nullptr;
     }
 }
@@ -105,8 +107,9 @@ void benchmark_rows(std::vector<SettingsRow>& rows, const BenchmarkView& view) {
     rows.push_back({"BENCHMARK", {}, nullptr, {}, true});
     if (view.can_run) {
         const std::function<void()> run = view.run;
+        static_assert(bench::kBuiltInStageCount == 8u, "the row's help names how many stages the menu's run measures");
         rows.push_back(button_row("RUN BENCHMARK", {"RUN"}, [run](RenderConfig&, unsigned) { if (run) run(); },
-                                  "MEASURES THIS DEVICE ON 5 STAGES, FROM THE TITLE SCREEN"));
+                                  "MEASURES THIS DEVICE ON 8 STAGES, FROM THE TITLE SCREEN"));
     }
     if (!view.has_result) {
         rows.push_back({"LAST RESULT", "NONE", nullptr, "RUN THE BENCHMARK TO SEE HOW THIS DEVICE RUNS THE GAME"});
@@ -117,16 +120,18 @@ void benchmark_rows(std::vector<SettingsRow>& rows, const BenchmarkView& view) {
     if (!view.last_when.empty()) seen = view.last_when + ": " + seen;
     rows.push_back(button_row("LAST RESULT", {"VIEW"}, [show](RenderConfig&, unsigned) { if (show) show(); }, seen));
 
-    const std::function<void()> recommend = view.recommend;
-    const bool offered = view.apply == BenchmarkApply::Offer;
-    const char* const apply_help = view.apply == BenchmarkApply::Offer    ? "THE SETTINGS THE BENCHMARK RECOMMENDS, AS CHANGES TO APPLY"
-                                   : view.apply == BenchmarkApply::InUse  ? "THE RECOMMENDED SETTINGS ARE IN USE"
-                                   : view.apply == BenchmarkApply::OtherGpu ? "THE LAST RESULT IS FROM ANOTHER GRAPHICS CARD"
-                                   : view.apply == BenchmarkApply::OtherRenderer ? "THE LAST RESULT IS FROM ANOTHER RENDERER"
-                                                                          : "THE LAST RUN DID NOT FINISH";
-    rows.push_back(button_row("APPLY RECOMMENDED", {offered ? "APPLY" : "-APPLY"},
-                              [recommend, offered](RenderConfig&, unsigned) { if (offered && recommend) recommend(); },
-                              apply_help));
+    if (view.apply != BenchmarkApply::NotMeasured) {
+        const std::function<void()> recommend = view.recommend;
+        const bool offered = view.apply == BenchmarkApply::Offer;
+        const char* const apply_help = view.apply == BenchmarkApply::Offer    ? "THE SETTINGS THE BENCHMARK RECOMMENDS, AS CHANGES TO APPLY"
+                                       : view.apply == BenchmarkApply::InUse  ? "THE RECOMMENDED SETTINGS ARE IN USE"
+                                       : view.apply == BenchmarkApply::OtherGpu ? "THE LAST RESULT IS FROM ANOTHER GRAPHICS CARD"
+                                       : view.apply == BenchmarkApply::OtherRenderer ? "THE LAST RESULT IS FROM ANOTHER RENDERER"
+                                                                              : "THE LAST RUN DID NOT FINISH";
+        rows.push_back(button_row("APPLY RECOMMENDED", {offered ? "APPLY" : "-APPLY"},
+                                  [recommend, offered](RenderConfig&, unsigned) { if (offered && recommend) recommend(); },
+                                  apply_help));
+    }
 
     const std::function<void()> send = view.send_report;
     switch (view.send) {
@@ -146,7 +151,8 @@ void benchmark_rows(std::vector<SettingsRow>& rows, const BenchmarkView& view) {
 
 std::vector<SettingsRow> system_page(const render::RenderFeatureCaps& caps, std::string post, void (*record_diagnostics)(),
                                      const GpuTimingView* timing, const GpuPickerView* gpus, const UpdatesView* updates,
-                                     const BenchmarkView* benchmark, const RendererPickerView* renderers) {
+                                     const BenchmarkView* benchmark, const RendererPickerView* renderers,
+                                     const CaptureView* capture) {
     std::vector<SettingsRow> rows;
     {
         const auto shown_name = [](const std::string& text) {
@@ -202,6 +208,12 @@ std::vector<SettingsRow> system_page(const render::RenderFeatureCaps& caps, std:
     if (record_diagnostics != nullptr) {
         rows.push_back(button_row("DIAGNOSTICS", {"RECORD"},
                                   [record_diagnostics](RenderConfig&, unsigned) { record_diagnostics(); }, {}));
+    }
+    if (capture != nullptr && capture->toggle) {
+        const std::function<void()> toggle = capture->toggle;
+        rows.push_back({"CAPTURE WHILE HIDDEN", capture->while_hidden ? "ON" : "OFF",
+                        [toggle](RenderConfig&, int delta) { if (delta != 0) toggle(); },
+                        "LETS A MOD USE THE SCREEN OR MICROPHONE WHILE THE WINDOW IS MINIMIZED"});
     }
     if (benchmark != nullptr) benchmark_rows(rows, *benchmark);
     if (updates != nullptr) {
@@ -265,7 +277,7 @@ std::vector<SettingsRow> system_page(const render::RenderFeatureCaps& caps, std:
         void (*const toggle)() = timing->toggle;
         rows.push_back({"GPU TIMING", timing->on ? "ON" : "OFF",
                         [toggle](RenderConfig&, int) { if (toggle) toggle(); },
-                        "MILLISECONDS THE GPU SPENDS ON EACH PASS OF A FRAME. OFF AT EVERY START; WHILE OFF NOTHING IS MEASURED"});
+                        "GPU TIME FOR EACH RENDER PASS, IN MILLISECONDS. TURNS OFF AT EVERY START"});
         // Each feature's passes under its one name (gpu_pass_label), in the renderer's order.
         std::vector<std::pair<std::string, float>> features;
         float total = 0.0f;

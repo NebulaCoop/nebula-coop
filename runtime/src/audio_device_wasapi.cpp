@@ -2,6 +2,11 @@
 // Windows' sound output (audio_device.h): WASAPI shared mode, event driven, on one MMCSS thread that also runs the game's
 // sound (the render callback). The default endpoint is followed; with none, the host's clock pulls the sound and the
 // endpoint is tried again each second. The thread is the device's: its destructor stops and joins it.
+// AU1: the system's open of an endpoint (a stuck Bluetooth or virtual driver) never holds the game. The device is
+// handed back after kOpenWaitMs whether the first open has ended or not, and while any open takes longer than that the
+// clock thread pulls the sound (PullClock) until it ends; the device thread renders again only once the clock thread
+// has stopped. A device destroyed during an open that does not end within kOpenWaitMs leaves that thread to end by
+// itself (it renders nothing more); the state they share lives until it does.
 #include "galaxy/audio_device.h"
 #include "galaxy/windows_later.h"
 #include "galaxy/audio_pacing.h"
@@ -10,8 +15,10 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,6 +45,15 @@ using Microsoft::WRL::ComPtr;
 constexpr REFERENCE_TIME kBufferDuration = 400000;  // 40 ms
 // No endpoint: the clock pulls this many times a second.
 constexpr std::int64_t kClockStepsPerSecond = 200;
+// AU1: how long an endpoint's open may take before the clock pulls the sound, and the device's start and stop wait.
+constexpr DWORD kOpenWaitMs = 2000;
+// Tests: the next gOpenDelayCount opens of an endpoint each take gOpenDelayMs longer (a stuck driver).
+std::atomic<std::uint32_t> gOpenDelayMs{0u};
+std::atomic<std::uint32_t> gOpenDelayCount{0u};
+// Tests: every live device's change event, so a test can raise what the system raises when the default output changes (a
+// controller's speaker that Windows makes the default, GH/89). Kept by each core from its making to its end.
+std::mutex gChangeEventsLock;
+std::vector<HANDLE> gChangeEvents;
 
 [[nodiscard]] std::int64_t now_ns() noexcept {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -64,10 +80,26 @@ void set_mmcss() {
     }
 }
 
-// Default endpoint changes and lost devices set the event.
+// The endpoint the stream is open on, or being opened on (IMMDevice::GetId); empty: none.
+struct OpenEndpoint {
+    std::mutex lock;
+    std::wstring id;
+
+    void set(std::wstring now) {
+        const std::lock_guard<std::mutex> hold(lock);
+        id = std::move(now);
+    }
+    [[nodiscard]] bool is_another(LPCWSTR other) {
+        const std::lock_guard<std::mutex> hold(lock);
+        return !id.empty() && other != nullptr && id != other;
+    }
+};
+
+// Default endpoint changes and a lost device set the event; what another device does (a microphone, a controller's headset
+// jack, a monitor that sleeps) does not.
 class EndpointWatch final : public IMMNotificationClient {
 public:
-    explicit EndpointWatch(HANDLE changed) : changed_(changed) {}
+    EndpointWatch(HANDLE changed, std::shared_ptr<OpenEndpoint> open) : changed_(changed), open_(std::move(open)) {}
 
     ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
     ULONG STDMETHODCALLTYPE Release() override {
@@ -92,8 +124,10 @@ public:
         }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
-        SetEvent(changed_);
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR id, DWORD) override {
+        if (!open_->is_another(id)) {
+            SetEvent(changed_);
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
@@ -103,40 +137,87 @@ public:
 private:
     std::atomic<ULONG> references_{1};
     HANDLE changed_;
+    std::shared_ptr<OpenEndpoint> open_;
 };
 
-class WasapiDevice final : public AudioDevice {
+// The device's state, shared by the device and its threads: a device thread left in a stuck open keeps it (AU1).
+class WasapiCore final : public std::enable_shared_from_this<WasapiCore> {
 public:
-    WasapiDevice() {
+    using Render = AudioDevice::Render;
+
+    WasapiCore() {
         ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        {
+            std::lock_guard guard(gChangeEventsLock);
+            gChangeEvents.push_back(changed_);
+        }
         samples_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        thread_ = std::thread([this] { thread_main(); });
-        WaitForSingleObject(ready_, INFINITE);
+        out_of_open_ = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+        open_began_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
 
-    // The thread is told to stop (it leaves any wait at once), joined, and has closed its stream and its watch.
-    ~WasapiDevice() override {
+    ~WasapiCore() {
+        {
+            std::lock_guard guard(gChangeEventsLock);
+            std::erase(gChangeEvents, changed_);
+        }
+        for (const HANDLE handle : {ready_, changed_, samples_, stop_, out_of_open_, open_began_}) {
+            CloseHandle(handle);
+        }
+    }
+
+    WasapiCore(const WasapiCore&) = delete;
+    WasapiCore& operator=(const WasapiCore&) = delete;
+
+    // The threads start; returns when the first open has ended, or after kOpenWaitMs (the clock pulls meanwhile).
+    void begin() {
+        const std::shared_ptr<WasapiCore> self = shared_from_this();
+        clock_thread_ = std::thread([self] { self->clock_main(); });
+        thread_ = std::thread([self] { self->thread_main(); });
+        if (WaitForSingleObject(ready_, kOpenWaitMs) != WAIT_OBJECT_0) {
+            std::fprintf(stderr, "[audio] the sound device did not open in %lu ms: the sound runs on the clock until it does\n",
+                         static_cast<unsigned long>(kOpenWaitMs));
+        }
+    }
+
+    // The threads are told to stop (each leaves any wait at once) and joined; the device thread, when it is in an open
+    // that does not end within kOpenWaitMs, is left to end by itself: it renders nothing more.
+    void stop() {
         {
             std::lock_guard<std::mutex> lock(start_lock_);
             stopping_ = true;
         }
         SetEvent(stop_);
-        start_wake_.notify_one();
-        if (thread_.joinable()) {
-            thread_.join();
+        start_wake_.notify_all();
+        if (clock_thread_.joinable()) {
+            clock_thread_.join();
         }
-        for (const HANDLE handle : {ready_, changed_, samples_, stop_}) {
-            CloseHandle(handle);
+        if (!thread_.joinable()) {
+            return;
+        }
+        if (WaitForSingleObject(out_of_open_, kOpenWaitMs) == WAIT_OBJECT_0) {
+            thread_.join();
+            return;
+        }
+        std::fprintf(stderr, "[audio] the sound device's open has not ended in %lu ms: its thread is left to end by itself\n",
+                     static_cast<unsigned long>(kOpenWaitMs));
+        thread_.detach();
+        // What the host gave is let go here, not when the thread ends: it never calls it again (stopping_ is seen first).
+        Render render;
+        {
+            std::lock_guard<std::mutex> lock(start_lock_);
+            render.swap(render_);
+            has_render_.store(false, std::memory_order_release);
         }
     }
 
-    [[nodiscard]] std::uint32_t rate() const override { return rate_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint32_t rate() const { return rate_.load(std::memory_order_relaxed); }
 
-    [[nodiscard]] std::uint32_t queued_frames() const override { return queued_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint32_t queued_frames() const { return queued_.load(std::memory_order_relaxed); }
 
-    [[nodiscard]] OutputReport report() const override {
+    [[nodiscard]] OutputReport report() const {
         OutputReport out;
         out.rate = rate_.load(std::memory_order_relaxed);
         out.channels = channels_.load(std::memory_order_relaxed);
@@ -145,27 +226,29 @@ public:
         out.fill_frames = fill_report_.load(std::memory_order_relaxed);
         out.underruns = underruns_.load(std::memory_order_relaxed);
         out.changes = changes_.load(std::memory_order_acquire);
+        out.opens = opens_.load(std::memory_order_relaxed);
         return out;
     }
 
-    void start(Render render) override {
+    void start(Render render) {
         {
             std::lock_guard<std::mutex> lock(start_lock_);
             render_ = std::move(render);
+            has_render_.store(render_ != nullptr, std::memory_order_release);
         }
-        start_wake_.notify_one();
+        start_wake_.notify_all();
     }
 
-    void set_paused(bool paused) override { paused_.store(paused, std::memory_order_relaxed); }
+    void set_paused(bool paused) { paused_.store(paused, std::memory_order_relaxed); }
 
-    [[nodiscard]] std::span<const Speaker> speakers() const noexcept override {
+    [[nodiscard]] std::span<const Speaker> speakers() const noexcept {
         return std::span<const Speaker>(speakers_.data(), speaker_count_);
     }
 
-    [[nodiscard]] std::uint8_t reported() const noexcept override { return reported_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint8_t reported() const noexcept { return reported_.load(std::memory_order_relaxed); }
 
     // The stream is opened again when what it would open changes: the device's whole mask, or the front pair.
-    void set_all_speakers(bool on) override {
+    void set_all_speakers(bool on) {
         if (all_.exchange(on, std::memory_order_relaxed) != on &&
             (reported_.load(std::memory_order_relaxed) & ~galaxy::audio::kSpeakersFront) != 0u) {
             SetEvent(changed_);
@@ -178,7 +261,8 @@ private:
     static constexpr DWORD kNamedSpeakers = galaxy::audio::kNamedChannelMask;
 
     // The channels of a channel mask, in the order the device takes them: the mask's bit order, each named from its
-    // bit (galaxy::audio::speakers_of_channel_mask, tested in speaker_law_tests.cpp).
+    // bit (galaxy::audio::speakers_of_channel_mask, tested in speaker_law_tests.cpp). Never while the clock thread may pull
+    // the sound (an open under way): a render reads them.
     void set_speakers(DWORD mask) {
         speaker_count_ = static_cast<std::uint32_t>(
             galaxy::audio::speakers_of_channel_mask(mask, std::span<Speaker>(speakers_.data(), speakers_.size())));
@@ -227,7 +311,7 @@ private:
         format.dwChannelMask = mask;
         format.SubFormat = GUID{0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};  // IEEE float
         if (low_latency && initialize_low_latency(device, &format.Format)) {
-            set_speakers(mask);
+            opened_mask_ = mask;
             return true;
         }
         if (!activate(device)) {
@@ -238,13 +322,43 @@ private:
         if (FAILED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kBufferDuration, 0, &format.Format, nullptr))) {
             return false;
         }
-        set_speakers(mask);
+        opened_mask_ = mask;
         return true;
     }
 
+    // An open of the default endpoint, bounded for the game (AU1): while it takes longer than kOpenWaitMs the clock
+    // thread pulls the sound; it has stopped pulling when this returns. False, nothing opened, once the device stops.
     bool open_endpoint(IMMDeviceEnumerator* endpoints) {
+        ResetEvent(out_of_open_);
+        if (stopping()) {
+            SetEvent(out_of_open_);
+            return false;
+        }
+        SetEvent(open_began_);
+        for (std::uint32_t left = gOpenDelayCount.load(); left != 0u;) {
+            if (gOpenDelayCount.compare_exchange_weak(left, left - 1u)) {
+                Sleep(gOpenDelayMs.load(std::memory_order_relaxed));
+                break;
+            }
+        }
+        const bool open = open_endpoint_now(endpoints);
+        {
+            // The clock thread's pull in progress ends before this thread renders: it pulls only under clock_render_,
+            // and sees out_of_open_ set before its next one.
+            SetEvent(out_of_open_);
+            std::lock_guard<std::mutex> handover(clock_render_);
+        }
+        if (open) {
+            set_speakers(opened_mask_);
+            channels_.store(static_cast<std::uint32_t>(speaker_count_), std::memory_order_relaxed);
+            publish_fill();
+        }
+        return open;
+    }
+
+    bool open_endpoint_now(IMMDeviceEnumerator* endpoints) {
         constexpr DWORD kStereo = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-        set_speakers(kStereo);
+        opened_mask_ = kStereo;
         ComPtr<IMMDevice> device;
         if (FAILED(endpoints->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !activate(device.Get())) {
             return false;
@@ -257,6 +371,7 @@ private:
             id = name;
             CoTaskMemFree(name);
         }
+        open_->set(id);
         if (id != endpoint_id_) {
             endpoint_id_ = id;
             larger_buffer_ = false;
@@ -268,7 +383,8 @@ private:
             return false;
         }
         // The device's report: the mix format's channel mask (a plain format of two channels or fewer is the front pair).
-        const DWORD rate = mix->nSamplesPerSec;
+        const DWORD device_rate = mix->nSamplesPerSec;
+        const DWORD rate = stream_rate(device_rate);
         const DWORD device_mask = mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE
                                       ? reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask & kNamedSpeakers
                                       : kStereo;
@@ -277,11 +393,10 @@ private:
         reported_.store(front ? kinds_of(device_mask) : galaxy::audio::kSpeakersFront, std::memory_order_relaxed);
         // Every speaker when a placed layout asks for them; else the front pair, the rest silent.
         const DWORD mask = all_.load(std::memory_order_relaxed) && front && device_mask != kStereo ? device_mask : kStereo;
-        if (rate < 8000u || rate > 192000u) {
-            return false;
-        }
-        if (!initialize(device.Get(), rate, mask, !larger_buffer_)) {
-            if (mask == kStereo || !activate(device.Get()) || !initialize(device.Get(), rate, kStereo, !larger_buffer_)) {
+        // The low-latency stream takes the device's own rate only; the plain one converts.
+        const bool low_latency = !larger_buffer_ && rate == device_rate;
+        if (!initialize(device.Get(), rate, mask, low_latency)) {
+            if (mask == kStereo || !activate(device.Get()) || !initialize(device.Get(), rate, kStereo, low_latency)) {
                 return false;
             }
         }
@@ -303,10 +418,9 @@ private:
         fill_.open(std::max(period_frames, 1u), buffer_frames_, rate);
         ramp_.set_rate(rate);
         rate_.store(rate, std::memory_order_relaxed);
-        channels_.store(static_cast<std::uint32_t>(speaker_count_), std::memory_order_relaxed);
         buffer_report_.store(buffer_frames_, std::memory_order_relaxed);
         period_report_.store(std::max(period_frames, 1u), std::memory_order_relaxed);
-        publish_fill();
+        opens_.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
 
@@ -325,6 +439,7 @@ private:
         }
         renderer_.Reset();
         client_.Reset();
+        open_->set({});
         set_speakers(SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT);
     }
 
@@ -448,6 +563,59 @@ private:
         }
     }
 
+    // AU1: an open that has taken kOpenWaitMs: the clock pulls the sound at the last rate until it ends (or the device
+    // stops). Each pull under clock_render_, after checking the open has not ended.
+    void clock_main() {
+        (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
+        ::galaxy::win::set_thread_description(GetCurrentThread(), L"Nebula Host Audio Clock");
+        const HANDLE began[2] = {open_began_, stop_};
+        const HANDLE ended[2] = {out_of_open_, stop_};
+        std::vector<float> out;
+        for (;;) {
+            if (WaitForMultipleObjects(2, began, FALSE, INFINITE) != WAIT_OBJECT_0) {
+                return;
+            }
+            const DWORD first = WaitForMultipleObjects(2, ended, FALSE, kOpenWaitMs);
+            if (first == WAIT_OBJECT_0) {
+                continue;  // the open ended in time
+            }
+            if (first != WAIT_TIMEOUT) {
+                return;
+            }
+            const std::uint32_t rate = rate_.load(std::memory_order_relaxed);
+            out.resize(static_cast<std::size_t>(PullClock::most_frames(rate)) * 2u);
+            PullClock clock;
+            std::int64_t next = now_ns();
+            clock.start(next, rate);
+            bool told = false;
+            for (;;) {
+                next += PullClock::kSecondNs / kClockStepsPerSecond;
+                const std::int64_t wait_ns = next - now_ns();
+                const DWORD wait_ms = wait_ns > 0 ? static_cast<DWORD>((wait_ns + 999'999) / 1'000'000) : 0u;
+                const DWORD woke = WaitForMultipleObjects(2, ended, FALSE, wait_ms);
+                if (woke == WAIT_OBJECT_0 + 1u) {
+                    return;
+                }
+                if (woke == WAIT_OBJECT_0) {
+                    break;
+                }
+                std::lock_guard<std::mutex> lock(clock_render_);
+                if (WaitForSingleObject(out_of_open_, 0) == WAIT_OBJECT_0) {
+                    break;
+                }
+                const std::uint32_t frames = clock.take(now_ns());
+                if (frames != 0u && !paused_.load(std::memory_order_relaxed) && has_render_.load(std::memory_order_acquire)) {
+                    if (!told) {
+                        std::fprintf(stderr, "[audio] an open of the sound device has taken %lu ms: the clock pulls the sound\n",
+                                     static_cast<unsigned long>(kOpenWaitMs));
+                        told = true;
+                    }
+                    render_(out.data(), frames, rate);
+                }
+            }
+        }
+    }
+
     void thread_main() {
         set_audio_thread_name();
         const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -459,7 +627,7 @@ private:
         CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&endpoints));
         ComPtr<EndpointWatch> watch;
         if (endpoints != nullptr) {
-            watch.Attach(new EndpointWatch(changed_));
+            watch.Attach(new EndpointWatch(changed_, open_));
             if (FAILED(endpoints->RegisterEndpointNotificationCallback(watch.Get()))) {
                 watch.Reset();
             }
@@ -502,14 +670,21 @@ private:
     HANDLE changed_{};
     HANDLE samples_{};
     HANDLE stop_{};
+    HANDLE out_of_open_{};  // manual: set while no open is running
+    HANDLE open_began_{};   // auto: an open began
     std::thread thread_;
+    std::thread clock_thread_;
+    std::mutex clock_render_;  // held by the clock thread through each pull
     std::mutex start_lock_;
     std::condition_variable start_wake_;
     bool stopping_ = false;  // under start_lock_
     Render render_;
+    std::atomic<bool> has_render_{false};
     FillPolicy fill_;
     GainRamp ramp_;
     std::wstring endpoint_id_;      // the endpoint last opened (IMMDevice::GetId)
+    std::shared_ptr<OpenEndpoint> open_ = std::make_shared<OpenEndpoint>();
+    DWORD opened_mask_{SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT};  // the stream's channels, named once its open has ended
     bool larger_buffer_ = false;    // that endpoint's fill outgrew a low-latency buffer: kBufferDuration from now on
     std::vector<float> clock_out_;
     std::atomic<std::uint32_t> channels_{2u};
@@ -518,6 +693,7 @@ private:
     std::atomic<std::uint32_t> fill_report_{0u};
     std::atomic<std::uint64_t> underruns_{0u};
     std::atomic<std::uint64_t> changes_{0u};
+    std::atomic<std::uint64_t> opens_{0u};
     std::atomic<std::uint32_t> queued_{0u};
     std::atomic<bool> paused_{false};
     std::atomic<bool> all_{false};
@@ -530,13 +706,48 @@ private:
     UINT32 buffer_frames_{};
 };
 
+class WasapiDevice final : public AudioDevice {
+public:
+    WasapiDevice() : core_(std::make_shared<WasapiCore>()) { core_->begin(); }
+    ~WasapiDevice() override { core_->stop(); }
+
+    WasapiDevice(const WasapiDevice&) = delete;
+    WasapiDevice& operator=(const WasapiDevice&) = delete;
+
+    [[nodiscard]] std::uint32_t rate() const override { return core_->rate(); }
+    void start(Render render) override { core_->start(std::move(render)); }
+    void set_paused(bool paused) override { core_->set_paused(paused); }
+    [[nodiscard]] std::span<const Speaker> speakers() const noexcept override { return core_->speakers(); }
+    [[nodiscard]] std::uint8_t reported() const noexcept override { return core_->reported(); }
+    void set_all_speakers(bool on) override { core_->set_all_speakers(on); }
+    [[nodiscard]] std::uint32_t queued_frames() const override { return core_->queued_frames(); }
+    [[nodiscard]] OutputReport report() const override { return core_->report(); }
+
+private:
+    std::shared_ptr<WasapiCore> core_;
+};
+
 }  // namespace
 
 std::unique_ptr<AudioDevice> open_audio_device() {
     return std::make_unique<WasapiDevice>();
 }
 
+namespace detail {
+void set_audio_open_delay_for_tests(std::uint32_t milliseconds, std::uint32_t opens) {
+    gOpenDelayMs.store(milliseconds, std::memory_order_relaxed);
+    gOpenDelayCount.store(opens);
+}
+void raise_audio_device_change_for_tests() {
+    std::lock_guard guard(gChangeEventsLock);
+    for (const HANDLE changed : gChangeEvents) {
+        SetEvent(changed);
+    }
+}
+}  // namespace detail
+
 void set_audio_thread_name() {
+    (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
     ::galaxy::win::set_thread_description(GetCurrentThread(), L"Nebula Host Audio");
 }
 

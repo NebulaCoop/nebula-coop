@@ -1,17 +1,24 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The Vulkan renderer (renderer_vk.h): device, swapchain, frames, present and the overlay. The scene target, draws,
 // and copies are renderer_vk_frame.cpp.
 
 #include "renderer_vk_internal.h"
 #include "galaxy/path_text.h"
+#include "galaxy/platform_paths.h"
 #include "galaxy/pacing_recorder.h"
 #include "galaxy/benchmark.h"
 #include "galaxy/frame_timeline.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/whole_lines.h"
+#include "render/core/present_gate.h"
+#include "galaxy/render/gpu_wait.h"
 #include "galaxy/render/gpu_drains.h"
+#include "galaxy/render/display_wait.h"
 #include "galaxy/render/present_clock.h"
 #include "galaxy/render/vk/streamline_vk.h"
+#include "galaxy/render/vendor_latency.h"
+#include "galaxy/input/input_sample_hook.h"
 #include "galaxy/render/vk/present_refresh.h"
 #include "galaxy/render/vk/swapchain_extent.h"
 #if defined(_WIN32)
@@ -30,6 +37,10 @@
 #endif
 #include "galaxy/render/program_table.h"
 #include "galaxy/render/device_memory.h"
+#if defined(NEBULA_RT_HOST)
+#include "galaxy/render/rt/rt_active.h"
+#include "galaxy/render/rt/rt_shaders.h"
+#endif
 #include "galaxy/render/texture_store.h"
 #include "galaxy/game_paths.h"
 #include "galaxy/render/idle_clock.h"
@@ -38,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -145,6 +157,96 @@ std::FILE* present_records();  // below, with the present's records
 // The scene target pass keeps both targets in their attachment layouts; whoever samples them transitions and returns them.
 // With MSAA its targets are multisampled and a third attachment, the single-sample colour, takes their resolve. Passes of
 // one variant differ in their load and store operations only, so each is compatible with its pass_for pass.
+// The visibility buffer's passes (vk::RenderLayout aux_passes index 3 and 4), over the 8-bit and the wide scene's colour:
+// the motion pass with the visibility word beside the motion vectors (attachments 2 and 3: aux 5 and 6), and the clear
+// layer's first interface (aux 7): the scene's colour and motion attached and left alone, the word at attachment 3 over a
+// 32-bit depth of its own at attachment 1. Made where the tracer runs and the device draws them: a fragment stage reads
+// its triangle's number only with the geometry shader feature (rt_caps triangle_ids), the word's format and the depth's
+// must be attachments. Without them no scene draws the visibility buffer (vis_scene) and the tracer names no pixel.
+void RendererVk::make_vis_passes(VkDevice device) {
+    draw_layout_.vis_passes = false;
+    vk::Context& context = vk::Context::get();
+    const RtCaps& caps = context.rt_caps();
+    if (!caps.enabled || !caps.triangle_ids) {
+        return;
+    }
+    VkFormatProperties word{}, depth{};
+    vkGetPhysicalDeviceFormatProperties(context.physical_device(), vk::kVisFormatVk, &word);
+    vkGetPhysicalDeviceFormatProperties(context.physical_device(), vk::kWaterDepthFormatVk, &depth);
+    if ((word.optimalTilingFeatures & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) !=
+            (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
+        (depth.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u ||
+        context.properties().limits.maxColorAttachments < 3u) {
+        std::cerr << "[Renderer] the visibility buffer's formats are not attachments here: the tracer names no pixel\n";
+        return;
+    }
+    for (const bool wide : {false, true})
+    for (const bool water : {false, true}) {
+        VkAttachmentDescription attachments[4]{};
+        attachments[0].format = wide ? VK_FORMAT_R16G16B16A16_SFLOAT : vk::kSceneColorFormat;
+        attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachments[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachments[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachments[1] = attachments[0];
+        attachments[1].format = water ? vk::kWaterDepthFormatVk : depth_format_;
+        attachments[1].stencilLoadOp = water ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachments[1].stencilStoreOp = water ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        attachments[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        attachments[2] = attachments[0];
+        attachments[2].format = VK_FORMAT_R16G16_SFLOAT;
+        attachments[3] = attachments[0];
+        attachments[3].format = vk::kVisFormatVk;
+        const VkAttachmentReference colors[3] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+                                                 {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+                                                 {3, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+        const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 3u;
+        subpass.pColorAttachments = colors;
+        subpass.pDepthStencilAttachment = &depth_ref;
+        // As the temporal passes: the compute passes that read these targets (the tracer) change their layouts themselves.
+        VkSubpassDependency dependencies[2]{};
+        dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        dependencies[0].dstSubpass = 0;
+        dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dependencies[0].dstStageMask = dependencies[0].srcStageMask;
+        dependencies[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependencies[1] = dependencies[0];
+        dependencies[1].srcSubpass = 0;
+        dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        info.attachmentCount = 4u;
+        info.pAttachments = attachments;
+        info.subpassCount = 1;
+        info.pSubpasses = &subpass;
+        info.dependencyCount = 2;
+        info.pDependencies = dependencies;
+        const unsigned index = vk::RenderLayout::aux_pass_index(water ? kAuxFirstInterface : 5u);
+        vk::check(vkCreateRenderPass(device, &info, nullptr, &draw_layout_.aux_passes[wide ? 1u : 0u][index]),
+                  water ? "visibility first interface render pass" : "visibility scene render pass");
+        // The clearing form (the scene's first clear in its motion pass) clears the colour, depth and motion; the word
+        // keeps what begin_motion_scene cleared it to, and the first interface is cleared on its own (rt_water_vis_begin).
+        if (!water) {
+            for (unsigned i = 0u; i < 3u; ++i) {
+                attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            }
+            attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        }
+        vk::check(vkCreateRenderPass(device, &info, nullptr, &draw_layout_.aux_passes_clear[wide ? 1u : 0u][index]),
+                  water ? "visibility first interface clearing render pass" : "visibility scene clearing render pass");
+    }
+    draw_layout_.vis_passes = true;
+}
+
 VkRenderPass RendererVk::scene_render_pass(unsigned variant, unsigned ops) {
     const unsigned key = variant << 8u | ops;
     if (const auto found = scene_render_passes_.find(key); found != scene_render_passes_.end()) {
@@ -362,12 +464,12 @@ bool RendererVk::initialize(int window_width, int window_height, const FrameMap&
                 post = std::async(std::launch::async,
                                   [this, passes = scene_passes(float_scene_)] { return post_.build(passes); });
                 if (!ao_.initialize()) {
-                    std::cerr << "[ambient-occlusion] off on this device" << std::endl;
+                    std::cerr << "[ambient-occlusion] off on this device\n";
                 } else {
                     ao_.prepare_pipelines(scene_passes(false), scene_passes(true));
                 }
                 if (!scene_camera_.initialize()) {
-                    std::cerr << "[scene-camera] off on this device" << std::endl;
+                    std::cerr << "[scene-camera] off on this device\n";
                 } else {
                     scene_camera_.prepare_pipelines(scene_passes(false), scene_passes(true));
                 }
@@ -408,6 +510,18 @@ void RendererVk::report_adapter() {
     record_render_adapter(properties.deviceName, properties.vendorID, properties.deviceID, context.subsys_id());
     // The GPU shares the system's memory: an integrated one.
     set_device_unified_memory(properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+#if defined(NEBULA_RT_HOST)
+    {
+        // What the tracer needs of the device (rt/rt_caps.h): the context's own record of what it made the device with
+        // (vk_context.cpp asks for the acceleration structure, ray query, deferred host operations and micromap extensions
+        // where the device has them, and stores the record at its start). Ray tracing starts later (RenderCore::rt_start),
+        // only if the config.ini flag is on and rt_capable().
+        const RtCaps rt = context.rt_caps();
+        rt::set_rt_wanted(get_render_config().ray_tracing_enabled);
+        set_ray_tracing_offered(rt_capable(rt));
+        log_rt_caps("vulkan", rt, get_render_config().ray_tracing_enabled);
+    }
+#endif
     {
         // The version number decoded by the driver's own scheme. driverInfo is free text: Qualcomm's is several lines of
         // build ids and dates, longer than a report's driver field.
@@ -442,7 +556,21 @@ void RendererVk::report_adapter() {
     caps.streamline = make_render_feature_status(bridge, dlss_ready, dlss_ready, false,
                                                  dlss_ready ? "NVIDIA Streamline is running"
                                                             : "NVIDIA Streamline is not running");
-    caps.reflex = make_render_feature_status(false, false, false, false, "Streamline Reflex integration is not built");
+#if defined(_WIN32)
+    const bool reflex_ready = streamline::latency_ready();
+#else
+    const bool reflex_ready = false;
+#endif
+    caps.reflex = make_render_feature_status(bridge, reflex_ready, reflex_ready, reflex_ready,
+                                             reflex_ready ? "NVIDIA Reflex is running (Off, On or On + Boost)"
+                                                          : "NVIDIA Reflex needs Streamline's Reflex and PCL on an NVIDIA GPU");
+    // Without Reflex, the adapter's own vendor's low latency: AMD Anti-Lag 2 through VK_AMD_anti_lag (render/vendor_latency.h).
+    const bool vendor_ready = !reflex_ready && vendor_latency::attach_vulkan(context.device(), properties.vendorID, context.anti_lag());
+    if (vendor_ready) {
+        galaxy::input::install_input_sampled(&vendor_latency::input_sampled);
+    }
+    caps.low_latency = make_render_feature_status(true, vendor_ready, vendor_ready, vendor_ready, vendor_latency::status_text(reflex_ready));
+    caps.low_latency_vendor = static_cast<std::uint8_t>(vendor_latency::vendor());
     caps.dlss_super_resolution = make_render_feature_status(
         bridge, dlss_ready, dlss_ready, dlss_ready,
         dlss_ready ? "DLSS super resolution is available" : "DLSS needs Streamline and an NVIDIA RTX GPU");
@@ -557,7 +685,10 @@ bool RendererVk::create_layouts() {
             const VkDescriptorSetLayoutBinding binding{
                 0, images ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
                 bindless_ ? (images ? texture_array_limit_ : vk::kBindlessSamplerSlots) : vk::kBoundTableSlots,
-                VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+                // The tracer's passes read the image array as their set 1 (rt_vk_backend.cpp).
+                images && bindless_ ? VkShaderStageFlags{VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT}
+                                    : VkShaderStageFlags{VK_SHADER_STAGE_FRAGMENT_BIT},
+                nullptr};
             VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
             info.bindingCount = 1;
             info.pBindings = &binding;
@@ -770,7 +901,7 @@ bool RendererVk::create_layouts() {
         attachments[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         attachments[2] = attachments[0];
-        attachments[2].format = aux == 0u ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_R8_UNORM;
+        attachments[2].format = aux == 0u ? VK_FORMAT_R16G16_SFLOAT : vk::kReactiveFormat;
         attachments[3] = attachments[0];
         attachments[3].format = vk::kLayerFormat;
         attachments[4] = attachments[3];
@@ -816,6 +947,7 @@ bool RendererVk::create_layouts() {
         vk::check(vkCreateRenderPass(device, &info, nullptr, &draw_layout_.aux_passes_clear[wide ? 1u : 0u][aux]),
                   "temporal scene clearing render pass");
     }
+    make_vis_passes(device);
     // One target written whole (copies; RGBA8: a window-format picture): its old contents are dropped; it ends shader-readable.
     {
         VkAttachmentDescription attachment{};
@@ -999,16 +1131,12 @@ bool RendererVk::create_swapchain() {
     const auto supported = [&](VkPresentModeKHR mode) {
         return std::find(modes.begin(), modes.end(), mode) != modes.end();
     };
-    // VSYNC on: FIFO, which a late frame may leave as FIFO_RELAXED (below). Off: mailbox (the newest frame replaces a waiting
-    // one, no tearing), else immediate (tearing, as D3D12's ALLOW_TEARING). A surface with neither presents only at its
-    // refresh: VSync is on there whatever was chosen (set before wants_vsync reads the settings).
+    // VSYNC on: FIFO, which a late frame may leave as FIFO_RELAXED (below). Off: immediate (as D3D12's ALLOW_TEARING),
+    // else mailbox (vk::choose_present_mode). A surface with neither presents only at its refresh: VSync is on there
+    // whatever was chosen (set before wants_vsync reads the settings).
     set_present_waits_for_refresh(!supported(VK_PRESENT_MODE_MAILBOX_KHR) && !supported(VK_PRESENT_MODE_IMMEDIATE_KHR));
     const bool vsync = wants_vsync();
-    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-    if (!vsync) {
-        mode = supported(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR
-            : supported(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
-    }
+    const VkPresentModeKHR mode = vk::choose_present_mode(modes, vsync);
 
     // The image count, one rule on every platform from the surface's own limits: MAILBOX and IMMEDIATE take 3 (clamped to the
     // surface's minimum and maximum); FIFO the minimum plus one, so a picture can wait behind the one showing without the
@@ -1140,11 +1268,12 @@ bool RendererVk::create_swapchain() {
         info.oldSwapchain = VK_NULL_HANDLE;
     }
     bool amd = false;
-    vk::SwapchainCalls calls{vkDestroySwapchainKHR, vkGetSwapchainImagesKHR, vkAcquireNextImageKHR, vkQueuePresentKHR};
+    vk::SwapchainCalls calls{vkDestroySwapchainKHR, vkGetSwapchainImagesKHR, vkAcquireNextImageKHR, vkQueuePresentKHR,
+                             vkSetHdrMetadataEXT};
     if (fsr) {
         amd = vk::FsrFrameGenerationVk::create_swap_chain(info, handle, calls);
         if (!amd) {
-            calls = {vkDestroySwapchainKHR, vkGetSwapchainImagesKHR, vkAcquireNextImageKHR, vkQueuePresentKHR};
+            calls = {vkDestroySwapchainKHR, vkGetSwapchainImagesKHR, vkAcquireNextImageKHR, vkQueuePresentKHR, vkSetHdrMetadataEXT};
             handle = VK_NULL_HANDLE;
         }
     }
@@ -1168,6 +1297,7 @@ bool RendererVk::create_swapchain() {
     swapchain_.image = image_extent;
     swapchain_.transform = transform;
     swapchain_.surface_transform = caps.currentTransform;
+    transform_watch_.armed = false;
     swapchain_.copyable = (info.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
     swapchain_.mode = mode;
     swapchain_.vsync = vsync;
@@ -1330,6 +1460,16 @@ bool RendererVk::create_swapchain() {
         pass_info.dependencyCount = 1;
         pass_info.pDependencies = &dependency;
         vk::check(vkCreateRenderPass(device, &pass_info, nullptr, &present_pass_), "present render pass");
+        // Frame generation's HUD-less picture (present_fg_hudless): the swap chain's format, so the chain's present
+        // pipelines write it as they write the swap chain image (HDR10's encoding too), ending shader-readable for the
+        // generator. Cleared by command. The present pass's own dependency, or those pipelines could not be used in it
+        // (render pass compatibility); the generator's reads are ordered by barriers about the pass.
+        if (hudless_pass_ != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(device, hudless_pass_, nullptr);
+        }
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        vk::check(vkCreateRenderPass(device, &pass_info, nullptr, &hudless_pass_), "HUD-less render pass");
         present_pass_format_ = format.format;
         if (present_pass_replaced) {
             // The format changed (HDR10 on or off; the device is idle): the chain's last passes and the plain blit are made again
@@ -1407,15 +1547,15 @@ bool RendererVk::create_swapchain() {
 }
 
 // HDR10 asked for and possible now. The post chain writes the encoding in its last pass, so it must be ready with its
-// present-pass pipelines; AMD's frame generation swap chain and DLSS frame generation take the picture as SDR.
+// present-pass pipelines. Frame generation takes the picture as the swap chain has it: AMD's chain reads the transfer
+// function from the colour space (ST 2084 for HDR10) and DLSS's from the swap chain, and the HUD-less picture is written
+// by the same pipelines in the same format (present_fg_hudless), so neither holds the output to 8-bit SDR.
 bool RendererVk::wants_hdr() const {
-    return hdr_output_wanted(get_render_config(), get_display_hdr()) && post_.ready() && post_.present_ready() &&
-           !fsr_generation_wanted() && !frame_generation_running();
+    return hdr_output_wanted(get_render_config(), get_display_hdr()) && post_.ready() && post_.present_ready();
 }
 
 bool RendererVk::wants_ten_bit() const {
-    return get_render_config().ten_bit_output && !wants_hdr() && post_.ready() && post_.present_ready() &&
-           !fsr_generation_wanted() && !frame_generation_running();
+    return get_render_config().ten_bit_output && !wants_hdr() && post_.ready() && post_.present_ready();
 }
 
 // What the display offers, read at the first frame, after a move to another monitor and when the post chain becomes ready:
@@ -1462,13 +1602,12 @@ void RendererVk::read_display_hdr() {
     hdr.available = offered && display_is_hdr && post_.ready() && post_.present_ready();
     hdr.active = swapchain_.hdr;
     hdr.ten_bit = swapchain_.ten_bit;
-    hdr.held_sdr = get_display_hdr().held_sdr;
     set_display_hdr(hdr);
 }
 
 void RendererVk::apply_hdr_metadata(const PostOutput& levels) {
     const vk::Context& context = vk::Context::get();
-    if (!context.hdr_metadata() || swapchain_.handle == VK_NULL_HANDLE) {
+    if (!context.hdr_metadata() || swapchain_.handle == VK_NULL_HANDLE || swapchain_calls_.set_hdr_metadata == nullptr) {
         return;
     }
     const HdrMetadata m = hdr10_metadata(get_display_hdr(), levels);
@@ -1481,7 +1620,7 @@ void RendererVk::apply_hdr_metadata(const PostOutput& levels) {
     meta.minLuminance = m.min_luminance;
     meta.maxContentLightLevel = m.max_content_light;
     meta.maxFrameAverageLightLevel = m.max_frame_average_light;
-    vkSetHdrMetadataEXT(context.device(), 1u, &swapchain_.handle, &meta);
+    swapchain_calls_.set_hdr_metadata(context.device(), 1u, &swapchain_.handle, &meta);  // AMD's own for its swap chain
 }
 
 void RendererVk::destroy_swapchain() noexcept {
@@ -1504,15 +1643,21 @@ void RendererVk::destroy_swapchain() noexcept {
 
 // Whether the surface's size or transform now differs from the swap chain's. SUBOPTIMAL is also how a driver may
 // report what the swap chain already handles, which must not remake it every frame.
-bool RendererVk::surface_changed() const {
+// A turn alone waits until it holds (vk::surface_transform_settled): a phone's display settling after an unlock reports
+// its turns back and forth, and each was a new swap chain.
+bool RendererVk::surface_changed() {
     VkSurfaceCapabilitiesKHR caps{};
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk::Context::get().physical_device(), surface_, &caps) != VK_SUCCESS) {
         return true;
     }
     const bool size_known = caps.currentExtent.width != UINT32_MAX;
-    return caps.currentTransform != swapchain_.surface_transform ||
-        (size_known && (caps.currentExtent.width != swapchain_.extent.width ||
-                        caps.currentExtent.height != swapchain_.extent.height));
+    if (size_known && (caps.currentExtent.width != swapchain_.extent.width ||
+                       caps.currentExtent.height != swapchain_.extent.height)) {
+        transform_watch_.armed = false;
+        return true;
+    }
+    return vk::surface_transform_settled(transform_watch_, caps.currentTransform, swapchain_.surface_transform,
+                                         galaxy::qpc_to_ns(galaxy::qpc_now()));
 }
 
 // After a move to another monitor, a density change or a display mode change: the swap chain's format, colour space and present
@@ -1626,7 +1771,8 @@ VkShaderModule RendererVk::utility_module(vk::UtilitySpirv shader) {
 VkPipeline RendererVk::create_utility_pipeline(VkRenderPass pass, VkPipelineLayout layout, vk::UtilitySpirv vs_shader,
                                                vk::UtilitySpirv ps_shader, VkColorComponentFlags write_mask,
                                                bool blend, bool strip, bool depth_write,
-                                               VkSampleCountFlagBits samples, bool color_attachment) {
+                                               VkSampleCountFlagBits samples, bool color_attachment, bool multiply, bool add,
+                                               unsigned unwritten) {
     const VkDevice device = vk::Context::get().device();
     const VkShaderModule vs = utility_module(vs_shader);
     const VkShaderModule ps = utility_module(ps_shader);
@@ -1665,11 +1811,32 @@ VkPipeline RendererVk::create_utility_pipeline(VkRenderPass pass, VkPipelineLayo
         target.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         target.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         target.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if (multiply) {
+        // The colour times the program's (the alpha written stays the target's: the write mask leaves it out).
+        target.blendEnable = VK_TRUE;
+        target.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+        target.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        target.colorBlendOp = VK_BLEND_OP_ADD;
+        target.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        target.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        target.alphaBlendOp = VK_BLEND_OP_ADD;
+    } else if (add) {
+        // The colour plus the program's (the alpha stays the target's, as the multiply's).
+        target.blendEnable = VK_TRUE;
+        target.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        target.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        target.colorBlendOp = VK_BLEND_OP_ADD;
+        target.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        target.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        target.alphaBlendOp = VK_BLEND_OP_ADD;
     }
     VkPipelineColorBlendStateCreateInfo blend_info{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     // A pass with no colour attachment (the depth resolve's) takes no attachment blend state.
-    blend_info.attachmentCount = color_attachment ? 1u : 0u;
-    blend_info.pAttachments = color_attachment ? &target : nullptr;
+    VkPipelineColorBlendAttachmentState targets[4]{};  // the first; the rest written by nothing (colorWriteMask 0)
+    targets[0] = target;
+    unwritten = std::min(unwritten, 3u);
+    blend_info.attachmentCount = color_attachment ? 1u + unwritten : 0u;
+    blend_info.pAttachments = color_attachment ? targets : nullptr;
     const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dynamic.dynamicStateCount = 2;
@@ -1731,7 +1898,12 @@ bool RendererVk::create_utility_pipelines() {
 
 VkPipeline RendererVk::scene_utility_pipeline(SceneUtility kind) {
     const unsigned samples_log2 = scene_samples_log2();
-    VkPipeline& pipeline = scene_utility_pipelines_[static_cast<unsigned>(kind)][scene_variant()];
+    // The pass it is drawn in: the open temporal pass (FSR 3, DLSS, XeSS, TAA: the scene target with the motion vectors or
+    // the reactive mask, aux 3 the effects layer's two targets as well), else the plain scene pass. A pipeline made for the
+    // plain pass drawn in a temporal one is not compatible with it (Vulkan validation, RTQA-046's Vulkan run).
+    const unsigned aux = scene_pass_open_ ? scene_pass_aux_ : 0u;
+    const unsigned slot = aux != 0u ? 1u + vk::RenderLayout::aux_pass_index(aux) : 0u;
+    VkPipeline& pipeline = scene_utility_pipelines_[static_cast<unsigned>(kind)][slot][scene_variant()];
     if (pipeline != VK_NULL_HANDLE) {
         return pipeline;
     }
@@ -1739,25 +1911,42 @@ VkPipeline RendererVk::scene_utility_pipeline(SceneUtility kind) {
         !vk::Context::get().quirks().clear_with_draw) {
         return VK_NULL_HANDLE;
     }
-    const VkRenderPass pass = draw_layout_.pass_for(scene_variant(), false);
+    const VkRenderPass pass = aux != 0u ? draw_layout_.aux_pass_for(scene_variant(), aux) : draw_layout_.pass_for(scene_variant(), false);
+    if (pass == VK_NULL_HANDLE) {
+        return VK_NULL_HANDLE;
+    }
+    const unsigned unwritten = aux != 0u ? aux_targets(aux) - 1u : 0u;  // the pass's targets beside the colour
     const auto samples = static_cast<VkSampleCountFlagBits>(1u << samples_log2);
     constexpr VkColorComponentFlags kRgb = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
         VK_COLOR_COMPONENT_B_BIT;
     switch (kind) {
     case SceneUtility::ClearRgba:
         pipeline = create_utility_pipeline(pass, utility_layout_, vk::UtilitySpirv::BlitVs, vk::UtilitySpirv::ClearPs,
-                                           kRgb | VK_COLOR_COMPONENT_A_BIT, false, false, false, samples);
+                                           kRgb | VK_COLOR_COMPONENT_A_BIT, false, false, false, samples, true, false, false, unwritten);
         break;
     case SceneUtility::ClearDepth:
         pipeline = create_utility_pipeline(pass, utility_layout_, vk::UtilitySpirv::BlitVs,
-                                           vk::UtilitySpirv::ClearDepthPs, 0u, false, false, true, samples);
+                                           vk::UtilitySpirv::ClearDepthPs, 0u, false, false, true, samples, true, false, false, unwritten);
         break;
     case SceneUtility::Conversion:
     case SceneUtility::DisplayFilter:
         pipeline = create_utility_pipeline(pass, utility_layout_, vk::UtilitySpirv::BlitVs,
                                            kind == SceneUtility::Conversion ? vk::UtilitySpirv::SceneConversionPs
                                                                             : vk::UtilitySpirv::DisplayFilterPs,
-                                           kRgb | VK_COLOR_COMPONENT_A_BIT, false, false, false, samples);
+                                           kRgb | VK_COLOR_COMPONENT_A_BIT, false, false, false, samples, true, false, false, unwritten);
+        break;
+    case SceneUtility::Multiply:
+        pipeline = create_utility_pipeline(pass, utility_layout_, vk::UtilitySpirv::BlitVs, vk::UtilitySpirv::TracedPs,
+                                           kRgb, false, false, false, samples, true, true, false, unwritten);
+        break;
+    case SceneUtility::Add:
+        pipeline = create_utility_pipeline(pass, utility_layout_, vk::UtilitySpirv::BlitVs, vk::UtilitySpirv::TracedPs,
+                                           kRgb, false, false, false, samples, true, false, true, unwritten);
+        break;
+    case SceneUtility::Over:
+        // The source's alpha over (the overlay's blend); the write mask keeps the target's alpha.
+        pipeline = create_utility_pipeline(pass, utility_layout_, vk::UtilitySpirv::BlitVs, vk::UtilitySpirv::SceneConversionPs,
+                                           kRgb, true, false, false, samples, true, false, false, unwritten);
         break;
     case SceneUtility::Count:
         break;
@@ -1789,6 +1978,7 @@ void RendererVk::shutdown() {
         }
         // Release every renderer-owned child while its device and allocator still exist.
         // Member destructors run after Context::shutdown and cannot perform this cleanup then.
+        upscaler_report_.cleared();
         temporal_pending_ = {};
         temporal_.reset();
         destroy_motion_framebuffers();
@@ -1796,6 +1986,10 @@ void RendererVk::shutdown() {
         ao_.shutdown();
         scene_camera_.shutdown();
         compose_.shutdown();
+        if (vendor_latency::vendor() == galaxy::math::LatencyVendor::AntiLag2) {
+            galaxy::input::install_input_sampled(nullptr);
+        }
+        vendor_latency::detach_vulkan();  // before the device goes
         for (SceneSet* set : {&scene_set_, &wide_scene_, &alt_scene_, &layer2d_set_}) destroy_scene_set(*set);
         retire(std::move(layer2d_base_));
         for (VkPipeline& pipeline : layer2d_merge_pipelines_) {
@@ -1819,10 +2013,12 @@ void RendererVk::shutdown() {
             if (*pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, *pipeline, nullptr);
             *pipeline = VK_NULL_HANDLE;
         }
-        for (auto& variants : scene_utility_pipelines_) {
-            for (VkPipeline& pipeline : variants) {
-                if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
-                pipeline = VK_NULL_HANDLE;
+        for (auto& passes : scene_utility_pipelines_) {
+            for (auto& variants : passes) {
+                for (VkPipeline& pipeline : variants) {
+                    if (pipeline != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline, nullptr);
+                    pipeline = VK_NULL_HANDLE;
+                }
             }
         }
         retire_ring_.release_all();
@@ -1846,6 +2042,7 @@ void RendererVk::shutdown() {
         bloom_.shutdown();
         hdr_capture_.reset();
         fg_hudless_scene_color_.reset();
+        upscaled_.reset();
         fg_hudless_display_.reset();
         fg_hudless_target_.reset();
 #if defined(__ANDROID__)
@@ -1902,22 +2099,38 @@ void RendererVk::shutdown() {
         stats_sum_.fill(0.0);
         profile_frame_ = pass_recording_ = false;
         destroy_swapchain();
-        for (VkRenderPass pass : {present_pass_, color_pass_, color_pass_wide_, rgba8_pass_, depth_copy_pass_, depth_alone_pass_}) {
+        for (VkRenderPass pass : {present_pass_, hudless_pass_, color_pass_, color_pass_wide_, rgba8_pass_, depth_copy_pass_, depth_alone_pass_}) {
             if (pass != VK_NULL_HANDLE) vkDestroyRenderPass(device, pass, nullptr);
         }
-        // The scene passes (draw_layout_'s among them).
+        // The scene passes (draw_layout_'s among them) and the draws' layout. A pipeline worker left behind in the driver
+        // (Pipelines::destroy_all) still compiles over them: they go with the lost device then, after it.
+        std::vector<VkRenderPass> scene_passes;
         for (const auto& [key, pass] : scene_render_passes_) {
-            vkDestroyRenderPass(device, pass, nullptr);
+            scene_passes.push_back(pass);
         }
         scene_render_passes_.clear();
         wide_base_sampled_ = false;
         for (auto* group : {&draw_layout_.aux_passes, &draw_layout_.aux_passes_clear})
         for (auto& passes : *group) {
             for (VkRenderPass& pass : passes) {
-                if (pass != VK_NULL_HANDLE) vkDestroyRenderPass(device, pass, nullptr);
+                if (pass != VK_NULL_HANDLE) scene_passes.push_back(pass);
                 pass = VK_NULL_HANDLE;
             }
         }
+        const auto drop_draw_objects = [device, scene_passes = std::move(scene_passes), layout = draw_layout_.layout,
+                                        destroy_pass = vkDestroyRenderPass, destroy_layout = vkDestroyPipelineLayout] {
+            for (const VkRenderPass pass : scene_passes) {
+                destroy_pass(device, pass, nullptr);
+            }
+            if (layout != VK_NULL_HANDLE) destroy_layout(device, layout, nullptr);
+        };
+        draw_layout_.layout = VK_NULL_HANDLE;
+        if (context.retiring()) {
+            context.retire_with(drop_draw_objects);
+        } else {
+            drop_draw_objects();
+        }
+        upscaler_report_.cleared();
         temporal_pending_ = {};
         temporal_.reset();
         destroy_motion_framebuffers();
@@ -1925,13 +2138,13 @@ void RendererVk::shutdown() {
         for (auto* passes : {&draw_layout_.ms_passes, &draw_layout_.ms_passes_clear, &draw_layout_.wide_passes, &draw_layout_.wide_passes_clear}) {
             passes->fill(VK_NULL_HANDLE);
         }
-        present_pass_ = color_pass_ = color_pass_wide_ = rgba8_pass_ = depth_copy_pass_ = depth_alone_pass_ = draw_layout_.target_pass =
+        present_pass_ = hudless_pass_ = color_pass_ = color_pass_wide_ = rgba8_pass_ = depth_copy_pass_ = depth_alone_pass_ = draw_layout_.target_pass =
             draw_layout_.target_pass_clear =
             draw_layout_.scene_pass = draw_layout_.scene_pass_clear = VK_NULL_HANDLE;
-        for (VkPipelineLayout layout : {draw_layout_.layout, utility_layout_, layer2d_layout_}) {
+        for (VkPipelineLayout layout : {utility_layout_, layer2d_layout_}) {
             if (layout != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, layout, nullptr);
         }
-        draw_layout_.layout = utility_layout_ = layer2d_layout_ = VK_NULL_HANDLE;
+        utility_layout_ = layer2d_layout_ = VK_NULL_HANDLE;
         for (VkDescriptorSetLayout layout : {draw_layout_.sets[0], draw_layout_.sets[1], draw_layout_.sets[2],
                                              utility_set_layout_, layer2d_set_layout_}) {
             if (layout != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, layout, nullptr);
@@ -1946,9 +2159,10 @@ void RendererVk::shutdown() {
         vkDestroySurfaceKHR(context.instance(), surface_, nullptr);
     }
     surface_ = VK_NULL_HANDLE;
-    context.shutdown();
+    context.shutdown(keep_window_);  // a lost device's window is kept for the next one
     present_pacer_.reset();
     if (!keep_window_) {
+        context.join_retired();  // the end, no lost device: nothing is left in the driver
         host_window::close_game_window(*window_owner_);
         window_ = nullptr;
         window_shown_ = false;
@@ -2018,7 +2232,7 @@ void RendererVk::wait_for_fence_value(std::uint64_t fence_value) {
     if (fence_value == 0u) {
         throw std::runtime_error("invalid frame-specific GPU fence wait");
     }
-    if (!vk::Context::get().wait(fence_value, 10'000'000'000ull)) {
+    if (!vk::Context::get().wait(fence_value, kGpuLostAfterNs)) {
         throw std::runtime_error("frame-specific GPU completion wait timed out or the device was lost");
     }
 }
@@ -2036,6 +2250,7 @@ void RendererVk::begin_frame() {
     apply_window_size();
     grow_rings();
     prepare_temporal_upscaler();
+    report_upscaler();
     prepare_frame_generation();
     apply_dynamic_resolution();
     // draw.post: a program reading motion registers only while a temporal upscaler makes it.
@@ -2060,7 +2275,7 @@ void RendererVk::begin_frame() {
     std::int64_t slot_wait_ns = 0;
     if (frame.fence != 0u) {
         // --diagnostics timeline: a wait for the slot's last frame, as Direct3D 12 records it (a = its fence value).
-        const bool timeline_slot_wait = galaxy::timeline::enabled() && completed_fence_value() < frame.fence;
+        const bool timeline_slot_wait = galaxy::timeline::recording() && completed_fence_value() < frame.fence;
         if (timeline_slot_wait) {
             galaxy::timeline::record(galaxy::timeline::Event::SlotWaitBegin, frame.fence);
         }
@@ -2080,9 +2295,15 @@ void RendererVk::begin_frame() {
         if (records != nullptr && read) {
             write_frame_record(records, ticks);
         }
-        if (read && ticks[1] >= ticks[0]) {
-            const double gpu_ms = static_cast<double>(ticks[1] - ticks[0]) * timestamp_period_ns_ / 1'000'000.0;
+        const auto interval = read ? timestamp_ticks(ticks[0], ticks[1], vk::Context::get().timestamp_valid_bits())
+                                   : std::optional<std::uint64_t>{};
+        if (interval) {
+            const double gpu_ms = static_cast<double>(*interval) * timestamp_period_ns_ / 1'000'000.0;
             frame_gpu_.add(gpu_ms, frame_scene_drawn_[frame_slot_], frame_generated_[frame_slot_]);
+            if (galaxy::timeline::recording()) {
+                galaxy::timeline::record_gpu(calibrate_gpu_clock() ? static_cast<std::uint64_t>(runtime_moment(ticks[1])) : 0u, gpu_ms,
+                                             frame.fence);
+            }
             stats_.gpu_ms += gpu_ms;
             ++stats_.gpu_samples;
             gpu_window_.ms += gpu_ms;
@@ -2385,11 +2606,7 @@ std::FILE* present_records() {
             if (!folder.empty()) {
                 const std::filesystem::path path =
                     folder / ("present-records-" + std::to_string(::galaxy::current_process_id()) + ".txt");
-                #if defined(_WIN32)
-                g_present_records = _wfopen(path.c_str(), L"w");
-#else
-                g_present_records = std::fopen(path.c_str(), "w");
-#endif
+                g_present_records = ::galaxy::open_path(path, "w");
                 std::fprintf(stderr, "[present-records] %s: %s\n", galaxy::path_text(path).c_str(),
                              g_present_records != nullptr ? "open" : "not opened");
                 if (g_present_records != nullptr) {
@@ -2699,12 +2916,12 @@ void RendererVk::present_swapchain_image() {
     if (swapchain_fsr_) {
         vk::TemporalImage hudless{};
         if (fg_hudless_ready_) {
-            hudless = {fg_hudless_target_->image, fg_hudless_target_->view, VK_IMAGE_ASPECT_COLOR_BIT, VK_FORMAT_R8G8B8A8_UNORM, fg_hudless_target_->width,
+            hudless = {fg_hudless_target_->image, fg_hudless_target_->view, VK_IMAGE_ASPECT_COLOR_BIT, fg_hudless_target_->format, fg_hudless_target_->width,
                        fg_hudless_target_->height, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
         }
         // Without a HUD-less picture the swap chain's is the source: on a BGRA8 surface that frame generates nothing.
         fsr_generation_.configure(swapchain_.handle,
-                                  frame_generation_running() && frame_generation_allowed() && (fg_hudless_ready_ || swapchain_.format == VK_FORMAT_R8G8B8A8_UNORM),
+                                  frame_generation_running() && frame_generation_allowed(),
                                   fg_hudless_ready_ ? &hudless : nullptr,
                                   static_cast<unsigned>(fsr_rect_.left), static_cast<unsigned>(fsr_rect_.top), static_cast<unsigned>(fsr_rect_.width),
                                   static_cast<unsigned>(fsr_rect_.height));
@@ -2713,7 +2930,7 @@ void RendererVk::present_swapchain_image() {
     vk::streamline_vk::mark_present_start();
     // --diagnostics timeline: the present's call, as Direct3D 12 records it (a = the present's ordinal).
     static std::uint64_t timeline_present_ordinal = 0u;
-    const bool timeline_present = galaxy::timeline::enabled();
+    const bool timeline_present = galaxy::timeline::recording();
     if (timeline_present) {
         galaxy::timeline::record(galaxy::timeline::Event::PresentBegin, ++timeline_present_ordinal, 0u);
     }
@@ -2721,6 +2938,7 @@ void RendererVk::present_swapchain_image() {
     const std::int64_t present_call = galaxy::qpc_now();
     {
         const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Present);
+        const DisplayWait waits;
         result = swapchain_calls_.present(context.queue(), &info);
     }
     // The display model: each timed present, with the refresh it was drawn for (0: none), when it was ready (before any
@@ -2739,6 +2957,7 @@ void RendererVk::present_swapchain_image() {
     if (timeline_present) {
         galaxy::timeline::record(galaxy::timeline::Event::PresentEnd, timeline_present_ordinal);
     }
+    galaxy::timeline::note_present(galaxy::render::core::gPresentGate.in_play());  // a gap in play past 1 s writes the rolling trace
     vk::streamline_vk::mark_present_end();
     const bool queued = ids && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
     // The pacing recorder: the present's id where its moment on the display will be reported (present timing's, or
@@ -2947,6 +3166,12 @@ bool RendererVk::calibrate_gpu_clock() {
 #endif
 }
 
+// A timestamp of the GPU in the runtime's clock, by the last calibrate_gpu_clock that read it.
+long long RendererVk::runtime_moment(std::uint64_t ticks) const {
+    const double ns = static_cast<double>(static_cast<std::int64_t>(ticks - gpu_clock_.device)) * timestamp_period_ns_;
+    return static_cast<long long>(gpu_clock_.runtime) + std::llround(ns * static_cast<double>(galaxy::qpc_frequency()) / 1e9);
+}
+
 // --diagnostics present-records (G10.11): one line "G present-id submit begin colour end acquire slot-wait clock sixteenths" for the
 // slot's last frame, as its timestamps are read back. submit is the runtime's clock before the submission (the P lines'
 // clock); begin and end are the GPU's timestamps at the top and the bottom of the frame's commands, and colour one at
@@ -2966,9 +3191,7 @@ void RendererVk::write_frame_record(std::FILE* records, const std::uint64_t tick
         if (!calibrated) {
             return std::llround(static_cast<double>(t) * timestamp_period_ns_);
         }
-        const double ns = static_cast<double>(static_cast<std::int64_t>(t - gpu_clock_.device)) * timestamp_period_ns_;
-        return static_cast<long long>(gpu_clock_.runtime) +
-               std::llround(ns * static_cast<double>(galaxy::qpc_frequency()) / 1e9);
+        return runtime_moment(t);
     };
     const FrameRecord& record = frame_records_[frame_slot_];
     std::fprintf(records, "G %u %lld %lld %lld %lld %lld %lld %d %u\n", record.present_id, static_cast<long long>(record.submit),
@@ -3076,6 +3299,7 @@ void RendererVk::refuse_present_timing() {
     swapchain_.timed = false;
     swapchain_.ask_time = false;
     display_model_.reset();
+    galaxy::pacing::reports_refused();  // the moments and period it gave so far were on another clock
     const DisplayReports next = choose_display_reports(false, vk::Context::get().display_timing(), true);
     std::fprintf(stderr,
                  "[vulkan] present timing refused after %u reports: %s; the swap chain keeps its present ids for present "
@@ -3403,16 +3627,19 @@ void RendererVk::read_gpu_passes() {
     if (marks > 1u && vkGetQueryPoolResults(device, pass_queries_, frame_slot_ * kGpuPassSlots, marks,
                                             marks * sizeof(std::uint64_t), ticks.data(), sizeof(std::uint64_t),
                                             VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-        pass_times_.add_frame(gpu_pass_ms(ticks.data(), pass_marks_[frame_slot_].data(), marks - 1u, ms_per_tick),
-                              frame_scene_drawn_[frame_slot_] && !frame_generated_[frame_slot_]);
+        const unsigned valid_bits = vk::Context::get().timestamp_valid_bits();
+        pass_times_.add_frame(
+            gpu_pass_ms(ticks.data(), pass_marks_[frame_slot_].data(), marks - 1u, ms_per_tick, valid_bits),
+            frame_scene_drawn_[frame_slot_] && !frame_generated_[frame_slot_]);
         if (::galaxy::diagnosing(::galaxy::kDiagnoseGpuPasses)) {
             // Each interval, by the name of the mark that began it (the same names add up, whichever literal holds them).
             for (unsigned i = 0; i + 1u < marks; ++i) {
-                if (ticks[i + 1u] < ticks[i] || pass_marks_[frame_slot_][i] == GpuPass::Count) {
+                const auto interval = timestamp_ticks(ticks[i], ticks[i + 1u], valid_bits);
+                if (!interval || pass_marks_[frame_slot_][i] == GpuPass::Count) {
                     continue;
                 }
                 const char* const name = pass_labels_[frame_slot_][i];
-                const double ms = static_cast<double>(ticks[i + 1u] - ticks[i]) * ms_per_tick;
+                const double ms = static_cast<double>(*interval) * ms_per_tick;
                 auto it = std::find_if(pass_split_.begin(), pass_split_.end(),
                                        [name](const PassSplit& s) { return std::strcmp(s.name, name) == 0; });
                 if (it == pass_split_.end()) {
@@ -3493,13 +3720,16 @@ void RendererVk::prepare_frame_generation() {
         return;
     }
     const unsigned sizes[4]{temporal_render_w_, temporal_render_h_, swapchain_.image.width, swapchain_.image.height};
-    if (fsr_generation_.matches(sizes[0], sizes[1], sizes[2], sizes[3]) ||
-        std::equal(std::begin(sizes), std::end(sizes), std::begin(fsr_generation_refused_))) {
+    if (fsr_generation_.matches(sizes[0], sizes[1], sizes[2], sizes[3], swapchain_.format, swapchain_.hdr) ||
+        (std::equal(std::begin(sizes), std::end(sizes), std::begin(fsr_generation_refused_)) &&
+         fsr_generation_refused_format_ == swapchain_.format && fsr_generation_refused_hdr_ == swapchain_.hdr)) {
         return;
     }
     vkDeviceWaitIdle(vk::Context::get().device());
     fsr_generation_.destroy(swapchain_.handle);
-    const bool made = fsr_generation_.create(sizes[0], sizes[1], sizes[2], sizes[3], swapchain_.format);
+    const bool made = fsr_generation_.create(sizes[0], sizes[1], sizes[2], sizes[3], swapchain_.format, swapchain_.hdr);
+    fsr_generation_refused_format_ = made ? VK_FORMAT_UNDEFINED : swapchain_.format;
+    fsr_generation_refused_hdr_ = !made && swapchain_.hdr;
     if (made) {
         std::fill(std::begin(fsr_generation_refused_), std::end(fsr_generation_refused_), 0u);
     } else {
@@ -3509,8 +3739,30 @@ void RendererVk::prepare_frame_generation() {
               << (made ? ": made at the frame's start\n" : ": refused, not tried again for these sizes\n");
 }
 
+// A frame generation setting this build cannot run is named once per setting (DUO1/F-009), as Direct3D 11 names it: FSR 3's
+// generation swap chain is in the Windows build's FidelityFX alone (fsr_frame_generation_compiled), DLSS's in Streamline,
+// which is Windows only. The SDL builds (Linux, Android) took either setting without a word.
+namespace {
+void tell_generation_not_offered(unsigned setting) noexcept {
+    bool offered = setting == 0u;
+    if (setting == 2u) {
+        offered = fsr_frame_generation_compiled();
+    } else if (setting == 1u) {
+#if defined(_WIN32)
+        offered = true;
+#endif
+    }
+    static std::atomic<unsigned> told{0u};
+    if (!offered && told.exchange(setting, std::memory_order_relaxed) != setting) {
+        std::cerr << "[frame-generation] not offered on Vulkan in this build (setting " << setting
+                  << "): each picture drawn is presented\n";
+    }
+}
+}  // namespace
+
 bool RendererVk::fsr_generation_wanted() const {
     const RenderConfig cfg = get_render_config();
+    tell_generation_not_offered(cfg.frame_generation);
     const vk::Context& context = vk::Context::get();
     return fsr_frame_generation_compiled() && cfg.frame_generation == 2u &&
            (cfg.upscaler == 2u || cfg.upscaler == 4u || cfg.upscaler == 5u) &&
@@ -3578,16 +3830,11 @@ void RendererVk::follow_window_and_resize() {
     }
     {
         const RenderConfig cfg = get_render_config();
-        DisplayHdr display = get_display_hdr();
-        const bool held = cfg.hdr && (fsr_generation_wanted() || frame_generation_running());
-        if (held != display.held_sdr) {
-            display.held_sdr = held;
-            set_display_hdr(display);
-        }
 #if defined(_WIN32)
+        const DisplayHdr display = get_display_hdr();
         // Windows HDR follows the game's wish for the window's display: on while the picture can be HDR (os_hdr.h). A
         // hidden start (a test's) never switches the display.
-        const bool wanted = cfg.hdr && !held && post_.ready() && post_.present_ready() && (display.available || display.switchable) &&
+        const bool wanted = cfg.hdr && post_.ready() && post_.present_ready() && (display.available || display.switchable) &&
                             !host_window::hidden_window_mode_enabled();
         if (!os_hdr_asked_ || wanted != os_hdr_wanted_ || hdr_reading_.monitor != os_hdr_monitor_) {
             os_hdr_asked_ = true;
@@ -3638,7 +3885,7 @@ bool RendererVk::capture_sdr_picture(VkCommandBuffer commands, const vk::Texture
     const std::uint32_t height = swapchain_.image.height;
     vk::PostProcessorVk::PresentStep step{};
     if (!present_black_) {
-        // The window-pass pipelines (8 bits, dithered): the picture as an SDR window shows it.
+        // The window-pass pipelines (8 bits, blue-noise quantized): the picture as an SDR window shows it.
         step = post_.prepare_present(commands, picture, picture.width, picture.height, static_cast<unsigned>(content.width),
                                      static_cast<unsigned>(content.height), false, allocate);
         if (step.pipeline == VK_NULL_HANDLE) {
@@ -3876,6 +4123,7 @@ bool RendererVk::present(const DisplayTexture* source, bool capture_backbuffer, 
     VkResult result = VK_SUCCESS;
     {
         const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Acquire);
+        const DisplayWait waits;
         galaxy::timeline::record(galaxy::timeline::Event::AcquireBegin);
         result = swapchain_calls_.acquire(context.device(), swapchain_.handle, kAcquireTimeoutNs, frame.acquired, VK_NULL_HANDLE,
                                           &image);
@@ -3893,7 +4141,8 @@ bool RendererVk::present(const DisplayTexture* source, bool capture_backbuffer, 
         surface_lock_ = {};
         return false;
     }
-    if (result == VK_SUBOPTIMAL_KHR) {
+    // A turn waiting to hold is looked at every frame: a driver may say SUBOPTIMAL once.
+    if (result == VK_SUBOPTIMAL_KHR || transform_watch_.armed) {
         swapchain_dirty_ = swapchain_dirty_ || surface_changed();  // presented now, remade after
     } else if (result != VK_SUCCESS) {
         vk::check(result, "vkAcquireNextImageKHR");

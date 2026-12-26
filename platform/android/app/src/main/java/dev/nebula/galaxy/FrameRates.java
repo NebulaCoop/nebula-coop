@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy;
 
@@ -31,6 +32,12 @@ final class FrameRates {
             return stepRate;
         }
         return maxFps;
+    }
+
+    /** A display rate that shows each step on a whole number of refreshes, to 0.2% (galaxy/step_lock.h kStepLockNear). */
+    static boolean even(float displayRate, float stepRate) {
+        final int refreshes = Math.round(displayRate / stepRate);
+        return refreshes >= 1 && Math.abs(refreshes * stepRate / displayRate - 1.0f) <= 0.002f;
     }
 
     /** The game's own frames: each step shown as it is; the display mode is left to the system. */

@@ -63,7 +63,7 @@
         android:appCategory="game"
         android:allowBackup="false"
         android:hasFragileUserData="true"
-        android:enableOnBackInvokedCallback="false"
+        android:enableOnBackInvokedCallback="true"
         android:hardwareAccelerated="true">
 
         <!-- Profilers (simpleperf, Android Studio) may sample a release build over adb: the shell user only. -->
@@ -142,6 +142,16 @@
             </intent-filter>
             <!-- mods:end -->
         </activity>
+
+        <!-- A Home screen shortcut's tap (DirectLaunch): in a task of its own, so the clearing start Android gives a
+             shortcut never ends a game running in the launcher's task. -->
+        <activity
+            android:name=".DirectLaunchActivity"
+            android:exported="true"
+            android:taskAffinity="${applicationId}.direct"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- The game, in its own process: one run per process (the native game starts once), so it handles every
              configuration change: one it did not would recreate it in the same process (ConfigChangesTest). -->

@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The update check's rules and its service (update.h). The platform's transport and install step are in
 // update_transport_*.cpp and update_install_*.cpp.
 #include "update_internal.h"
 #include "galaxy/path_text.h"
+#include "galaxy/ui/settings_journal.h"
 
 #include "galaxy/atomic_file.h"
 #include "galaxy/platform_paths.h"
@@ -16,12 +18,20 @@
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <variant>
+
+#if !defined(_WIN32)
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace galaxy::update {
 
@@ -310,17 +320,7 @@ int compare_versions(std::string_view a, std::string_view b) noexcept {
     return 0;
 }
 
-bool is_beta(std::string_view version) noexcept {
-    for (std::size_t i = 0; i + 6u <= version.size(); ++i) {
-        bool match = true;
-        for (std::size_t j = 0; j < 6u && match; ++j) {
-            const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(version[i + j])));
-            match = c == "-beta."[j];
-        }
-        if (match) return true;
-    }
-    return false;
-}
+bool is_beta(std::string_view version) noexcept { return version.find('-') != std::string_view::npos; }
 
 bool takes(std::string_view installed, std::string_view version) noexcept {
     return is_beta(installed) || !is_beta(version);
@@ -568,13 +568,19 @@ std::string format_time(std::int64_t seconds) {
 }
 
 // update-check.json as it is on disk. Called with the service's lock released: a read never holds it (P-307).
-Kept read_kept(const std::filesystem::path& path) {
+// Nothing when the file is there and cannot be read now (another program holds it): what it says (the check turned off, a
+// version skipped) is neither taken for the defaults nor written over, and it is read again when next asked for.
+std::optional<Kept> read_kept(const std::filesystem::path& path) {
     Kept kept;
     if (path.empty()) return kept;
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return kept;
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (text.size() > kMaxListingBytes) return kept;
+    std::string text;
+    const io::ReadResult result = io::read_file(path, text);
+    if (result == io::ReadResult::Held) {
+        io::hold_writes(path);
+        return std::nullopt;
+    }
+    io::allow_writes(path);
+    if (result != io::ReadResult::Found || text.size() > kMaxListingBytes) return kept;
     if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);  // a byte order mark
     Json root;
     if (!JsonReader(text).read(root) || !std::holds_alternative<JsonObject>(root.value)) return kept;
@@ -608,13 +614,12 @@ void load_kept(Service& s) {
         if (s.kept) return;
         path = cache_path(s);
     }
-    Kept read = read_kept(path);
+    std::optional<Kept> read = read_kept(path);
     std::lock_guard lock(s.mutex);
     if (!s.kept) s.kept = std::move(read);
 }
 
-void write_kept(const std::filesystem::path& path, const Kept& kept) {
-    if (path.empty()) return;
+std::string kept_text(const Kept& kept) {
     std::string out = "{\n  \"checkedUtc\": ";
     write_json_string(out, format_time(kept.checked));
     if (!kept.enabled) out += ",\n  \"update_check\": false";
@@ -638,9 +643,16 @@ void write_kept(const std::filesystem::path& path, const Kept& kept) {
         out += is_beta(r.version) ? "true" : "false";
     }
     out += "\n}\n";
+    return out;
+}
+
+void write_kept(const std::filesystem::path& path, const Kept& kept) {
+    if (path.empty()) return;
     std::error_code ignored;
     std::filesystem::create_directories(path.parent_path(), ignored);
-    (void)io::write_file_atomically(path, out);
+    // Never between an Apply's text of this file and its place (settings_journal.h).
+    const std::lock_guard<std::mutex> writing(settings::files_mutex());
+    (void)io::write_file_atomically(path, kept_text(kept));
 }
 
 // The kept answer as it is now to update-check.json, outside `mutex`. Writers queue on file_mutex and each takes the
@@ -730,12 +742,12 @@ void begin(std::string_view installed_version) {
         if (s.check) return;
         path = cache_path(s);
     }
-    Kept read = read_kept(path);  // the disk, with the lock released
+    std::optional<Kept> read = read_kept(path);  // the disk, with the lock released
     std::lock_guard lock(s.mutex);
     if (s.check) return;
     s.installed = std::string(installed_version);
     s.asset = detail::platform_asset(is_beta(installed_version));
-    if (s.asset.empty()) return;
+    if (s.asset.empty() || !read) return;  // held: whether the player turned the check off is not known, so none is made
     s.kept = std::move(read);
     const Kept& kept = *s.kept;
     const std::int64_t now = now_seconds();
@@ -775,7 +787,8 @@ void skip(std::string_view version) {
     Service& s = service();
     load_kept(s);
     std::unique_lock lock(s.mutex);
-    Kept kept = s.kept ? *s.kept : Kept{};
+    if (!s.kept) return;  // held: nothing is known to add the skip to, and nothing is written
+    Kept kept = *s.kept;
     if (!kept.readable) kept.checked = 0;  // no answer yet: the next start checks
     if (!kept.skipped.empty() && compare_versions(kept.skipped, version) >= 0) return;
     kept.skipped = std::string(version);
@@ -788,20 +801,44 @@ bool check_enabled() {
     Service& s = service();
     load_kept(s);
     std::lock_guard lock(s.mutex);
-    return !s.kept || s.kept->enabled;
+    return s.kept && s.kept->enabled;  // held: Nebula does not check by itself
 }
 
-void set_check_enabled(bool on) {
+namespace {
+// With s.mutex held. False: that is the answer already.
+bool take_check_enabled(Service& s, bool on) {
+    if (!s.kept || s.kept->enabled == on) return false;  // held: the file's switch stays as the player left it
+    s.kept->enabled = on;
+    if (!s.kept->readable) s.kept->checked = 0;  // no answer yet: the next start checks
+    return true;
+}
+}  // namespace
+
+void set_check_enabled(bool on, const ui::CommitToken&) {
+    Service& s = service();
+    load_kept(s);
+    std::lock_guard lock(s.mutex);
+    (void)take_check_enabled(s, on);
+}
+
+void set_check_enabled(bool on, ui::EngineCaller) {
     Service& s = service();
     load_kept(s);
     {
         std::lock_guard lock(s.mutex);
-        if (!s.kept) s.kept = Kept{};
-        if (s.kept->enabled == on) return;
-        s.kept->enabled = on;
-        if (!s.kept->readable) s.kept->checked = 0;  // no answer yet: the next start checks
+        if (!take_check_enabled(s, on)) return;
     }
     persist_kept(s);
+}
+
+CheckFile check_file_with(bool on) {
+    Service& s = service();
+    load_kept(s);
+    std::lock_guard lock(s.mutex);
+    Kept kept = s.kept.value_or(Kept{});
+    if (kept.enabled != on && !kept.readable) kept.checked = 0;
+    kept.enabled = on;
+    return {cache_path(s), kept_text(kept)};
 }
 
 bool check_now(std::string_view installed_version) {
@@ -823,7 +860,6 @@ bool check_now(std::string_view installed_version) {
         s.asset = detail::platform_asset(is_beta(installed_version));
     }
     if (s.asset.empty()) return false;
-    if (!s.kept) s.kept = Kept{};  // load_kept above read the file; set again meanwhile (reset): an empty answer
     start_check(s);
     return true;
 }
@@ -860,6 +896,40 @@ void finish() {
 }
 
 // ---- The install ----
+
+namespace detail {
+
+// The waits between an install's tries that bring nothing, one for each, in milliseconds, and the free space of a folder's disk
+// (UINT64_MAX when it does not say). The tests set both.
+namespace {
+std::mutex g_install_mutex;
+std::vector<unsigned> g_install_waits{2000u, 5000u, 15000u, 30000u, 30000u};
+std::uint64_t g_free_space_for_tests = UINT64_MAX;
+}  // namespace
+
+std::vector<unsigned> install_waits() {
+    const std::lock_guard<std::mutex> lock(g_install_mutex);
+    return g_install_waits;
+}
+void set_install_waits_for_tests(std::vector<unsigned> milliseconds) {
+    const std::lock_guard<std::mutex> lock(g_install_mutex);
+    g_install_waits = std::move(milliseconds);
+}
+void set_free_space_for_tests(std::uint64_t bytes) {
+    const std::lock_guard<std::mutex> lock(g_install_mutex);
+    g_free_space_for_tests = bytes;
+}
+std::uint64_t free_space(const std::filesystem::path& folder) {
+    {
+        const std::lock_guard<std::mutex> lock(g_install_mutex);
+        if (g_free_space_for_tests != UINT64_MAX) return g_free_space_for_tests;
+    }
+    std::error_code error;
+    const std::filesystem::space_info space = std::filesystem::space(folder, error);
+    return error ? UINT64_MAX : space.available;
+}
+
+}  // namespace detail
 
 bool can_install() noexcept { return detail::platform_can_install(); }
 
@@ -903,7 +973,8 @@ bool file_sha256(const std::filesystem::path& path, std::string& hex, std::uint6
     return true;
 }
 
-void install(Release release, std::string installed, std::string asset, detail::Transport* transport, std::filesystem::path staging) {
+void install(Release release, std::string installed, std::string asset, detail::Transport* transport, std::filesystem::path data) {
+    const std::filesystem::path staging = data / "update-staging";
     Service& s = service();
     const auto canceled = [&] { return s.cancel.load(std::memory_order_relaxed); };
     // The signed manifest first: what it names is the only package this install takes.
@@ -933,7 +1004,25 @@ void install(Release release, std::string installed, std::string asset, detail::
     std::filesystem::create_directories(staging, error);
     const std::filesystem::path package = staging / ("update-" + version + ".partial");
     set_progress(InstallState::Downloading, 0, size);
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    const auto length = [&package] {
+        std::error_code none;
+        const std::uint64_t bytes = std::filesystem::file_size(package, none);
+        return none ? std::uint64_t{0} : bytes;
+    };
+    // Room for the rest of the package and for its files unpacked beside it. A disk that does not say is tried.
+    const std::uint64_t room = detail::free_space(staging);
+    const std::uint64_t needed = size - std::min(length(), size) + size + size / 5u;
+    if (room < needed) {
+        set_progress(InstallState::Failed, 0, size,
+                     "not enough room: " + std::to_string(needed) + " bytes needed, " + std::to_string(room) + " free");
+        return;
+    }
+    // A connection that breaks keeps what came, and the next try goes on from there (Transport::download asks for the
+    // rest). Only a whole file that is not the signed one starts again from nothing, once.
+    unsigned silent = 0;  // tries in a row that brought nothing
+    bool mismatched = false;
+    for (;;) {
+        const std::uint64_t had = length();
         const int status = transport->download(release.package_url, package, size, s.cancel, [size](std::uint64_t bytes) {
             set_progress(InstallState::Downloading, bytes, size);
         });
@@ -941,24 +1030,59 @@ void install(Release release, std::string installed, std::string asset, detail::
             set_progress(InstallState::Canceled, 0, size);
             return;
         }
-        set_progress(InstallState::Verifying, size, size);
-        std::string hex;
-        std::uint64_t got = 0;
-        if ((status == 200 || status == 206 || status == 416) && file_sha256(package, hex, got) && got == size && hex == sha) {
-            set_progress(InstallState::Installing, size, size);
-            std::string why;
-            if (!detail::platform_install(package, why)) {
-                std::filesystem::remove(package, error);
-                set_progress(InstallState::Failed, size, size, why);
+        const std::uint64_t have = length();
+        // 416: the server's file ends where ours does, short of the signed size. It is not the signed file, as one with a wrong hash is not.
+        if (status == -2 || status == 416 || have >= size) {
+            set_progress(InstallState::Verifying, size, size);
+            std::string hex;
+            std::uint64_t got = 0;
+            if (status != -2 && have >= size && file_sha256(package, hex, got) && got == size && hex == sha) {
+                set_progress(InstallState::Installing, size, size);
+                std::string why;
+#if !defined(_WIN32)
+                // Nebula Setup does this on Windows, in the same form and the same place.
+                detail::keep_player_data(data, installed);
+#endif
+                if (!detail::platform_install(package, why)) {
+                    std::filesystem::remove(package, error);
+                    set_progress(InstallState::Failed, size, size, why);
+                    return;
+                }
+                set_progress(InstallState::Restart, size, size);
                 return;
             }
-            set_progress(InstallState::Restart, size, size);
+            std::filesystem::remove(package, error);
+            if (mismatched) {
+                set_progress(InstallState::Failed, 0, size, "the download does not match the signed manifest");
+                return;
+            }
+            mismatched = true;
+            set_progress(InstallState::Downloading, 0, size);
+            continue;
+        }
+        // Short of the signed length: the line, the server or the disk.
+        if (status >= 400 && status < 500 && status != 408 && status != 429) {
+            set_progress(InstallState::Failed, have, size, "the server answered " + std::to_string(status));
             return;
         }
-        // Not the signed bytes (a corrupt or replaced partial file): once more from the start.
-        std::filesystem::remove(package, error);
+        if (detail::free_space(staging) < 1024u * 1024u) {
+            set_progress(InstallState::Failed, have, size, "the disk is full");
+            return;
+        }
+        silent = have > had ? 0u : silent + 1u;
+        const std::vector<unsigned> waits = detail::install_waits();
+        if (silent >= waits.size()) {
+            set_progress(InstallState::Failed, have, size, status >= 500 ? "the server answered " + std::to_string(status) + "; what came is kept for the next try"
+                                       : std::string("the connection broke; what came is kept for the next try"));
+            return;
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(waits[silent]);
+        while (!canceled() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (canceled()) {
+            set_progress(InstallState::Canceled, 0, size);
+            return;
+        }
     }
-    set_progress(InstallState::Failed, 0, size, "the download does not match the signed manifest");
 }
 
 }  // namespace
@@ -974,8 +1098,7 @@ bool start_install(const Release& release) {
     s.cancel.store(false, std::memory_order_relaxed);
     s.progress = {InstallState::Downloading, 0, release.package_bytes, {}};
     // The release's own package: a beta install updating to its final release takes the release's.
-    s.installer = std::thread(install, release, s.installed, detail::platform_asset(is_beta(release.version)), &transport_of(s),
-                              data / "update-staging");
+    s.installer = std::thread(install, release, s.installed, detail::platform_asset(is_beta(release.version)), &transport_of(s), data);
     return true;
 }
 
@@ -1004,6 +1127,170 @@ bool manifest_takes(const Manifest& manifest, std::string_view version, std::str
            manifest.asset == asset;
 }
 
+bool flush_path(const std::filesystem::path& path) noexcept {
+#if defined(_WIN32)
+    (void)path;  // no install of Windows comes this way: Nebula Setup writes its files through (installer/native)
+    return true;
+#else
+    const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (file < 0) return false;
+    // A file system that has no flush of a folder says EINVAL: its renames are then as safe as it makes them.
+    const bool flushed = ::fsync(file) == 0 || errno == EINVAL;
+    ::close(file);
+    return flushed;
+#endif
+}
+
+bool flush_tree(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    std::error_code failure;
+    bool whole = true;
+    for (fs::recursive_directory_iterator at(folder, failure), end; !failure && at != end; at.increment(failure)) {
+        if (at->is_symlink(failure)) continue;  // its name is in its folder, and its target is a file of this tree
+        whole = flush_path(at->path()) && whole;
+    }
+    return whole && !failure && flush_path(folder);
+}
+
+// As installer/native/setup_engine.cpp snapshot::Take keeps them: the folder's name, what is in it and how many are kept.
+namespace {
+
+// The copies in update-backup, newest first: the folders named for a version (a number first). A half copy (.partial) and a
+// folder of another name are none.
+std::vector<std::filesystem::path> kept_copies(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    std::vector<std::pair<fs::file_time_type, fs::path>> found;
+    std::error_code failure;
+    for (const fs::directory_entry& entry : fs::directory_iterator(folder, failure)) {
+        const std::string name = galaxy::path_text(entry.path().filename());
+        if (name.empty() || name.front() < '0' || name.front() > '9' || entry.path().extension() == ".partial") continue;
+        if (entry.is_directory(failure)) found.emplace_back(entry.last_write_time(failure), entry.path());
+    }
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<fs::path> copies;
+    for (auto& [time, path] : found) copies.push_back(std::move(path));
+    return copies;
+}
+
+// Two folders hold the same files with the same bytes.
+bool same_files(const std::filesystem::path& a, const std::filesystem::path& b) {
+    namespace fs = std::filesystem;
+    const auto files = [](const fs::path& root) {
+        std::map<fs::path, fs::path> found;
+        for (const fs::directory_entry& entry : fs::recursive_directory_iterator(root)) {
+            if (!entry.is_directory()) found.emplace(entry.path().lexically_relative(root), entry.path());
+        }
+        return found;
+    };
+    const auto first = files(a), second = files(b);
+    if (first.size() != second.size()) return false;
+    for (const auto& [name, path] : first) {
+        const auto other = second.find(name);
+        if (other == second.end() || fs::is_symlink(path) != fs::is_symlink(other->second)) return false;
+        if (fs::is_symlink(path)) {
+            if (fs::read_symlink(path) != fs::read_symlink(other->second)) return false;
+            continue;
+        }
+        if (fs::file_size(path) != fs::file_size(other->second)) return false;
+        std::ifstream one(path, std::ios::binary), two(other->second, std::ios::binary);
+        if (!one || !two || !std::equal(std::istreambuf_iterator<char>(one), std::istreambuf_iterator<char>(),
+                                        std::istreambuf_iterator<char>(two), std::istreambuf_iterator<char>()))
+            return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+void keep_player_data(const std::filesystem::path& data, std::string_view version) {
+    namespace fs = std::filesystem;
+    constexpr std::uintmax_t kSmallFile = 1u << 20u, kModsBudget = 64u << 20u;
+    constexpr std::size_t kKeptCopies = 3u;
+    std::string name(version);
+    for (char& c : name) {
+        if (c == '/' || c == '\\' || c == ':' || static_cast<unsigned char>(c) < 32u) c = '_';
+    }
+    if (name.empty() || name.front() == '.' || data.empty()) return;
+    const fs::path folder = data / "update-backup";
+    std::error_code failure;
+    if (!fs::is_directory(data, failure)) return;
+    // One copy for each update, not one for each version: the version that ran and when.
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    char stamp[24] = {};
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &local);
+    const std::string stamped = name + "_" + stamp;
+    fs::path target = folder / stamped;
+    for (int n = 2; fs::exists(target, failure); ++n) target = folder / (stamped + "-" + std::to_string(n));
+    fs::path partial = target;
+    partial += ".partial";
+    const auto give_up = [&](const std::string& why) {
+        std::fprintf(stderr, "[update] the saves and settings could not be copied aside (the update goes on; it does not touch them): %s\n", why.c_str());
+        fs::remove_all(partial, failure);
+    };
+    try {
+        fs::remove_all(partial);
+        fs::create_directories(partial);
+        std::size_t copied = 0u;
+        for (const char* part : {"saves", "settings", "nand"}) {
+            if (!fs::is_directory(data / part)) continue;
+            fs::copy(data / part, partial / part, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+            ++copied;
+        }
+        for (const fs::directory_entry& entry : fs::directory_iterator(data)) {
+            if (entry.is_symlink() || !entry.is_regular_file() || entry.file_size() > kSmallFile) continue;
+            fs::copy_file(entry.path(), partial / entry.path().filename());
+            ++copied;
+        }
+        std::uintmax_t left = kModsBudget;
+        std::size_t skipped = 0u;
+        if (fs::is_directory(data / "mods")) {
+            for (const fs::directory_entry& entry : fs::recursive_directory_iterator(data / "mods")) {
+                if (entry.is_symlink() || !entry.is_regular_file()) continue;
+                const std::uintmax_t size = entry.file_size();
+                if (size > kSmallFile || size > left) {
+                    ++skipped;
+                    continue;
+                }
+                left -= size;
+                const fs::path to = partial / fs::relative(entry.path(), data);
+                fs::create_directories(to.parent_path());
+                fs::copy_file(entry.path(), to);
+                ++copied;
+            }
+        }
+        if (copied == 0u) {
+            fs::remove_all(partial);
+            return;
+        }
+        if (!flush_tree(partial)) {
+            give_up("the disk did not take them");
+            return;
+        }
+        const std::vector<fs::path> older = kept_copies(folder);
+        fs::rename(partial, target);
+        (void)flush_path(folder);
+        std::fprintf(stderr, "[update] the saves, settings and small mod files of %s are copied to %s (%zu larger files were left out)\n", name.c_str(),
+                     galaxy::path_text(target).c_str(), skipped);
+        // Nothing changed since the copy before: this one takes its place, so that copies of one state push no others out.
+        if (!older.empty() && same_files(older.front(), target)) fs::remove_all(older.front(), failure);
+        const std::vector<fs::path> copies = kept_copies(folder);
+        std::string kept;
+        for (std::size_t n = 0u; n < copies.size(); ++n) {
+            if (n >= kKeptCopies) fs::remove_all(copies[n], failure);
+            else kept += (kept.empty() ? "" : ", ") + galaxy::path_text(copies[n].filename());
+        }
+        std::fprintf(stderr, "[update] the copies kept in %s: %s\n", galaxy::path_text(folder).c_str(), kept.c_str());
+    } catch (const std::exception& error) {
+        give_up(error.what());
+    }
+}
+
 std::filesystem::path versioned_root(const std::filesystem::path& program) {
     if (program.empty() || !program.has_parent_path() || program.parent_path().filename() != "versions") return {};
     const std::filesystem::path root = program.parent_path().parent_path();
@@ -1014,6 +1301,56 @@ std::filesystem::path versioned_root(const std::filesystem::path& program) {
     }
     return root;
 }
+
+namespace {
+
+// A version folder's list of its files (nebula-files.txt, one path a line, inside the folder): what an update and uninstall.sh take
+// away. installer/linux/nebula-game.sh game_list writes the same.
+constexpr const char* kFileList = "nebula-files.txt";
+
+std::vector<std::string> read_list(const std::filesystem::path& list) {
+    std::ifstream file(list, std::ios::binary);
+    std::vector<std::string> names;
+    for (std::string name; std::getline(file, name);) {
+        if (!name.empty()) names.push_back(name);
+    }
+    return names;
+}
+
+// Takes from `folder` the files `names` names, then the folders that left empty and `folder` itself when empty. Nothing else is
+// touched: a name that leads out of the folder, or through a link, is left.
+void remove_listed(const std::filesystem::path& folder, const std::vector<std::string>& names) {
+    namespace fs = std::filesystem;
+    std::error_code failure;
+    std::set<fs::path, std::greater<>> inner;  // a folder sorts after its parent: the deepest first
+    for (const std::string& name : names) {
+        const fs::path relative = galaxy::text_path(name);
+        if (relative.empty() || relative.has_root_path() || std::find(relative.begin(), relative.end(), fs::path("..")) != relative.end()) continue;
+        bool linked = false;
+        for (fs::path parent = relative.parent_path(); !parent.empty(); parent = parent.parent_path()) {
+            linked = linked || fs::is_symlink(folder / parent, failure);
+        }
+        if (linked) continue;
+        for (fs::path parent = relative.parent_path(); !parent.empty(); parent = parent.parent_path()) inner.insert(parent);
+        const fs::path file = folder / relative;
+        if (!fs::is_directory(fs::symlink_status(file, failure))) fs::remove(file, failure);
+    }
+    for (const fs::path& sub : inner) fs::remove(folder / sub, failure);  // only when empty
+    fs::remove(folder, failure);
+}
+
+// A version folder taken away: by its own list, else (one installed before there were lists) by `other`, and only when the program
+// and the importer are in it. A folder that is neither stays as it is.
+void remove_version(const std::filesystem::path& folder, const std::vector<std::string>& other) {
+    std::error_code failure;
+    if (std::filesystem::is_regular_file(folder / kFileList, failure)) {
+        remove_listed(folder, read_list(folder / kFileList));
+    } else if (std::filesystem::is_regular_file(folder / "nebula", failure) && std::filesystem::is_regular_file(folder / "nebula-import", failure)) {
+        remove_listed(folder, other);
+    }
+}
+
+}  // namespace
 
 bool install_versioned(const std::filesystem::path& root, const std::filesystem::path& unpacked, std::string_view running,
                        std::string& error) {
@@ -1041,11 +1378,26 @@ bool install_versioned(const std::filesystem::path& root, const std::filesystem:
     const fs::path versions = root / "versions";
     const fs::path target = versions / version;
     const fs::path fresh = versions / (version + ".new");
-    fs::remove_all(fresh, failure);
+    const fs::path aside = versions / (version + ".old");
+    std::vector<std::string> names;
+    std::string list;
+    for (const fs::directory_entry& entry : fs::recursive_directory_iterator(files, failure)) {
+        if (entry.is_directory(failure) && !entry.is_symlink(failure)) continue;
+        names.push_back(galaxy::generic_path_text(entry.path().lexically_relative(files)));
+    }
+    names.push_back(kFileList);
+    for (const std::string& name : names) list += name + "\n";
+    remove_listed(fresh, names);
+    remove_listed(aside, names);
     fs::create_directories(fresh, failure);
-    fs::copy(unpacked / "files", fresh, fs::copy_options::recursive | fs::copy_options::copy_symlinks, failure);
+    // The list first: what a copy that ends half way leaves is named by it.
+    if (!galaxy::io::write_file_atomically(fresh / kFileList, list)) {
+        error = "could not copy the new version";
+        return false;
+    }
+    fs::copy(files, fresh, fs::copy_options::recursive | fs::copy_options::copy_symlinks, failure);
     if (failure) {
-        fs::remove_all(fresh, failure);
+        remove_listed(fresh, names);
         error = "could not copy the new version";
         return false;
     }
@@ -1054,10 +1406,30 @@ bool install_versioned(const std::filesystem::path& root, const std::filesystem:
     for (const char* program : {"nebula", "nebula-import"}) {
         if (fs::is_regular_file(fresh / program, failure)) fs::permissions(fresh / program, kRunnable, failure);
     }
-    fs::remove_all(target, failure);
-    fs::rename(fresh, target, failure);
+    // On the disk before current.json names it: a power cut after the switch finds every file whole.
+    if (!flush_tree(fresh)) {
+        remove_listed(fresh, names);
+        error = "could not write the new version to the disk";
+        return false;
+    }
+    // A folder of this version that is there already (gone back from it) is put aside until the new one is current.
+    const bool had = fs::exists(target, failure);
+    if (had) fs::rename(target, aside, failure);
+    if (!had || !failure) fs::rename(fresh, target, failure);
+    if (!failure && !flush_path(versions)) failure = std::make_error_code(std::errc::io_error);
+    const auto undo = [&] {
+        std::error_code ignored;
+        remove_listed(target, names);
+        if (had) fs::rename(aside, target, ignored);
+    };
     if (failure) {
-        fs::remove_all(fresh, failure);
+        std::error_code ignored;
+        if (!fs::exists(fresh, ignored)) {
+            undo();  // the new one is in place and is not on the disk
+        } else {
+            remove_listed(fresh, names);
+            if (had && !fs::exists(target, ignored)) fs::rename(aside, target, ignored);
+        }
         error = "could not put the new version in place";
         return false;
     }
@@ -1065,25 +1437,47 @@ bool install_versioned(const std::filesystem::path& root, const std::filesystem:
         const fs::path next = root / (std::string(script) + ".new");
         fs::copy_file(unpacked / "support" / script, next, fs::copy_options::overwrite_existing, failure);
         if (!failure) fs::permissions(next, kRunnable, failure);
+        if (!failure && !flush_path(next)) failure = std::make_error_code(std::errc::io_error);
         if (!failure) fs::rename(next, root / script, failure);
         if (failure) {
             fs::remove(next, failure);
-            fs::remove_all(target, failure);
+            undo();
             error = std::string("could not replace ") + script;
             return false;
         }
     }
     const std::string current = "{\n  \"version\": \"" + version + "\",\n  \"previous\": \"" + std::string(running) + "\"\n}\n";
     if (!galaxy::io::write_file_atomically(root / "current.json", current)) {
-        fs::remove_all(target, failure);
+        undo();
         error = "could not write current.json";
         return false;
     }
+    // What was put in the folder that stood there goes into the new one.
+    if (had) {
+        remove_version(aside, names);
+        std::vector<fs::path> left;
+        for (const fs::directory_entry& entry : fs::recursive_directory_iterator(aside, failure)) {
+            if (!entry.is_directory(failure) || entry.is_symlink(failure)) left.push_back(entry.path().lexically_relative(aside));
+        }
+        for (const fs::path& file : left) {
+            fs::create_directories((target / file).parent_path(), failure);
+            if (!fs::exists(fs::symlink_status(target / file, failure))) fs::rename(aside / file, target / file, failure);
+        }
+        std::vector<fs::path> folders;
+        for (const fs::directory_entry& entry : fs::recursive_directory_iterator(aside, failure)) {
+            if (entry.is_directory(failure) && !entry.is_symlink(failure)) folders.push_back(entry.path());
+        }
+        std::sort(folders.begin(), folders.end(), std::greater<>());  // a folder's folders before it
+        folders.push_back(aside);
+        for (const fs::path& folder : folders) fs::remove(folder, failure);  // only when empty
+    }
     // install.sh keeps only the new version; the running one stays too, for the game now running and for rollback.
+    std::vector<fs::path> others;
     for (const fs::directory_entry& entry : fs::directory_iterator(versions, failure)) {
         const std::string name = galaxy::path_text(entry.path().filename());
-        if (name != version && name != running) fs::remove_all(entry.path(), failure);
+        if (name != version && name != running && entry.is_directory(failure)) others.push_back(entry.path());
     }
+    for (const fs::path& other : others) remove_version(other, names);
     return true;
 }
 
@@ -1112,5 +1506,19 @@ void reset_for_tests() {
 }
 
 }  // namespace detail
+
+std::filesystem::path restart_launcher(const std::filesystem::path& program_folder) {
+    const std::filesystem::path root = detail::versioned_root(program_folder);
+    if (root.empty()) return {};
+    std::ifstream file(root / "current.json", std::ios::binary);
+    std::stringstream text;
+    text << file.rdbuf();
+    const std::string json = text.str();
+    Json current;
+    if (!JsonReader(json).read(current)) return {};
+    const std::string version = current.text("version");
+    if (version.empty() || version == galaxy::path_text(program_folder.filename())) return {};
+    return root / "nebula-launch";
+}
 
 }  // namespace galaxy::update

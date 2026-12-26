@@ -9,7 +9,7 @@
 starts the game hidden and silent with the plan for the host half (tools/test_driver/extension/harness.cpp), waits,
 checks the run's files against the test's `expect` and the checks every test has, and writes result.json (its "kind":
 pass, fail, tool or env, kind_of below). One line per test and renderer; exit 0 only when every verdict is `pass`, 3 when
-the machine is not fit to start (the run lock is held, the device does not answer) and no result is written. A test with a "disc" (RMGE01, RMGP01 or RMGJ01: one that
+the machine is not fit to start (the run lock is held, the device does not answer) and no result is written. A test with a "disc" (RMGE01, RMGP01, RMGJ01 or RMGK01: one that
 needs that release's languages or files) runs on --pak when that pak is of its disc, else on the pak --pak-for (or
 LUMA_TEST_PAKS, DISC=path joined by the path separator) names for it, else its verdict is `not-run`, naming the disc.
 
@@ -34,6 +34,7 @@ an app reads from its own folder; libnebula_test_extension.so and luma-test.dyli
 importer is linked into the program (platform/apple/metal.cmake). The mods' code is code/macos-arm64/mod.dylib.
 """
 import argparse
+import concurrent.futures
 import datetime
 import decimal
 import hashlib
@@ -59,11 +60,12 @@ CAPABILITIES = TREE / "tools" / "lumacore" / "capabilities.json"
 
 
 def gate_module(name):
-    """tools/gate/<name>.py, the source tree's own run control (the speed measure's wait, the self-test guard, the
+    """tools/gate/<name>.py or tools/fleet/<name>.py, the source tree's own run control (the speed measure's wait, the self-test guard, the
     measurement lock), or None in the test kit Nebula ships beside the game, which has no tools/gate (MODQA-020)."""
     import importlib
-    folder = pathlib.Path(__file__).resolve().parents[1] / "gate"
-    if not (folder / (name + ".py")).is_file():
+    tools = pathlib.Path(__file__).resolve().parents[1]
+    folder = next((f for f in (tools / "gate", tools / "fleet") if (f / (name + ".py")).is_file()), None)
+    if folder is None:
         return None
     sys.path.insert(0, str(folder))
     try:
@@ -101,12 +103,20 @@ def library_in(pattern):
 
 
 EXES = HOST["exes"]
+# A controller's buttons by place and a mouse's, as the steps "controller" and "mouse" hold them.
+PAD_BUTTONS = {"UP", "DOWN", "LEFT", "RIGHT", "START", "BACK", "LS", "RS", "LB", "RB", "HOME", "SOUTH", "EAST", "WEST", "NORTH"}
+PAD_KINDS = {"xbox", "nintendo", "playstation"}
+MOUSE_BUTTONS = {"LEFT", "RIGHT", "MIDDLE"}
 BUTTONS = {"A", "B", "Z", "C", "PLUS", "MINUS", "ONE", "TWO", "HOME", "UP", "DOWN", "LEFT", "RIGHT"}
-KEYS = {"up", "down", "left", "right", "enter", "esc", "tab", "space", "backspace"}
+# "home": a controller's HOME button as the host's menus take it (it closes the HOME menu; {"hold": ["HOME"]} is the
+# game's Wii remote, which opens it from the game but never reaches the host's menu).
+KEYS = {"up", "down", "left", "right", "enter", "esc", "tab", "space", "backspace", "home"}
+# Each of Nebula's 14 languages by its own name (runtime_settings.h kTextLanguages), never one the system's region picks.
 LANGUAGES = {
-    "UsEnglish": "english", "EuEnglish": "english", "UsFrench": "french", "EuFrench": "french",
-    "UsSpanish": "spanish", "EuSpanish": "spanish", "EuGerman": "german", "EuItalian": "italian",
-    "EuDutch": "dutch", "JpJapanese": "japanese",
+    "UsEnglish": "english_us", "EuEnglish": "english_uk", "UsFrench": "french_canada", "EuFrench": "french_france",
+    "UsSpanish": "spanish_latin_america", "EuSpanish": "spanish_spain", "EuGerman": "german", "EuItalian": "italian",
+    "EuDutch": "dutch", "UsPortuguese": "portuguese", "JpJapanese": "japanese", "KrKorean": "korean",
+    "CnSimpChinese": "simp_chinese", "TwTradChinese": "trad_chinese",
 }
 FORMS = {"normal", "rainbow", "fire", "ice", "bee", "spring", "boo", "flying", "tornado"}
 # The parameter types the game half passes (tools/test_driver/luma_test/luma_test.c do_call).
@@ -143,10 +153,20 @@ def rise_of(numbers):
 # them (runtime/src/ui/native_settings.cpp kNativeSettingsTabNames), and the number the host opens each by. "advanced"
 # is shown in test builds and dev mode only; elsewhere the host opens "display" for it.
 SETTINGS_PAGES = {"display": 0, "graphics": 1, "controls": 2, "audio": 3, "general": 4, "mods": 5, "system": 6,
-                  "advanced": 7}
+                  "advanced": 7, "accessibility": 8}
+# A menu step (runtime/include/galaxy/ui/menu_steps.h) has no frame: it runs after the steps before it, as soon as the menu
+# shows what it needs, also while the menu holds the game's start. It waits this long of real time, or its limit_ms.
+MENU_LIMIT_MS = 4000
+MENU_LIMIT_MOST_MS = 10000
+# Where a menu step can wait for the menu to be (menu_steps.cpp kWindows, kScreens, kPages).
+MENU_SCREENS = {"leave", "joy_con", "arrange", "keep_display", "restart", "download", "mod_question", "benchmark", "calibration",
+                "capture", "text", "mod_offer", "mod_install", "import_result", "mod_crash", "mod_common", "consent", "mod_log",
+                "mod_page", "importing", "save_ask", "save_writing"} | set(SETTINGS_PAGES)
+# Nebula's own words (localization/NebulaText.tsv), where a test names a row or a button by its id.
+TEXT_TABLE = pathlib.Path(__file__).resolve().parents[2] / "localization" / "NebulaText.tsv"
 # Revision 6: a mod's own fact is mod.<id>.<key>; the id is luma.md's (3 to 64 of a-z 0-9 - .,
 # no "..", no trailing "."), the key [a-z0-9_]+, split at the last dot.
-MOD_ID = re.compile(r"[a-z0-9.-]{3,64}")
+MOD_ID = re.compile(r"[a-z0-9.-]{3,64}(\+[a-z0-9.-]{3,64})?")  # a modpack's member runs as "<pack id>+<mod id>"
 MOD_KEY = re.compile(r"[a-z0-9_]+")
 # Revision 6: an object by name or by class, the n-th live one.
 OBJECT_REF = re.compile(r"(object:[^\s#]+|class:[^\s#]+)#\d+")
@@ -204,6 +224,76 @@ class EnvRefused(Exception):
 
 # Exit codes of `run`: 0 every test passed, 1 a test did not, ENV_EXIT the machine was not fit.
 ENV_EXIT = 3
+
+
+PLACES = "LUMA_TEST_PLACES"        # 127.0.0.1:<port>/<key>: where the gate gives out the places of the game copies
+USUAL_TIMES, USUAL_LEAST = 3.0, 15.0        # a test's limit under the gate: so many times its usual time, at least so many seconds
+
+
+def places_line(where):
+    """(a connection to the gate's places, the key to say on it)."""
+    address, _, key = where.partition("/")
+    host, _, port = address.rpartition(":")
+    link = socket.create_connection((host, int(port)), timeout=60)
+    link.settimeout(None)
+    return link, key
+
+
+class Place:
+    """The place of one game start among those the gate gives out (tools/gate/places.py), held from just before the start to the game's
+    end. Without a gate (no LUMA_TEST_PLACES) there is none to take and nothing to wait for. The connection is the place: a runner that
+    ends in any way gives it back."""
+
+    def __init__(self, test, renderer):
+        self.usual, self.link, self.line = None, None, None
+        where = os.environ.get(PLACES)
+        if not where:
+            return
+        folder = pathlib.Path(test["folder"])
+        try:
+            self.link, key = places_line(where)
+            self.line = self.link.makefile("rwb")
+            self.say({"key": key, "renderer": renderer, "build": os.environ.get("LUMA_TEST_BUILD", ""),
+                      "check": os.environ.get("LUMA_TEST_CHECK", ""),
+                      "test": "%s%s/%s" % (os.environ.get("LUMA_TEST_ORIGIN", ""), folder.parent.name, folder.name)})
+            answer = json.loads(self.line.readline() or b"{}")
+        except (OSError, ValueError) as error:
+            self.close()
+            raise EnvRefused("the gate's places did not answer: %s" % error) from error
+        if answer.get("go") is not True:
+            self.close()
+            raise EnvRefused("the game was not started: %s" % answer.get("why", "the gate's places are closed"))
+        self.usual = answer.get("usual")
+
+    def say(self, what):
+        self.line.write(json.dumps(what).encode("utf-8") + b"\n")
+        self.line.flush()
+
+    def started(self, pid):
+        """The game runs: the gate reads what this process holds instead of guessing it."""
+        if self.line is not None:
+            try:
+                self.say({"pid": pid})
+            except OSError:
+                pass        # the gate ended: it ends this runner too
+
+    def limit(self, most):
+        """The run's time limit: `most`, the test's own, or less where the gate knows the test's usual time."""
+        return min(most, max(USUAL_LEAST, USUAL_TIMES * self.usual)) if isinstance(self.usual, (int, float)) else most
+
+    def close(self):
+        for part in (self.line, self.link):
+            try:
+                if part is not None:
+                    part.close()
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 def drive_full(error):
@@ -268,6 +358,48 @@ def number(obj, key, path):
     return typed(obj, key, path, (int, float), "a number")
 
 
+# A camera step's field of view: draw.view's (luma_draw_view.h LUMA_DRAW_VIEW_FOV_LEAST, _MOST), open at both ends.
+CAMERA_FOV_LEAST, CAMERA_FOV_MOST = 1.0, 179.0
+
+
+def camera_line(v, path):
+    """A "camera" step's plan line: {"eye": [x, y, z], "at": [x, y, z], "fov_y": degrees, "up": [x, y, z] (default
+    [0, 1, 0])} holds the picture's camera there from the next world step (the game half's draw.view main_eye), and
+    false gives the game its own camera back. World units and axes. Refused, naming the step: a point that is not three
+    finite numbers, an eye at the point looked at, an up along the look or zero, a field of view not above 1 and under
+    179 degrees."""
+    if v is False:
+        return "game camera off"
+    if not isinstance(v, dict):
+        raise HarnessError("%s takes {\"eye\", \"at\", \"fov_y\"} (and \"up\"), or false" % path)
+    keys_known(v, path, {"eye", "at", "up", "fov_y"})
+
+    def point(key, default=None):
+        p = v.get(key, default)
+        if p is None:
+            raise HarnessError("%s needs %s" % (path, key))
+        if not (isinstance(p, list) and len(p) == 3 and all(isinstance(n, (int, float)) and not isinstance(n, bool)
+                                                            and math.isfinite(n) for n in p)):
+            raise HarnessError("%s.%s is three finite numbers [x, y, z]" % (path, key))
+        return [float(n) for n in p]
+
+    eye, at, up = point("eye"), point("at"), point("up", [0, 1, 0])
+    if "fov_y" not in v:
+        raise HarnessError("%s needs fov_y" % path)
+    fov = number(v, "fov_y", path)
+    if isinstance(fov, bool) or not math.isfinite(fov) or not CAMERA_FOV_LEAST < fov < CAMERA_FOV_MOST:
+        raise HarnessError("%s.fov_y is degrees above %g and under %g" % (path, CAMERA_FOV_LEAST, CAMERA_FOV_MOST))
+    look = [a - e for a, e in zip(at, eye)]
+    look_len = math.sqrt(sum(c * c for c in look))
+    up_len = math.sqrt(sum(c * c for c in up))
+    if look_len < 1e-3:
+        raise HarnessError("%s: the eye is at the point it looks at" % path)
+    cross = [look[1] * up[2] - look[2] * up[1], look[2] * up[0] - look[0] * up[2], look[0] * up[1] - look[1] * up[0]]
+    if up_len < 1e-6 or math.sqrt(sum(c * c for c in cross)) < 1e-3 * look_len * up_len:
+        raise HarnessError("%s.up is zero or along the look" % path)
+    return "game camera " + " ".join("%.4f" % n for n in eye + at + up + [float(fov)])
+
+
 def whole(obj, key, path, low=None):
     value = typed(obj, key, path, (int,), "a whole number")
     if low is not None and value < low:
@@ -329,7 +461,7 @@ GPU = None
 TEST_HOOKS = ("GALAXY_TEST_VRAM_BUDGET_MB", "GALAXY_TEST_DISC_DELAY_US", "GALAXY_TEST_READ_DELAY_STEPS", "GALAXY_TEST_SAVE_DELAY_US",
               "GALAXY_TEST_MODS_SCREEN", "GALAXY_TEST_MODS_CHANGED", "GALAXY_TEST_REMAKE_TARGETS",
               "GALAXY_TEST_REBUILD_DELAY_MS", "GALAXY_TEST_CPU_LOAD", "GALAXY_TEST_WORKERS", "GALAXY_TEST_RUN_ALL",
-              "GALAXY_TEST_EXTRA_SERVICES")
+              "GALAXY_TEST_EXTRA_SERVICES", "GALAXY_TEST_UNREADABLE")
 
 
 def setting_names():
@@ -366,13 +498,15 @@ def hidden_path(value, path):
 
 def read_test(folder, types=None):
     folder = pathlib.Path(folder)
+    # A reader without a bin folder (the queue, which reads a test before it asks for the card) names the types file in the environment.
+    types = types if types is not None or CLASSES is not None else os.environ.get("LUMA_TEST_TYPES") or None
     classes = class_names(types) if types is not None else CLASSES
     t = load_json(folder / "test.json")
-    keys_known(t, "", {"harness", "name", "about", "proves", "mods", "code", "language", "seed", "continue_from",
+    keys_known(t, "", {"harness", "name", "about", "proves", "mods", "pack", "code", "language", "seed", "continue_from",
                        "renderers", "limit_seconds", "bare", "save", "stage", "player", "steps", "expect",
-                       "faults", "hide_game_files", "safe_start", "device", "ends", "starts", "fresh", "window",
+                       "faults", "hide_game_files", "safe_start", "device", "ends", "starts", "fresh", "keeps_cache", "window",
                        "time", "visible", "settings", "diagnostics", "disc", "memory", "census", "callers", "saves", "clock", "rate", "paths",
-                       "systems", "near", "sanitizers_find"})
+                       "systems", "near", "sanitizers_find", "dev"})
     for key in ("harness", "name", "about", "steps", "expect"):
         if key not in t:
             raise HarnessError("the test has no %s" % key)
@@ -393,6 +527,10 @@ def read_test(folder, types=None):
     # A test of the first start ("fresh": true) runs with an empty app data folder even when the run is given a warm one
     # (run --warm): no pipeline library from an earlier start.
     fresh = boolean(t, "fresh", "") if "fresh" in t else False
+    # The same player's next start ("keeps_cache": true, with continue_from): the shader cache the earlier test left comes along.
+    keeps_cache = boolean(t, "keeps_cache", "") if "keeps_cache" in t else False
+    if keeps_cache and "continue_from" not in t:
+        raise HarnessError("keeps_cache takes the shader cache of the test this one continues from (continue_from)")
     # Player 1's device: the keyboard (the default) or a controller whose motor the harness reads (fact input.motor).
     device = text(t, "device", "") if "device" in t else "keyboard"
     if device not in ("keyboard", "pad"):
@@ -483,12 +621,18 @@ def read_test(folder, types=None):
             if isinstance(entry, str):
                 entry = {"path": entry}
             keys_known(entry, path, {"path", "options", "code", "permissions", "install", "loads", "folder", "enabled",
-                                     "remove", "copies"})
+                                     "remove", "copies", "loose"})
             if "path" not in entry:
                 raise HarnessError("%s has no path" % path)
             mod = {"path": (folder / text(entry, "path", path)).resolve(), "code": code, "loads": True,
                    "install": "placed", "permissions": "allow", "options": {}, "folder": None, "enabled": True,
-                   "remove": False, "copies": 1}
+                   "remove": False, "copies": 1, "loose": False}
+            # "loose": true: a folder with no luma.json, dropped in the mods folder as a player unpacks a texture pack.
+            if "loose" in entry:
+                mod["loose"] = boolean(entry, "loose", path)
+                if mod["loose"] and set(entry) != {"path", "loose"}:
+                    raise HarnessError("%s: a loose folder's entry has its path and loose, nothing else" % path)
+                mod["loads"] = mod["loads"] and not mod["loose"]
             # "copies": n (2 or more): the mod placed n times, copy k with the id <id>-<k> in its own folder, one after
             # another in the order, each its own library loaded from its own folder (as n mods built alike): a test
             # of as many mods as it likes from one source (N-3008: past the 256 the loader held).
@@ -551,6 +695,15 @@ def read_test(folder, types=None):
                                            "with {port} in it once" % (path, key))
                 mod["options"] = entry["options"]
             mods.append(mod)
+    # "pack": the mods are the members of one installed modpack of this id, in their order, and run as "<pack>+<id>": what
+    # a mod does alone it does in a pack, so a test of the one is a test of the other with this key and those ids.
+    pack = None
+    if "pack" in t:
+        pack = text(t, "pack", "")
+        if not re.fullmatch(r"[a-z][a-z0-9.-]{2,63}", pack):
+            raise HarnessError("pack: an id of luma-format (lowercase letters, digits, - and ., 3 to 64)")
+        if not mods or any(m["folder"] or m["remove"] or m["copies"] > 1 or m["install"] == "import" for m in mods):
+            raise HarnessError("pack: its mods are placed under their own ids: at least one, no folder, remove, copies or import")
     if bare and mods:
         raise HarnessError("a bare test has no mods")
     language = None
@@ -632,14 +785,29 @@ def read_test(folder, types=None):
     near = read_near(t, steps, renderers, expect)
     if ends != "end" and not any(c["kind"] == "log" and c["pattern"].startswith("crash: ") for c in expect):
         raise HarnessError("a test that ends in a crash expects its crash line: a log expectation starting \"crash: \"")
-    return {"folder": folder, "raw": t, "name": t["name"], "proves": proves, "bare": bare, "mods": mods,
+    return {"folder": folder, "raw": t, "name": t["name"], "proves": proves, "bare": bare, "mods": mods, "pack": pack,
             "language": language, "seed": seed, "renderers": renderers, "limit": limit, "window": window, "window_named": "window" in t,
             "continue_from": continue_from, "saves": saves, "faults": faults, "setup": setup, "steps": steps,
             "expect": expect,
             "has_stage": "stage" in t, "hidden": hidden, "safe_start": safe_start, "device": device, "ends": ends,
             "time": clock, "clock": clock_from, "visible": visible, "settings": run_settings, "diagnostics": diagnostics,
-            "starts": starts, "fresh": fresh, "not_here": not_here, "disc": disc, "memory": memory, "census": census, "callers": callers, "rate": rate, "systems": systems,
-            "paths": paths, "near": near}
+            "starts": starts, "fresh": fresh, "keeps_cache": keeps_cache, "not_here": not_here, "disc": disc, "memory": memory, "census": census, "callers": callers, "rate": rate, "systems": systems,
+            "paths": paths, "near": near,
+            # "dev": the start is one of Official Dev Mode's, with a session as LumaLink writes it (dev_session_arguments).
+            "dev": boolean(t, "dev", "") if "dev" in t else False}
+
+
+def dev_session_arguments(run_folder, env):
+    """Official Dev Mode's start: a session file in a LumaLink data folder of the run's own (docs/using-nebula/command-line-arguments.md), written
+    for a game this process starts, and the arguments that name it."""
+    folder = run_folder / "lumalink"
+    folder.mkdir(parents=True, exist_ok=True)
+    env["LUMALINK_DATA"] = str(folder)
+    session = folder / "session.json"
+    created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    session.write_text(json.dumps({"format": 1, "nonce": os.urandom(16).hex(), "parent_pid": os.getpid(), "dev_mods": [], "watch": [],
+                                   "save": "isolated", "mandatory": [], "created": created}, separators=(",", ":")), encoding="utf-8")
+    return ["--dev-mode", "1", "--dev-session", str(session)]
 
 
 def read_setup(t, bare, seed, language, classes):
@@ -655,7 +823,7 @@ def read_setup(t, bare, seed, language, classes):
     lines.append("setup file 1")
     if "save" in t:
         s = t["save"]
-        keys_known(s, "save", {"character", "spin", "stars", "grand_stars", "flags", "values", "tico_seeds"})
+        keys_known(s, "save", {"character", "spin", "stars", "grand_stars", "power_stars", "flags", "values", "tico_seeds"})
         if "character" in s:
             c = text(s, "character", "save")
             if c not in ("mario", "luigi"):
@@ -670,6 +838,15 @@ def read_setup(t, bare, seed, language, classes):
             if g > 7:
                 raise HarnessError("save.grand_stars is 0 to 7")
             lines.append("setup save.grand_stars %d" % g)
+        if "power_stars" in s:
+            if not isinstance(s["power_stars"], dict):
+                raise HarnessError("save.power_stars must be an object: a galaxy's name to its stars' numbers")
+            for galaxy, stars in s["power_stars"].items():
+                plain(galaxy, "save.power_stars key")
+                if not isinstance(stars, list) or not stars or any(isinstance(n, bool) or not isinstance(n, int) or n < 1 for n in stars):
+                    raise HarnessError("save.power_stars.%s is a list of star numbers from 1" % galaxy)
+                for n in stars:
+                    lines.append("setup save.power_star %s %d" % (galaxy, n))
         if "flags" in s:
             if not isinstance(s["flags"], list):
                 raise HarnessError("save.flags must be a list")
@@ -819,6 +996,108 @@ def span_frames(first, steps, rate, path):
     return frame_of(first + steps, rate, path) - frame_of(first, rate, path)
 
 
+def text_ids(table=None):
+    """The ids of Nebula's words; None where the runner is used without Nebula's sources (the SDK): a step that names a word
+    which is not there then fails in the run, with the rows the menu shows."""
+    table = TEXT_TABLE if table is None else pathlib.Path(table)
+    if table not in text_ids.read:
+        try:
+            with open(table, encoding="utf-8") as f:
+                text_ids.read[table] = {line.split("\t", 1)[0] for line in f if "\t" in line}
+        except FileNotFoundError:
+            text_ids.read[table] = None
+    return text_ids.read[table]
+
+
+text_ids.read = {}
+
+
+def text_id(value, path):
+    """A row's or a button's text id, as Nebula's word list has it: never a position, nor a word of one language."""
+    if not isinstance(value, str) or not re.fullmatch(r"[\x21-\x7e]{1,200}", value):
+        raise HarnessError("%s is a text id of localization/NebulaText.tsv (S.BLOCK)" % path)
+    ids = text_ids()
+    if ids is not None and value not in ids:
+        near = sorted(i for i in ids if i.lower() == value.lower() or i.lower() == "s." + value.lower().replace(" ", "_"))
+        raise HarnessError("%s: no text has the id %s in localization/NebulaText.tsv%s" % (
+            path, value, " (%s?)" % near[0] if near else ""))
+    return value
+
+
+def is_menu_step(s):
+    return isinstance(s, dict) and bool({"menu", "select", "press", "choose", "answer", "expect"} & set(s) or isinstance(s.get("wait"), dict))
+
+
+def read_menu_step(s, path):
+    """A step in the settings menu: {"menu": page}, {"select": {"mod": id} or {"row": text id}}, {"press": text id},
+    {"choose": {"row": text id, "value": text id}} (the row turned until it shows the value), {"answer": "yes", "no" or "other"}, {"wait": {"screen": name}, {"row": ...}, {"button": ...} or {"closed": true}} or
+    {"expect": {"fact": key, <check>}}. No at and no after: it comes after the steps before it. limit_ms is the longest it
+    may take, in real time, inside the wait's or the expect's braces, else beside the step."""
+    kinds = [k for k in s if k in ("menu", "select", "press", "choose", "answer", "wait", "expect")]
+    if len(kinds) != 1 or set(s) - set(kinds) - {"limit_ms"}:
+        raise HarnessError("%s: a menu step is one of menu, select, press, choose, answer, wait and expect, with limit_ms and nothing else: "
+                           "it has no frame (no at or after)" % path)
+    kind, v = kinds[0], s[kinds[0]]
+    holder, holder_path = s, path
+    if kind in ("wait", "expect"):
+        if "limit_ms" in s or not isinstance(v, dict):
+            raise HarnessError("%s.%s is an object, with limit_ms in it" % (path, kind))
+        holder, holder_path = v, path + "." + kind
+    limit = whole(holder, "limit_ms", holder_path, 1) if "limit_ms" in holder else MENU_LIMIT_MS
+    if limit > MENU_LIMIT_MOST_MS:
+        raise HarnessError("%s.limit_ms is at most %d: a menu that takes longer has stopped" % (holder_path, MENU_LIMIT_MOST_MS))
+    words, cond = None, None
+
+    def one_of(given, allowed):
+        named = [k for k in given if k != "limit_ms"]
+        if len(named) != 1 or named[0] not in allowed:
+            raise HarnessError("%s.%s names one of %s" % (path, kind, ", ".join(allowed)))
+        return named[0], given[named[0]]
+
+    if kind == "menu":
+        if not isinstance(v, str) or v not in SETTINGS_PAGES:
+            raise HarnessError("%s.menu must name a page: %s" % (path, " ".join(sorted(SETTINGS_PAGES))))
+        words = ["menu", str(SETTINGS_PAGES[v])]
+    elif kind == "press":
+        words = ["press", text_id(v, path + ".press")]
+    elif kind == "choose":
+        if not isinstance(v, dict) or set(v) != {"row", "value"}:
+            raise HarnessError("%s.choose names a row and its value" % path)
+        words = ["choose", text_id(v["row"], path + ".choose.row"), text_id(v["value"], path + ".choose.value")]
+    elif kind == "answer":
+        if v not in ("yes", "no", "other"):
+            raise HarnessError("%s.answer is yes, no or other" % path)
+        words = ["answer", v]
+    elif kind == "select":
+        if not isinstance(v, dict) or "limit_ms" in v:
+            raise HarnessError("%s.select names one of mod, row" % path)
+        what, name = one_of(v, ("mod", "row"))
+        if what == "mod" and not (isinstance(name, str) and MOD_ID.fullmatch(name)):
+            raise HarnessError("%s.select.mod is a mod's id" % path)
+        words = ["select", what, name if what == "mod" else text_id(name, path + ".select.row")]
+    elif kind == "wait":
+        what, name = one_of(v, ("screen", "row", "button", "closed"))
+        if what == "closed":
+            if name is not True:
+                raise HarnessError("%s.wait.closed takes true" % path)
+            words = ["wait", "closed"]
+        elif what == "screen":
+            if not isinstance(name, str) or name not in MENU_SCREENS:
+                raise HarnessError("%s.wait.screen must name a page, a screen or a window: %s" % (path, " ".join(sorted(MENU_SCREENS))))
+            words = ["wait", "screen", name]
+        else:
+            words = ["wait", what, text_id(name, "%s.wait.%s" % (path, what))]
+    else:
+        keys_known(v, path + ".expect", {"fact", "limit_ms", "within", "is", "is_not", "less", "at_most", "more", "at_least", "near", "exists",
+                                          "absent", "has"})
+        key = fact_key(v.get("fact"), path + ".expect.fact") if isinstance(v.get("fact"), str) else None
+        if key is None:
+            raise HarnessError("%s.expect needs a fact" % path)
+        check = {k: x for k, x in v.items() if k != "limit_ms"}
+        cond = ("fact", key) + tuple(read_check(check, path + ".expect", {"within"})) + (False,)
+    return {"action": "menu", "at": None, "after": cond, "timeout": 600, "limit_ms": limit, "menu": words, "line": "menu"}
+
+
 def read_steps(t, bare, classes, rate=None):
     steps = t["steps"]
     if not isinstance(steps, list) or not steps:
@@ -828,11 +1107,14 @@ def read_steps(t, bare, classes, rate=None):
     pictures = set()
     actions = {"hold", "stick", "shake", "pointer", "look", "key", "text", "settings", "row", "picture", "call", "read", "stage", "wait", "hash",
                "end", "take_out", "reload", "forget", "copy_file", "load_file", "erase_file", "new_file", "window",
-               "lose_device"}
+               "lose_device", "freeze", "camera", "controller", "mouse"}
     for i, s in enumerate(steps):
         path = "steps[%d]" % i
         if not isinstance(s, dict):
             raise HarnessError("%s is not an object" % path)
+        if is_menu_step(s):
+            out.append(read_menu_step(s, path))
+            continue
         keys_known(s, path, actions | {"at", "after", "timeout", "frames", "signature", "args", "fact", "of", "type", "systems"}
                    | ({"wait"} if "take_out" in s or "reload" in s else set()))
         if "systems" in s:
@@ -950,6 +1232,19 @@ def read_steps(t, bare, classes, rate=None):
             if not (isinstance(v, list) and len(v) == 2 and all(isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 65535 for n in v)):
                 raise HarnessError("%s.window is [width, height] in pixels, each 1 to 65535" % path)
             step["line"] = "window %d %d" % (v[0], v[1])
+        elif action == "freeze":
+            # The world held from the next frame (the time service's hold), or let go: no world step while held, so Mario,
+            # lava, particles and the camera stand still, and the game draws the held scene each frame as under the HOME
+            # Menu, without a menu. The frames go on, so later steps (a picture) come at their frames. Held to the run's
+            # end unless a later "freeze": false lets go. For the path-traced reference's stills (rt-paths: 1024 paths
+            # a pixel need the same scene for 64 frames or more).
+            if not isinstance(v, bool):
+                raise HarnessError("%s.freeze takes true (the world held from the next frame) or false (let go)" % path)
+            step["line"] = "game freeze %d" % (1 if v else 0)
+        elif action in ("controller", "mouse"):
+            step["line"] = device_line(action, v, first, rate, path + "." + action)
+        elif action == "camera":
+            step["line"] = camera_line(v, path + ".camera")
         elif action == "lose_device":
             # The graphics device lost at the renderer's next frame, as a driver reset loses it.
             if v is not True:
@@ -1047,6 +1342,52 @@ def read_steps(t, bare, classes, rate=None):
         # The first step of the run (frame 0) sets the world's rate; it takes effect from the next frame.
         out.insert(0, {"action": "rate", "at": 0, "after": None, "timeout": 600, "line": "game rate %d" % rate})
     return out
+
+
+def device_line(action, v, first, rate, path):
+    """The plan line of a "controller" or "mouse" step: the run's own devices, in place of the machine's, so two
+    controllers play on any machine (co-star mode). {"number": 1, "plug": "xbox"}, {"number": 1, "unplug": true} or
+    {"number": 1, "hold": ["SOUTH"], "left": [x, y], "right": [x, y], "triggers": [l, r], "frames": n}; {"plug": true},
+    {"unplug": true} or {"at": [x, y], "hold": ["LEFT"], "frames": n}."""
+    pad = action == "controller"
+    play = {"hold", "frames"} | ({"left", "right", "triggers"} if pad else {"at"})
+    keys_known(v, path, {"plug", "unplug"} | play | ({"number"} if pad else set()))
+    words = [action]
+    if pad:
+        number = whole(v, "number", path, 1)
+        if number > 4:
+            raise HarnessError("%s.number is 1 to 4" % path)
+        words.append(str(number))
+    if ("plug" in v) + ("unplug" in v) + ("frames" in v) != 1 or (play & set(v) and "frames" not in v):
+        raise HarnessError("%s needs plug, unplug, or what is held with frames" % path)
+    if "unplug" in v:
+        if v["unplug"] is not True:
+            raise HarnessError("%s.unplug takes true" % path)
+        return " ".join(words + ["unplug"])
+    if "plug" in v:
+        if not (v["plug"] in PAD_KINDS if pad and isinstance(v["plug"], str) else not pad and v["plug"] is True):
+            raise HarnessError("%s.plug is %s" % (path, " or ".join(sorted(PAD_KINDS)) if pad else "true"))
+        return " ".join(words + ["plug"] + ([v["plug"]] if pad else []))
+
+    def pair(key, low):
+        n = v.get(key, [0, 0])
+        if not (isinstance(n, list) and len(n) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and low <= x <= 1 for x in n)):
+            raise HarnessError("%s.%s must be two numbers, each %d to 1" % (path, key, low))
+        return [repr(float(x)) for x in n]
+
+    known = PAD_BUTTONS if pad else MOUSE_BUTTONS
+    held = v.get("hold", [])
+    if not isinstance(held, list) or not all(isinstance(b, str) and b in known for b in held):
+        raise HarnessError("%s.hold must list buttons of %s" % (path, " ".join(sorted(known))))
+    if not pad and "at" not in v:
+        raise HarnessError("%s needs at with frames" % path)
+    if pad and not {"hold", "left", "right", "triggers"} & set(v):
+        raise HarnessError("%s holds nothing for its frames" % path)
+    held = "+".join(held) or "-"
+    frames = str(span_frames(first, whole(v, "frames", path, 1), rate, path + ".frames"))
+    if pad:
+        return " ".join(words + ["play", held] + pair("left", -1) + pair("right", -1) + pair("triggers", 0) + [frames])
+    return " ".join(words + ["play"] + pair("at", 0) + [held, frames])
 
 
 def signature_params(sig, path):
@@ -1180,7 +1521,7 @@ def read_expect(t, bare, steps, folder):
                 raise HarnessError("%s.%s is not a regular expression" % (path, key))
             out.append({"kind": key, "pattern": pattern, "times": times, "source": c})
         elif "picture" in c:
-            keys_known(c, path, {"picture", "like", "unlike", "within", "beyond", "box", "mean_rgb"})
+            keys_known(c, path, {"picture", "like", "unlike", "within", "beyond", "box", "mean_rgb", "one_colour"})
             name = text(c, "picture", path)
             if name not in pictures:
                 raise HarnessError("%s: no step takes a picture named %s" % (path, name))
@@ -1195,8 +1536,13 @@ def read_expect(t, bare, steps, folder):
                     raise HarnessError("%s: mean_rgb takes box and within, nothing else" % path)
                 if not (isinstance(rgb, list) and len(rgb) == 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in rgb)):
                     raise HarnessError("%s.mean_rgb must be three numbers" % path)
-                out.append({"kind": "mean_rgb", "picture": name, "box": box, "rgb": rgb, "within": number(c, "within", path), "source": c})
+                if "one_colour" in c and c["one_colour"] is not True:
+                    raise HarnessError("%s.one_colour is true or absent" % path)
+                out.append({"kind": "mean_rgb", "picture": name, "box": box, "rgb": rgb, "within": number(c, "within", path),
+                            "one_colour": c.get("one_colour") is True, "source": c})
                 continue
+            if "one_colour" in c:
+                raise HarnessError("%s: one_colour goes with mean_rgb" % path)
             if ("like" in c) == ("unlike" in c):
                 raise HarnessError("%s needs like or unlike" % path)
             mode = "like" if "like" in c else "unlike"
@@ -1246,8 +1592,10 @@ def read_ppm(path):
                 at += 1
             continue
         start = at
-        while not data[at:at + 1].isspace():
+        while at < len(data) and not data[at:at + 1].isspace():
             at += 1
+        if at >= len(data):
+            raise ValueError("the picture's header is cut short")
         fields.append(data[start:at])
     at += 1
     if fields[0] != b"P6" or int(fields[3]) != 255:
@@ -1486,7 +1834,8 @@ def remove_kept(settings, mod_folder, folder=None):
 # What a restart keeps of Nebula's data folder (platform_paths.h nebula_data_directory: a run's is in <run>/appdata,
 # run_data_folder): every mod's own data folder, mod-data/<id> (services/fs.md 2;
 # a removed mod's stays until the player forgets it, services/mods.md 8), and the Exchange folder, the player's and the
-# granted mods' (services/fs.md 2). The shader cache and diagnostics are not carried: each run makes its own.
+# granted mods' (services/fs.md 2). Diagnostics are not carried: each run makes its own; nor is the shader cache, unless the
+# test asks for it ("keeps_cache": what a start loads of the one before it).
 CARRIED_DATA = ("mod-data", "Exchange")
 
 
@@ -1499,17 +1848,17 @@ def run_data_folder(run_folder):
     return run_folder / "appdata" / "Nebula"
 
 
-def carry_data(previous, run_folder):
+def carry_data(previous, run_folder, cache=False):
     """continue_from: the mods' data and the Exchange folder as the test before left them come along (test-harness.md);
     links inside stay links (services-fs 5: a player may move a folder away and link it)."""
-    for sub in CARRIED_DATA:
+    for sub in CARRIED_DATA + (("shadercache",) if cache else ()):
         source = run_data_folder(previous) / sub
         if source.is_dir():
             shutil.copytree(source, run_data_folder(run_folder) / sub, symlinks=True)
 
 
 def install(settings, mod_folder, code_allowed, order, kept=False, permissions="allow", broken_ok=False, folder=None, options=None,
-            enabled=True, copy=None):
+            enabled=True, copy=None, pack=None):
     """A mod folder holding luma.json (the base's form, as examples/luma-hello) into the run's mods, on, in order.
     kept: the mods an earlier test left (continue_from) stay as they are, with their data; only new ids are added.
     permissions: "allow", "deny" or {name: "allow"|"deny"}: each declared permission's answer, as the consent screen
@@ -1517,7 +1866,9 @@ def install(settings, mod_folder, code_allowed, order, kept=False, permissions="
     broken_ok: a mod the test expects not to load (loads false) may have a luma.json that is not JSON on purpose: it is
     placed as it is, under its folder's name, as the game names a mod whose manifest cannot be read (mod-log 1).
     enabled: None for a kept mod whose switch stays as the test before left it.
-    copy: k for the test's copy k of the mod ("copies"): placed with the id <id>-<k>, its luma.json saying so."""
+    copy: k for the test's copy k of the mod ("copies"): placed with the id <id>-<k>, its luma.json saying so.
+    pack: the id of the modpack it is a member of (the test's "pack"): placed and named as the game's import of a .lumas
+    does (mod_import.cpp), and the id returned is the one it runs under."""
     switch = True if enabled is None else enabled
     try:
         manifest = load_json(mod_folder / "luma.json")
@@ -1560,6 +1911,9 @@ def install(settings, mod_folder, code_allowed, order, kept=False, permissions="
         libraries.append(rel)
     place = folder or mod_id
     target = settings / "mods" / place
+    if pack is not None:
+        place = mod_id = "%s+%s" % (pack, mod_id)
+        target = settings / "mods" / "packs" / pack / "members" / manifest["id"]
     if target.exists():
         if kept:
             if options:
@@ -1650,8 +2004,10 @@ def plan_text(test, out):
     for s in test["steps"]:
         if s["at"] is not None:
             lines.append("step %d %s" % (s["at"], s["line"]))
+        elif s.get("menu"):
+            lines.append("step menu %d do %s" % (s["limit_ms"], "\t".join(s["menu"]).encode("utf-8").hex()))
         else:
-            lines.append("step after %s" % s["line"])
+            lines.append("step menu %d fact" % s["limit_ms"] if s["action"] == "menu" else "step after %s" % s["line"])
             a = s["after"]
             if a[0] == "log":
                 lines.append("cond log %s" % a[1])
@@ -1660,7 +2016,8 @@ def plan_text(test, out):
                 lines.append("cond %s %s %s %s %s" % ("next" if fresh else "fact", key, op, "-" if within is None else repr(float(within)),
                                                         json.dumps(value if op not in ("exists", "absent") else True,
                                                                    ensure_ascii=False, separators=(",", ":"))))
-            lines.append("timeout %d" % s["timeout"])
+            if s["action"] != "menu":
+                lines.append("timeout %d" % s["timeout"])
     for line in lines:
         game = line[len("setup "):] if line.startswith("setup ") else None
         if game is None and line.startswith("step ") and " game " in line:
@@ -1705,6 +2062,20 @@ def with_ports(options, ports):
     return {k: given(v) for k, v in options.items()}
 
 
+def mod_place(settings, mod_id):
+    """The folder of an installed mod by the id it runs under: a modpack's member's is in its pack."""
+    pack, plus, member = mod_id.partition("+")
+    return settings / "mods" / "packs" / pack / "members" / member if plus else settings / "mods" / mod_id
+
+
+def write_pack(settings, pack, manifests):
+    """The installed pack's pack.json (docs/modding/reference/pack-json.md) over the members placed."""
+    members = [{"id": m["id"], "version": m.get("version", "1.0.0"), "file": "mods/%s.luma" % m["id"], "required": False}
+               for m in manifests]
+    body = {"format": "1.0", "id": pack, "name": pack, "version": "1.0.0", "mods": members}
+    (settings / "mods" / "packs" / pack / "pack.json").write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+
+
 def place_mods(test, settings, previous, frozen, ports=None):
     """The test's mods into the run's settings, in order, each one's libraries frozen, and the safe start asked or left
     from a crash. Returns the placed mods ((id, mod) pairs) and the game's extra arguments (--import, --safe-start).
@@ -1720,13 +2091,20 @@ def place_mods(test, settings, previous, frozen, ports=None):
             if m["loads"]:
                 raise HarnessError("the imported mod %s: an import adds it for the next start, so it takes loads false"
                                    % m["path"])
-            if not (m["path"].is_file() if m["path"].suffix == ".luma" else (m["path"] / "luma.json").is_file()):
-                raise HarnessError("the imported mod %s is not there (a .luma file or a folder with luma.json)" % m["path"])
+            # A Nebula.sav too: the same start's "Open with" takes a save (row SI1).
+            if not (m["path"].is_file() if m["path"].suffix in (".luma", ".sav") else (m["path"] / "luma.json").is_file()):
+                raise HarnessError("the imported file %s is not there (a .luma file, a .sav file or a folder with luma.json)" % m["path"])
             imports += ["--import", str(m["path"].resolve())]
             continue
         if m["path"].suffix == ".luma":
             raise HarnessError("the mod %s: a .luma is installed by the game's import (install \"import\"); a placed mod "
                                "is its folder" % m["path"])
+        if m["loose"]:
+            if not m["path"].is_dir() or (m["path"] / "luma.json").exists():
+                raise HarnessError("the loose mod %s must be a folder without a luma.json" % m["path"])
+            mod_ids.append((install(settings, m["path"], False, i + 1 + later, kept=previous is not None, broken_ok=True),
+                            dict(m, has_code=False)))
+            continue
         if not (m["path"] / "luma.json").is_file():
             raise HarnessError("the mod %s has no luma.json" % m["path"])
         if m["remove"]:
@@ -1738,18 +2116,21 @@ def place_mods(test, settings, previous, frozen, ports=None):
                              broken_ok=not m["loads"] and m["enabled"], folder=m["folder"],
                              options=with_ports(m["options"], ports),
                              enabled=m["enabled"] if m["enabled_given"] or previous is None else None,
-                             copy=k if m["copies"] > 1 else None)
+                             copy=k if m["copies"] > 1 else None, pack=test["pack"])
+            placed_at = mod_place(settings, mod_id)
             # A mod with no code (luma.json has no "code": content only) is never started, so the host writes no start
             # or refusal line for it and there is no mod.<id>.loaded fact: its test's own facts show its content.
             placed = dict(m) if m["copies"] > 1 else m
             try:
-                placed["has_code"] = "code" in load_json(settings / "mods" / mod_id / "luma.json")
+                placed["has_code"] = "code" in load_json(placed_at / "luma.json")
             except HarnessError:
                 placed["has_code"] = True
             mod_ids.append((mod_id, placed))
-            for lib in sorted((settings / "mods" / mod_id).rglob("*" + HOST["ending"])):
-                frozen["mods/%s/%s" % (mod_id, lib.relative_to(settings / "mods" / mod_id).as_posix())] = sha256(lib)
+            for lib in sorted(placed_at.rglob("*" + HOST["ending"])):
+                frozen["mods/%s/%s" % (mod_id, lib.relative_to(placed_at).as_posix())] = sha256(lib)
         later += m["copies"] - 1
+    if test["pack"] is not None:
+        write_pack(settings, test["pack"], [load_json(m["path"] / "luma.json") for m in test["mods"]])
     if test["safe_start"] == "asked":
         imports += ["--safe-start", "1"]
     elif test["safe_start"] in ("crash", "crash-code"):
@@ -1797,7 +2178,7 @@ def pak_of(args, bin_folder):
 
 
 # The releases a game.pak may be imported from, by their discs' ids.
-DISCS = ("RMGE01", "RMGP01", "RMGJ01")
+DISCS = ("RMGE01", "RMGP01", "RMGJ01", "RMGK01")
 
 
 def pak_header(pak):
@@ -1811,7 +2192,7 @@ def pak_header(pak):
 
 
 def pak_disc(pak):
-    """The disc a game.pak was imported from (RMGE01, RMGP01, RMGJ01), or None when the header has none."""
+    """The disc a game.pak was imported from (RMGE01, RMGP01, RMGJ01, RMGK01), or None when the header has none."""
     return pak_disc_of(pak_header(pak))
 
 
@@ -1859,6 +2240,16 @@ def described(bin_folder, name):
     return None
 
 
+def copy_companions(bin_folder, target):
+    """What a player's copy has beside the program and a run must too, where the build has it: the shader compiler and the
+    Direct3D runtime the game was built for (without it Windows' own draws, with what that one lacks); and a trial's own shaders
+    (dev/, read by a run with a diagnostic on: without it such a run measured the program's own); and the ray tracing denoiser's plug-in
+    (without it Ray Traced chosen in play waits for the player's answer). No fonts: the disc's draw every text."""
+    for folder in ("dxc", "D3D12", "dev", "plugins"):
+        if (pathlib.Path(bin_folder) / folder).is_dir():
+            shutil.copytree(pathlib.Path(bin_folder) / folder, pathlib.Path(target) / folder, copy_function=shutil.copy2)
+
+
 # The address sanitizer's runtime, which a sanitizer build's game modules import (build_windows.ps1 -Sanitize puts it in the bin folder).
 SANITIZER_RUNTIME = "clang_rt.*.dll"
 
@@ -1901,14 +2292,37 @@ def build_store_version(bin_folder):
 
 
 def run_pause(args):
-    """The pauses of a run for --yield-lock (tools/gate/yielding.py), or None: no lock named, or not Windows."""
+    """The pauses of a run (tools/gate/yielding.py): for --yield-lock, and on this PC for an interactive session, which holds the card
+    before any scheduled game (tools/gate/interactive.py: the owner's reservation, or a Nebula game on the player's desktop that nobody
+    scheduled; this run's own processes are not one). None when not Windows, or when a test kit without the gate's tools names no lock."""
     lock = getattr(args, "yield_lock", None)
-    if not lock or platform.system() != "Windows":
+    if platform.system() != "Windows":
         return None
     yielding = gate_module("yielding")
     if yielding is None:
-        raise EnvRefused("--yield-lock needs tools/gate/yielding.py, which this test kit does not have")
-    return yielding.Pause(lock, say=lambda text: print(text, flush=True))
+        if lock:
+            raise EnvRefused("--yield-lock needs tools/gate/yielding.py, which this test kit does not have")
+        return None
+    interactive = gate_module("interactive")
+    session = None
+    if interactive is not None:
+        def session():
+            return interactive.owner_session(interactive.PLAN, exclude=own)
+
+        def own():
+            return yielding.tree_pids([os.getpid()])
+    return yielding.Pause(lock or None, say=lambda text: print(text, flush=True), session=session)
+
+
+def started_warm(given, previous):
+    """Whether the run was given an earlier start's pipeline library (run --warm), or continues one that was. Its result says so
+    ("warm"): what only a cold start shows was not seen."""
+    if given or previous is None:
+        return bool(given)
+    try:
+        return json.loads((previous / "result.json").read_text(encoding="utf-8")).get("warm") is True
+    except (OSError, ValueError):
+        return False
 
 
 def run_one(test, renderer, args, run_folder, previous):
@@ -1919,6 +2333,8 @@ def run_one(test, renderer, args, run_folder, previous):
         raise HarnessError("no adapter for %s" % platform.system())
     bin_folder = pathlib.Path(args.bin).resolve()
     exe = bin_folder / EXES[renderer]
+    called = getattr(args, "program_name", None) if renderer == "d3d12" and os.name == "nt" else None
+    called = called or exe.name
     # The test parts: --extension and --half (LumaLink's test kit), else the bin folder's (a build folder).
     extension = pathlib.Path(args.extension).resolve() if getattr(args, "extension", None) else bin_folder / HOST["extension"]
     half = pathlib.Path(args.half).resolve() if getattr(args, "half", None) else bin_folder / HOST["half"]
@@ -1943,21 +2359,25 @@ def run_one(test, renderer, args, run_folder, previous):
         (run_folder / sub).mkdir(parents=True)
     # --warm: the app data an earlier start of the same bins on this machine left (its pipeline library), so this start
     # loads its pipelines instead of building every one again. Not for a test of the first start, nor a continued run.
-    if getattr(args, "warm", None) and not test["fresh"] and previous is None:
+    warm = bool(getattr(args, "warm", None)) and not test["fresh"] and previous is None
+    if warm:
         shutil.copytree(args.warm, run_folder / "appdata", dirs_exist_ok=True)
     settings = run_folder / "settings"
     if previous is not None:
         for sub in ("saves", "settings"):
             shutil.rmtree(run_folder / sub)
             shutil.copytree(previous / sub, run_folder / sub)
-        carry_data(previous, run_folder)
+        carry_data(previous, run_folder, test["keeps_cache"])
     place_saves(test, run_folder)
     frozen = {}
     # The plain module when the bin folder has it: without it the game loads the rows module and says so.
     plain = (HOST["plain"],) if (bin_folder / HOST["plain"]).is_file() else ()
-    for name in (exe.name, HOST["game"]) + plain + HOST.get("beside", ()):
-        shutil.copy2(bin_folder / name, run_folder / "bin" / name)  # copy2: the program keeps its mode on Linux
-        frozen[name] = sha256(run_folder / "bin" / name)
+    # A test whose settings choose another renderer: that program too, which the start hands on to (host_main.cpp hand_off_to).
+    chosen = [a.partition("=")[2] for a in test.get("settings", []) if a.startswith("GALAXY_RENDERER=")]
+    others = tuple(HOST["exes"][r] for r in chosen if r in HOST["exes"] and HOST["exes"][r] != exe.name)
+    for name in (exe.name, HOST["game"]) + others + plain + HOST.get("beside", ()):
+        shutil.copy2(bin_folder / name, run_folder / "bin" / (called if name == exe.name else name))  # copy2: the program keeps its mode on Linux
+        frozen[name] = sha256(run_folder / "bin" / (called if name == exe.name else name))
     copy_sanitizer_runtime(bin_folder, run_folder / "bin", frozen)
     shutil.copy2(extension, run_folder / "bin" / HOST["extension"])
     frozen[HOST["extension"]] = sha256(run_folder / "bin" / HOST["extension"])
@@ -1966,8 +2386,7 @@ def run_one(test, renderer, args, run_folder, previous):
     placement = described(bin_folder, "smg_game.luma-placement.json")
     if placement is not None:
         shutil.copyfile(placement, run_folder / "bin" / "smg_game.luma-placement.json")
-    if (bin_folder / "dxc").is_dir():
-        shutil.copytree(bin_folder / "dxc", run_folder / "bin" / "dxc")
+    copy_companions(bin_folder, run_folder / "bin")
     if (bin_folder / HOST["importer_exe"]).is_file():
         shutil.copy2(bin_folder / HOST["importer_exe"], run_folder / "bin" / HOST["importer_exe"])
     # The game loads the importer's library from its own folder (mod_plugins.cpp validate_message): a run without it
@@ -2039,9 +2458,11 @@ def run_one(test, renderer, args, run_folder, previous):
     # time it may stand, since its clock goes on.
     pause = run_pause(args)
     standing = 0 if pause is None else int(pause.limit)
-    command = [str(run_folder / "bin" / exe.name), "--pak", pak, "--saves", str(run_folder / "saves"),
+    command = [str(run_folder / "bin" / called), "--pak", pak, "--saves", str(run_folder / "saves"),
                "--seconds", str(int(math.ceil(test["limit"])) + int(HANG_SECONDS) + 30 + standing), "--settings", str(settings),
                "--crash-dumps", str(run_folder), "--extension", str(run_folder / "bin" / HOST["extension"])] + imports
+    if test.get("dev"):
+        command += dev_session_arguments(run_folder, env)
     # No game of a test run takes the player's keyboard focus, hidden or visible (docs/using-nebula/command-line-arguments.md).
     command += ["--no-focus", "1"]
     diagnostics = run_diagnostics(test, args)
@@ -2057,6 +2478,8 @@ def run_one(test, renderer, args, run_folder, previous):
         # The software graphics device (docs/using-nebula/command-line-arguments.md): no graphics card is used.
         command += ["--software-device", "1"]
     hidden = {}
+    if test.get("visible") and gate_module("background") is not None and gate_module("background").on():
+        raise EnvRefused("%s needs a window on the screen, and test runs stay in the background now (tools/fleet/background.py status): put off" % test["name"])
     if test.get("visible") and platform.system() == "Windows":
         # A visible run (the play route measure) shows without taking the focus: the player's keys stay where they were
         # (P-328). Its window is watched (watch_window): a run the player's desktop reached is said so.
@@ -2076,15 +2499,18 @@ def run_one(test, renderer, args, run_folder, previous):
         command += ["--hidden", "1"]
     if pause is not None and not pause.wait_free():
         raise EnvRefused("the measurement lock stayed held %g minutes: the game was not started" % (pause.limit / 60.0))
+    place = Place(test, renderer)
+    limit = place.limit(test["limit"])
     began = time.time()
     waited = 0.0 if pause is None else pause.total
-    with (run_folder / "run.log").open("wb") as log:
+    with place, (run_folder / "run.log").open("wb") as log:
         try:
             process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, **hidden)
         except OSError as error:
             if drive_full(error):
                 raise
             raise HarnessError("the game could not be started: %s" % error) from error
+        place.started(process.pid)
         with process:
             watched, watcher = None, None
             if test.get("visible") and platform.system() == "Windows":
@@ -2093,7 +2519,7 @@ def run_one(test, renderer, args, run_folder, previous):
                 watcher = threading.Thread(target=watch_window, args=(run_folder, process.pid, watched), daemon=True)
                 watcher.start()
             try:
-                code, starts, unwatched, steps = watch_run(process, run_folder, exe.name, test["limit"], pause=pause)
+                code, starts, unwatched, steps = watch_run(process, run_folder, called, limit, pause=pause)
             finally:
                 if watcher is not None:
                     watched.set()
@@ -2103,7 +2529,8 @@ def run_one(test, renderer, args, run_folder, previous):
     # The time the game stood still for a speed measure is not the run's.
     still = 0.0 if pause is None else pause.total - waited
     seconds = time.time() - began - still
-    return {"code": code, "seconds": seconds, "frozen": frozen, "mods": mod_ids, "exe": exe.name, "starts": starts,
+    return {"code": code, "seconds": seconds, "frozen": frozen, "mods": mod_ids, "exe": exe.name, "starts": starts, "limit": limit,
+            "warm": started_warm(warm, previous), "software": bool(getattr(args, "software_device", 0)), "screen": screen_size(),
             **({"yielded_seconds": pause.total} if pause is not None and pause.total else {}),
             "unwatched": unwatched, **steps}
 
@@ -2188,6 +2615,71 @@ class Progress:
         "renderer frames" is that)."""
         rate = self.frame / max(1.0, self.stamp - self.still) if self.frame and self.stamp else None
         return {"stepped": self.last is not None, "quiet": self.quiet(), "frame": self.frame, "rate": rate}
+
+
+# A menu holds the game's start until it is answered: the harness ends such a run itself after 10 s and says what the menu
+# shows (tools/test_driver/extension/harness.cpp watch_held_start). This is the runner's own look, a little later, for a run
+# whose harness does not: without it the run stands there to its limit (M-178: 7 tests of 180 s on each renderer).
+HELD_SECONDS = 15.0
+# The lines a game writes each second while nothing happens in it.
+HEARTBEAT = re.compile(r"^\[\s*\d+\.\d{3}\] host: (?:frame \d+,|jaudio )")
+
+
+class HeldStart:
+    """How long a run has stood before frame 0 under an open menu with nothing new: no line of its log but the heartbeat
+    and no fact. None while that is not so."""
+
+    def __init__(self, run_folder, clock=time.monotonic):
+        self.log = run_folder / "run.log"
+        self.facts = run_folder / "facts.jsonl"
+        self.clock = clock
+        self.new_process()
+        self.offset = 0
+        self.rest = b""
+        self.size = 0
+
+    def new_process(self):
+        self.open = False
+        self.begun = False
+        self.since = None
+
+    def excuse(self, seconds):
+        if self.since is not None:
+            self.since += seconds
+
+    def poll(self):
+        try:
+            with open(self.log, "rb") as f:
+                f.seek(self.offset)
+                more = f.read()
+        except OSError:
+            more = b""
+        self.offset += len(more)
+        lines = (self.rest + more).split(b"\n")
+        self.rest = lines.pop()
+        news = False
+        for raw in lines:
+            line = raw.decode("utf-8", "replace").rstrip("\r")
+            if START_LINE in line:
+                self.new_process()
+            elif "[settings] overlay open" in line:
+                self.open = True
+            elif "[settings] overlay closed" in line:
+                self.open = False
+            elif "harness: frame 0 " in line:
+                self.begun = True
+            news = news or (bool(line) and not HEARTBEAT.match(line))
+        try:
+            size = self.facts.stat().st_size
+        except OSError:
+            size = 0
+        news = news or size != self.size
+        self.size = size
+        if self.begun or not self.open:
+            self.since = None
+        elif news or self.since is None:
+            self.since = self.clock()
+        return None if self.since is None else self.clock() - self.since
 
 
 def stalls_in(log_lines, after=STALL_SECONDS, stood=()):
@@ -2407,7 +2899,8 @@ def watch_run(first, run_folder, exe_name, limit, clock=time.monotonic, hang_aft
 
     Returns (the last process's exit code, or None when one was ended at its limit or as hung; processes started; why one
     could not be watched, or None; {"stepped", "quiet", "frame", "rate" as Progress.snapshot gives them, "limit_hit", and
-    "hung": None, or {"seconds", "frame", "dumps"} for a process ended as hung}).
+    "hung": None, or {"seconds", "frame", "dumps"} for a process ended as hung, and "held": None, or the seconds an open menu held
+    the game's start with nothing new (HeldStart) when the process was ended for that}).
 
     `pause` (yielding.Pause, --yield-lock): while its lock is held the game's processes are suspended; the time is added to the limit
     and is no pause of the game's (Progress.excuse; "stood": what stalls_in leaves out). A lock held past the pause's limit ends the
@@ -2456,11 +2949,13 @@ def watch_run(first, run_folder, exe_name, limit, clock=time.monotonic, hang_aft
         return True
 
     progress = Progress(run_folder / "run.log", clock)
+    menu = HeldStart(run_folder, clock)
+    held = None
     stood = []
 
     def result(hung, limit_hit, measure_held=False):
         extra = {} if pause is None else {"stood": list(stood), "measure_held": measure_held}
-        return dict(progress.snapshot(), hung=hung, limit_hit=limit_hit, **extra)
+        return dict(progress.snapshot(), hung=hung, limit_hit=limit_hit, held=held, **extra)
 
     def ended(process):
         try:
@@ -2503,6 +2998,7 @@ def watch_run(first, run_folder, exe_name, limit, clock=time.monotonic, hang_aft
                         if at and at[0] is not None:
                             stood.append((at[0], seconds))
                         progress.excuse(seconds)
+                        menu.excuse(seconds)
                         deadline += seconds
                         if not free:
                             # Never beside the measure: the run ends here, and the caller says why.
@@ -2515,6 +3011,12 @@ def watch_run(first, run_folder, exe_name, limit, clock=time.monotonic, hang_aft
                     if quiet is not None and quiet >= hang_after:
                         # Alive, and no step for hang_after seconds: hung. The dump step first, then the end.
                         hung = {"seconds": int(quiet), "frame": progress.frame, "dumps": dump(run_folder, process)}
+                        process.kill()
+                        process.wait()
+                        break
+                    still = menu.poll()
+                    if still is not None and still >= HELD_SECONDS:
+                        held = int(still)
                         process.kill()
                         process.wait()
                         break
@@ -2851,6 +3353,11 @@ CONSTANTS_WATCH = "[constants] watch"
 
 WRITTEN_CHECK = "every picture asked was written"
 LOSS_CHECK = "nothing the game asked for was lost"
+# The renderer's line after a lost device (render_core.cpp): the game makes a new one and plays on, so only this says it.
+RESET_CHECK = "the graphics card was reset only where the test asked"
+RESET_LINE = "[render] the graphics card was reset"
+# A lost card in the renderers' and the drivers' own words: the line above is the recovery's, and it may never come.
+CARD_LOST = re.compile(r"DEVICE REMOVED|DEVICE LOST|VK_ERROR_DEVICE_LOST|DXGI_ERROR_DEVICE_(?:REMOVED|HUNG|RESET)|device was removed", re.I)
 NO_LOSS_REPORT = "no [loss] report at the exit"
 
 
@@ -2871,8 +3378,152 @@ def ref_path(folder, ref, renderer, platform):
     return folder / ref.replace("{renderer}", named)
 
 
+def box_in_picture(box, window, width, height):
+    """A test's box names pixels of its window. A screen that scales its windows (150%) makes the picture larger in the
+    same shape: the same place of it. A picture of another shape is taken as it is."""
+    if width == window[0] or width * window[1] != height * window[0]:
+        return box
+    left, top, right, bottom = (edge * width / window[0] for edge in (box[0], box[1], box[0] + box[2], box[1] + box[3]))
+    x, y = round(left), round(top)
+    return [x, y, max(1, round(right) - x), max(1, round(bottom) - y)]
+
+
+# What the run was, by its own log: the renderer the game started (the last one, where a first choice did not start), whether a program
+# drew the pictures in a graphics card's place, the tracer's preset, and the pictures the renderer showed beside the game's steps.
+RAN_RENDERER = re.compile(r"^\[gpu\] (?:adapter=.* api=|(?=d3d12 debug-layer))(d3d12|d3d11|vulkan|metal)\b")
+RAN_SOFTWARE = re.compile(r'^\[gpu\] adapter="(?:[^"]*(?:Microsoft Basic Render|llvmpipe|lavapipe|SwiftShader)[^"]*"|.*" .*\bsoftware=1\b)', re.I)
+RAN_PRESET = re.compile(r"^\[rt\] parts: preset (\S+)")
+RAN_SHOWN = re.compile(r"\bhost: frame (\d+),.* renderer frames (\d+)$")
+# render_config.h RtPreset: the four named ones by name or id, custom by name; any other value, and none, High.
+PRESETS = ("low", "medium", "high", "ultra", "custom")
+NAMED_PRESETS = 4
+# A picture is taken within a second of the game from the step that asked it (0 to 37 frames in the 4,000 kept ones of December 2026).
+PICTURE_LATE = 60
+# The host shows two pictures a game step on every renderer and device; under one, whole steps were never drawn.
+SHOWN_LEAST = 1
+SHOWN_FROM = 60      # steps: a shorter run is mostly its start
+
+
+def screen_size():
+    """(width, height) of this PC's main display, None where the runner cannot ask. A window cannot be larger than its desktop: Windows cuts a
+    3840x2160 test window on a 3840x2160 display to what the title bar leaves."""
+    if platform.system() != "Windows":
+        return None
+    import ctypes
+    user = ctypes.WinDLL("user32")
+    user.SetProcessDPIAware()   # else the sizes are those of a screen without scaling
+    return user.GetSystemMetrics(0), user.GetSystemMetrics(1)
+
+
+def windows_asked(test, screen):
+    """{picture: [w, h]}: the window each picture step is taken in (the test's, or the last window step's before it); the whole display where
+    the test's settings ask for a full-screen mode, and None where the run is a visible one (it takes the display) or opens the mode's row."""
+    now, out = list(test["window"]), {}
+    mode = next((a.partition("=")[2] for a in test.get("settings", []) if a.startswith("GALAXY_DISPLAY_MODE=")), "windowed")
+    if mode not in ("windowed", "0"):
+        now = screen and list(screen)
+    rows = [bytes.fromhex(s["line"].split()[1]).decode("utf-8", "replace") for s in test["steps"] if s["line"].startswith("settings_row ")]
+    if test.get("visible") or any("DISPLAY" in r.upper() or "WINDOW" in r.upper() for r in rows):
+        now = None
+    for s in test["steps"]:
+        if s["action"] == "window" and now is not None:
+            now = [int(n) for n in s["line"].split()[1:3]]
+        elif "picture" in s:
+            out[s["picture"]] = now
+    return out
+
+
+def preset_asked(test):
+    """The preset the tracer has to start with, None where the test's settings or its steps before do not fix one."""
+    given = dict(a.partition("=")[::2] for a in test.get("settings", []))
+    if any(k.startswith("GALAXY_RAY_TRACING_") and k not in ("GALAXY_RAY_TRACING_QUALITY", "GALAXY_RAY_TRACING_DENOISER", "GALAXY_RAY_TRACING_RECONSTRUCTION",
+                                                             "GALAXY_RAY_TRACING_LANDING_SHADOW") for k in given):
+        return None   # 2.0.0's own levels: Custom or not as the old keys settle it
+    if any(s["action"] in ("settings", "row", "key", "text") for s in test["steps"]) or "rt-toggle" in str(test.get("diagnostics")):
+        return None
+    if test.get("continue_from") and not {"GALAXY_RT_PRESET", "GALAXY_RAY_TRACING_QUALITY"} & set(given):
+        return None   # the player of the test before plays on with the settings they left: that test's steps say which
+    if "GALAXY_RT_PRESET" in given:
+        value = given["GALAXY_RT_PRESET"]
+        if value.isdigit() and int(value) < NAMED_PRESETS:
+            return PRESETS[int(value)]
+        return value if value in PRESETS else "high"   # a value that is no preset reads as High, whatever the old key says
+    value = given.get("GALAXY_RAY_TRACING_QUALITY", "high")
+    if value.isdigit() and int(value) < NAMED_PRESETS:
+        return PRESETS[int(value)]
+    return value if value in PRESETS[:NAMED_PRESETS] else "high"
+
+
+def one_colour(path):
+    """Whether a picture is one colour from edge to edge. Such a file is a thousandth of its pixels' size, so only a tiny one is read, and not
+    one by one: every picture here is write_png's, whose rows are the pixels as they are behind a zero."""
+    data = path.read_bytes()
+    w, h = struct.unpack(">II", data[16:24])
+    if len(data) > w * h * 3 // 100 + 200:
+        return False
+    at, packed = 8, b""
+    while at + 8 <= len(data):
+        length, kind = struct.unpack(">I4s", data[at:at + 8])
+        packed += data[at + 8:at + 8 + length] if kind == b"IDAT" else b""
+        at += 12 + length
+    raw = zlib.decompress(packed)
+    if len(raw) != h * (w * 3 + 1) or any(raw[::w * 3 + 1]):
+        rgb = read_png(path)[2]
+        return rgb == rgb[:3] * (w * h)
+    return raw == (b"\0" + raw[1:4] * w) * h
+
+
+def request_checks(test, renderer, run_folder, ran, log_lines, by_key, add):
+    """That the run was the one asked for (D-38): its renderer, a graphics card, the tracer's preset, and pictures that are whole, of the
+    asked size, taken when asked and drawn at the game's pace. A fact the log does not state is a fail: nothing was shown to hold."""
+    named = [m.group(1) for m in map(RAN_RENDERER.match, log_lines) if m]
+    # The one asked for; where the test's own settings choose a renderer, the start hands on to it.
+    chosen = [a.partition("=")[2] for a in test.get("settings", []) if a.startswith("GALAXY_RENDERER=")]
+    wanted = chosen[-1] if chosen else renderer
+    add("the game ran on %s" % wanted, bool(named) and named[-1] == wanted, named[-1] if named else "the log names no renderer")
+    software = [line for line in log_lines if RAN_SOFTWARE.match(line)]
+    if ran.get("software"):
+        add("a software device drew it, as asked", bool(software), software[:1])
+    else:
+        add("a graphics card drew it", not software, software[:1])
+    presets = [m.group(1) for m in map(RAN_PRESET.match, log_lines) if m]
+    wanted = preset_asked(test)
+    if presets and wanted is not None:
+        add("the tracer's preset is %s" % wanted, presets[0] == wanted, presets[0])
+    shown = [(int(m.group(1)), int(m.group(2))) for m in map(RAN_SHOWN.search, log_lines) if m]
+    if shown and shown[-1][0] >= SHOWN_FROM:
+        add("a picture was shown for every game step", shown[-1][1] >= SHOWN_LEAST * shown[-1][0], "%d pictures over %d steps" % shown[-1][::-1])
+    late = {key[8:]: facts[-1]["frame"] - facts[-1]["value"]["asked_at"] for key, facts in by_key.items()
+            if str(key).startswith("picture.") and isinstance(facts[-1].get("value"), dict) and isinstance(facts[-1]["value"].get("asked_at"), int)}
+    add("every picture was taken within %d frames of its step" % PICTURE_LATE, all(0 <= n <= PICTURE_LATE for n in late.values()),
+        {k: n for k, n in late.items() if not 0 <= n <= PICTURE_LATE})
+    blank, sizes, screen = [], [], ran.get("screen")
+    asked = windows_asked(test, screen)
+    # Only a picture the test says is of one colour (a mean_rgb check with "one_colour": true: 2491's f70, which the mod
+    # clears green) may be: an average alone does not say so, and a blank frame of the right average shows no structure.
+    coloured = {c["picture"] for c in test.get("expect", ()) if c.get("kind") == "mean_rgb" and c.get("one_colour")}
+    for path in sorted((run_folder / "pictures").glob("*.png")):
+        if path.stem not in asked or path.stem in (ran.get("missing_outputs") or ()):
+            continue
+        try:
+            with path.open("rb") as file:
+                got = struct.unpack(">II", file.read(24)[16:24])
+            if one_colour(path) and path.stem not in coloured:
+                blank.append(path.stem)
+        except Exception as error:  # noqa: BLE001 - whatever is wrong with the file, it is no picture
+            blank.append("%s cannot be read: %s" % (path.stem, error))
+            continue
+        want = asked[path.stem]
+        # Of a device's pictures the size is its screen's; a window as large as this PC's desktop is cut to it.
+        if HOST_SYSTEM == "windows" and want is not None and not all(g == w or (screen and g <= w and min(g, w) >= s - 100) for g, w, s in zip(got, want, screen or (0, 0))):
+            sizes.append("%s is %dx%d, %dx%d asked" % (path.stem, *got, *want))
+    add("no picture is one colour", not blank, blank)
+    add("every picture has its window's size", not sizes, sizes)
+
+
 def evaluate(test, renderer, run_folder, ran):
     """The verdict and every check, from the run's files."""
+    limit = ran.get("limit", test["limit"])     # less than the test's own where the gate knows its usual time (Place.limit)
     facts = read_facts(run_folder)
     log_text = (run_folder / "run.log").read_text(encoding="utf-8", errors="replace") if (run_folder / "run.log").exists() else ""
     log_lines = log_text.splitlines()
@@ -2900,7 +3551,7 @@ def evaluate(test, renderer, run_folder, ran):
     # watch_run after it, never before it.
     code = ran.get("code")
     died = (not end and not stop and isinstance(code, int) and code != 0
-            and ran.get("seconds", float(test["limit"])) < test["limit"])
+            and ran.get("seconds", float(limit)) < limit)
     # After the end step (ends "crash-at-stop"): the game gone with a code that is not 0 while it stopped.
     died_at_stop = (test["ends"] == "crash-at-stop" and bool(end) and not stop and isinstance(code, int) and code != 0)
     crashed = bool(dumps or crash_lines or died or died_at_stop)
@@ -2931,6 +3582,10 @@ def evaluate(test, renderer, run_folder, ran):
     elif stop:
         verdict = stop[-1]["value"].get("verdict", "fail")
         reason = stop[-1]["value"].get("reason", "")
+    elif ran.get("held"):
+        verdict = "fail"
+        reason = ("the settings menu held the game's start for %d s with nothing new, so the test's frame 0 never came: the test "
+                  "needs a menu step that answers it (the screen is in run.log)" % ran["held"])
     elif ran.get("hung"):
         hung = ran["hung"]
         verdict = "hung"
@@ -2944,14 +3599,14 @@ def evaluate(test, renderer, run_folder, ran):
             share = ran["rate"] / GAME_STEPS_PER_SECOND
             if share >= FULL_SPEED_SHARE:
                 verdict = "not-reached"
-                reason = "its end was not reached in %s s although the game ran at full speed" % test["limit"]
+                reason = "its end was not reached in %s s although the game ran at full speed" % limit
             else:
                 verdict = "too-slow"
                 reason = ("too slow on this machine now: still moving when its time limit of %s s passed "
-                          "(the game ran at %d%% of full speed)" % (test["limit"], round(share * 100)))
+                          "(the game ran at %d%% of full speed)" % (limit, round(share * 100)))
         else:
             verdict = "timeout"
-            reason = "the run did not reach its end step within limit_seconds (%s s)" % test["limit"]
+            reason = "the run did not reach its end step within limit_seconds (%s s)" % limit
             if ran.get("limit_hit"):
                 reason += ", and the game never took a step"
             stalled = [line for line in log_lines if "the game made no frame for" in line]
@@ -2964,6 +3619,11 @@ def evaluate(test, renderer, run_folder, ran):
         add("the game started %d time%s" % (test["starts"], "" if test["starts"] == 1 else "s"),
             ran.get("starts") == test["starts"], ran.get("starts"))
     end_step = next(s for s in test["steps"] if s["action"] == "end")
+    # A menu step takes the time it takes, and a frame written after one waits for it: the end is then not before its frame.
+    after_menu = any(s["action"] == "menu" for s in test["steps"][:test["steps"].index(end_step)])
+
+    def at_end(frame):
+        return end_step["at"] is None or frame == end_step["at"] or (after_menu and isinstance(frame, int) and frame > end_step["at"])
     if test["ends"] in ("crash", "crash-at-stop"):
         if test["ends"] == "crash":
             # The crash is the run's end: before the end step, by the host's crash reporter (its line, a dump, the
@@ -2973,7 +3633,7 @@ def evaluate(test, renderer, run_folder, ran):
         else:
             # The end step reached, then the crash while the game stopped.
             frame = end[-1]["value"].get("frame") if end else None
-            add("the run reached its end step", bool(end) and (end_step["at"] is None or frame == end_step["at"]), frame)
+            add("the run reached its end step", bool(end) and at_end(frame), frame)
             add("the game crashed while it stopped, after its end step", crashed and bool(end),
                 crash_lines[:1] or dumps or ran.get("code"))
         # By the platform the game ran on (HOST: luma_test_android.py sets a device's), not this computer's.
@@ -2991,7 +3651,7 @@ def evaluate(test, renderer, run_folder, ran):
     else:
         if end:
             frame = end[-1]["value"].get("frame")
-            add("the run ended at its end step", end_step["at"] is None or frame == end_step["at"], frame)
+            add("the run ended at its end step", at_end(frame), frame)
         add("no crash dump", not dumps, dumps)
         add("the game took a step at least every %d s" % HANG_SECONDS, not ran.get("hung") and not long_gaps,
             long_gaps or ([ran["hung"]["seconds"]] if ran.get("hung") else []))
@@ -3011,14 +3671,20 @@ def evaluate(test, renderer, run_folder, ran):
         counts = re.findall(r"([\w-]+)=(\d+)", report[-1]) if report else []
         add(LOSS_CHECK, bool(report) and bool(counts) and all(v == "0" for _, v in counts),
             report[-1] if report else NO_LOSS_REPORT)
+        resets = [line for line in log_lines if RESET_LINE in line]
+        asked = sum(1 for s in test["steps"] if s["action"] == "lose_device")
+        lost = [] if asked else [line for line in log_lines if CARD_LOST.search(line) and line not in resets]
+        add(RESET_CHECK, len(resets) <= asked and not lost, (resets + lost)[:3])
     if test["ends"] == "end" and end:
         # Every picture a step asked was written (the host writes them from the GPU at its exit, waiting 5 s): a test
         # whose picture never came is not a pass, whether or not a check of its own reads that picture.
-        # A near picture is in near/ (near_apart), the rest in pictures/.
-        unwritten = sorted(s["picture"] for s in test["steps"]
-                           if "picture" in s and not (run_folder / "pictures" / (s["picture"] + ".png")).exists()
-                           and not (run_folder / NEAR_FOLDER / (s["picture"] + ".png")).exists())
+        # A near picture is in near/ (near_apart), the rest in pictures/. One that was cut short is there too (finish_pictures makes a PNG of
+        # what it holds), and settle_outputs has said so.
+        cut = ran.get("missing_outputs") or ()
+        unwritten = sorted(s["picture"] for s in test["steps"] if "picture" in s and (
+            s["picture"] in cut or not any((run_folder / place / (s["picture"] + ".png")).exists() for place in ("pictures", NEAR_FOLDER))))
         add(WRITTEN_CHECK, not unwritten, unwritten)
+        request_checks(test, renderer, run_folder, ran, log_lines, by_key, add)
     for bad in by_key.get("harness.bad_fact", []):
         add("every fact is well formed (JSON, a key a mod may log)", False, bad["value"])
     if not test["bare"]:
@@ -3111,6 +3777,8 @@ def evaluate(test, renderer, run_folder, ran):
                 continue
             w, h, rgb = read_png(png)
             box = c["box"]
+            if c["kind"] == "mean_rgb":
+                box = box_in_picture(box, test["window"], w, h)
             if box and (box[0] + box[2] > w or box[1] + box[3] > h):
                 raise HarnessError("the box %s is outside the %dx%d picture %s" % (box, w, h, c["picture"]))
             if c["kind"] == "mean_rgb":
@@ -3122,7 +3790,7 @@ def evaluate(test, renderer, run_folder, ran):
                             sums[k] += rgb[(y * w + x) * 3 + k]
                 mean = [s / (bw * bh) for s in sums]
                 distance = math.sqrt(sum((m - r) ** 2 for m, r in zip(mean, c["rgb"])))
-                add("picture %s box %s mean %s within %s" % (c["picture"], box, c["rgb"], c["within"]), distance <= c["within"],
+                add("picture %s box %s mean %s within %s" % (c["picture"], c["box"], c["rgb"], c["within"]), distance <= c["within"],
                     [round(m, 2) for m in mean])
                 continue
             ref = ref_path(test["folder"], c["ref"], renderer, HOST["platform"])
@@ -3241,13 +3909,15 @@ def settle_outputs(test, run_folder, ran, limit=OUTPUT_SECONDS, clock=time.monot
 
 
 def finish_pictures(run_folder):
-    kept = []
-    for ppm in sorted((run_folder / "pictures").glob("*.ppm")):
+    """Each picture of the run as a PNG, side by side: zlib lets the other threads run, and the machine is held until they are written. The files
+    are the same bytes in any order of work."""
+    def one(ppm):
         w, h, rgb = read_ppm(ppm)
         write_png(ppm.with_suffix(".png"), w, h, rgb)
         ppm.unlink()
-        kept.append(ppm.stem)
-    return kept
+        return ppm.stem
+    with concurrent.futures.ThreadPoolExecutor(min(16, os.cpu_count() or 4)) as pool:
+        return list(pool.map(one, sorted((run_folder / "pictures").glob("*.ppm"))))
 
 
 # "near": one renderer's pictures judged to within a bound of a stored picture, not bit for bit by the gate
@@ -3496,6 +4166,7 @@ def run_tests(args):
                        {"setup": setup, "stalls": run_stalls(run_folder, ran.get("stood", ())), "frames": max([f.get("frame", -1) for f in facts] or [-1]),
                         "seconds": round(ran.get("seconds", 0.0), 2), "pictures": pictures,
                         "binaries": ran.get("frozen", {}), "exit": ran.get("code"), "starts": ran.get("starts"),
+                        "warm": bool(ran.get("warm")),
                         "test_path": test_path_of(folder), "not_on_this_system": test["not_here"], "limit_seconds": test["limit"],
                         "limit_scale": args.limit_scale, "test_json": test["raw"], **({"retried": retried} if retried else {}),
                         **({"yielded_seconds": round(ran["yielded_seconds"], 1)} if ran.get("yielded_seconds") else {})})
@@ -3536,7 +4207,7 @@ def play_once(test, renderer, args, run_folder, previous):
     except SetupFailed as error:
         verdict, reason, checks, facts, pictures, ran = "setup-failed", str(error), [], [], [], {}
         again = True
-    except NotRun as error:
+    except (NotRun, EnvRefused) as error:
         verdict, reason, checks, facts, pictures, ran = "not-run", str(error), [], [], [], {}
     except DeviceLost as error:
         verdict, reason, checks, facts, pictures, ran = "device-lost", str(error), [], [], [], {}
@@ -3650,7 +4321,15 @@ def write_refs(args):
     result = run_folder / "result.json"
     platform = json.loads(result.read_text(encoding="utf-8")).get("platform", "") if result.is_file() else ""
     written = set()
+    likes = {ref_path(test["folder"], c["ref"], run_folder.name, platform) for c in test["expect"] if c["kind"] == "like"}
     for c in test["expect"]:
+        if c["kind"] == "unlike":
+            target = ref_path(test["folder"], c["ref"], run_folder.name, platform)
+            # The picture of an "unlike" check must differ from its reference: written from it, the check could never pass.
+            # The reference is another check's or test's picture, or an earlier build's.
+            if target not in likes:
+                print("left out: %s is what %s must not look like; copy it from where that picture is right" % (target, c["picture"]))
+            continue
         if c["kind"] in ("like", "unlike"):
             # A reference is the picture of the first check that names it; a later check may hold another picture
             # against it (after against before), and must not overwrite it with that picture.
@@ -3695,7 +4374,10 @@ def main():
     run.add_argument("--commit", default="unknown")
     run.add_argument("--extension", help="the test extension (default: the bin folder's); LumaLink gives its test kit's")
     run.add_argument("--half", help="the game half, a built luma_test.c (default: the bin folder's luma-test library)")
-    run.add_argument("--warm", help="a folder copied into each run's app data first (a pipeline library an earlier start "
+    run.add_argument("--program-name", choices=("NebulaTest.exe",), help="the Direct3D 12 program's name in the run's folder on "
+                     "Windows. NVIDIA's shader store for a program called Nebula.exe is one file for every build that ever ran here; at its "
+                     "limit of 4 GiB each start takes 1 to 4 s longer. For functional tests; not for speed measures or tests of the name")
+    run.add_argument("--warm", help="on a device: the folder runs keep their pipeline library in and start with; on a computer: a folder copied into each run's app data first (a pipeline library an earlier start "
                      "of these bins wrote); a test with \"fresh\": true starts without it")
     run.add_argument("--diagnostics", default=os.environ.get("LUMA_TEST_DIAGNOSTICS"),
                      help="the game's --diagnostics for every run (or LUMA_TEST_DIAGNOSTICS), e.g. ring-stress")
@@ -3745,4 +4427,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Silent and unseen while the background mode is on (tools/fleet/background.py).
+    started_again = gate_module("background").again() if sys.argv[1:2] == ["run"] and gate_module("background") is not None else None
+    sys.exit(main() if started_again is None else started_again)

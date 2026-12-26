@@ -1,27 +1,35 @@
 name: Release
 
 # Pushing a tag v<version> (or running this workflow with one) makes the draft release "Nebula <version>" and builds
-# every package into it, as upstream Nebula's 2.0 releases are made: the Windows Setup (installer/build-native-setup.ps1),
-# the Linux package (platform/linux/build_linux.sh, installer/package-linux.sh), the Mac app
-# (platform/apple/build_macos.sh) and the Android app (platform/android/build_apk.ps1).
-# Signing (docs/BUILDING.md, "Releases"): with the repository secret NEBULA_RELEASE_KEY, the release key signs what the
-# updates check here (the Setup and its manifest, then installer/sign-release.ps1 for the rest), and with the
-# NEBULA_ANDROID_* secrets the Android app is signed here too. What has no key here is finished on the release PC with
-# installer/sign-release.ps1. The release stays a draft until it is published by hand.
-# Run by hand with "dry run", it builds every package from the chosen branch and keeps them as the run's artifacts: no
-# tag, no release. Its "version" says which release it builds as (2.0.0-beta.1); without it the version is
-# CMakeLists.txt's. A pull request that changes how a release is built runs a dry run too.
+# every package (the last job puts them on it, below): the Windows Setup (installer/build-native-setup.ps1), the Linux package
+# (platform/linux/build_linux.sh, installer/package-linux.sh), the Mac app (platform/apple/build_macos.sh) and the
+# Android app (platform/android/build_apk.ps1). Nothing a package job builds is signed. NebulaCoop: with the repository secret
+# NEBULA_RELEASE_KEY, the "sign" job at the end runs installer/sign-release.ps1 here once the "check" job has put every package on
+# the draft (the release key's update signatures and SHA256SUMS; with the NEBULA_ANDROID_* secrets the Android app too). What has
+# no key here is finished on the release PC with installer/sign-release.ps1 (docs/BUILDING.md, "Releases"). The release stays a
+# draft and is published by hand.
+# Run by hand with "dry run", it builds every package from the chosen branch and keeps them as the run's artifacts:
+# no tag, no release. Its "version" says which release it builds as (v2.0.0-beta.1's: 2.0.0-beta.1); without it the
+# version is CMakeLists.txt's.
+# A pull request that changes how a release is built runs a dry run too.
 # A pre-release (a version with "-": 2.0.0-beta.1) is named Nebula-Beta-... and its label (-beta.1) goes to every build
 # (NEBULA_VERSION_SUFFIX, cmake/nebula_options.cmake), so the game reports 2.0.0-beta.1 and only betas update to it.
-# Unlike upstream's betas, NebulaCoop's keep mod support (NEBULA_MODS stays ON): co-op's built-in mods (Personal Star
-# Counter, Character Movesets) and .lumacoop mods need it.
-# A release is built only from a commit main holds whose Build result check (build.yml) passed: the first job asks
-# GitHub (tools/release_guard.py) and every package job needs it; a dry run only reports the answer. Each package job
-# ends with the start check upstream's check.yml runs, on the package as built.
-# AMD's FSR 3 is in the Windows, Linux and Android packages: those jobs set NEBULA_REQUIRE_FSR3, so a build that leaves it
-# out stops (cmake/fidelityfx_vk_shaders.cmake). Its shader compiler runs on Windows only: the ffx-shaders job makes the
-# headers and the Linux job takes them (.github/actions/ffx-vk-shaders). Each package is checked to hold it
-# (tools/check_fsr3_package.py).
+# Unlike upstream Nebula's betas, NebulaCoop's keep mod support (NEBULA_MODS stays ON) in every release: co-op's built-in mods
+# (lumalink submodule) and .lumacoop mods need it. tools/gate/tests/release_workflow_test.py runs both rules.
+# A release is built only from a commit main holds whose Build result check (build.yml; NebulaCoop has no check.yml) passed:
+# the first job asks GitHub (tools/release_guard.py) and every package job needs it; a dry run only reports the answer. Each
+# package job ends with the start check upstream's check.yml runs, on the package as built (P-023).
+# No package job adds to the release. Each keeps its package as the run's artifact, and the "check" job alone puts it on the
+# release, after tools/release_check.ps1 passed it (private paths and secrets, test switches and test parts, Nintendo file
+# names, the ray tracer in the Windows and Linux programs): a package that was not checked is not handed out.
+# The Windows Setup, the Linux package and the Mac app hold the ray tracer; its shaders are compiled where the DirectX
+# Shader Compiler runs (the rt-spirv job), and the Linux build stops without them (NEBULA_REQUIRE_RT).
+# AMD's FSR 3 is in the Windows, Linux and Android packages: those jobs set NEBULA_REQUIRE_FSR3, so a build that leaves it out stops
+# (cmake/fidelityfx_vk_shaders.cmake). Its shader compiler runs on Windows only: the ffx-shaders job makes the headers and the Linux
+# job takes them (.github/actions/ffx-vk-shaders). Each package is checked to hold it (tools/check_fsr3_package.py).
+# The denoiser jobs build the ray tracing denoiser's plug-in for each system (tools/nrd_plugin) and keep the archives as the run's
+# artifacts. They add nothing to the release: the program takes only the archives runtime/include/galaxy/nrd_packages.h names, by
+# their SHA-256, and a person puts those on the draft by hand. The last of these jobs fails until they are there.
 on:
   push:
     tags: ['v*']
@@ -39,13 +47,14 @@ on:
       - native/build.ps1
       - tools/enter_msvc_environment.ps1
       - tools/release_check.ps1
-      - tools/release-allow.txt
+      - tools/release_check_allow.txt
       - tools/release_guard.py
       - tools/release_manifest.py
+      - tools/release_upload.sh
   workflow_dispatch:
     inputs:
       tag:
-        description: The release's tag (v2.0.0-beta.1); not needed for a dry run
+        description: The release's tag (v2.0.0); not needed for a dry run
         required: false
       dry_run:
         description: Build the packages only (no release)
@@ -68,8 +77,16 @@ concurrency:
 
 env:
   LLVM_VERSION: '22.1.6'
-  # The DirectX Shader Compiler Setup ships (a mod's shaders are built with it): the release cmake/rt_shaders.cmake pins.
-  DXC_URL: https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip
+  # The Rust every job builds with (D-10): the runners' rustup and dtolnay/rust-toolchain both install this one.
+  RUST_TOOLCHAIN: '1.100.1'
+  # The SHA-256 of each LLVM archive the jobs fetch (GitHub's digest of the release asset): a download that is not these
+  # bytes stops the job (D-10). A new LLVM_VERSION comes with its four digests (gh api repos/llvm/llvm-project/releases/tags/llvmorg-<version>).
+  LLVM_SHA256_WINDOWS: 657343edf361ca463bd642e39c74b251c6338b96cdbd55ff277555298b027696
+  LLVM_SHA256_LINUX: c5ac8ef89ca39d30cb32e9b83772f995dd891c685ebc188d593c943a64d5f8b5
+  LLVM_SHA256_MACOS: 8059d9d9eeb059c30d812b4a37291888f8dcba04d2b5ace61fd12d2904eaa0e9
+  LLVM_SHA256_SOURCE: 6e0b376a1f6d9873e7dfb09ae6e04b9c7024400f01733fa4c29be69d5c138bc2
+  DXC_RELEASE: v1.9.2609
+  DXC_ARCHIVE: dxc_2026_09_29.zip
   DXC_SHA256: ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1
   ANDROID_NDK: '28.2.13676358'
   # The Linux AppImage's packer and the runtime it puts in front (P-353), pinned with their SHA-256 (GitHub's digest of each
@@ -114,7 +131,7 @@ jobs:
             echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ steps.what.outputs.ref }}
       - name: On main, its Build result green
@@ -141,6 +158,7 @@ jobs:
             { echo "$TAG: a release tag is v<major>.<minor>.<patch> or v<major>.<minor>.<patch>-beta.<n>"; exit 1; }
           [ "${version%%-*}" = "$project" ] || { echo "$TAG is not the version in CMakeLists.txt ($project)"; exit 1; }
           # A pre-release's files are Nebula-Beta-... (the name the updates of a beta look for) and its builds carry its label.
+          # NebulaCoop keeps mod support in both.
           case $version in *-beta.*) prefix=Nebula-Beta; suffix=-${version#*-} ;; *) prefix=Nebula; suffix= ;; esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
@@ -151,7 +169,16 @@ jobs:
             [ -s ".github/release-notes/$version.md" ] ||
               { echo ".github/release-notes/$version.md is missing: write the release notes before tagging"; exit 1; }
           fi
-          echo "Building $prefix $version from $(git rev-parse HEAD)${TAG:+ for $TAG}"
+          echo "Building $prefix $version from $(git rev-parse HEAD)${TAG:+ for $TAG} "
+      # Before the draft is made: it takes its text from this file once, and keeps it.
+      - name: The notes are finished
+        if: steps.what.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ./tools/release_check.ps1 -ReleaseNotes ".github/release-notes/$env:VERSION.md"
+          exit $LASTEXITCODE
       - name: The draft release
         if: steps.what.outputs.publish == 'true'
         shell: bash
@@ -160,7 +187,12 @@ jobs:
           TAG: ${{ steps.what.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 && exit 0
+          # A draft there already is used again (a run again before signing); a published release is never built into
+          # (tools/release_upload.sh refuses it too).
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            [ "$draft" = true ] && exit 0
+            echo "$TAG is published already: a release is built once (tag a new version)"; exit 1
+          fi
           prerelease=
           case $VERSION in *-*) prerelease=--prerelease ;; esac
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Nebula $VERSION" \
@@ -172,13 +204,13 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
       - uses: ./.github/actions/ffx-vk-shaders
         with:
           folder: ${{ runner.temp }}/ffx-vk-shaders
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ffx-vk-shaders
           path: ${{ runner.temp }}/ffx-vk-shaders
@@ -201,7 +233,7 @@ jobs:
           - level: x86-64-v2
             baseline: 'ON'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
@@ -214,8 +246,6 @@ jobs:
           NEBULA_DIAG_PUBLIC_KEY: ${{ vars.NEBULA_DIAG_PUBLIC_KEY }}
         run: bash tools/diag_endpoint_local.sh
       - name: Build Nebula, NebulaVk and NebulaD11
-        # A release build: cross-file optimization on (NEBULA_HOST_IPO's default). There is one build kind: tests
-        # attach their hooks from outside (tools/release_check.ps1 checks no source names a build kind).
         shell: pwsh
         run: |
           . .\tools\enter_msvc_environment.ps1 | Out-Null
@@ -228,24 +258,24 @@ jobs:
           # What the Setup and the Android build take: the programs, the Agility SDK's runtime, glslang's compiler and
           # the shader tools.
           $out = Join-Path $env:RUNNER_TEMP 'out'
-          New-Item -ItemType Directory -Force $out, (Join-Path $out 'symbols') | Out-Null
+          New-Item -ItemType Directory -Force $out, (Join-Path $env:RUNNER_TEMP 'symbols') | Out-Null
           Get-ChildItem -LiteralPath $build -Filter 'Nebula*.exe' | Copy-Item -Destination $out
-          Get-ChildItem -LiteralPath $build -Filter 'Nebula*.pdb' | Copy-Item -Destination (Join-Path $out 'symbols')
+          Get-ChildItem -LiteralPath $build -Filter 'Nebula*.pdb' | Copy-Item -Destination (Join-Path $env:RUNNER_TEMP 'symbols')
           Copy-Item -Recurse -LiteralPath (Join-Path $build 'D3D12') -Destination (Join-Path $out 'D3D12')
           New-Item -ItemType Directory -Force (Join-Path $out 'glslang'), (Join-Path $out 'host-tools') | Out-Null
           Copy-Item (Join-Path $build 'glslang-tool\glslang.exe'), (Join-Path $build 'glslang-tool\LICENSE.txt') (Join-Path $out 'glslang')
           Copy-Item (Join-Path $build 'galaxy_native_spirv.exe'), (Join-Path $build 'galaxy_utility_spirv.exe') (Join-Path $out 'host-tools')
           Get-ChildItem -Recurse -File $out | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.FullName.Substring($out.Length + 1) }
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: windows-hosts-${{ matrix.level }}
           path: ${{ runner.temp }}/out
           if-no-files-found: error
-      # Kept for reading crash dumps of this release (docs/DIAGNOSTICS.md); not published.
-      - uses: actions/upload-artifact@v7
+      # NebulaCoop: kept for reading crash dumps of this release (docs/DIAGNOSTICS.md); not published.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: release-symbols-${{ matrix.level }}
-          path: ${{ runner.temp }}/out/symbols
+          path: ${{ runner.temp }}/symbols
           retention-days: 90
           if-no-files-found: warn
 
@@ -257,9 +287,10 @@ jobs:
     env:
       NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
+      # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
       - name: LLVM
@@ -268,6 +299,7 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o llvm.tar.xz \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+          echo "$LLVM_SHA256_WINDOWS  llvm.tar.xz" | sha256sum -c -
           mkdir llvm
           tar -xJf llvm.tar.xz -C llvm --strip-components=1
           rm llvm.tar.xz
@@ -279,22 +311,24 @@ jobs:
           $llvm = Join-Path $env:RUNNER_TEMP 'llvm\bin'
           # The players' build: ThinLTO with the profile in native/pgo. Both modules, the self-description and the
           # services list, for both CPU levels.
-          # The build's log: tools/gate/pgo.py check reads how much of the profile is out of date.
+          # The build's log: tools/gate/pgo.py check reads how much of the profile is out of date (P-014).
           $log = Join-Path $env:RUNNER_TEMP 'game-build.log'
           foreach ($target in 'smg_game', 'smg_game_plain', 'luma_self_description', 'luma_services_file') {
             & .\native\build.ps1 -Petari native\petari -Build $build -Pgo -Llvm $llvm -Target $target *>&1 |
               Tee-Object -Append -FilePath $log
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          # Told, not judged: native/pgo is upstream's profile, which has none of co-op's code, so it is never fully up to
-          # date here. The game builds with it all the same (what it lacks is built without the profile).
           python -X utf8 -I tools/gate/pgo.py check $log
+          # NebulaCoop: told, not judged, for every release. native/pgo is upstream's profile, which has none of co-op's code,
+          # so it is never fully up to date here; what it lacks is built without the profile.
           if ($LASTEXITCODE -ne 0) { Write-Host "the profile is out of date: told, not judged"; $global:LASTEXITCODE = 0 }
           $out = Join-Path $env:RUNNER_TEMP 'out'
           $names = Join-Path $out 'names'
           New-Item -ItemType Directory -Force (Join-Path $out 'bin\x86-64-v2'), (Join-Path $names 'luma_types') | Out-Null
-          Copy-Item (Join-Path $build 'smg_game.dll'), (Join-Path $build 'smg_game_plain.dll') (Join-Path $out 'bin')
-          Copy-Item (Join-Path $build 'x86-64-v2\smg_game.dll'), (Join-Path $build 'x86-64-v2\smg_game_plain.dll') (Join-Path $out 'bin\x86-64-v2')
+          Copy-Item (Join-Path $build 'smg_game_plain.dll') (Join-Path $out 'bin')
+          Copy-Item (Join-Path $build 'x86-64-v2\smg_game_plain.dll') (Join-Path $out 'bin\x86-64-v2')
+          Copy-Item (Join-Path $build 'smg_game.dll') (Join-Path $out 'bin')
+          Copy-Item (Join-Path $build 'x86-64-v2\smg_game.dll') (Join-Path $out 'bin\x86-64-v2')
           # The game build folder's self-description, as build-native-setup.ps1 -Names and LumaLink's --names read it.
           Copy-Item -Recurse -LiteralPath (Join-Path $build 'luma') -Destination (Join-Path $names 'luma')
           foreach ($file in 'luma_types.json', 'luma_functions.json', 'luma_numbers.json', 'luma_services.json') {
@@ -308,7 +342,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
           Remove-Item -Recurse -Force $names
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: windows-game
           path: ${{ runner.temp }}/out
@@ -320,7 +354,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
       - name: LumaLink at the commit tools/lumacore/lumalink.commit pins
@@ -333,7 +367,9 @@ jobs:
           # LumaLink builds with the Nebula commit it names (its crates use Nebula's importer).
           git clone -c core.autocrlf=false --filter=blob:none https://github.com/keepvaibin/nebula.git "$RUNNER_TEMP/lumalink/nebula"
           git -C "$RUNNER_TEMP/lumalink/nebula" checkout "$(tr -d '\r\n' < "$RUNNER_TEMP/lumalink/nebula.commit")"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Build LumaLink
         shell: bash
         run: |
@@ -345,16 +381,16 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o llvm.tar.xz \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+          echo "$LLVM_SHA256_WINDOWS  llvm.tar.xz" | sha256sum -c -
           mkdir llvm
           tar -xJf llvm.tar.xz -C llvm --strip-components=1
           rm llvm.tar.xz
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: windows-game
           path: ${{ runner.temp }}/game
-      # Told, not judged: installer/lumakit/lumakit.luma is upstream Nebula's file, packed from a LumaLink newer than any
-      # public one (9 of its sources differ from keepvaibin/lumalink's v1.0.0 and main), and upstream's beta never runs
-      # this check (no mods). The kit ships as upstream made it; the step says how it differs.
+      # NebulaCoop: told, not judged. installer/lumakit/lumakit.luma is upstream Nebula's file, packed by upstream from the LumaLink
+      # tools/lumacore/lumalink.commit pins; the kit ships as upstream made it and the step says how it differs.
       - name: installer/lumakit/lumakit.luma is LumaLink's LumaKit, as built for this game (told, not judged)
         continue-on-error: true
         shell: bash
@@ -372,37 +408,44 @@ jobs:
   windows-setup:
     name: Windows Setup
     needs: [release, windows-hosts, windows-game, lumakit]
+    # The LumaKit job is skipped for a release with no mod support: its skipping is no failure.
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.windows-hosts.result == 'success' && needs.windows-game.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
     runs-on: windows-2022
     timeout-minutes: 60
     env:
       NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
-      VERSION: ${{ needs.release.outputs.version }}
-      SETUP: ${{ needs.release.outputs.prefix }}-Setup.exe
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
         with:
-          save-if: false
-      # Outside the tree, so that build-native-setup.ps1 records a clean commit.
-      - uses: actions/download-artifact@v8
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: windows-hosts-avx2
           path: ${{ runner.temp }}/avx2
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: windows-hosts-x86-64-v2
           path: ${{ runner.temp }}/v2
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: windows-game
           path: ${{ runner.temp }}/game
-      - name: Bin folder
-        # The AVX2 programs with D3D12\ and glslang\, the x86-64-v2 programs beside them, the game modules; the
-        # game's self-description as names\; LumaKit (installer/lumakit) as the mod that ships with the game.
+      - name: DirectX Shader Compiler
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o dxc.zip \
+            "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_RELEASE/$DXC_ARCHIVE"
+          echo "$DXC_SHA256  dxc.zip" | sha256sum -c -
+          # The archive's paths use backslashes, which unzip warns about (exit 1); .NET's reader takes them as folders.
+          pwsh -NoProfile -Command 'Expand-Archive -LiteralPath dxc.zip -DestinationPath dxc'
+      - name: Build the Setup
         shell: pwsh
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
         run: |
           $temp = $env:RUNNER_TEMP
           Push-Location (Join-Path $temp 'game')
@@ -411,83 +454,17 @@ jobs:
           Pop-Location
           $bin = Join-Path $temp 'bin'
           New-Item -ItemType Directory -Force $bin | Out-Null
-          Copy-Item -Recurse -Path (Join-Path $temp 'avx2\*') -Destination $bin -Exclude 'symbols', 'host-tools'
+          # The AVX2 programs with D3D12\ and glslang\, the x86-64-v2 programs beside them, the game modules.
+          Copy-Item -Recurse -Path (Join-Path $temp 'avx2\*') -Destination $bin -Exclude 'host-tools'
           Copy-Item (Join-Path $temp 'v2\*-x86-64-v2.exe') $bin
           Copy-Item -Recurse -Path (Join-Path $temp 'game\bin\*') -Destination $bin -Force
-          $shipped = New-Item -ItemType Directory -Force (Join-Path $temp 'shipped')
+          $shipped = Join-Path $temp 'shipped'
+          New-Item -ItemType Directory -Force $shipped | Out-Null
           Copy-Item installer\lumakit\lumakit.luma $shipped
-          Get-ChildItem -Recurse -File $bin | ForEach-Object { '{0,12:N0}  {1}' -f $_.Length, $_.FullName.Substring($bin.Length + 1) }
-      - name: DirectX Shader Compiler
-        shell: pwsh
-        run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'dxc.zip'
-          Invoke-WebRequest -Uri $env:DXC_URL -OutFile $zip
-          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne $env:DXC_SHA256) { throw "dxc.zip is $hash, not the pinned $env:DXC_SHA256" }
-          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'dxc')
-      - name: Private terms
-        # release_check.ps1 expects .nebula-release-key\private-terms.txt (one term per line).
-        # An empty file means no personal terms to check — the file just needs to exist.
-        shell: pwsh
-        run: |
-          $folder = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE '.nebula-release-key')
-          [IO.File]::WriteAllText((Join-Path $folder 'private-terms.txt'), '')
-      - name: Release key
-        # The private half of installer/release-public-key.xml, where build-native-setup.ps1 and release_check.ps1
-        # look for it. Without it the Setup is left unsigned, for installer/sign-release.ps1 on the release PC.
-        if: needs.release.outputs.publish == 'true'
-        shell: pwsh
-        env:
-          NEBULA_RELEASE_KEY: ${{ secrets.NEBULA_RELEASE_KEY }}
-        run: |
-          if (-not $env:NEBULA_RELEASE_KEY) {
-              Write-Output "::warning::No NEBULA_RELEASE_KEY secret: $env:SETUP is left unsigned; sign it with installer/sign-release.ps1."
-              exit 0
-          }
-          $folder = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE '.nebula-release-key')
-          [IO.File]::WriteAllText((Join-Path $folder 'nebula-release-private.xml'), $env:NEBULA_RELEASE_KEY)
-      - name: Build the Setup
-        shell: pwsh
-        run: >-
-          .\installer\build-native-setup.ps1 -Version $env:VERSION -Bin (Join-Path $env:RUNNER_TEMP 'bin')
-          -Names (Join-Path $env:RUNNER_TEMP 'game\names') -ShippedMods (Join-Path $env:RUNNER_TEMP 'shipped') -Dxc (Join-Path $env:RUNNER_TEMP 'dxc')
-          -OutputDirectory (Join-Path $env:RUNNER_TEMP 'dist')
-          -SetupName $env:SETUP -Repository $env:GITHUB_REPOSITORY
-      - name: Update manifest
-        # The in-game updater (runtime/src/update/update.cpp) offers a release only when it carries
-        # <Setup>.manifest and <Setup>.manifest.sig: the signed name, size and SHA-256 it installs.
-        # tools/release_manifest.py writes it; the release key signs it as build-native-setup.ps1 signs Setup.
-        shell: pwsh
-        run: |
-          $setup = Join-Path $env:RUNNER_TEMP "dist\$env:SETUP"
-          python tools/release_manifest.py $setup $env:VERSION
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $key = Join-Path $env:USERPROFILE '.nebula-release-key\nebula-release-private.xml'
-          if (-not (Test-Path -LiteralPath $key)) {
-              Write-Output "No release key: $env:SETUP.manifest is unsigned, so the in-game updater won't offer this release yet."
-              exit 0
-          }
-          $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
-          $rsa.PersistKeyInCsp = $false
-          $rsa.FromXmlString((Get-Content -LiteralPath $key -Raw))
-          $signature = $rsa.SignData([IO.File]::ReadAllBytes("$setup.manifest"), [Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256'))
-          [IO.File]::WriteAllText("$setup.manifest.sig", [Convert]::ToBase64String($signature))
-          Write-Output "Signed $env:SETUP.manifest with the release key."
-      - name: Release check
-        # Defender isn't run here: the runner's definitions say nothing about players' PCs.
-        # Windows PowerShell, as the script is run by hand: its scanner is compiled against .NET Framework, which
-        # PowerShell 7 (pwsh) is not, and there it misses System.Text.RegularExpressions.
-        # -Allow whitelists known-good strings from third-party binaries (false-positive emails, etc.).
-        shell: powershell
-        run: >-
-          .\tools\release_check.ps1 -Path (Join-Path $env:RUNNER_TEMP 'bin')
-          -Installer (Join-Path $env:RUNNER_TEMP "dist\$env:SETUP")
-          -Allow (Join-Path $env:GITHUB_WORKSPACE 'tools\release-allow.txt')
-          -SkipDefender
-      - name: Remove the release key
-        if: always()
-        shell: pwsh
-        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:USERPROFILE '.nebula-release-key')
+          # NebulaCoop: -Repository is where the Setup and the game look for updates (this repository, not upstream's).
+          .\installer\build-native-setup.ps1 -Version $env:VERSION -Bin $bin -Names (Join-Path $temp 'game\names') `
+            -Dxc (Join-Path $temp 'dxc') -ShippedMods $shipped -OutputDirectory (Join-Path $temp 'dist') -SigningKey '' `
+            -Repository $env:GITHUB_REPOSITORY
       # The programs the Setup packed, from the folder it packed them from (the Setup is built: the Vulkan loader the
       # check puts there is not in it), AVX2 and x86-64-v2, on all three renderers.
       - name: Start check (the packed programs)
@@ -495,46 +472,92 @@ jobs:
         with:
           folder: ${{ runner.temp }}\bin
           programs: Nebula NebulaVk NebulaD11 Nebula-x86-64-v2 NebulaVk-x86-64-v2 NebulaD11-x86-64-v2
+      # The finished Setup as a player runs it (D-11): the install around a kept packed game, the installed programs' start
+      # checks, an update from an older install (interrupted, completed, rolled back, refused while Nebula runs) and the
+      # uninstall, with a stand-in packed game (no disc on a runner). The Vulkan loader and driver are the start check's, above.
+      - name: Install, update, roll back and uninstall (the Setup)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          $setup = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP 'dist') -Filter '*Setup.exe')
+          if ($setup.Count -ne 1) { Write-Output "dist holds $($setup.Count) Setups, not one"; exit 1 }
+          .\installer\tests\run-setup-ci.ps1 -Setup $setup[0].FullName -Version $env:VERSION -Work (Join-Path $env:RUNNER_TEMP 'setup-ci') `
+            -Loader (Join-Path $env:RUNNER_TEMP 'bin')
+          exit $LASTEXITCODE
       - name: FSR 3 (the programs the Setup packed hold it)
         shell: bash
         run: python -X utf8 -I tools/check_fsr3_package.py "$RUNNER_TEMP/bin/Nebula.exe" "$RUNNER_TEMP/bin/NebulaVk.exe" "$RUNNER_TEMP/bin/Nebula-x86-64-v2.exe" "$RUNNER_TEMP/bin/NebulaVk-x86-64-v2.exe"
       - name: The mod kit (NebulaCoop keeps mod support)
         shell: bash
-        run: python -X utf8 -I tools/check_mod_support_package.py "$RUNNER_TEMP/dist/$SETUP" --mods
-      - name: Keep it (dry run)
-        if: needs.release.outputs.publish != 'true'
-        uses: actions/upload-artifact@v7
+        run: |
+          for package in "$RUNNER_TEMP"/dist/*Setup.exe; do
+            python -X utf8 -I tools/check_mod_support_package.py "$package" --mods
+          done
+      # The game's own update check (runtime/src/update) takes a Setup only with its signed manifest, as it takes the Linux
+      # and Mac packages: installer/sign-release.ps1 signs it.
+      - name: The update manifest
+        shell: bash
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          for package in "$RUNNER_TEMP"/dist/*Setup.exe; do
+            python -X utf8 -I tools/release_manifest.py "$package" "$VERSION"
+          done
+      # Handed to the "check" job, which puts it on the release; a dry run keeps it.
+      - name: Keep it
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: windows-setup
-          path: ${{ runner.temp }}/dist/${{ env.SETUP }}*
+          path: ${{ runner.temp }}/dist/*Setup.exe
+          retention-days: ${{ needs.release.outputs.publish == 'true' && 1 || 90 }}
           if-no-files-found: error
-      - name: Keep its manifest (dry run)
-        if: needs.release.outputs.publish != 'true'
-        uses: actions/upload-artifact@v7
+      - name: Keep its manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: windows-setup-manifest
           path: ${{ runner.temp }}/dist/*Setup.exe.manifest
+          retention-days: ${{ needs.release.outputs.publish == 'true' && 1 || 90 }}
           if-no-files-found: error
-      - name: Add it to the release
-        if: needs.release.outputs.publish == 'true'
+
+  # The ray tracing of the Mac app and the Linux package: the shaders compiled where the DirectX Shader Compiler runs
+  # (.github/actions/rt-spirv for the Mac; compile_rt_shaders.py with the same compiler for Linux).
+  rt-spirv:
+    name: The tracer's shaders for the Mac and Linux builds
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: ./.github/actions/rt-spirv
+      - name: The tracer's shaders for the Linux build (rt_shaders_spirv.h)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" "$RUNNER_TEMP"/dist/"$SETUP"* --repo "$GITHUB_REPOSITORY" --clobber
+        run: |
+          python -X utf8 -I tools/dev/compile_rt_shaders.py spirv "$RUNNER_TEMP/dxc/bin/x64/dxc.exe" "$RUNNER_TEMP/rt-header/rt_shaders_spirv.h"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: rt-spirv-linux
+          path: ${{ runner.temp }}/rt-header/rt_shaders_spirv.h
+          retention-days: 7
+          if-no-files-found: error
 
   linux:
     name: Linux package
-    needs: [release, lumakit, ffx-shaders]
+    needs: [release, lumakit, ffx-shaders, rt-spirv]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.ffx-shaders.result == 'success' && needs.rt-spirv.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
       NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
       NEBULA_REQUIRE_FSR3: 'ON'
+      NEBULA_REQUIRE_RT: 'ON'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
+      # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
       - name: Diagnostics address
@@ -550,12 +573,15 @@ jobs:
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxtst-dev \
             libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libdecor-0-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev libdrm-dev libgbm-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: LLVM
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o llvm.tar.xz \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+          echo "$LLVM_SHA256_LINUX  llvm.tar.xz" | shasum -a 256 -c -
           mkdir llvm
           tar -xJf llvm.tar.xz -C llvm --strip-components=1
           rm llvm.tar.xz
@@ -563,13 +589,18 @@ jobs:
       - name: Dependencies
         run: sh tools/fetch_build_deps.sh "$RUNNER_TEMP/deps"
       # FSR 3's shader headers, made by the ffx-shaders job (its compiler runs on Windows only).
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: ffx-vk-shaders
           path: ${{ runner.temp }}/ffx-vk-shaders
+      # The tracer's SPIR-V, made by the rt-spirv job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: rt-spirv-linux
+          path: ${{ runner.temp }}/rt-header
       - name: Build Nebula
-        # NEBULA_REQUIRE_FSR3 is read by the script and by CMake: without the shader headers the build stops.
-        run: sh platform/linux/build_linux.sh -d "$RUNNER_TEMP/deps" -l "$RUNNER_TEMP/llvm" -w "$RUNNER_TEMP/work" -s "$RUNNER_TEMP/ffx-vk-shaders"
+        # NEBULA_REQUIRE_FSR3 and NEBULA_REQUIRE_RT are read by the script and by CMake: without the shader headers, FSR 3's or the tracer's, the build stops.
+        run: sh platform/linux/build_linux.sh -d "$RUNNER_TEMP/deps" -l "$RUNNER_TEMP/llvm" -w "$RUNNER_TEMP/work" -s "$RUNNER_TEMP/ffx-vk-shaders" -r "$RUNNER_TEMP/rt-header"
       - name: appimagetool and the AppImage runtime (pinned, their SHA-256 checked)
         run: |
           cd "$RUNNER_TEMP"
@@ -692,25 +723,21 @@ jobs:
           for package in "$RUNNER_TEMP"/dist/*.tar.gz; do
             python3 -X utf8 -I tools/check_mod_support_package.py "$package" --mods
           done
-      - name: Keep it (dry run)
-        if: needs.release.outputs.publish != 'true'
-        uses: actions/upload-artifact@v7
+      # Handed to the "check" job, which puts it on the release; a dry run keeps it.
+      - name: Keep it
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: linux-x64
           path: |
             ${{ runner.temp }}/dist/*
             ${{ runner.temp }}/dist-appimage/*
+          retention-days: ${{ needs.release.outputs.publish == 'true' && 1 || 90 }}
           if-no-files-found: error
-      - name: Add it to the release
-        if: needs.release.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" "$RUNNER_TEMP"/dist/* "$RUNNER_TEMP"/dist-appimage/* --repo "$GITHUB_REPOSITORY" --clobber
 
   macos:
     name: Mac app
-    needs: [release, lumakit]
+    needs: [release, lumakit, rt-spirv]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.rt-spirv.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
     runs-on: macos-15
     timeout-minutes: 300
     env:
@@ -718,9 +745,10 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
       NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
+      # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
       - name: Diagnostics address
@@ -734,20 +762,22 @@ jobs:
           echo "TOOLS=$HOME/nebula-tools" >> "$GITHUB_ENV"
           echo "WORK=$HOME/nebula-work" >> "$GITHUB_ENV"
           brew install ninja
-          # The pinned compiler (LLVM_VERSION), not Homebrew's newest: the tag builds with the path every landing builds.
+          # The compiler check.yml pins (LLVM_VERSION), not Homebrew's newest: the tag builds with the path every landing builds.
           llvm="$HOME/nebula-tools/toolchain/llvm"
           mkdir -p "$llvm"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-macOS-ARM64.tar.xz"
+          echo "$LLVM_SHA256_MACOS  $RUNNER_TEMP/llvm.tar.xz" | shasum -a 256 -c -
           tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$llvm" --strip-components=1
           rm "$RUNNER_TEMP/llvm.tar.xz"
           test "$("$llvm/bin/llvm-config" --version)" = "$LLVM_VERSION"
           # The row generator's libclang (native/CMakeLists.txt: a cross build looks under LLVM_ROOT).
           echo "LLVM_ROOT=$llvm" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Restore libc++
         id: libcxx-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: ~/nebula-tools/toolchain/libcxx
           key: libcxx-macos-universal-${{ env.LLVM_VERSION }}-${{ hashFiles('platform/apple/build_libcxx.sh') }}
@@ -758,6 +788,7 @@ jobs:
           mkdir -p "$src"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm-project.tar.xz" \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/llvm-project-$LLVM_VERSION.src.tar.xz"
+          echo "$LLVM_SHA256_SOURCE  $RUNNER_TEMP/llvm-project.tar.xz" | shasum -a 256 -c -
           tar -xJf "$RUNNER_TEMP/llvm-project.tar.xz" -C "$src" --strip-components 1
           # One for each processor of the universal app (Intel and Apple silicon).
           for arch in arm64 x86_64; do
@@ -766,17 +797,22 @@ jobs:
           done
       - name: Save libc++
         if: steps.libcxx-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: ~/nebula-tools/toolchain/libcxx
           key: ${{ steps.libcxx-cache.outputs.cache-primary-key }}
       - name: Dependencies
         run: sh tools/fetch_build_deps.sh "$TOOLS/deps" apple
+      - name: The tracer's shaders (SPIR-V at their Metal places, from the rt-spirv job)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: rt-spirv-metal
+          path: ${{ runner.temp }}/rt-spirv
       - name: Build Nebula.app
         run: |
           mkdir -p "$RUNNER_TEMP/shipped"
           cp installer/lumakit/lumakit.luma "$RUNNER_TEMP/shipped/"
-          sh platform/apple/build_macos.sh -t "$TOOLS" -w "$WORK" -a "x86_64 arm64" -m "$RUNNER_TEMP/shipped"
+          sh platform/apple/build_macos.sh -t "$TOOLS" -w "$WORK" -a "x86_64 arm64" -R "$RUNNER_TEMP/rt-spirv" -m "$RUNNER_TEMP/shipped"
       - name: Name it and write its manifest
         env:
           VERSION: ${{ needs.release.outputs.version }}
@@ -787,11 +823,13 @@ jobs:
           cp "$WORK/Nebula-macOS.zip" "$RUNNER_TEMP/dist/$PREFIX-macOS.zip"
           python3 tools/release_manifest.py "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" "$VERSION"
       # No library outside the system and the app in any half (it is there on GitHub's Mac, with Xcode, and not on a player's),
-      # the minimum macOS, the signature and its entitlements: tools/check_macos_app.py reads the zip's files.
-      - name: The app's files (no library outside the system and the app, both processors, the signature)
+      # the minimum macOS, the signature and its entitlements, and every tracer shader in both halves of the program (without
+      # them ray tracing does not start): tools/check_macos_app.py reads the zip's files.
+      - name: The app's files (no library outside the system and the app, both processors, the signature, the tracer's shaders)
         env:
           PREFIX: ${{ needs.release.outputs.prefix }}
-        run: python3 -X utf8 -I tools/check_macos_app.py "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" --mods
+        run: |
+          python3 -X utf8 -I tools/check_macos_app.py "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" --mods --rt-msl "$RUNNER_TEMP/rt-spirv"
       - name: Start check (the app as unpacked, Metal)
         timeout-minutes: 5
         env:
@@ -800,14 +838,16 @@ jobs:
           d="$RUNNER_TEMP/start"
           mkdir -p "$d/data" "$d/settings" "$d/unpacked"
           ditto -x -k "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" "$d/unpacked"
-          app=$(find "$d/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
-          [ -n "$app" ] || { echo "the zip has no Nebula.app"; exit 1; }
+          app=$(find "$d/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
+          [ -n "$app" ] || { echo "the zip has no NebulaCoop.app"; exit 1; }
           "$app/Contents/MacOS/Nebula" --start-check 300 --data "$d/data" --settings "$d/settings" --crash-dumps "$d"
-      # The program finds its game module and the system loads it, as at a start (the start check above does not load it).
+      # The program finds its game module and the system loads it, as at a start (the start check above does not load it): the
+      # beta's app looked for its plain module in Contents/MacOS and passed every check but a player's start. The same script
+      # shows the check refusing a module that is not there and a file that is no module.
       - name: Module check (the app as unpacked)
         timeout-minutes: 5
         run: |
-          app=$(find "$RUNNER_TEMP/start/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
+          app=$(find "$RUNNER_TEMP/start/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
           sh platform/apple/check_module.sh "$app" "$RUNNER_TEMP/module-check"
       # The app's Intel half, as far as this Apple silicon machine can start it (Rosetta). Told, not judged: no Intel Mac is
       # among the runners, and Metal under Rosetta in a virtual machine may not start at all.
@@ -822,7 +862,7 @@ jobs:
           d="$RUNNER_TEMP/start-intel"
           mkdir -p "$d/data" "$d/settings" "$d/unpacked"
           ditto -x -k "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" "$d/unpacked"
-          app=$(find "$d/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
+          app=$(find "$d/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
           lipo -archs "$app/Contents/MacOS/Nebula"
           arch -x86_64 "$app/Contents/MacOS/Nebula" --start-check 300 --data "$d/data" --settings "$d/settings" --crash-dumps "$d"
           sh platform/apple/check_module.sh "$app" "$d/module-check" "arch -x86_64"
@@ -832,33 +872,30 @@ jobs:
           for package in "$RUNNER_TEMP"/dist/*.zip; do
             python3 -X utf8 -I tools/check_mod_support_package.py "$package" --mods
           done
-      # Kept in a dry run, and for a day in a release run: the Intel Mac's start check below takes it from here.
-      - name: Keep it (dry run) and hand it to the Intel check
-        uses: actions/upload-artifact@v7
+      # Kept in a dry run, and for a day in a release run: the Intel Mac's start check below and the "check" job, which puts
+      # it on the release, take it from here.
+      - name: Keep it
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: macos-universal
           path: ${{ runner.temp }}/dist/*
           retention-days: ${{ needs.release.outputs.publish == 'true' && 1 || 90 }}
           if-no-files-found: error
-      - name: Add it to the release
-        if: needs.release.outputs.publish == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" "$RUNNER_TEMP"/dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
   # The Mac app's Intel half on an Intel Mac (GitHub's last Intel image): the universal app as packed, started to its first
   # pictures on Metal. The macos job above starts only its Apple silicon half (and the Intel half through Rosetta, told).
   macos-intel:
     name: Mac app on an Intel Mac
     needs: [release, macos]
+    # The macos job itself ran (its own needs include the skipped lumakit job of a pre-release, which skips what follows it).
+    if: ${{ !cancelled() && needs.macos.result == 'success' }}
     runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: macos-universal
           path: ${{ runner.temp }}/dist
@@ -873,27 +910,29 @@ jobs:
           d="$RUNNER_TEMP/start"
           mkdir -p "$d/data" "$d/settings" "$d/unpacked"
           ditto -x -k "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" "$d/unpacked"
-          app=$(find "$d/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
-          [ -n "$app" ] || { echo "the zip has no Nebula.app"; exit 1; }
+          app=$(find "$d/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
+          [ -n "$app" ] || { echo "the zip has no NebulaCoop.app"; exit 1; }
           lipo -archs "$app/Contents/MacOS/Nebula"
           "$app/Contents/MacOS/Nebula" --start-check 300 --data "$d/data" --settings "$d/settings" --crash-dumps "$d"
           # Its game module loads on this Intel processor (the first start of a player is this).
           sh platform/apple/check_module.sh "$app" "$d/module-check"
 
-  # The release app is arm64 only and no runner starts it; its code is the test app's, which upstream's check.yml
-  # emulator job starts (--start-check through tools/lumacore/luma_test_android.py).
+  # The release app is arm64 only and no runner starts it; its code is the test app's, which check.yml's emulator job
+  # starts (--start-check through tools/lumacore/luma_test_android.py).
   android:
     name: Android app
     needs: [release, windows-hosts, lumakit]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.windows-hosts.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
     runs-on: windows-2022
     timeout-minutes: 300
     env:
       NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
       NEBULA_REQUIRE_FSR3: 'ON'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
+      # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
       - name: Diagnostics address
@@ -902,12 +941,13 @@ jobs:
           NEBULA_DIAG_ENDPOINT: ${{ vars.NEBULA_DIAG_ENDPOINT }}
           NEBULA_DIAG_PUBLIC_KEY: ${{ vars.NEBULA_DIAG_PUBLIC_KEY }}
         run: bash tools/diag_endpoint_local.sh
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6
         with:
           distribution: temurin
           java-version: '17'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-linux-android,x86_64-linux-android
       - name: Android NDK
         shell: pwsh
@@ -921,6 +961,7 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o llvm.tar.xz \
             "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
+          echo "$LLVM_SHA256_WINDOWS  llvm.tar.xz" | sha256sum -c -
           mkdir llvm
           tar -xJf llvm.tar.xz -C llvm --strip-components=1
           rm llvm.tar.xz
@@ -928,7 +969,7 @@ jobs:
       - name: Dependencies
         shell: bash
         run: sh tools/fetch_build_deps.sh "$RUNNER_TEMP/deps" android
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: windows-hosts-avx2
           path: ${{ runner.temp }}/avx2
@@ -959,32 +1000,199 @@ jobs:
           for package in "$RUNNER_TEMP"/dist/*.apk; do
             python -X utf8 -I tools/check_mod_support_package.py "$package" --mods
           done
-      - name: Keep it (dry run)
-        if: needs.release.outputs.publish != 'true'
-        uses: actions/upload-artifact@v7
+      # Handed to the "check" job, which puts it on the release; a dry run keeps it.
+      - name: Keep it
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: android
           path: ${{ runner.temp }}/dist/*
+          retention-days: ${{ needs.release.outputs.publish == 'true' && 1 || 90 }}
           if-no-files-found: error
+
+  # The ray tracing denoiser's plug-in (tools/nrd_plugin), NVIDIA's denoiser in one library for each system. Its source is fetched
+  # into the runner's temporary folder, outside the checkout, and no package holds any of it: players download the archive.
+  # Its shaders are compiled where the DirectX Shader Compiler runs, for all three systems.
+  denoiser-windows:
+    name: Denoiser plug-in (win64)
+    needs: release
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - name: DirectX Shader Compiler
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o dxc.zip \
+            "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$DXC_RELEASE/$DXC_ARCHIVE"
+          echo "$DXC_SHA256  dxc.zip" | sha256sum -c -
+          # The archive's paths use backslashes, which unzip warns about (exit 1); .NET's reader takes them as folders.
+          pwsh -NoProfile -Command 'Expand-Archive -LiteralPath dxc.zip -DestinationPath dxc'
+      - name: Build, test and pack it
+        shell: pwsh
+        run: |
+          . .\tools\enter_msvc_environment.ps1 | Out-Null
+          $temp = $env:RUNNER_TEMP -replace '\\', '/'
+          foreach ($step in { cmake -S tools/nrd_plugin -B "$temp/nrd" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DNEBULA_NRD_DXC=$temp/dxc/bin/x64/dxc.exe" },
+                            { cmake --build "$temp/nrd" }, { ctest --test-dir "$temp/nrd" --output-on-failure },
+                            { cmake --install "$temp/nrd" --prefix "$temp/nrd-files" },
+                            { python -X utf8 -I tools/nrd_plugin/pack.py selftest },
+                            { python -X utf8 -I tools/nrd_plugin/pack.py zip win64 "$temp/nrd-files" "$temp/nrd-archive" }) {
+            & $step
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: denoiser-shaders
+          path: ${{ runner.temp }}/nrd/programs
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: nebula-nrd-win64
+          path: ${{ runner.temp }}/nrd-archive/*
+          if-no-files-found: error
+
+  denoiser:
+    name: Denoiser plug-in (${{ matrix.system }})
+    needs: [release, denoiser-windows]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux64
+            runner: ubuntu-24.04
+          - system: macos
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: denoiser-shaders
+          path: ${{ runner.temp }}/nrd-programs
+      - name: Ninja
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install ninja; else sudo apt-get update; sudo apt-get install -y --no-install-recommends ninja-build; fi
+      - name: SPIRV-Cross
+        if: runner.os == 'macOS'
+        run: |
+          sh tools/fetch_build_deps.sh "$RUNNER_TEMP/deps" apple
+          cmake -S "$RUNNER_TEMP"/deps/SPIRV-Cross-* -B "$RUNNER_TEMP/spirv-cross" -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/spirv-cross" --target spirv-cross
+      - name: Build, test and pack it
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: |
+          set --
+          if [ "$RUNNER_OS" = macOS ]; then
+            set -- "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+              "-DNEBULA_NRD_SPIRV_CROSS=$RUNNER_TEMP/spirv-cross/spirv-cross"
+          fi
+          cmake -S tools/nrd_plugin -B "$RUNNER_TEMP/nrd" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            "-DNEBULA_NRD_PROGRAMS=$RUNNER_TEMP/nrd-programs" "$@"
+          cmake --build "$RUNNER_TEMP/nrd"
+          ctest --test-dir "$RUNNER_TEMP/nrd" --output-on-failure
+          cmake --install "$RUNNER_TEMP/nrd" --prefix "$RUNNER_TEMP/nrd-files"
+          python3 -X utf8 -I tools/nrd_plugin/pack.py zip "$SYSTEM" "$RUNNER_TEMP/nrd-files" "$RUNNER_TEMP/nrd-archive"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: nebula-nrd-${{ matrix.system }}
+          path: ${{ runner.temp }}/nrd-archive/*
+          if-no-files-found: error
+
+  # Whether players can download the archives this version of Nebula asks for. Other compilers than those the table's archives
+  # were built with give other bytes, so this run's own archives are told, not judged; what lies on the release is judged.
+  denoiser-check:
+    name: The denoiser archives this version asks for
+    needs: [release, denoiser-windows, denoiser]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: nebula-nrd-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/built
+      - name: This run's archives
+        run: |
+          python3 -X utf8 -I tools/nrd_plugin/pack.py rows "$RUNNER_TEMP/built"
+          python3 -X utf8 -I tools/nrd_plugin/pack.py check "$RUNNER_TEMP/built" ||
+            echo "Players get the archives nrd_packages.h names. To hand out these instead, write the table from them (pack.py table) before tagging."
+      - name: The release's archives
+        if: needs.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for system in win64 linux64 macos; do
+            read -r address _ < <(python3 -X utf8 -I tools/nrd_plugin/pack.py list "$system")
+            name=${address##*/}; at=${address%/*}; at=${at##*/}
+            gh release download "$at" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$RUNNER_TEMP/asked" ||
+              { echo "The release $at has no $name. Add the archive nrd_packages.h names to it by hand, then run this job again."; exit 1; }
+          done
+          python3 -X utf8 -I tools/nrd_plugin/pack.py check "$RUNNER_TEMP/asked"
+
+  # The release check (tools/release_check.ps1) on every package, and only then the package goes on the release: nothing
+  # else in this workflow adds to it, so a package that was not checked, or was refused, is not handed out. Each package on
+  # its own: one that did not build (its artifact is not there) does not hold back the others. The personal terms are on the
+  # release PC alone, where installer/sign-release.ps1 runs the check again with them and with Defender, before it signs.
+  check:
+    name: Release check (${{ matrix.package }})
+    needs: [release, windows-setup, linux, macos, android]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [windows-setup, linux-x64, macos-universal, android]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: ${{ matrix.package }}*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+      - name: Release check
+        shell: powershell
+        run: |
+          .\tools\release_check.ps1 -Path (Join-Path $env:RUNNER_TEMP 'dist') -SkipDefender -NoPrivateTerms
+          exit $LASTEXITCODE
       - name: Add it to the release
         if: needs.release.outputs.publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" "$RUNNER_TEMP"/dist/* --repo "$GITHUB_REPOSITORY" --clobber
+        run: |
+          mapfile -d '' files < <(find "$(cygpath -u "$RUNNER_TEMP")/dist" -type f -print0 | sort -z)
+          bash tools/release_upload.sh "$TAG" "${files[@]}"
 
-  # Every package is in the draft: installer/sign-release.ps1 signs what the keys here can sign (the release key: each
-  # update signature and SHA256SUMS; the app signing key, when the NEBULA_ANDROID_* secrets are set: the Android app).
-  # What it cannot sign here it names, for the release PC.
   sign:
+    # NebulaCoop: every package is on the draft. installer/sign-release.ps1 signs what the keys here can sign (the release
+    # key: each update signature and SHA256SUMS; the app signing key, when the NEBULA_ANDROID_* secrets are set: the Android
+    # app) and names what it cannot, for the release PC. NebulaCoop has no fleet tests, so it runs without -Evidence.
     name: Sign the draft
-    needs: [release, windows-setup, linux, macos, android]
+    needs: [release, check]
     if: needs.release.outputs.publish == 'true'
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
       - name: Keys
@@ -1004,6 +1212,8 @@ jobs:
           }
           $folder = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE '.nebula-release-key')
           [IO.File]::WriteAllText((Join-Path $folder 'nebula-release-private.xml'), $env:NEBULA_RELEASE_KEY)
+          # The release check sign-release.ps1 runs reads the personal terms from here: none on a runner.
+          [IO.File]::WriteAllText((Join-Path $folder 'private-terms.txt'), '')
           "release=true" >> $env:GITHUB_OUTPUT
           $android = ''
           if ($env:NEBULA_ANDROID_KEYSTORE) {
@@ -1029,7 +1239,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release.outputs.tag }}
           ANDROID_SIGNING: ${{ steps.keys.outputs.android }}
-        run: .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING
+        run: .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING -SkipDefender
       - name: Remove the keys
         if: always()
         shell: pwsh

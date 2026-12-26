@@ -119,6 +119,7 @@ add_library(galaxy_render_vk STATIC
     ${rt}/render/render_config.cpp
     ${rt}/render/device_memory.cpp
     ${rt}/render/renderer_choice.cpp
+    ${rt}/ui/menu_steps.cpp
     ${rt}/ui/native_settings.cpp
     ${rt}/ui/launcher.cpp
     ${rt}/ui/settings_model.cpp
@@ -128,9 +129,11 @@ add_library(galaxy_render_vk STATIC
     ${rt}/ui/hdr_calibration.cpp
     ${rt}/ui/settings_advanced_page.cpp
     ${rt}/ui/settings_display_page.cpp
+    ${rt}/ui/settings_access_page.cpp
     ${rt}/ui/settings_general_page.cpp
     ${rt}/ui/settings_graphics_page.cpp
     ${rt}/ui/settings_save_model.cpp
+    ${rt}/ui/settings_transaction.cpp
     ${rt}/render/renderer_common.cpp
     ${rt}/render/gpu_upload_ring.cpp
     ${rt}/render/release_worker.cpp
@@ -138,6 +141,8 @@ add_library(galaxy_render_vk STATIC
     ${rt}/render/texture_pack.cpp
     ${rt}/render/texture_pack_codecs.cpp
     ${rt}/render/movie_playback.cpp
+    ${rt}/render/movie_upscale.cpp
+    ${rt}/render/frame_snapshot.cpp
     ${rt}/movie_video.cpp
     ${rt}/render/frame_pass.cpp
     ${rt}/render/post_process_settings.cpp
@@ -159,6 +164,7 @@ add_library(galaxy_render_vk STATIC
     ${rt}/benchmark.cpp
     ${rt}/benchmark_stats.cpp
     ${rt}/benchmark_results.cpp
+    ${rt}/benchmark_compare.cpp
     ${rt}/strict_json.cpp
     ${rt}/render/frame_interpolation.cpp
     ${rt}/frame_telemetry.cpp
@@ -166,6 +172,13 @@ add_library(galaxy_render_vk STATIC
     ${rt}/pacing.cpp
     ${rt}/pacing_recorder.cpp
     ${rt}/render/vk/vk_context.cpp
+    # The ray tracing capability record vk_context.cpp stores, the tracer's shader table, the gate the renderer and the
+    # render core ask (rt_active: compiled out on Android) and the stage table the host hands the pak's rows to. The
+    # tracer itself is added below, for Linux.
+    ${rt}/render/rt/rt_caps.cpp
+    ${rt}/render/rt/rt_shaders.cpp
+    ${rt}/render/rt/rt_active.cpp
+    ${rt}/render/core/rt_stages.cpp
     ${rt}/render/vk/device_quirks_vk.cpp
     ${rt}/render/vk/vk_libraries.cpp
     ${rt}/render/vk/utility_spirv.cpp
@@ -185,6 +198,8 @@ add_library(galaxy_render_vk STATIC
     ${rt}/render/vk/sgsr2_vk.cpp
     ${rt}/render/vk/ffx_vk_forward.cpp
     ${rt}/render/vk/fsr_frame_generation_vk.cpp
+    ${rt}/render/vk/vendor_latency_vk.cpp
+    ${rt}/render/vendor_latency.cpp
     ${rt}/render/vk/scene_camera_vk.cpp
     ${rt}/render/vk/compose_rows_vk.cpp
     ${rt}/render/vk/renderer_vk_frame.cpp
@@ -236,6 +251,7 @@ add_library(galaxy_render_vk STATIC
     ${rt}/input/controls_engine.cpp
     ${rt}/input/live_controls_engine.cpp
     ${rt}/input/co_star.cpp
+    ${rt}/input/extension_devices.cpp
     ${rt}/native_input.cpp
     ${rt}/pointer_control.cpp
     ${rt}/rumble.cpp
@@ -243,12 +259,14 @@ add_library(galaxy_render_vk STATIC
     ${rt}/tilt.cpp
     ${rt}/audio_mixer.cpp
     ${rt}/speaker_law.cpp
+    ${rt}/audio_dsp.cpp
     ${rt}/native_audio.cpp
     ${rt}/movie_audio.cpp
     ${rt}/atomic_file.cpp
     ${rt}/asset_store.cpp
     ${rt}/async_read.cpp
     ${rt}/save_files.cpp
+    ${rt}/one_game_posix.cpp
     ${rt}/save_transfer.cpp
     ${rt}/mii_import.cpp
     ${rt}/mii_formats.cpp
@@ -262,6 +280,7 @@ add_library(galaxy_render_vk STATIC
     ${rt}/mod_start_check.cpp
     ${rt}/mod_plugins.cpp
     ${rt}/game_module.cpp
+    ${rt}/rt_game_bridge.cpp
     ${nebula_root}/native/host/luma_guard.cpp
     ${nebula_root}/native/host/crash_watch.cpp
     ${rt}/mods.cpp
@@ -322,6 +341,104 @@ if(TARGET nebula_fidelityfx_vk)
     target_link_libraries(galaxy_render_vk PRIVATE nebula_fidelityfx_vk)
     set_source_files_properties(${rt}/render/vk/temporal_upscaler_vk.cpp PROPERTIES
         COMPILE_OPTIONS "-include;${rt}/render/vk/ffx_portable.h")
+endif()
+
+# The shared shading (galaxy_pbr: the surfaces and suns) and the native water engine (galaxy_water), as the Windows
+# renderers and Apple's (platform/apple/metal.cmake) have them.
+# Linux runs the tests of what this build holds on its own GPUs: `cmake --build <build> --target nebula_sdl_tests`, then
+# ctest. They are not part of the program's build. The shared lists (pbr_sources.cmake) add theirs through galaxy_test, as
+# the main project's tests are made (cmake/unit_tests.cmake).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    enable_testing()
+    find_package(Threads REQUIRED)
+    add_custom_target(nebula_sdl_tests)
+    function(galaxy_test name)
+        cmake_parse_arguments(arg "" "" "SOURCES;LIBS;ARGS" ${ARGN})
+        add_executable(${name} EXCLUDE_FROM_ALL ${arg_SOURCES})
+        # A Vulkan build's tests (nebula_vulkan_deps: NEBULA_GPU_VULKAN, the headers), with the game's headers.
+        target_include_directories(${name} PRIVATE "${nebula_root}/runtime/include" "${nebula_root}/native/include")
+        target_compile_features(${name} PRIVATE cxx_std_20)
+        target_link_libraries(${name} PRIVATE ${arg_LIBS} nebula_vulkan_deps Threads::Threads ${CMAKE_DL_LIBS})
+        add_test(NAME ${name} COMMAND ${name} ${arg_ARGS})
+        add_dependencies(nebula_sdl_tests ${name})
+    endfunction()
+endif()
+include("${nebula_root}/runtime/src/render/pbr/pbr_sources.cmake")
+include("${nebula_root}/runtime/src/render/water/water_sources.cmake")
+add_library(galaxy_water STATIC ${GALAXY_WATER_SOURCES})
+target_include_directories(galaxy_water PUBLIC "${nebula_root}/runtime/include")
+target_compile_features(galaxy_water PUBLIC cxx_std_20)
+target_link_libraries(galaxy_render_vk PRIVATE galaxy_pbr galaxy_water)
+# What the host hands the renderer on every SDL system (host_main.cpp): the pak's surfaces and suns at start
+# (set_rt_surfaces, core/rt_records.cpp) and each stage's water pak as the game names the stage (set_rt_pak_reader and
+# note_rt_fluid_stage, rt/rt_fluid_stage.cpp: the desktop tier's Fluid.nfld, for the tracer). On Android both are no-ops
+# (rt/rt_fluid_stage.h: no tracer there), so nothing reads a stage's FluidMobile.nfld yet.
+target_sources(galaxy_render_vk PRIVATE ${rt}/render/core/rt_records.cpp ${rt}/render/rt/rt_fluid_stage.cpp)
+# Linux: the tracer, as the Windows Vulkan renderer has it (runtime/src/render/rt/rt_sources.cmake's galaxy_rt_common, the
+# Vulkan back end and galaxy_rt_walk; platform/linux/check_sdl_sources.py holds this list to that one). NEBULA_RT_HOST makes
+# the render core call the frame graph. The shaders: GALAXY_RT_SHADER_DIR_SPIRV, the folder of rt_shaders_spirv.h
+# (tools/dev/compile_rt_shaders.py spirv, with a dxc that writes SPIR-V). A build without them holds none: ray tracing
+# never starts and galaxy_rt_vk_context_tests fails on a device that can trace. A build that makes a package with ray
+# tracing (NEBULA_REQUIRE_RT, a CMake or environment variable) stops without them. Android has no tracer (rt_active.h);
+# Apple's has its own Metal back end (platform/apple/metal.cmake).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(GALAXY_RT_SHADER_DIR_SPIRV "" CACHE PATH "Folder of rt_shaders_spirv.h (tools/dev/compile_rt_shaders.py spirv)")
+    set(nebula_sdl_rt_dir "${rt}/render/rt")
+    target_sources(galaxy_render_vk PRIVATE
+        "${nebula_sdl_rt_dir}/rt_denoiser.cpp"
+        "${nebula_sdl_rt_dir}/rt_nrd_library.cpp"
+        "${nebula_sdl_rt_dir}/rt_nrd_pass.cpp"
+        "${nebula_sdl_rt_dir}/rt_geometry.cpp"
+        "${nebula_sdl_rt_dir}/rt_omm_upload.cpp"
+        "${nebula_sdl_rt_dir}/rt_pose_pass.cpp"
+        "${nebula_sdl_rt_dir}/vis_buffer.cpp"
+        "${nebula_sdl_rt_dir}/rt_scene.cpp"
+        "${nebula_sdl_rt_dir}/rt_transient_heap.cpp"
+        "${nebula_sdl_rt_dir}/rt_program.cpp"
+        "${nebula_sdl_rt_dir}/rt_water_device.cpp"
+        "${nebula_sdl_rt_dir}/rt_water_scene.cpp"
+        "${rt}/render/vk/rt_vk_backend.cpp"
+        "${rt}/render/core/rt_walk.cpp"
+        "${rt}/render/core/rt_glue.cpp"
+        "${rt}/render/core/rt_emitters.cpp")
+    target_compile_definitions(galaxy_render_vk PRIVATE NEBULA_RT_HOST=1)
+    target_link_libraries(galaxy_render_vk PRIVATE ${CMAKE_DL_LIBS})  # rt_game_bridge.cpp finds the game module's record
+    if(GALAXY_RT_SHADER_DIR_SPIRV)
+        if(NOT EXISTS "${GALAXY_RT_SHADER_DIR_SPIRV}/rt_shaders_spirv.h")
+            message(FATAL_ERROR "GALAXY_RT_SHADER_DIR_SPIRV (${GALAXY_RT_SHADER_DIR_SPIRV}) holds no rt_shaders_spirv.h")
+        endif()
+        target_include_directories(galaxy_render_vk PRIVATE "${GALAXY_RT_SHADER_DIR_SPIRV}")
+        target_compile_definitions(galaxy_render_vk PRIVATE GALAXY_RT_SPIRV=1)
+    elseif(NEBULA_REQUIRE_RT OR "$ENV{NEBULA_REQUIRE_RT}" MATCHES "^(ON|on|1|TRUE|true|YES|yes|Y|y)$")
+        message(FATAL_ERROR "No GALAXY_RT_SHADER_DIR_SPIRV: this build makes a package with ray tracing (NEBULA_REQUIRE_RT), "
+                            "and without the tracer's shaders the program would hold no ray tracer")
+    else()
+        message(WARNING "No GALAXY_RT_SHADER_DIR_SPIRV: the Vulkan renderer holds no tracer shaders, ray tracing will not "
+                        "start and galaxy_rt_vk_context_tests fails on a ray-tracing device")
+    endif()
+endif()
+if(COMMAND galaxy_test)
+    # The Vulkan device's tracer features and every pass of the tracer made by the driver, none refused (a machine with no
+    # Vulkan prints SKIPPED); the fatal signal's report (crash_log.cpp).
+    galaxy_test(galaxy_rt_vk_context_tests SOURCES "${rt}/render/vk/rt_vk_context_tests.cpp" LIBS galaxy_render_vk)
+    galaxy_test(galaxy_crash_log_tests SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/crash_log_tests.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/crash_log.cpp")
+    # 1P gamepad + 2P mouse (co_star_mouse_sdl.h): a mouse's pointer and buttons are player 2's, a finger stays player 1's.
+    galaxy_test(galaxy_co_star_mouse_sdl_tests SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/co_star_mouse_sdl_tests.cpp")
+    # The motor value: a percent of strength, so full strength runs the motors at full (rumble_level_sdl.h).
+    galaxy_test(galaxy_rumble_level_sdl_tests SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/rumble_level_sdl_tests.cpp")
+    # The Linux display clock's refresh grid from the presents, which the frame phase's step slots come from.
+    galaxy_test(galaxy_present_grid_sdl_tests SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/present_grid_sdl_tests.cpp")
+    # The render queue's place for the game and desktop Linux's newest picture's rule (render_queue.h), which this host
+    # follows: a render thread slower than the steps presents every picture.
+    galaxy_test(galaxy_render_queue_tests SOURCES "${rt}/render/render_queue_tests.cpp")
+    # The stage interface of the HLSL front end's modules (shader_compile_vk.h): a pixel stage keeps every varying it
+    # declares, so a pair that shares one Varyings has no output the pixel stage does not take (OutputNotConsumed).
+    galaxy_test(galaxy_vk_stage_interface_tests SOURCES "${rt}/render/vk/stage_interface_tests.cpp"
+        "${rt}/render/vk/shader_compile_vk.cpp" LIBS nebula_shader_compiler)
+    foreach(test galaxy_co_star_mouse_sdl_tests galaxy_rumble_level_sdl_tests galaxy_present_grid_sdl_tests
+            galaxy_vk_stage_interface_tests)
+        target_compile_options(${test} PRIVATE -Wall -Wextra -Werror)
+    endforeach()
 endif()
 
 # SDL3: the window, Vulkan surface, audio, gamepads and touch. Android loads libSDL3.so from SDL's Java activity.
@@ -398,7 +515,7 @@ if(TARGET adrenotools)
 endif()
 # The diagnostics report modes (diag_report.h): zlib from the archive libraries.
 if(NOT IOS)
-    target_sources(main PRIVATE ${rt}/diag_report.cpp ${rt}/diag_seal.cpp)
+    target_sources(main PRIVATE ${rt}/connectivity.cpp ${rt}/diag_report.cpp ${rt}/diag_seal.cpp)
     target_compile_definitions(main PRIVATE NEBULA_DIAG_REPORTS=1)
     # The report's seal (diag_seal.cpp): BoringSSL's HPKE.
     target_link_libraries(main PRIVATE nebula_bssl_crypto)
@@ -406,7 +523,7 @@ endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
     # The update check and install of the home screen (runtime/include/galaxy/update.h): libcurl is opened at run time.
     target_sources(main PRIVATE ${rt}/update/update.cpp ${rt}/update/update_crypto.cpp ${rt}/update/update_transport_curl.cpp
-        ${rt}/update/update_install_linux.cpp ${rt}/update/update_probe_posix.cpp)
+        ${rt}/update/update_install_linux.cpp ${rt}/update/update_probe_posix.cpp ${rt}/vendor_download.cpp)
     target_compile_definitions(main PRIVATE NEBULA_UPDATE_CHECK=1)
     target_compile_definitions(galaxy_render_vk PRIVATE NEBULA_UPDATE_CHECK=1)  # the settings' UPDATES rows
     target_link_libraries(main PRIVATE ${CMAKE_DL_LIBS})
@@ -417,7 +534,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     # macOS: NSURLSession for the check, the signed app bundle replaced in place (update_install_macos.mm).
     target_sources(main PRIVATE ${rt}/update/update.cpp ${rt}/update/update_crypto.cpp ${rt}/update/update_transport_apple.mm
-        ${rt}/update/update_install_macos.mm ${rt}/update/update_probe_posix.cpp)
+        ${rt}/update/update_install_macos.mm ${rt}/update/update_probe_posix.cpp ${rt}/vendor_download.cpp)
     target_compile_definitions(main PRIVATE NEBULA_UPDATE_CHECK=1)
     target_compile_definitions(galaxy_render_vk PRIVATE NEBULA_UPDATE_CHECK=1)
     target_link_libraries(main PRIVATE "-framework Security" "-framework CFNetwork")

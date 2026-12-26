@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // TextureStore's Vulkan side (gpu_texture_backend.h): image views by srv_index, mapped staging buffers, RGBA8 images and
 // the recorded upload of their levels.
@@ -96,6 +97,8 @@ public:
         return texture != nullptr && (texture->usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT) != 0u;
     }
     [[nodiscard]] static bool supports_bc1();
+    // textureCompressionBC holds BC1 to BC7 together.
+    [[nodiscard]] static bool supports_bc7();
     [[nodiscard]] static bool supports_astc4x4();
     // R5G6B5 sampled with linear filtering and written by copies (Vulkan 1.0's mandatory formats hold it; asked anyway).
     [[nodiscard]] static bool supports_rgb565();

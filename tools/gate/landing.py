@@ -489,9 +489,28 @@ class Prepared:
         self.order, self.tips, self.conflicts, self.empty = [], {}, {}, []
 
 
+def add_what_merges_hold(repo, tree, branch, base, before, sha):
+    """The replay takes a branch's commits one by one and leaves out its merge commits, and with them whatever only a merge
+    holds (a conflict's resolution, a change made while merging). The tree of the branch merged onto `before` is what main
+    should hold: where the replayed one differs, one commit makes it that. '' when the two agree, or why they cannot be
+    compared."""
+    r = repo.run(tree, "merge-tree", "--write-tree", "--no-messages", "--name-only", "--merge-base=" + base, before, sha)
+    if r.returncode != 0:
+        files = r.stdout.split("\n")[1:]
+        return "it has merge commits and does not merge on main: %s" % (", ".join(f for f in files if f) or r.stderr.strip()[-200:])
+    want = r.stdout.split()[0]
+    if want == repo.out(tree, "rev-parse", "HEAD^{tree}"):
+        return ""
+    made = repo.run(tree, "commit-tree", want, "-p", "HEAD", "-m", "%s: what its merge commits hold" % branch)
+    if made.returncode != 0 or not repo.ok(tree, "reset", "--hard", "-q", made.stdout.strip()):
+        return "what its merge commits hold could not be committed: %s" % made.stderr.strip()[-200:]
+    return ""
+
+
 def prepare(repo, tree, branches, main_ref=MAIN_REF, temp=TEMP_BRANCH, resolve=None, fetch=True, landed=None):
     """Starts the temporary branch at main and replays each branch's own commits on top, in order. A branch that does not
-    apply is undone and left out (the files are named); a branch with no commit of its own is already on main. A batch branch's
+    apply is undone and left out (the files are named); a branch with no commit of its own is already on main. A branch with
+    merge commits lands the tree it has merged (add_what_merges_hold). A batch branch's
     own commits are those after its `Own-base`; one that needs a branch which is not on the temporary branch and for which
     `landed(name)` is not true is left out as held."""
     tree = pathlib.Path(tree)
@@ -523,7 +542,8 @@ def prepare(repo, tree, branches, main_ref=MAIN_REF, temp=TEMP_BRANCH, resolve=N
         if not base:
             out.conflicts[b] = "the branch has no merge base with %s" % main_ref
             continue
-        if not commits:
+        merges = repo.out(tree, "rev-list", "--merges", "%s..%s" % (base, sha)).split()
+        if not commits and not merges:
             out.empty.append(b)
             continue
         before = repo.out(tree, "rev-parse", "HEAD")
@@ -541,8 +561,15 @@ def prepare(repo, tree, branches, main_ref=MAIN_REF, temp=TEMP_BRANCH, resolve=N
                 repo.run(tree, "cherry-pick", "--abort")
                 repo.run(tree, "reset", "--hard", "-q", before)
                 break
+        if merges and not bad:
+            bad = add_what_merges_hold(repo, tree, b, base, before, sha)
+            if bad:
+                repo.run(tree, "reset", "--hard", "-q", before)
         if bad:
             out.conflicts[b] = bad
+            continue
+        if not commits and repo.out(tree, "rev-parse", "HEAD") == before:
+            out.empty.append(b)
             continue
         out.order.append(b)
         out.tips[b] = repo.out(tree, "rev-parse", "HEAD")
@@ -572,23 +599,25 @@ ADVISORY_END = "advisory, blocks nothing"
 
 
 def not_failure(message):
-    """Whether a KIND line's message says its result does not count: a note (known, set aside, the owed tablet), or the line of a
+    """Whether a KIND line's message says its result does not count: a note (known, report only, the owed tablet, a first
+    play that judged nothing), or the line of a
     GitHub job that is advisory and ended red twice (tools/gate/github_rule.py)."""
     if message.endswith(ADVISORY_END):
         return True
-    return message.endswith("]") and any(message.rpartition(" [")[2].startswith(n) for n in ("known (", "set aside", "owed"))
+    return message.endswith("]") and any(message.rpartition(" [")[2].startswith(n) for n in (
+        "known (", "report only", "owed", kinds.PLAYED_AGAIN, kinds.SLOW_ONCE))
 
 
 def failures_of_lines(lines):
-    """[(check, kind, message)] of the KIND lines that count as a failure of their kind: kind fail, worse, tool or env, not the
-    ones a note marks as not counting (known, set aside, owed)."""
+    """[(check, kind, message)] of the KIND lines that count as a failure of their kind: kind fail, worse, flake, tool, env or main, not
+    the ones a note marks as not counting (known, report only, owed)."""
     out = []
     for line in lines:
         parsed = kinds.parse_kind_line(line)
         if parsed is None:
             continue
         kind, check, test, message = parsed
-        if kind not in ("fail", "worse", "tool", "env"):
+        if kind not in kinds.FAILS + kinds.NOT_JUDGED:
             continue
         if not_failure(message):
             continue
@@ -688,9 +717,10 @@ class Landing:
     def run_only_queue(self):
         """`land --queue`: run what waits and take nothing new. The exit code is the worst of the branches it ran."""
         if not self.runner.try_take("landing runner"):
+            # Nothing was judged here: the word and the code are those of a run that judged nothing, never a pass (D-48).
             self.say("gate.py: a queue runner is alive (%s): it runs what waits" % self.runner.holder()[0])
-            self.say(kinds.verdict_line("pass"))
-            return EXIT_LANDED
+            self.say(kinds.verdict_line("not-judged"))
+            return EXIT_NOT_JUDGED
         self.ran = []
         try:
             self.queue.recover()
@@ -943,7 +973,7 @@ class Landing:
         """A branch named as at fault: its row, and its signature in the store of the same failure three times."""
         # A `worse` result (the speed measure) counts as a fail; its signature is the check and the worse figures' names, never
         # their values (kinds.worse_names), so the same figures worse three times are the same failure three times.
-        found = [(c, m) for c, k, m in (result.failures or failures_of_lines(result.lines)) if k in ("fail", "FAIL", "worse", "WORSE")]
+        found = [(c, m) for c, k, m in (result.failures or failures_of_lines(result.lines)) if str(k).lower() in kinds.FAILS]
         counted = [(c, "FAIL", kinds.worse_names(m) if m.startswith("worse: ") else m) for c, m in found]
         first = counted[0] if counted else ("landing", "FAIL", result.why or "the checks failed")
         note = "%s: %s" % ((found[0][0], found[0][1]) if found else (first[0], first[2]))

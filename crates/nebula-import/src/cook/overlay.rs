@@ -8,7 +8,7 @@ use super::patch::Fact;
 use super::{archive, audio_data, cook_entry, cooks, place, store, Stats, StoreItem, ALIGN};
 use anyhow::{bail, Context, Result};
 use luma_validate::Finding;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -602,25 +602,52 @@ fn write_overlay_locked(game_id: &str, changes: &[Change], patches: &PlanPatches
     if let Some(bytes) = base.and_then(|base| store::read_file(base, WAVE_LAYOUT).ok()) {
         waves = audio_data::parse_layout_text(&String::from_utf8_lossy(&bytes)).context("the game's wave layout")?;
     }
-    for change in changes.iter().filter(|c| is_sound_archive(&c.path)) {
-        let _budget = super::budget::scope(super::budget::MOD_FILE);
-        let bytes = super::budget::read(&change.source)?;
-        waves = audio_data::wave_layout(&bytes).context("the mod's sound archive")?;
-    }
     let mut placed = Vec::new();
     let mut failed = Vec::new();
+    let mut refused = |change: &Change, error: &anyhow::Error| {
+        if let Some(finding) = super::refuse::refusal_of(error) {
+            super::refuse::record(super::refuse::CookFact::Refused { path: change.path.clone(), source: change.path.clone(), finding: finding.clone() });
+        }
+        failed.push((change.path.clone(), format!("{error:#}")));
+    };
+    // One whose wave systems do not read is left out as any other file that cannot be cooked: the game's own sounds stand, and the files of
+    // every other mod (C-07).
+    let mut no_waves = std::collections::HashSet::new();
+    for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.merge && is_sound_archive(&c.path)) {
+        let _budget = super::budget::scope(super::budget::MOD_FILE);
+        match super::budget::read(&change.source).and_then(|bytes| mod_wave_layout(&bytes)) {
+            Ok(own) => waves = own,
+            Err(error) => {
+                refused(change, &error);
+                no_waves.insert(i);
+            }
+        }
+    }
+    // The packs' own ray-tracing tables, in the plan's order (the later layer stands), read before any model cooks
+    // (pack_tables.rs). A table with a fault is left out whole here; apply_merges says why (run_merges reads it the same way).
+    let mut tables = super::pack_tables::PackTables::default();
+    for change in changes.iter().filter(|c| c.merge) {
+        let Some(kind) = super::pack_tables::kind_of(&change.path) else { continue };
+        let _budget = super::budget::scope(super::budget::MOD_FILE);
+        if let Ok(text) = pack_table_text(change) {
+            let _ = tables.add(kind, &change.path, &text);
+        }
+    }
+    let _tables = super::pack_tables::scope(tables);
     // Two of the files may be one place in the game under two names (StageData/X.arc and StageData/S/X.arc, or two
     // mods' cases): the later one stands, the other is named, and the rest of the store is still written.
     let mut last_of: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, change) in changes.iter().enumerate().filter(|(_, c)| !c.merge) {
+    let usable = |(i, c): &(usize, &Change)| !c.merge && !no_waves.contains(i);
+    for (i, change) in changes.iter().enumerate().filter(usable) {
         last_of.insert(store::store_path(change.path.trim_start_matches('/')).to_ascii_lowercase(), i);
     }
     let progress = PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for (done, change) in changes.iter().enumerate().filter(|(_, c)| !c.merge) {
+    let mut owner: Vec<usize> = Vec::new(); // the change each placed entry came of
+    for (done, change) in changes.iter().enumerate().filter(usable) {
         let key = store::store_path(change.path.trim_start_matches('/')).to_ascii_lowercase();
         if last_of.get(&key) != Some(&done) {
             let later = &changes[last_of[&key]].path;
-            failed.push((change.path.clone(), format!("the same file of the game as {later}, which is used instead")));
+            refused(change, &anyhow::anyhow!("the same file of the game as {later}, which is used instead"));
             continue;
         }
         if let Some(file) = &progress {
@@ -639,30 +666,49 @@ fn write_overlay_locked(game_id: &str, changes: &[Change], patches: &PlanPatches
                 for (path, items) in files {
                     placed.extend(place(&mut pak, &mut at, &path, items, stats)?);
                 }
+                owner.resize(placed.len(), done);
             }
-            Err(error) => {
-                if let Some(finding) = super::refuse::refusal_of(&error) {
-                    super::refuse::record(super::refuse::CookFact::Refused { path: change.path.clone(), source: change.path.clone(), finding: finding.clone() });
-                }
-                failed.push((change.path.clone(), format!("{error:#}")));
-            }
+            Err(error) => refused(change, &error),
         }
         // What was said of the file, cooked or not (a refused file's notes say what came before).
         for finding in super::refuse::take_notes() {
             super::refuse::record(super::refuse::CookFact::Noted { path: change.path.clone(), source: change.path.clone(), finding });
         }
     }
+    // Two files of different names may still hold one file of the game (a whole archive and one file of it): the later one
+    // stands here too, and the store is written. The other is named.
+    let mut last: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, entry) in placed.iter().enumerate().filter(|(_, entry)| !entry.folder) {
+        last.insert(store::place_key(&entry.path), i);
+    }
+    let winner = |entry: &store::Placed| last.get(&store::place_key(&entry.path)).copied();
+    let stands = |i: usize, entry: &store::Placed| entry.folder || winner(entry) == Some(i);
+    let mut lost: BTreeMap<usize, usize> = BTreeMap::new(); // a change that lost a file, and one that took it
+    for (i, entry) in placed.iter().enumerate().filter(|(i, entry)| !stands(*i, entry)) {
+        if let Some(later) = winner(entry) {
+            lost.entry(owner[i]).or_insert(owner[later]);
+        }
+    }
+    for (&loser, &later) in &lost {
+        let partly = placed.iter().enumerate().any(|(i, entry)| !entry.folder && owner[i] == loser && stands(i, entry));
+        let what = if partly { "one of its files is " } else { "" };
+        refused(&changes[loser], &anyhow::anyhow!("{what}the same file of the game as {}, which is used instead", changes[later].path));
+    }
+    if !lost.is_empty() {
+        let kept: Vec<bool> = placed.iter().enumerate().map(|(i, entry)| stands(i, entry)).collect();
+        let mut kept = kept.into_iter();
+        placed.retain(|_| kept.next().unwrap_or(true));
+    }
     apply_merges(changes, base, &mut pak, &temporary, &mut at, &mut placed, &mut failed, stats)?;
     let patches = effect_table_patches(patches, base, &mut pak, &temporary, &placed, &mut failed)?;
     apply_patches(&patches, base, &mut pak, &temporary, &mut at, &mut placed, &mut failed, facts, stats)?;
     complete_archives(changes, base, &mut pak, &mut at, &mut placed, &mut failed, stats)?;
-    if placed.is_empty() {
+    // Mods with no file for the store (texture pictures, the tables ray tracing reads while it cooks) make an empty one: the cook is done, and the
+    // next start finds it made (C-06).
+    if placed.is_empty() && !failed.is_empty() {
         let _ = fs::remove_file(&temporary);
         // Nothing is written beside the store now, so each file's reason goes with the error.
         let why: Vec<String> = failed.iter().map(|(path, reason)| format!("{path}: {reason}")).collect();
-        if why.is_empty() {
-            bail!("no file of the mods could be used");
-        }
         bail!("no file of the mods could be used: {}", why.join("; "));
     }
     let mut id = [0u8; 8];
@@ -672,7 +718,16 @@ fn write_overlay_locked(game_id: &str, changes: &[Change], patches: &PlanPatches
     pak.sync_all().context("the mods' store cannot be flushed to storage")?;
     drop(pak);
     fs::rename(&temporary, output).with_context(|| format!("{} cannot be replaced", output.display()))?;
+    crate::destination::flush_folder_of(output);
     Ok(failed)
+}
+
+/// A pack's ray-tracing table (RtMaterials, RtGlow, RtWater) as text, its bytes and its rows charged to the budget of the
+/// mod's file in hand.
+fn pack_table_text(change: &Change) -> Result<String> {
+    let text = String::from_utf8(super::budget::read(&change.source)?).with_context(|| format!("{} is not text", change.path))?;
+    super::budget::items(text.lines().count() as u64)?;
+    Ok(text)
 }
 
 /// What a merged file holds so far: a mod's file of that name in this store, else the game's.
@@ -753,8 +808,7 @@ fn run_merges<'c>(changes: &'c [Change], start: &mut dyn FnMut(&str) -> Result<V
     let mut outcomes = Vec::new();
     for change in merges {
         super::refuse::take_notes();
-        // One budget a merge: its file read, its rows (a table's, a message file's; ray tracing's Rt*.tsv when their
-        // merge comes back) and what it makes.
+        // One budget a merge: its file read, its rows (a table's, a message file's) and what it makes.
         let _budget = super::budget::scope(super::budget::MOD_FILE);
         let result = (|| -> Result<()> {
             // What merge/ may hold is the validator's one list (L309): the branches below take each kind it allows.
@@ -762,9 +816,36 @@ fn run_merges<'c>(changes: &'c [Change], start: &mut dyn FnMut(&str) -> Result<V
             if !luma_validate::mergeable(&path) {
                 bail!("only tables (.json; the lighting tables NebulaData/Rt*.tsv), messages (message.bmg.json, messages.json) and particles (.jpc, .jpc.json) can be added to");
             }
-            // A table of the shelved ray tracing: not read, written nowhere, said.
             if luma_validate::IGNORED_TABLES.contains(&path.as_str()) {
-                super::refuse::note("Cook.RayData", &[]);
+                use super::pack_tables::Kind;
+                let kind = super::pack_tables::kind_of(&path).context("the table is not one of ray tracing's the cook reads")?;
+                let table = match kind {
+                    Kind::Stages => super::rt_data::Table::Stages,
+                    Kind::Effects => super::rt_data::Table::Effects,
+                    // A pack's table that classes its models (RtMaterials, RtGlow, RtWater): write_overlay read it before
+                    // its models cooked and it is no file of the store; a fault in it (write_overlay left it out) is
+                    // refused here, naming its file and line.
+                    _ => {
+                        super::pack_tables::PackTables::default().add(kind, &change.path, &pack_table_text(change)?)?;
+                        return Ok(());
+                    }
+                };
+                // A pack's stage or effect rows go over the table the pak holds (an earlier layer's, else the game's, else
+                // the cooker's own) and the whole table is written at its place: the renderer reads one row a stage and
+                // an effect, so it needs no layers of its own. A fault refuses the pack's table whole.
+                let key = place_of(table.path());
+                let current = match merged.get(&key) {
+                    Some(current) => current.clone(),
+                    None => match start(table.path()) {
+                        Ok(bytes) => bytes,
+                        Err(_) => table.shipped_bytes()?,
+                    },
+                };
+                let current = String::from_utf8(current).with_context(|| format!("the game's {} is not text", table.path()))?;
+                let pack = super::pack_tables::one_reader(kind, &change.path, &pack_table_text(change)?)?;
+                let text = super::rt_data::merge(table, &current, &pack, &change.path)?;
+                cased.insert(key.clone(), table.path().to_string());
+                merged.insert(key, text.into_bytes());
                 return Ok(());
             }
             let bytes = super::budget::read(&change.source)?;
@@ -879,16 +960,22 @@ fn apply_merges(changes: &[Change], base: Option<&Path>, pak: &mut File, tempora
         }
     }
     apply_effects(changes, base, pak, temporary, placed, &mut merged, &mut cased, failed)?;
-    // The cased path a mod's file or the first merge used.
+    // The cased path a mod's file or the first merge used. One walk over the files for all the merges (C-09).
+    let mut named: HashMap<String, String> = HashMap::new();
+    placed.retain(|p| {
+        let key = store::place_key(&p.path);
+        let replaced = merged.contains_key(&key);
+        if replaced {
+            named.entry(key).or_insert_with(|| p.path.clone());
+        }
+        !replaced
+    });
+    for change in changes.iter().filter(|c| c.merge) {
+        let path = change.path.trim_end_matches(".json");
+        named.entry(store::place_key(path)).or_insert_with(|| path.to_string());
+    }
     for (key, bytes) in merged {
-        let path = placed
-            .iter()
-            .find(|p| store::same_path(&p.path, &key))
-            .map(|p| p.path.clone())
-            .or_else(|| changes.iter().filter(|c| c.merge).map(|c| c.path.trim_end_matches(".json").to_string()).find(|p| store::same_path(p, &key)))
-            .or_else(|| cased.get(&key).cloned())
-            .unwrap_or(key);
-        placed.retain(|p| !store::same_path(&p.path, &path));
+        let path = named.remove(&key).or_else(|| cased.get(&key).cloned()).unwrap_or(key);
         placed.extend(place(pak, at, &path, vec![StoreItem { path: String::new(), order: 0, bytes: Some(bytes) }], stats)?);
     }
     Ok(())
@@ -1023,7 +1110,9 @@ fn complete_archives(changes: &[Change], base: Option<&Path>, pak: &mut File, at
     let whole: std::collections::BTreeSet<String> =
         changes.iter().filter(|c| !c.merge && c.path.to_ascii_lowercase().ends_with(".arc")).map(|c| c.path.to_ascii_lowercase()).collect();
     let mut partial = BTreeMap::new();
+    let mut held = std::collections::HashSet::with_capacity(placed.len());
     for item in placed.iter() {
+        held.insert(store::place_key(&item.path));
         if let Some(archive) = archive_of(&item.path) {
             if !whole.contains(&archive.to_ascii_lowercase()) {
                 partial.entry(archive.to_ascii_lowercase()).or_insert_with(|| archive.to_string());
@@ -1039,7 +1128,7 @@ fn complete_archives(changes: &[Change], base: Option<&Path>, pak: &mut File, at
         let Ok(members) = store::read_folder(base, &archive) else { continue };
         for (relative, bytes) in members {
             let path = format!("{archive}/{relative}");
-            if !placed.iter().any(|p| store::same_path(&p.path, &path)) {
+            if held.insert(store::place_key(&path)) {
                 placed.extend(place(pak, at, &path, vec![StoreItem { path: String::new(), order: 0, bytes: Some(bytes) }], stats)?);
             }
         }
@@ -1168,39 +1257,222 @@ fn cook_plan_inner(plan: &Path, output: &Path, facts: &mut Vec<Fact>) -> Result<
 mod tests {
     use super::*;
 
-    /// A pack that still carries the shelved ray tracing's tables (merge/NebulaData/Rt*.tsv, RtStages and RtEffects
-    /// among them) loads with them ignored: each is taken whatever it holds, even when its file cannot be read, said
-    /// once (Cook.RayData) and written nowhere.
+    /// The game's store of a test: the shipped RtStages and RtEffects as the cook writes them (rt_data.rs).
+    fn store_with_rt_tables(dir: &Path) -> PathBuf {
+        use super::super::rt_data::Table;
+        let (stages, effects) = (Table::Stages.shipped_bytes().unwrap(), Table::Effects.shipped_bytes().unwrap());
+        game_store(dir, &[(Table::Stages.path(), &stages), (Table::Effects.path(), &effects)])
+    }
+
+    /// A pack's cook of `tables` (file name, text) in the plan's order, with the model data/metre.gltf beside them (a
+    /// pack always has a file the tables are not): the store it wrote and what the cook left out and why. `base`: the
+    /// game's store, or none.
+    fn cooked_rt_tables(base: Option<&Path>, tables: &[(&str, &str)], dir: &Path) -> (PathBuf, Vec<(String, String)>) {
+        let _reading = super::super::refuse::reading();
+        let model = dir.join("Metre.gltf");
+        fs::write(&model, include_bytes!("../../data/metre.gltf")).unwrap();
+        let mut changes = vec![Change { path: "Luma/pack.mod/Metre.gltf".into(), source: model, merge: false }];
+        for (n, (name, text)) in tables.iter().enumerate() {
+            let source = dir.join(format!("{n}.tsv"));
+            fs::write(&source, text).unwrap();
+            changes.push(Change { path: format!("NebulaData/{name}"), source, merge: true });
+        }
+        let out = dir.join("pack.pak");
+        let failed = write_overlay("RMGE01", &changes, &PlanPatches::default(), base, &out, &mut Vec::new(), &mut Stats::default()).unwrap();
+        (out, failed)
+    }
+
+    /// A pack's RtStages and RtEffects rows are laid over the game's tables, and the whole table is written in the
+    /// pack's store where the renderer reads it: its row changes a stage's water clearness and an effect's luminance, an
+    /// empty cell keeps the value below, the later layer stands, a row it adds is added, and every other line is the
+    /// game's byte for byte.
     #[test]
-    fn a_packs_ray_tables_load_ignored() {
+    fn a_packs_stage_and_effect_rows_are_written_laid_over_the_games_tables() {
+        use super::super::rt_data::{parse, Table};
+        let dir = tempfile::tempdir().unwrap();
+        let base = store_with_rt_tables(dir.path());
+        let (stages, effects) = (Table::Stages.shipped(), Table::Effects.shipped());
+        let (out, failed) = cooked_rt_tables(
+            Some(&base),
+            &[
+                ("RtStages.tsv", "stage\twater clear\nSurfingLv1Galaxy\t900\nOceanRingGalaxy\t800\n"),
+                ("RtEffects.tsv", "effect\tluminance\n2PGlowActiveLoop00\t450\nMySpark\t90\n"),
+                ("rtstages.tsv", "stage\twater clear\tair\nSurfingLv1Galaxy\t1200\t\nMyGalaxy\t60\t0.002\n"),
+            ],
+            dir.path(),
+        );
+        assert!(failed.is_empty(), "{failed:?}");
+        let stages_out = String::from_utf8(store::read_file(&out, "NebulaData/RtStages.tsv").unwrap()).unwrap();
+        let table = parse(Table::Stages, &stages_out, "the pack's", false).unwrap();
+        let cell = |name: &str, column: &str| table.cell(table.find(name).unwrap(), column).to_string();
+        assert_eq!(cell("SurfingLv1Galaxy", "water clear"), "1200", "the later layer stands over the earlier");
+        assert_eq!(cell("SurfingLv1Galaxy", "air"), "0.0000015", "its empty cell keeps the game's value");
+        assert_eq!(cell("OceanRingGalaxy", "water clear"), "800", "the earlier layer's row stands where the later has none");
+        assert_eq!((cell("MyGalaxy", "water clear"), cell("MyGalaxy", "air")), ("60".to_string(), "0.002".to_string()), "a new stage");
+        // Every other line is the game's: three lines changed, one added.
+        let was: Vec<&str> = stages.lines().collect();
+        let now: Vec<&str> = stages_out.lines().collect();
+        assert_eq!(now.len(), was.len() + 1);
+        assert_eq!(now.iter().zip(&was).filter(|(a, b)| a != b).count(), 2, "the two stages the pack changed");
+        let effects_out = String::from_utf8(store::read_file(&out, "NebulaData/RtEffects.tsv").unwrap()).unwrap();
+        let table = parse(Table::Effects, &effects_out, "the pack's", false).unwrap();
+        let cell = |name: &str, column: &str| table.cell(table.find(name).unwrap(), column).to_string();
+        assert_eq!((cell("2PGlowActiveLoop00", "luminance"), cell("2PGlowActiveLoop00", "class")), ("450".to_string(), "glow or lamp".to_string()));
+        assert_eq!(cell("MySpark", "luminance"), "90");
+        let (was, now): (Vec<&str>, Vec<&str>) = (effects.lines().collect(), effects_out.lines().collect());
+        assert_eq!(now.len(), was.len() + 1);
+        assert_eq!(now.iter().zip(&was).filter(|(a, b)| a != b).count(), 1);
+        // Without the game's store the cooker's own tables are the ones the rows go over.
+        let none = tempfile::tempdir().unwrap();
+        let (alone, failed) = cooked_rt_tables(None, &[("RtStages.tsv", "stage\twater clear\nSurfingLv1Galaxy\t900\n")], none.path());
+        assert!(failed.is_empty(), "{failed:?}");
+        let text = String::from_utf8(store::read_file(&alone, "NebulaData/RtStages.tsv").unwrap()).unwrap();
+        assert!(text.contains("\nSurfingLv1Galaxy\tauto\t1\t0.0175\t1\t1\t0.0000015\t1 1 1\t900\t\t\tair 0.0000015: Loopdeeloop"), "{text}");
+    }
+
+    /// A pack without the tables writes neither (the game's stay as they are, the renderer reads them from the game's
+    /// store); a table with a fault is left out whole and named by its file and line, the other table still applies.
+    #[test]
+    fn a_pack_without_the_tables_leaves_them_as_shipped_and_a_bad_row_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = store_with_rt_tables(dir.path());
+        let (out, failed) = cooked_rt_tables(Some(&base), &[], dir.path());
+        assert!(failed.is_empty(), "{failed:?}");
+        for path in ["NebulaData/RtStages.tsv", "NebulaData/RtEffects.tsv"] {
+            assert!(store::read_file(&out, path).is_err(), "{path} is the game's alone");
+        }
+        let bad = tempfile::tempdir().unwrap();
+        let base = store_with_rt_tables(bad.path());
+        let (out, failed) = cooked_rt_tables(
+            Some(&base),
+            &[("RtStages.tsv", "stage\twater clear\nSurfingLv1Galaxy\t900\nOceanRingGalaxy\tclear\n"), ("RtEffects.tsv", "effect\tluminance\nMySpark\t90\n")],
+            bad.path(),
+        );
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "merge/NebulaData/RtStages.tsv");
+        assert!(failed[0].1.contains("NebulaData/RtStages.tsv line 3 (OceanRingGalaxy): water_clear \"clear\" is not a number"), "{}", failed[0].1);
+        assert!(store::read_file(&out, "NebulaData/RtStages.tsv").is_err(), "a table with a fault writes nothing, its good row too");
+        assert!(store::read_file(&out, "NebulaData/RtEffects.tsv").is_ok());
+    }
+
+    /// What `check_merges` says of each of `tables` (file name, text): None when it is applied (nothing said), else its refusal's
+    /// words.
+    fn checked_tables(tables: &[(&str, &str)]) -> Vec<Option<String>> {
         let _reading = super::super::refuse::reading();
         let dir = tempfile::tempdir().unwrap();
-        let table = |name: &str, text: Option<&str>| {
-            let source = dir.path().join(name);
-            if let Some(text) = text {
+        let base = things_store(dir.path());
+        let changes: Vec<Change> = tables
+            .iter()
+            .enumerate()
+            .map(|(n, (name, text))| {
+                let source = dir.path().join(format!("{n}.tsv"));
                 fs::write(&source, text).unwrap();
-            }
-            Change { path: format!("NebulaData/{name}"), source, merge: true }
-        };
-        let changes = vec![
-            table("RtStages.tsv", Some("stage\tsun gain\nBattleShipGalaxy\t2\n")),
-            table("RtEffects.tsv", Some("effect\tluminance\nSpark\t3\n")),
-            table("RtMaterials.tsv", Some("model\tmaterial\tsparkle\nkuribo\tbody\t1\n")),
-            table("RtWater.tsv", Some("model\nsea\n")),
-            table("RtGlow.tsv", Some("kuribo\town\tbright\n")),
-            table("rtstages.tsv", Some("not a table")),
-            table("RtEffects.tsv", None),
-        ];
-        let mut start = |path: &str| -> Result<Vec<u8>> { bail!("{path} is not read") };
-        let (mut merged, mut cased) = (BTreeMap::new(), BTreeMap::new());
-        let outcomes = run_merges(&changes, &mut start, &|_| false, &mut merged, &mut cased, &mut Stats::default());
+                Change { path: format!("NebulaData/{name}"), source, merge: true }
+            })
+            .collect();
+        let outcomes = check_merges(&changes, &base);
         assert_eq!(outcomes.len(), changes.len());
-        for (change, outcome) in &outcomes {
-            let MergeOutcome::Applied(notes) = outcome else { panic!("{} refused", change.path) };
-            let said: Vec<bool> = notes.iter().map(|f| f.args.first().is_some_and(|(_, a)| *a == luma_validate::Arg::Phrase("Cook.RayData"))).collect();
-            assert_eq!(said, [true], "{}", change.path);
+        outcomes
+            .iter()
+            .map(|(_, outcome)| match outcome {
+                MergeOutcome::Refused(finding) => Some(luma_validate::reason(finding, "UsEnglish")),
+                MergeOutcome::Applied(notes) => {
+                    assert!(notes.is_empty(), "a table that is read says nothing: {notes:?}");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// The check before a pack reads a pack's RtMaterials, RtGlow, RtWater, RtStages and RtEffects as the cook does: a
+    /// good table is no refusal and says nothing, a bad one is refused whole naming its file (as the pack names it) and the line.
+    #[test]
+    fn the_check_refuses_a_packs_ray_table_with_a_fault_naming_its_file_and_line() {
+        let said = checked_tables(&[
+            ("RtMaterials.tsv", "# kuribo\nmodel\tmaterial\tclass\tdebake\nkuribo\tbody\tgloss\t0.5\n"),
+            ("RtGlow.tsv", "kuribo\town\t40\n"),
+            ("RtWater.tsv", "model\tmaterial\twave_scale\nsea\tWater\t0.5\n"),
+            ("RtMaterials.tsv", "model\tmaterial\tclass\nkuribo\tbody\tgloss\nkuribo\tfoot\tshiny\n"),
+            ("RtMaterials.tsv", "model\tmaterial\tdebake\nkuribo\tbody\t3\n"),
+            ("RtWater.tsv", "model\tmaterial\nsea\tWater\nsea\n"),
+            ("RtGlow.tsv", "kuribo\town\t40\nkuribo\tpink\t40\n"),
+            ("RtStages.tsv", "stage\twater clear\nSurfingLv1Galaxy\t900\n"),
+            ("RtEffects.tsv", "effect\tluminance\n2PGlowActiveLoop00\t450\n"),
+            ("RtStages.tsv", "stage\tsun\nSurfingLv1Galaxy\tmoon\n"),
+            ("RtEffects.tsv", "effect\tclass\tluminance\nMySpark\tsparkle\t1\n"),
+        ]);
+        assert_eq!(said[..3], [None, None, None]);
+        assert_eq!(said[7..9], [None, None], "a pack's stage and effect rows over the game's tables (here the cooker's own)");
+        let has = |at: usize, words: &[&str]| {
+            let text = said[at].as_deref().unwrap_or_else(|| panic!("table {at} was not refused"));
+            assert!(words.iter().all(|w| text.contains(w)), "{text}");
+        };
+        has(3, &["NebulaData/RtMaterials.tsv line 3 (kuribo foot): class \"shiny\""]);
+        has(4, &["NebulaData/RtMaterials.tsv line 2: debake 3 is not between 0 and 1"]);
+        has(5, &["NebulaData/RtWater.tsv line 3: a row needs a model and a material"]);
+        has(6, &["NebulaData/RtGlow.tsv line 2 (kuribo): the colour \"pink\" is not own or three numbers"]);
+        has(9, &["NebulaData/RtStages.tsv line 2 (SurfingLv1Galaxy): sun \"moon\" is not one of auto, object, key, none or three numbers"]);
+        has(10, &["NebulaData/RtEffects.tsv line 2 (MySpark): class \"sparkle\" is not one of"]);
+    }
+
+    /// The first material's record of the model a pack's cook wrote (the conformance model data/metre.gltf, its one
+    /// material `metre`), and what the cook left out and why, for the pack's `tables` (file name, text) in the plan's order.
+    fn cooked_metre(tables: &[(&str, &str)]) -> (Vec<u8>, Vec<(String, String)>) {
+        let _reading = super::super::refuse::reading();
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("Metre.gltf");
+        fs::write(&model, include_bytes!("../../data/metre.gltf")).unwrap();
+        let mut changes = vec![Change { path: "Luma/pack.mod/Metre.gltf".into(), source: model, merge: false }];
+        for (n, (name, text)) in tables.iter().enumerate() {
+            let source = dir.path().join(format!("{n}.tsv"));
+            fs::write(&source, text).unwrap();
+            changes.push(Change { path: format!("NebulaData/{name}"), source, merge: true });
         }
-        assert!(merged.is_empty(), "{:?}", merged.keys());
+        let out = dir.path().join("pack.pak");
+        let failed = write_overlay("RMGE01", &changes, &PlanPatches::default(), None, &out, &mut Vec::new(), &mut Stats::default()).unwrap();
+        let model = store::read_file(&out, "Luma/pack.mod/Metre.arc/Metre.bmd").unwrap();
+        let sections = super::super::model_write::sections(&model).unwrap();
+        let at = super::super::model_write::section(&sections, b"RTMT").unwrap().at as usize;
+        (model[at..at + super::super::rt_measure::RTMT_BYTES].to_vec(), failed)
+    }
+
+    /// A pack's tables are read before its models cook: its own model takes their class, numbers and water bytes, a
+    /// later layer's row stands over an earlier one's (the plan's order), a table with a fault is left out whole and named
+    /// (the other tables of the pack still apply), and a pack without them is cooked as before.
+    #[test]
+    fn a_packs_ray_tables_reach_its_models_when_it_cooks() {
+        use super::super::hit_record::Class;
+        use super::super::rt_measure::{HIT2_TWIN_BACKFACE, HIT_WAVE_SCALE_AT};
+        let float = |r: &[u8], at: usize| f32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+        let (plain, failed) = cooked_metre(&[]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_ne!((plain[0], float(&plain, 12)), (Class::Glass as u8, 1.9), "the model alone is no glass of 1.9");
+        let glass = |ior: f32| format!("model\tmaterial\tclass\tior\nmetre\tmetre\tglass\t{ior}\n");
+        let (record, failed) = cooked_metre(&[("RtMaterials.tsv", &glass(1.9))]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!((record[0], float(&record, 12)), (Class::Glass as u8, 1.9));
+        // Two layers: the later row's ior stands, in either order.
+        let (record, _) = cooked_metre(&[("RtMaterials.tsv", &glass(1.7)), ("RtMaterials.tsv", &glass(1.9))]);
+        assert_eq!(float(&record, 12), 1.9);
+        let (record, _) = cooked_metre(&[("RtMaterials.tsv", &glass(1.9)), ("RtMaterials.tsv", &glass(1.7))]);
+        assert_eq!(float(&record, 12), 1.7);
+        // A water row: the material is water, its twin and wave bytes the row's.
+        let (record, failed) = cooked_metre(&[("RtWater.tsv", "model\tmaterial\ttwin_backface\twave_scale\nMetre\tMetre\t1\t0.5\n")]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!((record[0], record[101] & HIT2_TWIN_BACKFACE, record[HIT_WAVE_SCALE_AT]), (Class::Water as u8, HIT2_TWIN_BACKFACE, 128));
+        // A glow row: a light of 55 candela.
+        let (record, _) = cooked_metre(&[("RtGlow.tsv", "metre\t0 0 1\t55\n")]);
+        assert_eq!([72, 76, 80, 84].map(|at| float(&record, at)), [0.0, 0.0, 1.0, 55.0]);
+        // A table with a fault: left out whole and named; the pack's good table of the same kind still applies.
+        let (record, failed) = cooked_metre(&[
+            ("RtMaterials.tsv", &glass(1.9)),
+            ("RtMaterials.tsv", "model\tmaterial\tclass\nmetre\tmetre\tmetal\nmetre\tmetre\tshiny\n"),
+        ]);
+        assert_eq!(float(&record, 12), 1.9, "the faulty table's good row is not read either");
+        assert_eq!(record[0], Class::Glass as u8);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].0, "merge/NebulaData/RtMaterials.tsv");
+        assert!(failed[0].1.contains("NebulaData/RtMaterials.tsv line 3 (metre metre): class \"shiny\""), "{}", failed[0].1);
     }
 
     /// A game store holding `files` (path, bytes) at their store paths.
@@ -1341,6 +1613,36 @@ mod tests {
         assert_eq!(cook_source("ObjectData/Thing.arc", &at, &arc, None, None).unwrap(), 1);
         let notes = super::super::refuse::said_notes();
         assert_eq!(notes, vec![("Cook.ToolFile", vec![("file", "ObjectData/Thing.arc/a.ini".to_string())])]);
+    }
+
+    #[test]
+    fn two_files_that_end_as_one_game_file_leave_the_later_one_and_say_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let at = dir.path().join(name);
+            std::fs::write(&at, bytes).unwrap();
+            at
+        };
+        let arc = file("whole", &super::super::archive::tests::small_archive());
+        let alone = file("member", b"the member alone");
+        let another = file("other", b"another mod's");
+        let change = |path: &str, source: &Path| Change { path: path.into(), source: source.to_path_buf(), merge: false };
+        let whole = || change("ObjectData/Thing.arc", &arc);
+        let member = || change("ObjectData/Thing.arc/a.bin", &alone);
+        let other = || change("ObjectData/Other.bin", &another);
+        for (order, changes, won, loser, winner) in [
+            ("member later", vec![whole(), member(), other()], &b"the member alone"[..], whole().path, member().path),
+            ("archive later", vec![member(), whole(), other()], &b"aa"[..], member().path, whole().path),
+        ] {
+            let out = dir.path().join("store.pak");
+            let failed = write_overlay("RMGE01", &changes, &PlanPatches::default(), None, &out, &mut Vec::new(), &mut Stats::default()).unwrap();
+            // A whole archive that lost one file says so: the rest of it is used.
+            let part = if order == "member later" { "one of its files is " } else { "" };
+            assert_eq!(failed, [(loser.clone(), format!("{part}the same file of the game as {winner}, which is used instead"))], "{order}");
+            assert_eq!(super::super::store::read_file(&out, "ObjectData/Thing.arc/a.bin").unwrap(), won, "{order}");
+            assert_eq!(super::super::store::read_file(&out, "ObjectData/Thing.arc/sub/b.bin").unwrap(), b"bbb", "{order}");
+            assert_eq!(super::super::store::read_file(&out, "ObjectData/Other.bin").unwrap(), b"another mod's", "{order}");
+        }
     }
 
     #[test]
@@ -1671,6 +1973,76 @@ mod tests {
         let with_base = "RMGE01\nbase\tD:/g/game.pak\nStageData/A.arc\t/m/A.arc\n";
         assert_eq!(plan_base(with_base), Some(PathBuf::from("D:/g/game.pak")));
         assert_eq!(read_plan(with_base).unwrap().1.len(), 1);
+    }
+
+    #[test]
+    fn mods_with_no_file_for_the_store_cook_once() {
+        // A pack of pictures alone: no file to place and nothing wrong. Its store is empty and whole, and no reason is left beside it.
+        let dir = tempfile::tempdir().unwrap();
+        let (plan, out) = (dir.path().join("mods.plan"), dir.path().join("mods.pak"));
+        fs::write(&plan, "RMGE01\n").unwrap();
+        let (_, failed) = cook_plan(&plan, &out).unwrap();
+        assert!(failed.is_empty() && !out.with_extension("why").exists());
+        let bytes = fs::read(&out).unwrap();
+        assert!(bytes.starts_with(store::MAGIC) && store::read_folder(&out, "StageData").is_err());
+    }
+
+    #[test]
+    fn a_damaged_sound_archive_leaves_out_its_own_mod_alone() {
+        let _reading = super::super::refuse::reading();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let at = dir.path().join(name);
+            fs::write(&at, bytes).unwrap();
+            at
+        };
+        let place = |path: &str, source: PathBuf| Change { path: path.into(), source, merge: false };
+        let good = place("StageData/note.txt", file("note", b"hello"));
+        let out = dir.path().join("mods.pak");
+        for cut in [&b"AA_<"[..], b"not an archive", b""] {
+            let changes = [place("AudioRes/SMR.szs", file("cut", cut)), Change { path: good.path.clone(), source: good.source.clone(), merge: false }];
+            let failed = write_overlay("RMGE01", &changes, &PlanPatches::default(), None, &out, &mut Vec::new(), &mut Stats::default()).unwrap();
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert!(failed[0].0 == "AudioRes/SMR.szs" && failed[0].1.contains("the mod's sound archive"), "{failed:?}");
+            assert_eq!(store::read_file(&out, "StageData/note.txt").unwrap(), b"hello");
+            assert!(store::read_file(&out, "AudioRes/SMR").is_err());
+        }
+    }
+
+    #[test]
+    fn a_file_whose_bytes_are_not_what_its_name_says_is_refused() {
+        // The game ends when it loads one (C-08). The rest of the mod stays.
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("x");
+        for name in super::super::MUST_READ {
+            let path = format!("ObjectData/Thing.arc/Thing.{name}");
+            let error = cook_source(&path, &at, &[0u8; 16], None, None).unwrap_err();
+            let (phrase, args) = super::super::refuse::said(&error);
+            assert_eq!((phrase, args), ("Cook.NotItsKind", vec![("file", path), ("ending", name.to_string())]));
+        }
+        let whole = super::super::archive::tests::small_archive();
+        assert_eq!(cook_source("ObjectData/Thing.arc", &at, &whole, None, None).unwrap(), 1);
+        assert_eq!(cook_source("ObjectData/Thing.arc/notes.txt", &at, &[0u8; 16], None, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn one_changed_member_of_a_large_archive_costs_by_its_size() {
+        // Every member was looked for among every member (C-09): the work of twice the members is twice, not four times. Counted, not timed.
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("own");
+        fs::write(&own, b"new").unwrap();
+        let names: Vec<String> = (0..4000).map(|i| format!("ObjectData/Big.arc/m{i}.bin")).collect();
+        let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"old"[..])).collect();
+        let base = game_store(dir.path(), &files);
+        let out = dir.path().join("mods.pak");
+        store::STORE_PATHS.with(|n| n.set(0));
+        write_overlay("RMGE01", &[Change { path: "objectdata/big.arc/M7.bin".into(), source: own, merge: false }], &PlanPatches::default(), Some(&base), &out,
+                      &mut Vec::new(), &mut Stats::default()).unwrap();
+        let asked = store::STORE_PATHS.with(|n| n.get());
+        assert!(asked < 10 * 4000, "{asked} paths read for 4000 members");
+        assert_eq!(store::read_file(&out, "ObjectData/Big/m7.bin").unwrap(), b"new");
+        assert_eq!(store::read_file(&out, "ObjectData/Big/m3999.bin").unwrap(), b"old");
+        assert_eq!(store::read_folder(&out, "ObjectData/Big").unwrap().len(), 4000);
     }
 
     #[test]

@@ -1,6 +1,7 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
-// Imports a mod into the mods folder (mods.h) from a folder or an archive (zip, 7z, RAR 4 and 5, tar and its
-// compressions, read with libarchive).
+// Imports a mod into the mods folder (mods.h) from a folder or an archive (zip, 7z, RAR 4 and 5, read with libarchive;
+// mod_archive_formats.h).
 // - Files are written to a hidden staging folder first and renamed into place only when complete, so a failed or
 //   cancelled import leaves nothing behind.
 // - An archive's single top folder (with only notes beside it) becomes the mod's folder.
@@ -8,7 +9,12 @@
 // - A mod with the same name as an installed one is an update: it replaces it and keeps its settings. If the old
 //   folder can't be moved (on Windows, a program has one of its files open), the update waits as .update-<name> and is
 //   applied at the next start (apply_pending_updates).
-// - Absolute, drive and `..` paths, device names, links, and archives that unpack past the size limits are refused.
+// - Absolute, drive and `..` paths, device names and links are never written: a .luma, a .lumas and any package holding
+//   one is refused, another archive's are left out and named (ImportResult::skipped). Archives that unpack past the size
+//   limits are refused.
+// - A .luma is checked as the player gave it, before anything of it is unpacked, and again as it is placed.
+// - Each file is compared with what was written to it and is on the disk before the mod takes its place, so a full disk
+//   never leaves a short file that counts as imported.
 // - A package (a luma.json) passes the caller's check before it is placed (the validator, as at each start);
 //   refused, nothing is added and the findings say why.
 #pragma once
@@ -48,6 +54,10 @@ struct ImportResult {
     std::uint64_t dolphin_files = 0;
     std::uint64_t dolphin_textures = 0;
     std::uint64_t dolphin_unmatched = 0;
+    // Entries of an archive left out because their name would leave the mod's folder, names a device, or is a link: how
+    // many, and the first kSkippedNamed of them, fit to show.
+    std::uint64_t skipped = 0;
+    std::vector<std::string> skipped_names;
     // A package's check (ImportCheck): whether it ran, refused it, and what it found, in the played language.
     struct Finding {
         bool error = false;
@@ -62,9 +72,20 @@ struct ImportResult {
     std::vector<Finding> findings;
 };
 
-// Checks a package staged for import (`staged`, laid out as a placed mod) under the folder name `id` it will take
-// (an update's: the mod it replaces). Sets result.checked, refused and findings; true lets the import go on.
+// The most entries ImportResult::skipped_names gives by name.
+inline constexpr std::size_t kSkippedNamed = 20u;
+
+// Checks a package to import under the folder name `id` it will take (an update's: the mod it replaces): a .luma as the
+// player gave it, then the package staged (a folder laid out as a placed mod). Sets result.checked, refused and findings;
+// true lets the import go on.
 using ImportCheck = std::function<bool(const std::filesystem::path& staged, const std::string& id, ImportResult& result)>;
+
+namespace detail {
+
+// Tests: called with each file an import wrote, once it is closed (a disk that ran full leaves it short).
+extern void (*g_import_file_closed)(const std::filesystem::path& file);
+
+}  // namespace detail
 
 // True when `path` is an archive the importer can read. Checked by content, so a fake .zip is refused.
 [[nodiscard]] bool is_mod_archive(const std::filesystem::path& path);
@@ -124,6 +145,8 @@ struct ImportPeek {
     std::string id;
     std::string version;
     std::string installed;
+    std::string folder;  // the installed one's folder in mods_folder; empty when none is
+    std::string name;    // its own name, else its id
 };
 [[nodiscard]] ImportPeek peek_import(const std::filesystem::path& source, const std::filesystem::path& mods_folder);
 

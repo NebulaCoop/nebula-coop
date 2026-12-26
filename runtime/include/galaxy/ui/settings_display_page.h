@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "galaxy/ui/settings_model.h"
@@ -21,12 +22,11 @@ struct DisplayPageState {
     std::vector<std::pair<unsigned, unsigned>> window_sizes;
     FrameRateCaps frame_rates;
     bool fullscreen_only = false;
-    bool temporal_upscaling = false;  // a temporal upscaler runs: the HUD draws at the display's resolution
+    bool fast_offered = false;        // the renderer shows the newest picture at the next refresh (RenderFeatureCaps::present_fast)
     bool hdr_offered = false;         // the display is in HDR mode, or Windows turns it on for the game (get_display_hdr)
     bool hdr_display_on = false;      // the display is in HDR mode now
     bool hdr_active = false;          // the swap chain is HDR10 now
     bool hdr_in_use = false;          // the settings in use (not the draft) have HDR on
-    bool hdr_held_sdr = false;        // frame generation keeps the picture SDR
     bool hdr_refused = false;         // Windows keeps HDR off for the display (it refused, or it was turned off outside the game)
     bool ten_bit_offered = false;     // the renderer presents SDR at 10 bits (RenderFeatureCaps::ten_bit_output)
     bool ten_bit_in_use = false;      // the settings in use (not the draft) have 10-BIT OUTPUT on

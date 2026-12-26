@@ -26,15 +26,18 @@ namespace streamline {
 [[nodiscard]] std::wstring default_directory();
 // Before the swap chain exists: loads and initializes Streamline from
 // `directory`. False when it is not installed, not signed or refused (OS,
-// driver); the reason is logged. With `frame_generation` it also loads DLSS
-// Frame Generation and Reflex when their plugins are installed: the swap chain
-// is then Streamline's, and frame generation switches on and off while it runs.
+// driver); the reason is logged. Reflex and PCL load when installed. With
+// `frame_generation` it also loads DLSS Frame Generation when installed: the
+// swap chain is then Streamline's, and frame generation switches on and off
+// while it runs. Without it nothing stands in for the swap chain or queue.
 bool startup(const std::wstring& directory, bool frame_generation = false) noexcept;
 [[nodiscard]] bool active() noexcept;
 // After the device exists: hands it to Streamline. True when DLSS super
 // resolution runs on the adapter.
 bool attach_device(ID3D12Device* device, const LUID& adapter) noexcept;
 [[nodiscard]] bool dlss_supported() noexcept;
+// DLSS Ray Reconstruction (sl.dlss_d, when installed) runs on the adapter.
+[[nodiscard]] bool dlss_rr_supported() noexcept;
 // Streamline's device proxy for creating the command queue, or `device`.
 [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Device> queue_device(ID3D12Device* device) noexcept;
 // Streamline's factory proxy for creating the swap chain (so its presents
@@ -66,8 +69,11 @@ enum class Marker : unsigned {
 };
 [[nodiscard]] unsigned frame_index() noexcept;
 void marker(Marker marker) noexcept;
-// Reflex: waits until the frame's best start (frame generation only).
+// Reflex: the player's mode applied when it changed, then the wait until the frame's best start and the simulation's
+// start, wherever Reflex loaded (on either renderer whenever installed: streamline_plugins.h).
 void reflex_sleep() noexcept;
+// Reflex drives this adapter under the player's mode (Off, On, Boost; A2.1), generating or not: the Graphics page offers it.
+[[nodiscard]] bool latency_ready() noexcept;
 
 // This frame's frame generation inputs: the scene's depth and motion vectors
 // at the render size, in the states they are in on `list` (Streamline copies
@@ -83,10 +89,10 @@ struct FrameGenerationInputs {
 bool tag_frame_generation(const FrameGenerationInputs& in) noexcept;
 void tag_backbuffer_region(ID3D12GraphicsCommandList* list, unsigned left, unsigned top, unsigned width,
                            unsigned height) noexcept;
-// The frame without its 2D layer at the backbuffer's size, in the render-target state until the
-// present (null: none this frame).
+// The frame without its 2D layer at the backbuffer's size, in the render-target state (with `common`,
+// the common state) until the present (null: none this frame).
 void tag_hudless(ID3D12GraphicsCommandList* list, ID3D12Resource* hudless, unsigned width,
-                 unsigned height) noexcept;
+                 unsigned height, bool common = false) noexcept;
 // Before the present: frames to generate after it (0: none; also while the
 // frame carries no tagged scene: menus, loading), or with `dynamic` as many as
 // reach `target_fps` (0: the display's refresh rate). Applied when it changes.
@@ -99,10 +105,13 @@ void set_frame_generation(unsigned generated, bool dynamic = false, float target
 
 // DLSS super resolution for one render/output size. quality: 0 DLAA, 1
 // quality, 2 balanced, 3 performance, 4 ultra performance. Null when DLSS is
-// not available.
+// not available. With `ray_reconstruction` (dlss_rr_supported, the tracer
+// running): DLSS Ray Reconstruction, the tracer's outside denoiser too
+// (rt_denoiser.h), in the same modes.
 [[nodiscard]] std::unique_ptr<TemporalUpscaler> create_dlss_upscaler(
     unsigned render_width, unsigned render_height,
-    unsigned output_width, unsigned output_height, unsigned quality, bool wide = false);  // wide: the colour holds light past white (HDR output's float scene)
+    unsigned output_width, unsigned output_height, unsigned quality, bool ray_reconstruction = false,
+    bool wide = false);  // wide: the colour holds light past white (HDR output's float scene)
 // The narrowest render width DLSS accepts for this quality and output (0: unknown).
 [[nodiscard]] unsigned dlss_min_render_width(unsigned quality, unsigned output_width,
                                              unsigned output_height) noexcept;

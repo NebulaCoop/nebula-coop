@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy
 
@@ -41,7 +42,8 @@ object ModImport {
     @JvmStatic
     private external fun importFile(source: ByteArray, data: ByteArray, pak: ByteArray, language: ByteArray, progress: Progress?): ByteArray
 
-    /** [onProgress] gets the copy's share (0 to 0.5) and then the unpacking's (0.5 to 1). */
+    /** [onProgress] gets the copy's share (0 to 0.5) and then the unpacking's (0.5 to 1). One at a time in the process. */
+    @Synchronized
     fun import(context: Context, uri: Uri, onProgress: (Float) -> Unit): ModImportResult {
         val data = GameFiles.data(context)
         val (shown, size) = nameAndSize(context, uri)

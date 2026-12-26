@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -24,6 +25,10 @@
 #include <vulkan/vulkan_core.h>
 #endif
 
+namespace galaxy::mods {
+struct ModInfo;
+}
+
 namespace galaxy::render::host_window {
 
 #if defined(_WIN32)
@@ -32,9 +37,25 @@ using NativeWindow = HWND;
 using NativeWindow = void*;  // SDL_Window*
 #endif
 
-// The swap chain's size (the client area), set by the renderer at start and on resize.
-extern unsigned backbuffer_width;
-extern unsigned backbuffer_height;
+// One side of the swap chain's size, written by the render thread and read by the game and host threads (PW10): an atomic
+// read as the plain number it was. Not copied: every reader takes the value as it is now.
+class SharedDimension {
+public:
+    constexpr explicit SharedDimension(unsigned value) noexcept : value_(value) {}
+    SharedDimension(const SharedDimension&) = delete;
+    SharedDimension& operator=(const SharedDimension&) = delete;
+    operator unsigned() const noexcept { return value_.load(std::memory_order_acquire); }
+    SharedDimension& operator=(unsigned value) noexcept {
+        value_.store(value, std::memory_order_release);
+        return *this;
+    }
+
+private:
+    std::atomic<unsigned> value_;
+};
+// The swap chain's size (the client area), set by the renderer at start and on resize; any thread reads it.
+extern SharedDimension backbuffer_width;
+extern SharedDimension backbuffer_height;
 // Swap-chain presents per second (any source), for the FRAME RATE row.
 extern std::atomic<double> measured_present_hz;
 // The mouse wheel's turn the game has not taken yet (pointer_wheel in nebula_game_api.h), in 120ths of a notch,
@@ -136,9 +157,16 @@ void note_present_shown(std::int64_t stamp, bool exact) noexcept;
 void native_settings_present();
 // Opens the settings menu on that page (a tab's number), its first row chosen.
 void open_native_settings(unsigned page);
+// A tap on a phone's or tablet's screen while Controller or a Wii Remote mode has nothing in hand (the controller-lost
+// message says so): the input mode becomes the touch controls, applied and saved as the menu's Apply does. False, and nothing
+// changes, while the menu is open (its draft is the player's), an Apply runs, or the touch controls already are the mode.
+bool use_touch_controls();
 // The open page's first row of that label chosen (not a heading), as the arrow keys choose one. False, and nothing
 // changes, when the menu is closed or its page has no such row.
 bool choose_native_settings_row(const std::string& label);
+// The mods the game's start scanned, as mods.ini has them: the MODS page's list the first time it is asked for, so that no
+// page and no question waits for the folder to be read a second time.
+void mods_scanned_at_start(std::vector<galaxy::mods::ModInfo> mods);
 // The settings menu on MODS, whose question then asks about the first mod that is on with code the player hasn't
 // answered for (one imported outside the game: Android's launcher, the mods folder). False, and nothing opens, when
 // none waits.
@@ -177,15 +205,21 @@ void open_folder(const std::filesystem::path& folder);
 [[nodiscard]] bool folders_open() noexcept;
 struct UpscalerCaps {
     bool dlss = false, xess = false, frame_generation = false, frame_generation_dynamic = false, fsr_frame_generation = false;
+    bool dlss_rr = false;  // DLSS Ray Reconstruction (with the tracer and the DLSS upscaler)
     unsigned frame_generation_max = 0, frames_presented = 1;
 };
 [[nodiscard]] UpscalerCaps upscaler_caps() noexcept;
 [[nodiscard]] unsigned dlss_min_width(unsigned quality, unsigned width, unsigned height) noexcept;
+// The files of each part of DLSS, each the pinned one (vendor_download::installed: hashed once for each size and change
+// time). A folder installed before Ray Reconstruction, or with DLSS alone, has upscaling's and not the others'.
 [[nodiscard]] bool dlss_files_present();
+[[nodiscard]] bool dlss_rr_files_present();
 [[nodiscard]] bool xess_files_present();
 [[nodiscard]] bool frame_generation_files_present();
-// DLSS (upscaler 3) or XeSS (upscaler 4) from its maker's release, on a thread of its own.
+// DLSS (upscaler 3) or XeSS (upscaler 4) from its maker's release, on a thread of its own: what the whole package reads
+// (0 where no download is offered), and what a download now still has to read, only the files missing or damaged.
 [[nodiscard]] unsigned vendor_megabytes(unsigned upscaler);
+[[nodiscard]] unsigned vendor_missing_megabytes(unsigned upscaler);
 [[nodiscard]] bool start_vendor_install(unsigned upscaler);
 void cancel_vendor_install();
 enum class VendorInstall { Running, Done, Canceled, Failed };
@@ -212,7 +246,9 @@ void start_again(Restart kind);
 void quit_game() noexcept;
 
 extern std::atomic<bool> rtx_adapter;          // the session's GPU is an NVIDIA RTX (DLSS)
-[[nodiscard]] float upscaler_render_fraction(const RenderConfig& render, unsigned output_width, unsigned output_height);
+// The internal resolution and the scene for an output, as `render` asks and what runs here allows: the one answer the four
+// renderers, the benchmark and the menu size by. `max_dimension`: the device's largest 2D texture.
+[[nodiscard]] SceneExtents scene_extents(const RenderConfig& render, Extent output, unsigned max_dimension);
 void save_native_settings_now();
 
 #if defined(NEBULA_GPU_METAL)

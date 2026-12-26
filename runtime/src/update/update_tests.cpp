@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The update core's rules (update.h) with a stand-in transport and platform: versions and channels, listing selection
 // and malformed answers, notes, SHA-256 and RSA against known vectors, the release key's copy, the check's timing
@@ -6,8 +7,10 @@
 // installed, a replayed older manifest refused, a corrupt download refused). Usage: galaxy_update_tests [key.xml]
 // (installer/release-public-key.xml: the built-in key must be its modulus).
 #include "update_internal.h"
+#include "galaxy/test_files.h"
 #include "galaxy/test_wait.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -123,8 +126,32 @@ public:
         }
         released.notify_all();
     }
+    // A line that breaks: each download gives at most this many bytes, then no answer; after `line_gone` bytes in all, none.
+    std::size_t breaks_after = SIZE_MAX;
+    std::size_t line_gone = SIZE_MAX;
+    std::size_t served = 0;
+    int downloads = 0;
+    int refuses = 0;  // the status every download is answered with; 0 for none
+
     int download(const std::string&, const std::filesystem::path& file, std::uint64_t max_bytes, const std::atomic_bool&,
                  const std::function<void(std::uint64_t)>& progress) override {
+        {
+            std::lock_guard lock(mutex);
+            ++downloads;
+            if (refuses != 0) return refuses;
+            if (breaks_after != SIZE_MAX) {
+                std::error_code none;
+                std::size_t have = std::filesystem::exists(file, none) ? static_cast<std::size_t>(std::filesystem::file_size(file, none)) : 0u;
+                if (have == package.size()) return 416;
+                const std::size_t give = std::min({breaks_after, package.size() - have, line_gone - std::min(line_gone, served)});
+                std::ofstream out(file, std::ios::binary | std::ios::app);
+                out << package.substr(have, give);
+                out.close();
+                served += give;
+                progress(have + give);
+                return have + give == package.size() ? 206 : -1;
+            }
+        }
         std::string bytes;
         {
             std::lock_guard lock(mutex);
@@ -176,6 +203,8 @@ int main(int argc, char** argv) {
               compare_versions("", "0.0.0") < 0,
           "versions: numbers, a release after its betas, beta numbers");
     check(is_beta("2.1.0-beta.3") && is_beta("2.1.0-BETA.3") && !is_beta("2.1.0"), "beta channel by its -beta. label");
+    check(is_beta("2.1.0-rc.1") && is_beta("2.1.0-alpha.1") && !takes("2.0.0", "2.1.0-rc.1") && takes("2.1.0-beta.1", "2.1.0-rc.1"),
+          "any label after the numbers is a pre-release, which a release install is not offered");
     // The 2.0.0 beta (tag v2.0.0-beta.1): a compare of the three numbers alone would call it 2.0.0.
     check(compare_versions("2.0.0", "2.0.0-beta.1") > 0 && compare_versions("2.0.0-beta.1", "2.0.0") < 0 &&
               compare_versions("2.0.0-beta.2", "2.0.0-beta.1") > 0 && compare_versions("2.0.0-beta.1", "1.0.2") > 0 &&
@@ -258,6 +287,7 @@ int main(int argc, char** argv) {
 
     // The service.
     const std::filesystem::path data = std::filesystem::temp_directory_path() / ("nebula-update-tests-" + std::to_string(std::rand()));
+    std::filesystem::remove_all(data);  // what a run that was ended left there
     std::filesystem::create_directories(data);
     detail::set_data_directory_for_tests(data);
     detail::set_transport_for_tests(&g_transport);
@@ -339,6 +369,30 @@ int main(int argc, char** argv) {
     write_cache(data, "{\"checkedUtc\": \"2099-01-01T00:00:00Z\", \"update_check\": false}");
     galaxy::update::begin(installed);
     check(!poll() && g_transport.requests == before_future + 1, "the check turned off offers nothing and asks nothing");
+
+    // Held by another program at the start: not read as the defaults (check on, nothing skipped), and so not written over by
+    // them once the other program has let go.
+    detail::reset_for_tests();
+    write_cache(data, "{\"checkedUtc\": \"2020-01-01T00:00:00Z\", \"update_check\": false, \"skipped\": \"9.9.9-beta.1\"}");
+    bool held_it = false;
+    {
+        const galaxy::test::Held held(data / "update-check.json");
+        held_it = held.ok();
+        if (held_it) {
+            galaxy::update::begin(installed);
+            finish();
+            check(g_transport.requests == before_future + 1 && !check_enabled(), "a held update-check.json is not read as check on");
+        }
+    }
+    if (held_it) {
+        skip("9.9.9-beta.2");
+        const std::string after = galaxy::test::bytes_of(data / "update-check.json");
+        check(after.find("\"update_check\": false") != std::string::npos && after.find("9.9.9-beta.2") != std::string::npos,
+              "what a held update-check.json said is not written over with the defaults");
+    }
+    detail::reset_for_tests();
+    write_cache(data, "{\"checkedUtc\": \"2099-01-01T00:00:00Z\", \"update_check\": false}");
+    galaxy::update::begin(installed);
 
     // The settings: the switch, CHECK NOW and the state they show.
     check(!check_enabled(), "the switch reads update-check.json");
@@ -422,14 +476,127 @@ int main(int argc, char** argv) {
           "a signed manifest of an older version under this release is refused (replay, downgrade)");
     g_transport.manifest = "version=9.9.9-beta.1\nsha256=" + std::string(kPackageSha) + "\nsize=" + std::to_string(kPackage.size()) + "\n" + asset_line;
     g_transport.signature = std::string(kManifestSignature);
+    // I-10: a line that breaks again and again goes on from what came; one that goes for good keeps it for the next try.
+    detail::set_install_waits_for_tests({1u, 1u, 1u});
+    g_installed_package.clear();
+    std::error_code gone;
+    std::filesystem::remove_all(data / "update-staging", gone);
+    g_transport.breaks_after = 5;
+    check(release && start_install(*release) && wait_install() == InstallState::Restart && read_file(g_installed_package) == kPackage,
+          "a line that breaks every five bytes still brings the whole package");
+    check(g_transport.served == kPackage.size(), "and no byte is read twice");
+    g_installed_package.clear();
+    std::filesystem::remove_all(data / "update-staging", gone);
+    g_transport.served = 0;
+    g_transport.line_gone = 12;
+    check(release && start_install(*release) && wait_install() == InstallState::Failed &&
+              install_progress().error.find("the connection broke") != std::string::npos,
+          "a line that goes for good is said as offline, not as a wrong file");
+    check(read_file(data / "update-staging" / "update-9.9.9-beta.1.partial") == kPackage.substr(0, 12), "what came is kept");
+    g_transport.line_gone = SIZE_MAX;
+    check(release && start_install(*release) && wait_install() == InstallState::Restart && g_transport.served == kPackage.size() &&
+              read_file(g_installed_package) == kPackage,
+          "the next try goes on from it");
+    // The server's file ends short of the signed size: a try brings what there is and the next one is told that there is no more.
+    g_installed_package.clear();
+    std::filesystem::remove_all(data / "update-staging", gone);
+    g_transport.package = std::string(kPackage.substr(0, kPackage.size() - 1u));
+    g_transport.breaks_after = kPackage.size();
+    g_transport.served = 0;
+    g_transport.downloads = 0;
+    check(release && start_install(*release) && wait_install() == InstallState::Failed && g_installed_package.empty() &&
+              install_progress().error.find("does not match") != std::string::npos && g_transport.served == 2u * g_transport.package.size(),
+          "a server's file that is shorter than the signed one is a wrong file, after two whole downloads (" +
+              std::to_string(g_transport.downloads) + " tries)");
+    g_transport.package = std::string(kPackage);
+    g_transport.breaks_after = SIZE_MAX;
+    g_installed_package.clear();
+    std::filesystem::remove_all(data / "update-staging", gone);
+    g_transport.refuses = 404;
+    g_transport.downloads = 0;
+    check(release && start_install(*release) && wait_install() == InstallState::Failed &&
+              install_progress().error.find("the server answered 404") != std::string::npos && g_transport.downloads == 1,
+          "a refusal is said at once");
+    g_transport.refuses = 0;
+    g_transport.downloads = 0;
+    detail::set_free_space_for_tests(10);
+    check(release && start_install(*release) && wait_install() == InstallState::Failed &&
+              install_progress().error.find("not enough room") != std::string::npos && g_transport.downloads == 0,
+          "too little room is said before the download");
+    detail::set_free_space_for_tests(UINT64_MAX);
     g_transport.package = "nebula package 9.9.9-beta.X";
     check(release && start_install(*release) && wait_install() == InstallState::Failed && g_installed_package.empty(),
           "a package that is not the signed bytes is refused");
+    check(install_progress().error.find("does not match") != std::string::npos && g_transport.downloads == 2,
+          "as a wrong file, after one more try from the start");
     g_transport.manifest += "extra=1\n";
     check(release && start_install(*release) && wait_install() == InstallState::Failed, "a manifest changed after signing is refused");
     detail::reset_for_tests();
     detail::set_release_key_for_tests({});
     check(!verify_signature(kSignedText, kSignedTextSignature), "the release key does not take the test key's signature");
+
+    // The copy of the player's files before an update (Nebula Setup makes the same one on Windows).
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = data / "player";
+        const auto write = [](const fs::path& file, std::string_view text) {
+            std::error_code made;
+            fs::create_directories(file.parent_path(), made);
+            std::ofstream(file, std::ios::binary) << text;
+        };
+        std::error_code missing;
+        write(root / "saves" / "GameData.bin", "a save");
+        write(root / "settings" / "config.ini", "look=original");
+        write(root / "stats.ini", "time=1");
+        write(root / "content" / "game.pak", "the game");
+        write(root / "mods" / "one" / "options.json", "{}");
+        write(root / "mods" / "one" / "big.bin", std::string((1u << 20u) + 1u, 'x'));
+        // The copies, newest first; `age` makes one look `hours` old.
+        const auto copies = [&] {
+            std::vector<std::pair<fs::file_time_type, fs::path>> found;
+            for (const fs::directory_entry& entry : fs::directory_iterator(root / "update-backup")) found.emplace_back(entry.last_write_time(), entry.path());
+            std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::vector<fs::path> paths;
+            for (const auto& [time, path] : found) paths.push_back(path);
+            return paths;
+        };
+        const auto age = [&](const fs::path& copy, int hours) {
+            fs::last_write_time(copy, fs::file_time_type::clock::now() - std::chrono::hours(hours), missing);
+        };
+        detail::keep_player_data(root, "2.0.0");
+        check(copies().size() == 1u && copies()[0].filename().string().rfind("2.0.0_", 0) == 0, "a copy named for the running version and the time");
+        const fs::path aside = copies().empty() ? root / "none" : copies()[0];
+        check(read_file(aside / "saves" / "GameData.bin") == "a save" && read_file(aside / "settings" / "config.ini") == "look=original" &&
+                  read_file(aside / "stats.ini") == "time=1" && read_file(aside / "mods" / "one" / "options.json") == "{}",
+              "the saves, the settings and the mods' small files are copied");
+        check(!fs::exists(aside / "content", missing) && !fs::exists(aside / "mods" / "one" / "big.bin", missing) && copies().size() == 1u,
+              "the prepared game and large files are not, and no half copy is left");
+        write(root / "saves" / "GameData.bin", "a later save");
+        age(aside, 48);
+        detail::keep_player_data(root, "2.0.0");
+        check(copies().size() == 2u && read_file(copies()[0] / "saves" / "GameData.bin") == "a later save" &&
+                  read_file(aside / "saves" / "GameData.bin") == "a save",
+              "a second update from the same version keeps a copy of the later saves too, and the first");
+        const fs::path second = copies()[0];
+        age(second, 47);
+        detail::keep_player_data(root, "2.0.0");
+        check(copies().size() == 2u && !fs::exists(second, missing) && fs::exists(aside, missing),
+              "with nothing changed the new copy takes the place of the one before, not of an older one");
+        age(copies()[0], 46);
+        write(root / "update-backup" / "my copy" / "GameData.bin", "the player's own");
+        write(root / "update-backup" / "1.9.0" / "saves" / "GameData.bin", "from before the times in the names");
+        age(root / "update-backup" / "1.9.0", 100);
+        age(root / "update-backup" / "my copy", 200);
+        write(root / "saves" / "GameData.bin", "a third save");
+        detail::keep_player_data(root, "2.1.0");
+        check(!fs::exists(root / "update-backup" / "1.9.0", missing) && fs::exists(aside, missing) && copies().size() == 4u &&
+                  fs::exists(root / "update-backup" / "my copy", missing),
+              "the three newest copies stay; a folder of the player's own is left");
+        detail::keep_player_data(root, "../out");
+        check(!fs::exists(root / "out", missing), "a version is never a path");
+        detail::keep_player_data(data / "nothing-here", "2.0.0");
+        check(!fs::exists(data / "nothing-here", missing), "no data folder, no copy");
+    }
 
     // P-125: install.sh's folder updated in place by the game (the Linux update outside an AppImage).
     {
@@ -461,19 +628,43 @@ int main(int argc, char** argv) {
         check(detail::versioned_root(root / "versions" / "2.0.0") == root, "a program in versions/<version> beside current.json is a folder install");
         check(detail::versioned_root(data / "elsewhere").empty(), "a program in no such folder is not one");
         std::string why;
+        check(restart_launcher(root / "versions" / "2.0.0").empty(), "no update: a restart is the same program again");
+        // What the player put under versions/: a folder of their own, and a file beside an old version's program.
+        write(root / "versions" / "1.9.0" / "nebula-import", "older importer");
+        write(root / "versions" / "1.9.0" / "my notes.txt", "the player's");
+        write(root / "versions" / "screenshots" / "star.png", "a picture");
+        write(package / "files" / "README.md", "read me");
+        write(package / "files" / "nebula-import", "new importer");
         const bool took = detail::install_versioned(root, package, "2.0.0", why);
         check(took, "the folder install takes the package (" + why + ")");
+        check(restart_launcher(root / "versions" / "2.0.0") == root / "nebula-launch",
+              "after the update a restart of the running program goes through nebula-launch, which starts the new version");
+        check(restart_launcher(root / "versions" / "2.1.0").empty() && restart_launcher(data / "elsewhere").empty(),
+              "the new version itself, and a program in no folder install, restart as they are");
         check(read_file(root / "versions" / "2.1.0" / "nebula") == "new program" &&
                   read_file(root / "versions" / "2.1.0" / "luma" / "mods" / "kit.luma") == "a mod",
               "the new version's files are in versions/2.1.0");
         check(read_file(root / "current.json") == "{\n  \"version\": \"2.1.0\",\n  \"previous\": \"2.0.0\"\n}\n",
               "current.json names the new version, the running one as previous (nebula-launch starts the new one)");
         check(read_file(root / "versions" / "2.0.0" / "nebula") == "old program", "the running version stays");
-        check(!fs::exists(root / "versions" / "1.9.0", ignored), "an older version goes, as install.sh's update removes it");
+        check(!fs::exists(root / "versions" / "1.9.0" / "nebula", ignored) && !fs::exists(root / "versions" / "1.9.0" / "nebula-import", ignored),
+              "an older version's files go, as install.sh's update removes them");
+        check(read_file(root / "versions" / "1.9.0" / "my notes.txt") == "the player's" &&
+                  read_file(root / "versions" / "screenshots" / "star.png") == "a picture",
+              "what the player put under versions/ stays");
+        check(read_file(root / "versions" / "2.1.0" / "nebula-files.txt").find("luma/mods/kit.luma\n") != std::string::npos,
+              "the new version has the list of its files");
         check(read_file(root / "nebula-launch") == "new launcher" && read_file(root / "uninstall.sh") == "new uninstaller",
               "the launcher and the uninstaller are the new package's");
         check(read_file(root / "content" / "game.pak") == "the game", "the game is kept");
         check(!fs::exists(root / "versions" / "2.1.0.new", ignored), "no half-made version is left");
+
+        // The same folder install updated again from the older version, the newer one's folder still there with a file of the player's.
+        write(root / "versions" / "2.1.0" / "mine" / "kept.txt", "kept");
+        write(root / "current.json", "{\n  \"version\": \"2.0.0\",\n  \"previous\": \"2.1.0\"\n}\n");
+        check(detail::install_versioned(root, package, "2.0.0", why) && read_file(root / "versions" / "2.1.0" / "mine" / "kept.txt") == "kept" &&
+                  read_file(root / "versions" / "2.1.0" / "nebula") == "new program" && !fs::exists(root / "versions" / "2.1.0.old", ignored),
+              "a version put in again keeps what else lay in its folder (" + why + ")");
 
         // A package without its program: nothing changes, the running version still the one started.
         make_install();

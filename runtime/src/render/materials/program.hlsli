@@ -11,8 +11,9 @@
 // NEBULA_BOUND_TABLES with NEBULA_TABLE_SLOTS; otherwise the arrays are runtime-sized.
 //
 // Output variants (defines): NATIVE_REACTIVE (SV_Target1: the reactive mask), NATIVE_LAYER (with NATIVE_REACTIVE: the
-// effects layer's colour and transmission at SV_Target2-3), NATIVE_MOTION (SV_Target1: the motion vector), NATIVE_SAMPLE
-// (inputs per sample: an alpha test decides each sample of a multisampled target).
+// effects layer's colour and transmission at SV_Target2-3), NATIVE_MOTION (SV_Target1: the motion vector), NATIVE_VIS
+// (with NATIVE_MOTION, SV_Target2: the visibility buffer's word, below), NATIVE_SAMPLE (inputs per sample: an alpha
+// test decides each sample of a multisampled target).
 
 #ifndef PROGRAM_HLSLI
 #define PROGRAM_HLSLI
@@ -25,7 +26,7 @@ cbuffer View : register(b0) {
     float4 motion_params;      // xy the jitter, z this frame's half viewport, w last frame's
     float4 line_point_raster;  // the viewport's width and height in pixels, the half line width and half point size
     float3 view_sky_up;        // the player's up in eye space, unit length
-    uint view_flags;           // bit 0 view_sky_up known, bit 1 enhanced, bit 2 wide target
+    uint view_flags;           // bit 0 view_sky_up known, bit 1 enhanced, bit 2 wide target, bit 3 the effects' light (particle.hlsl)
     float4 view_scale;         // x: the frame scale; y: particles' time in this frame; z: their time in the frame before
     float4 view_map_bias;      // the level bias a map's frame bias kind adds (BIAS): x the scene's, y the lines'
 };
@@ -39,6 +40,9 @@ cbuffer Draw : register(b3) {
     // NEBULA_BOUND_TABLES: each map's frame bias kind, two bits a map from map 0; else the first entry of the target
     // slots in draw_tables (MAP_AT).
     uint draw_maps;
+    // The draw's first frame list item from 1 (0: it names none): NATIVE_VIS's word (gpu::DrawRoot::vis_item).
+    uint draw_vis_item;
+    uint draw_wrap;  // how far light comes round the mesh's bends inside it, 0 for most (program_lit.hlsli enh_wrap; gpu::DrawRoot::wrap)
 #if NEBULA_VIEW_FORMS
     // Direct3D 11, whose views cannot repeat a channel: each map's channel form, four bits a map from map 0 (x maps 0-7,
     // y 8-15): 0 rgba, 1 aaaa, 2 rrrr, 3 rgb with alpha one, 4 rrrg (d3d11 TextureBackend::write_view).
@@ -145,6 +149,9 @@ struct Place {
     float4 mv_cur;
     float4 mv_prev;
 #endif
+#if NATIVE_VIS
+    uint vis_instance;  // the draw's instance: its frame list item past the draw's first (NATIVE_VIS_WORD)
+#endif
 };
 
 float3 row_times_point(uint r, float4 p) {
@@ -172,6 +179,9 @@ Place native_place_moved(float3 pos, float3 before, uint draw_matrix, uint insta
         : float3(pp0.x * prev_eye.x + pp0.y, pp0.z * prev_eye.y + pp0.w, 1.0);
     p.mv_cur = float4(p.clip.xy - motion_params.xy * p.clip.w, motion_params.z, p.clip.w);
     p.mv_prev = float4(prev_clip.xy, motion_params.w, prev_clip.z);
+#endif
+#if NATIVE_VIS
+    p.vis_instance = instance;
 #endif
     return p;
 }
@@ -271,8 +281,33 @@ float fog_rev_exp2(float f) { const float g = 1.0 - f; return exp2(-8.0 * g * g)
 #define NEBULA_TEXCOORD_IMPL(n) TEXCOORD##n
 #define NEBULA_TEXCOORD(n) NEBULA_TEXCOORD_IMPL(n)
 // The motion varyings follow the program's own coordinates: the text that uses them defines the two indices (numbers).
+#if NATIVE_VIS
+// The visibility form's vertex stage hands its pixel stage the draw's instance (Place::vis_instance), after the motion's
+// two in both stages' structures, so a batch of the walk's draws (one call, an instance a frame list item) names each.
+// The instance travels in the coordinate after the motion's two (a numbered TEXCOORD: Vulkan's stages match it by its
+// location, vk/shader_compile_vk.cpp semantic_location; Vulkan guarantees 16 of them, COLOR0-1 and TEXCOORD0-13).
+// Expanded where the structure is written, after the text has defined NEBULA_MOTION_PREVIOUS_INDEX.
+#define NEBULA_VIS_AFTER_1 2
+#define NEBULA_VIS_AFTER_2 3
+#define NEBULA_VIS_AFTER_3 4
+#define NEBULA_VIS_AFTER_4 5
+#define NEBULA_VIS_AFTER_5 6
+#define NEBULA_VIS_AFTER_6 7
+#define NEBULA_VIS_AFTER_7 8
+#define NEBULA_VIS_AFTER_8 9
+#define NEBULA_VIS_AFTER_9 10
+#define NEBULA_VIS_AFTER_10 11
+#define NEBULA_VIS_AFTER_11 12
+#define NEBULA_VIS_AFTER_12 13
+#define NEBULA_VIS_AFTER_IMPL(n) NEBULA_VIS_AFTER_##n
+#define NEBULA_VIS_AFTER(n) NEBULA_VIS_AFTER_IMPL(n)
+#define VARYINGS_MOTION float4 mv_cur : NEBULA_TEXCOORD(NEBULA_MOTION_CURRENT_INDEX); float4 mv_prev : NEBULA_TEXCOORD(NEBULA_MOTION_PREVIOUS_INDEX); \
+    nointerpolation uint vis_instance : NEBULA_TEXCOORD(NEBULA_VIS_AFTER(NEBULA_MOTION_PREVIOUS_INDEX));
+#define PLACE_OUT(o, p) o.pos = p.clip; o.mv_cur = p.mv_cur; o.mv_prev = p.mv_prev; o.vis_instance = p.vis_instance
+#else
 #define VARYINGS_MOTION float4 mv_cur : NEBULA_TEXCOORD(NEBULA_MOTION_CURRENT_INDEX); float4 mv_prev : NEBULA_TEXCOORD(NEBULA_MOTION_PREVIOUS_INDEX);
 #define PLACE_OUT(o, p) o.pos = p.clip; o.mv_cur = p.mv_cur; o.mv_prev = p.mv_prev
+#endif
 #else
 #define VARYINGS_MOTION
 #define PLACE_OUT(o, p) o.pos = p.clip
@@ -284,11 +319,31 @@ float fog_rev_exp2(float f) { const float g = 1.0 - f; return exp2(-8.0 * g * g)
 #endif
 
 
+// NATIVE_VIS (with NATIVE_MOTION): the visibility buffer's word at target 2, what the tracer takes as the pixel's
+// surface (galaxy/render/rt/vis_buffer.h): the pixel's frame list item from 1 (draw_vis_item, the draw's first item from 1,
+// plus its instance: the walk draws a run of items as one call's instances) and the triangle the raster drew,
+// SV_PrimitiveID (counted within each instance), the structure's own triangle number; (0, kNativeVisNoPrimitive) where
+// the draw names no item. The tracer takes the list item to its own (RtWalk::frame_vis_items, rt_primary_vis.hlsl). A
+// generated pixel program declares NATIVE_VIS_INPUT and puts VARYINGS_VIS in its inputs (tools/dev/build_programs.py
+// vis_inputs); a written shader, whose vertex stage writes the same structure its pixel stage reads, takes it as its pixel
+// stage's own input (native_material.hlsli NATIVE_PS_VIS).
+static const uint kNativeVisNoPrimitive = 0xFFFFFFFFu;  // vis_buffer.h kVisNoPrimitive
+#if NATIVE_VIS && NATIVE_VIS_INPUT
+#define VARYINGS_VIS uint vis_primitive : SV_PrimitiveID;
+#define NATIVE_VIS_WORD(i) \
+    (draw_vis_item != 0u ? uint2(draw_vis_item + i.vis_instance, i.vis_primitive) : uint2(0u, kNativeVisNoPrimitive))
+#else
+#define VARYINGS_VIS
+#define NATIVE_VIS_WORD(i) uint2(0u, kNativeVisNoPrimitive)
+#endif
+
 #if NATIVE_LAYER
 struct NativeOut { float4 color : SV_Target0; float reactive : SV_Target1; float4 layer : SV_Target2;
                    float4 trans : SV_Target3; };
 #elif NATIVE_REACTIVE
 struct NativeOut { float4 color : SV_Target0; float reactive : SV_Target1; };
+#elif NATIVE_MOTION && NATIVE_VIS
+struct NativeOut { float4 color : SV_Target0; float2 motion : SV_Target1; uint2 vis : SV_Target2; };
 #elif NATIVE_MOTION
 struct NativeOut { float4 color : SV_Target0; float2 motion : SV_Target1; };
 #else
@@ -309,6 +364,9 @@ NativeOut native_out_of(float4 c) {
 #if NATIVE_MOTION
     o.motion = float2(0.0, 0.0);
 #endif
+#if NATIVE_MOTION && NATIVE_VIS
+    o.vis = uint2(0u, kNativeVisNoPrimitive);
+#endif
     return o;
 }
 
@@ -321,16 +379,17 @@ float4 sea_colour(float3 pattern, float3 ring, float3 screen, float3 tint, float
     return float4(pattern + ring + screen * tint + painted, alpha);
 }
 
-#ifndef ENV_FETCH
-#define ENV_FETCH(t) (t)
-#endif
-
 #if NATIVE_MOTION
 // The move since the previous frame in pixels (mv_cur.z and mv_prev.z: the half viewport).
+#if NATIVE_VIS
+#define PROGRAM_VIS(o) o.vis = NATIVE_VIS_WORD(i);
+#else
+#define PROGRAM_VIS(o)
+#endif
 #define PROGRAM_RETURN(c) { NativeOut out_ = native_out_of(PROGRAM_LIGHT(c)); \
     if (i.mv_cur.w > 0.0 && i.mv_prev.w > 0.0) { \
         out_.motion = (i.mv_prev.xy / i.mv_prev.w - i.mv_cur.xy / i.mv_cur.w) * float2(i.mv_cur.z, i.mv_prev.z); \
-    } return out_; }
+    } PROGRAM_VIS(out_) return out_; }
 #else
 #define PROGRAM_RETURN(c) return native_out_of(PROGRAM_LIGHT(c))
 #endif

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The mod log's host half (runtime/include/galaxy/mod_log.h).
 
@@ -322,6 +323,10 @@ std::string row_words(const char* row, std::string_view mod, const std::vector<s
     entry.size = sizeof(entry);
     entry.mod = mod_id.c_str();
     for (const auto& [name, value] : values) {
+        if (name == "mod") {
+            entry.mod = value.c_str();  // the name the player knows it by: {mod} is the entry's mod, whatever its values say
+            continue;
+        }
         if (entry.count == LUMA_MODLOG_ARGS) break;
         entry.names[entry.count] = name.c_str();
         entry.values[entry.count++] = value.c_str();
@@ -393,17 +398,6 @@ void fact(const std::string& key, const std::string& json) {
 
 bool facts_wanted() {
     return harness_fact() != nullptr;
-}
-
-void page_fact(std::uint32_t row, std::string_view label, std::string_view value) {
-    const LumaModLogFact write = harness_fact();
-    if (write == nullptr) return;
-    std::string json = "{\"row\":" + std::to_string(row) + ",\"label\":";
-    append_json(json, label);
-    json += ",\"value\":";
-    append_json(json, value);
-    json += '}';
-    write("modlog.page", json.c_str());
 }
 
 void entry_fact(std::string_view mod, std::uint32_t pages, std::string_view text) {
@@ -541,6 +535,7 @@ bool write_file(const std::filesystem::path& path, std::string_view bytes) {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
         out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();  // what it still held is written here: a full disk says so now
         if (!out) return false;
     }
     std::filesystem::rename(temp, path, error);
@@ -566,7 +561,13 @@ Check read_check(const std::filesystem::path& path) {
     Check check;
     std::istringstream in(read_file(path));
     std::string line;
-    while (std::getline(in, line)) {
+    std::size_t lines = 0;
+    bool whole = false;
+    for (; std::getline(in, line); ++lines) {
+        if (line.rfind("end ", 0) == 0) {
+            whole = line.substr(4) == std::to_string(lines) && !in.eof();
+            break;
+        }
         if (line.rfind("files ", 0) == 0) {
             check.files = line.substr(6);
         } else if (line.rfind("content ", 0) == 0) {
@@ -588,6 +589,7 @@ Check read_check(const std::filesystem::path& path) {
             check.verdicts.back().findings.push_back(std::move(k));
         }
     }
+    if (!whole) return {};  // cut short (a full disk, the power): a finding may be missing, so validated again
     return check;
 }
 
@@ -601,7 +603,7 @@ std::string check_text(const Check& check) {
                    "\n";
         }
     }
-    return out;
+    return out + "end " + std::to_string(std::count(out.begin(), out.end(), '\n')) + "\n";
 }
 
 // The start's check's findings by package, in list order: written by check_packages (the start thread), read by the
@@ -1113,8 +1115,9 @@ CheckGame import_game() {
         side = CheckGame{std::string(galaxy::luma::plugin_target()), galaxy::mods::mods_game_id(), "UsEnglish",
                          g_check_store.load(std::memory_order_acquire), &game_row_words};
 #if defined(NEBULA_HOST_RENDERER)  // a headless host has no language setting: its words stay in English
-        std::string played = galaxy::game_language_folder(
-            side.region, galaxy::game_language_resolved(galaxy::get_runtime_settings().language));
+        const galaxy::RuntimeSettings settings = galaxy::get_runtime_settings();
+        std::string played =
+            galaxy::game_language_folder(side.region, galaxy::story_language_resolved(settings.language, settings.story_language));
         if (!played.empty()) side.played = std::move(played);
 #endif
     }

@@ -1,6 +1,8 @@
 // Tests for galaxy/save_files.h: a save written and read back whole, replaced by a shorter one, a buffer too small,
-// missing files, deletes, and names that would leave the save folder.
+// missing files, deletes, and names that would leave the save folder. The backups spaced in time (SV4) and a crashed
+// write's sibling cleaned at the folder's first use (SV6).
 #include "galaxy/save_files.h"
+#include "galaxy/test_files.h"
 #include "galaxy/test_temp.h"
 
 #include <array>
@@ -8,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -143,9 +146,10 @@ int main() {
     passed &= expect(read(newerFolder, "Nebula.sav.v6", buffer.data(), kBufferSize, &length) == kDone && length == 32 &&
                          std::memcmp(buffer.data(), newer.data(), 32) == 0,
                      "the newer save is kept whole as Nebula.sav.v6");
-    passed &= expect(read(newerFolder, "Nebula.sav.2", buffer.data(), kBufferSize, &length) == kDone &&
-                         std::memcmp(buffer.data(), ours.data(), 32) == 0,
-                     "the backups rotate as before");
+    passed &= expect(read(newerFolder, "Nebula.sav.1", buffer.data(), kBufferSize, &length) == kDone &&
+                         std::memcmp(buffer.data(), newer.data(), 32) == 0,
+                     "the session backup is the file from before this session's first write over it");
+    passed &= expect(!fs::exists(newerFolder / "Nebula.sav.2"), "no day backup from a first session");
 
     // An older format the game converted (G8.1b: Nebula.sav version 4, its files in the console's chunk layout): kept as
     // Nebula.sav.v4 at the game's first write over it, and kept as it was through every later write.
@@ -226,6 +230,154 @@ int main() {
         passed &= expect(!wait_at_exit(never, [&] { ++asked; return ExitAnswer::kCannotAsk; }, slice, unasked) &&
                              slices == 6 && asked == 6,
                          "exit: with no one to ask, the wait ends at the unasked bound (6 slices of 5 s)");
+    }
+
+    // SV4: the backups are spaced in time. A save's text: one byte, its number.
+    {
+        const fs::path spaced = root / "spaced";
+        const auto save_number = [&](unsigned char n) {
+            const unsigned char bytes[1] = {n};
+            return write(spaced, "Nebula.sav", bytes, 1) == kDone;
+        };
+        const auto holds = [&](const char* name, unsigned char n) {
+            std::uint32_t got = 0;
+            return read(spaced, name, buffer.data(), kBufferSize, &got) == kDone && got == 1 && buffer[0] == n;
+        };
+        detail::forget_session_backups_for_tests();
+        passed &= expect(save_number(1) && !fs::exists(spaced / "Nebula.sav.1"), "SV4: a first save has nothing to back up");
+        passed &= expect(save_number(2) && holds("Nebula.sav.1", 1) && !fs::exists(spaced / "Nebula.sav.2"),
+                         "SV4: the session's first write over the file backs it up");
+        passed &= expect(save_number(3) && save_number(4) && holds("Nebula.sav.1", 1),
+                         "SV4: quick saves in one session leave the session backup as it was");
+        detail::forget_session_backups_for_tests();  // the next session
+        passed &= expect(save_number(5) && holds("Nebula.sav.1", 4) && holds("Nebula.sav.2", 1),
+                         "SV4: the next session backs up its first file; the earlier backup becomes the day backup");
+        detail::forget_session_backups_for_tests();
+        passed &= expect(save_number(6) && holds("Nebula.sav.1", 5) && holds("Nebula.sav.2", 1),
+                         "SV4: a session the same day leaves the day backup as it was");
+        // The day backup made two days ago: the next session's first write moves the session backup into it.
+        fs::last_write_time(spaced / "Nebula.sav.2", fs::file_time_type::clock::now() - std::chrono::hours(48));
+        detail::forget_session_backups_for_tests();
+        passed &= expect(save_number(7) && holds("Nebula.sav.1", 6) && holds("Nebula.sav.2", 5),
+                         "SV4: a day backup a day older than the session backup takes it");
+        passed &= expect(holds("Nebula.sav", 7), "SV4: the file is the last save");
+        std::size_t siblings = 0;
+        for (const auto& entry : fs::directory_iterator(spaced)) {
+            siblings += entry.path().filename().string().find(".tmp.") != std::string::npos ? 1u : 0u;
+        }
+        passed &= expect(siblings == 0u, "SV4: the backups leave no temporary file");
+    }
+
+    // N-03: a damaged save is never a backup. A save as the game writes it: tag, format 5, CRC of the rest, count, then `n`.
+    {
+        const fs::path folder_of = root / "damaged";
+        const auto whole_save = [](unsigned char n) {
+            std::string s("NBSV\x05\0\0\0\0\0\0\0\0\0\0\0", 16);
+            s += std::string(40, static_cast<char>(n));
+            std::uint32_t crc = 0xFFFFFFFFu;
+            for (std::size_t i = 16; i < s.size(); ++i) {
+                crc ^= static_cast<unsigned char>(s[i]);
+                for (int bit = 0; bit < 8; ++bit) crc = (crc & 1u) != 0u ? 0xEDB88320u ^ (crc >> 1) : crc >> 1;
+            }
+            crc = ~crc;
+            for (std::size_t i = 0; i < 4; ++i) s[8 + i] = static_cast<char>(crc >> (8 * i));
+            return s;
+        };
+        const auto put = [&](const std::string& s) {
+            return write(folder_of, "Nebula.sav", s.data(), static_cast<std::uint32_t>(s.size())) == kDone;
+        };
+        const auto text = [&](const char* name) {
+            std::ifstream in(folder_of / name, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const auto damage = [&](const std::string& s) { std::ofstream(folder_of / "Nebula.sav", std::ios::binary) << s; };
+        detail::forget_session_backups_for_tests();
+        passed &= expect(put(whole_save(1)) && put(whole_save(2)) && text("Nebula.sav.1") == whole_save(1), "N-03: a whole save is backed up");
+        std::string bad = whole_save(3);
+        bad[30] = static_cast<char>(bad[30] ^ 1);
+        for (const std::string& broken : {bad, whole_save(3).substr(0, 40), std::string("NB"), std::string(60, '\0')}) {
+            damage(broken);
+            detail::forget_session_backups_for_tests();
+            passed &= expect(put(whole_save(4)) && put(whole_save(5)) && text("Nebula.sav.1") == whole_save(1) && text("Nebula.sav.damaged") == broken &&
+                                 text("Nebula.sav") == whole_save(5),
+                             "N-03: a damaged save is kept beside the backups, and the newest whole backup stays for the session");
+        }
+        std::string later = whole_save(6);
+        later[4] = 6;
+        damage(later);
+        detail::forget_session_backups_for_tests();
+        passed &= expect(put(whole_save(7)) && text("Nebula.sav.1") == later, "N-03: a later format's save is not called damaged");
+    }
+
+    // N-28: a save that is a link: the file it names is written and backed up, and the link stays. (Windows makes links only for
+    // accounts allowed to; the case is played where it can be.)
+    {
+        const fs::path linked = root / "linked", away = root / "synced";
+        fs::create_directories(linked);
+        fs::create_directories(away);
+        std::ofstream(away / "Nebula.sav", std::ios::binary) << "old";
+        std::error_code refused;
+        fs::create_symlink(fs::path("..") / "synced" / "Nebula.sav", linked / "Nebula.sav", refused);
+        if (!refused) {
+            detail::forget_session_backups_for_tests();
+            const auto text = [](const fs::path& p) {
+                std::ifstream in(p, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(in), {});
+            };
+            passed &= expect(write(linked, "Nebula.sav", "newer", 5) == kDone && fs::is_symlink(linked / "Nebula.sav") &&
+                                 text(away / "Nebula.sav") == "newer" && text(linked / "Nebula.sav.1") == "old",
+                             "N-28: a linked save is written through its link and backed up");
+            passed &= expect(write(linked, "Nebula.sav", "mod", 3, Backups::kNone) == kDone && !fs::is_symlink(linked / "Nebula.sav") &&
+                                 text(away / "Nebula.sav") == "newer",
+                             "N-28: a file without backups is not followed");
+        }
+    }
+
+    // A save another program holds (a sync client, a virus scanner), or that the system gives no answer about (a
+    // network drive), is not missing and not damaged (-4, NEBULA_SAVE_HELD), and it is not written over.
+    {
+        const fs::path busy = root / "busy";
+        passed &= expect(write(busy, "Nebula.sav", save.data(), kSaveSize) == kDone, "held: the save is made");
+        const std::string whole = galaxy::test::bytes_of(busy / "Nebula.sav");
+        {
+            galaxy::test::Held held(busy / "Nebula.sav");
+            if (held.ok()) {
+                const int got = read(busy, "Nebula.sav", buffer.data(), kBufferSize, &length);
+                std::cout << "a held save reads as " << got << '\n';
+                passed &= expect(got == -4, "a save another program holds is held, not damaged");
+                passed &= expect(write(busy, "Nebula.sav", save.data(), 100) != kDone, "and it is not written over");
+            } else {
+                std::cout << "not run: nothing holds a file from this user\n";
+            }
+        }
+        {
+            galaxy::test::Hidden hidden(busy / "Nebula.sav");
+            if (hidden.ok()) {
+                const int got = read(busy, "Nebula.sav", buffer.data(), kBufferSize, &length);
+                std::cout << "a save the system gives no answer about reads as " << got << '\n';
+                passed &= expect(got == -4, "a save the system gives no answer about is held, not missing");
+                passed &= expect(write(busy, "Nebula.sav", save.data(), 100) != kDone, "and it is not written over");
+            } else {
+                std::cout << "not run: nothing hides a file from this user\n";
+            }
+        }
+        passed &= expect(galaxy::test::bytes_of(busy / "Nebula.sav") == whole &&
+                             read(busy, "Nebula.sav", buffer.data(), kBufferSize, &length) == kDone && length == kSaveSize,
+                         "once let go it reads back whole");
+    }
+
+    // SV6: a crashed write's sibling (its process gone) is deleted at the folder's first use in a session.
+    {
+        const fs::path crashed = root / "crashed";
+        fs::create_directories(crashed);
+        const fs::path stale = crashed / "Nebula.sav.tmp.4294967295.3";
+        {
+            std::ofstream out(stale, std::ios::binary);
+            out << "half";
+        }
+        detail::forget_session_backups_for_tests();
+        passed &= expect(read(crashed, "Nebula.sav", buffer.data(), kBufferSize, &length) == kNoFile && !fs::exists(stale),
+                         "SV6: the first read in a folder deletes a crashed write's sibling");
     }
 
     std::error_code error;

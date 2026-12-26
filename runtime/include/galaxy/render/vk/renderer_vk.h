@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The renderer on Vulkan, with the interface RenderCore uses on RendererD3D12.
 //
@@ -26,9 +27,12 @@
 #include "galaxy/render/present_in_flight.h"
 #include "galaxy/render/present_reports.h"
 #include "galaxy/render/present_slots.h"
+#include "galaxy/render/program_table.h"
 #include "galaxy/render/renderer_common.h"
 #include "galaxy/render/scene_view.h"
+#include "galaxy/render/rt/rt_backend.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/upscaler_status.h"
 #include "galaxy/render/present_slots.h"
 #include "galaxy/render/gpu_upload_ring.h"
 #include "galaxy/render/vk/ambient_occlusion_vk.h"
@@ -42,6 +46,7 @@
 #include "galaxy/render/vk/utility_spirv.h"
 #include "galaxy/render/vk/vk_context.h"
 #include "render/core/gpu_encoder.h"
+#include "render/core/ao_misses.h"
 #include "render/core/draw_record.h"
 #include "render/core/retire_ring.h"
 #include "galaxy/render/host_window.h"
@@ -107,14 +112,26 @@ struct RenderLayout {
     // A temporal scene's passes: the scene target and depth with one more target, single-sample (aux 1 the
     // motion vectors, 2 the reactive mask, 3 the reactive mask and the effects layer's colour and transmittance, which are
     // attachments 3 and 4), over the 8-bit or the wide scene's colour. Aux 3 is null where the device cannot make it.
-    std::array<std::array<VkRenderPass, 3>, 2> aux_passes{};
-    // The same, every attachment cleared as the pass begins (the scene's first clear; the layer's two load): compatible with
-    // aux_passes.
-    std::array<std::array<VkRenderPass, 3>, 2> aux_passes_clear{};
+    // Index 3 (aux 5 and 6): the motion vectors and the visibility buffer's word (attachments 2 and 3); index 4 (aux 7): the
+    // clear layer's first interface, its word at attachment 3 over a 32-bit depth of its own (attachment 1). Both null
+    // where the device cannot draw the visibility buffer (vis_passes).
+    static constexpr unsigned kAuxPasses = 5u;
+    std::array<std::array<VkRenderPass, kAuxPasses>, 2> aux_passes{};
+    // The same, every attachment cleared as the pass begins (the scene's first clear; the layer's two and the visibility
+    // word load: cleared on their own): compatible with aux_passes.
+    std::array<std::array<VkRenderPass, kAuxPasses>, 2> aux_passes_clear{};
+    // The pass index of a draw's aux (program_table.h): 4 draws in 1's pass, 6 in 5's.
+    [[nodiscard]] static constexpr unsigned aux_pass_index(unsigned aux) noexcept {
+        return aux == 1u || aux == 4u ? 0u : aux == 2u ? 1u : aux == 3u ? 2u : aux == 5u || aux == 6u ? 3u : 4u;
+    }
     [[nodiscard]] VkRenderPass aux_pass_for(unsigned samples_log2, unsigned aux, bool clear = false) const noexcept {
         const unsigned wide = (samples_log2 & kSceneVariantHdr) != 0u ? 1u : 0u;
-        return clear ? aux_passes_clear[wide][aux - 1u] : aux_passes[wide][aux - 1u];
+        if (aux == 0u || aux >= kAuxForms) {
+            return VK_NULL_HANDLE;
+        }
+        return clear ? aux_passes_clear[wide][aux_pass_index(aux)] : aux_passes[wide][aux_pass_index(aux)];
     }
+    bool vis_passes = false;  // the visibility buffer's passes were made (aux_passes index 3 and 4)
     [[nodiscard]] VkRenderPass pass_for(unsigned samples_log2, bool clear) const noexcept {
         if ((samples_log2 & kSceneVariantTarget) != 0u) {
             return clear ? target_pass_clear : target_pass;
@@ -160,11 +177,73 @@ public:
     // SMAA or FXAA of the 3D scene in the scene target before the 2D layer draws (PostProcessorVk).
     void record_scene_aa();
     // Ambient occlusion of the opaque scene (ambient_occlusion_vk.h).
-    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ao_.ready(); }
+    // Not while it holds its occlusion off after misses (core/ao_misses.h): the game draws its own shade then.
+    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ao_.ready() && !ao_misses_.holds(frame_index_); }
     void set_scene_ao_view(const SceneView& view) noexcept { scene_ao_view_ = view; }
     // The scene's models (ambient_occlusion_objects.h).
     void set_scene_ao_objects(std::vector<ao::ObjectOccluder>& objects) noexcept { scene_ao_objects_.swap(objects); }
     void record_scene_ao();
+    // Ray tracing's hooks (core/rt_walk.h): the frame's commands (and, on Direct3D 12, its descriptor ring) for the tracer's passes,
+    // and the scene's depth as a pass reads it, between rt_depth_begin and rt_depth_end, with its size in pixels. False without
+    // a single-sampled scene. The passes leave their own pipeline bound: rt_commands_end puts the scene's back.
+    struct RtCommands {
+        void* commands = nullptr;
+        void* descriptors = nullptr;
+        void* queue = nullptr;  // unused: the frame's submission waits instead (rt_wait_async)
+    };
+    [[nodiscard]] RtCommands rt_commands_begin();
+    void rt_commands_end();
+    // The reactive mask as the tracer writes it, at the scene's end (RenderCore::rt_reactive): false without one this
+    // scene or where it cannot be a storage image. Until rt_reactive_end.
+    [[nodiscard]] bool rt_reactive_begin(rt::TextureView& reactive);
+    void rt_reactive_end();
+    // The scene's target as a pass reads it, at the scene's end before the upscaler (RenderCore::rt_light_to_denoiser): false
+    // without a temporal upscaler this scene or a single-sampled target. Until rt_scene_color_end. The pass that shows the
+    // denoised light in the output target then runs right after the upscaler (record_temporal_upscale).
+    [[nodiscard]] bool rt_scene_color_begin(rt::ScenePicture& scene);
+    void rt_scene_color_end();
+    void set_rt_light_back(rt::LightBack back) { rt_light_back_ = std::move(back); }
+    [[nodiscard]] bool rt_depth_begin(rt::TextureView& depth, unsigned& width, unsigned& height);
+    void rt_depth_end();
+    // The visibility buffer (RendererD3D12's): vis_scene, this scene's motion pass draws the word (aux 5 and 6);
+    // rt_water_vis_begin and _end around the clear draws' first interface (aux 7); rt_vis_begin and _end around the
+    // tracer's reading of both.
+    [[nodiscard]] bool vis_scene() const noexcept { return vis_scene_; }
+    // Whether a traced scene draws it here: its forms are made as soon as ray tracing is wanted (follow_vis_forms).
+    [[nodiscard]] bool draws_vis() const noexcept { return draw_layout_.vis_passes; }
+    // HDR output keeps the scene in the wide format, in every look (prepared_scene_variants).
+    [[nodiscard]] bool float_scene() const noexcept { return float_scene_; }
+    // Whether the 3D scene's target alone is RGBA16F, the rest of the frame in ten bits: for a denoiser that takes light,
+    // on a standard display (rt_tone.hlsli kRtToneOpen: light past the display's box is kept until it).
+    [[nodiscard]] bool light_scene() const noexcept { return light_scene_; }
+    [[nodiscard]] bool rt_water_vis_begin();
+    void rt_water_vis_end();
+    [[nodiscard]] bool rt_vis_begin(rt::TextureView& vis, rt::TextureView& water_vis);
+    void rt_vis_end();
+    // The colour of the target `key` drew (the tracer's sky picture) as a pass reads it, until rt_target_read_end. False
+    // without that target.
+    [[nodiscard]] bool rt_target_read_begin(std::uint64_t key, rt::TextureView& view);
+    void rt_target_read_end(std::uint64_t key) noexcept;
+    // The tracer's factor over the scene's colour (renderer_d3d12.h rt_apply): `factor` its vk::Texture in shader-read
+    // layout, drawn by rt_commands_end in the scene's pass when it opens again.
+    void rt_apply(void* factor, unsigned width, unsigned height) noexcept;
+    // The traced light (renderer_d3d12.h rt_add) added to the scene's colour after the factor, drawn by rt_commands_end too.
+    void rt_add(void* added, unsigned width, unsigned height) noexcept;
+    // The clear layer's colour over the scene's by its alpha (renderer_d3d12.h rt_over), drawn at once in the scene's pass.
+    void rt_over(void* picture, unsigned width, unsigned height);
+    [[nodiscard]] bool rt_over_ready() const noexcept;
+    void rt_wait_idle() { wait_for_gpu_idle(); }
+    // The tracer's outside denoiser this frame (rt_denoiser.h: DLSS Ray Reconstruction), null for the built-in filters.
+    [[nodiscard]] rt::Denoiser* rt_denoiser() noexcept { return temporal_ ? temporal_->denoiser() : nullptr; }
+    // Whether a denoiser outside the tracer will take its light once the tracer draws, by the settings and the device: the warming
+    // makes that denoiser's guides ahead (core/rt_warming.h).
+    [[nodiscard]] bool rt_denoiser_ahead() const;
+    [[nodiscard]] void* rt_texture_layout() const noexcept;  // the image array's set layout the tracer's passes name
+    // The tracer's async compute queue (rt_backend.h use_async_queue) and its family, null where the back end makes its
+    // own (Direct3D 12) or the device has none; the next frame submission's wait for the async queue's timeline
+    // (Backend::async_semaphore at its value: Vulkan alone orders a wait only inside the submission that names it).
+    [[nodiscard]] void* rt_async_queue(std::uint32_t& family) const noexcept;
+    void rt_wait_async(void* semaphore, std::uint64_t value) noexcept;
     // The game's bloom (game_bloom_vk.h): `kind` a NEBULA_PASS_BLOOM_*, `a` and `b` its values.
     [[nodiscard]] bool game_bloom_ready() const noexcept { return bloom_.ready(); }
     void game_bloom(std::uint32_t kind, const bloom::Values& v);
@@ -183,6 +262,10 @@ public:
     void suspend_temporal_interpolation(double ms_per_frame);
     [[nodiscard]] bool temporal_interpolation() const noexcept { return temporal_interp_; }
     [[nodiscard]] unsigned temporal_output_width() const noexcept { return temporal_output_w_; }
+    [[nodiscard]] unsigned temporal_output_height() const noexcept { return temporal_output_h_; }
+    // Why DLSS Ray Reconstruction does not take the traced light though the settings ask for it (the log's
+    // "[rt] denoiser:" line names it); nullptr when they do not ask, or when it runs.
+    [[nodiscard]] const char* rt_denoiser_refusal() const;
     void set_scene_view(const std::array<float, 12>* view) noexcept {
         scene_view_known_ = view != nullptr;
         if (view != nullptr) {
@@ -556,6 +639,7 @@ private:
     VkRect2D pass_area_{};
     unsigned record_base_ = 0u;
     std::vector<std::uint8_t> record_aux_;
+    std::vector<VkCommandBuffer> record_run_;  // parallel_record_end: one pass's chunks, kept from frame to frame
     std::uint8_t record_variant_ = 0u;
     gpu::Encoder::Layout encoding_layout_{};
     std::mutex constants_mutex_;  // the chunks' encoders share the frame's descriptor sets (constants_set)
@@ -648,7 +732,9 @@ private:
     // The platform let the surface go under this frame (host_window::surface_overdue, P-281): true, the device-lost path
     // asked (lose_device) and the swap chain and surface marked to go; the caller presents nothing.
     [[nodiscard]] bool surface_let_go();
-    [[nodiscard]] bool surface_changed() const;
+    // The surface's size differs from the swap chain's, or its turn has differed and held (vk::surface_transform_settled).
+    [[nodiscard]] bool surface_changed();
+    vk::SurfaceTransformWatch transform_watch_{};
     bool create_layouts();
     // The adapter as the settings and the launcher see it (RenderFeatureCaps, rtx_adapter, adapter.ini), as the D3D12
     // renderer reports its own. After create_layouts (the scene target's sample counts).
@@ -659,7 +745,8 @@ private:
     // Before the scene target's single-sample depth is read: the multisampled depth drawn since the last resolve, resolved
     // into it (each pixel's sample 0). The colour resolves as each scene target pass ends.
     void resolve_scene_depth(VkCommandBuffer commands);
-    [[nodiscard]] bool scene_fits_memory(const FrameMap& map) const;
+    // RendererD3D12::scene_fits_memory.
+    [[nodiscard]] bool scene_fits_memory(const FrameMap& scene, const FrameMap& target, unsigned samples) const;
     void apply_window_size();
     // Records `record` into a one-time command buffer, submits it and waits (start and a device restore only).
     void run_one_time(const std::function<void(VkCommandBuffer)>& record);
@@ -684,13 +771,16 @@ private:
     void retire_source_set(VkDescriptorSet& set);
     bool create_utility_pipelines();
     // A pipeline of the renderer's own passes: no vertex input, `strip` four-vertex quads or full-screen triangles,
-    // blended over the target when `blend`, depth written (always passing) when `depth_write`.
+    // blended over the target when `blend`, depth written (always passing) when `depth_write`. `unwritten`: the pass's
+    // colour attachments after the first, which the pipeline leaves as they are (write mask 0): a temporal scene pass's
+    // motion vectors or reactive mask and the effects layer's targets.
     [[nodiscard]] VkPipeline create_utility_pipeline(VkRenderPass pass, VkPipelineLayout layout,
                                                      vk::UtilitySpirv vs_shader, vk::UtilitySpirv ps_shader,
                                                      VkColorComponentFlags write_mask, bool blend, bool strip,
                                                      bool depth_write,
                                                      VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
-                                                     bool color_attachment = true);
+                                                     bool color_attachment = true, bool multiply = false, bool add = false,
+                                                     unsigned unwritten = 0u);
     [[nodiscard]] VkShaderModule utility_module(vk::UtilitySpirv shader);
 
     // Frame recording.
@@ -722,7 +812,7 @@ private:
     // The draw targets a walker's aux names (set_draw_aux): aux 4 draws in the motion pass, aux 3 in the effects layer's only
     // while its window is open.
     [[nodiscard]] unsigned effective_draw_aux(unsigned aux) const noexcept {
-        return aux == 4u ? 1u : aux == 3u ? (layer_window_ ? 3u : 2u) : aux;
+        return aux == 4u ? 1u : aux == 6u ? 5u : aux == 3u ? (layer_window_ ? 3u : 2u) : aux;
     }
     void end_scene_pass(const char* caller = __builtin_FUNCTION());
     const char* scene_pass_closed_by_ = "frame start";
@@ -732,6 +822,7 @@ private:
     vk::PostProcessorVk post_;
     vk::GameBloomVk bloom_;
     vk::AmbientOcclusionVk ao_;
+    core::AoMisses ao_misses_;
     SceneView scene_ao_view_{};
     std::vector<ao::ObjectOccluder> scene_ao_objects_;
     void sync_post_process();
@@ -765,6 +856,8 @@ private:
     // The sizes (render, display) a context was last refused for: not tried again until they change or the swap chain is
     // made again.
     unsigned fsr_generation_refused_[4]{};
+    VkFormat fsr_generation_refused_format_ = VK_FORMAT_UNDEFINED;  // with the sizes: the swap chain's format and encoding refused
+    bool fsr_generation_refused_hdr_ = false;
     void take_fg_hudless_scene();
     void present_fg_hudless(const DisplayTexture& source, const galaxy::ContentViewport& content);
     [[nodiscard]] bool wants_vsync() const;
@@ -829,7 +922,7 @@ private:
     // frame's descriptors.
     [[nodiscard]] VkFramebuffer scene_framebuffer();
     [[nodiscard]] VkDescriptorSet scene_color_source();
-    [[nodiscard]] VkFramebuffer framebuffer_for(vk::Texture& texture);
+    [[nodiscard]] VkFramebuffer framebuffer_for(vk::Texture& texture, VkRenderPass pass = VK_NULL_HANDLE);
     void refresh_display_rate(bool ask);
     void follow_window_and_resize();
 #if defined(_WIN32)
@@ -872,12 +965,17 @@ private:
 
     // Layouts and passes.
     vk::RenderLayout draw_layout_{};
+    vk::Texture* rt_factor_ = nullptr;  // rt_apply's, until rt_commands_end draws it
+    vk::Texture* rt_added_ = nullptr;   // rt_add's, the same
+    unsigned rt_factor_width_ = 0u, rt_factor_height_ = 0u;
+    rt::Backend::TextureTable rt_textures_{};  // what rt_commands_begin hands the tracer: the image array's set and layout
     VkDescriptorSetLayout utility_set_layout_ = VK_NULL_HANDLE;  // t0, s0 (linear clamp)
     VkPipelineLayout utility_layout_ = VK_NULL_HANDLE;      // utility set + 64 bytes of push constants
     VkRenderPass color_pass_ = VK_NULL_HANDLE;    // one target at the scene's format, ends shader-readable
     VkRenderPass rgba8_pass_ = VK_NULL_HANDLE;    // the same at RGBA8: a window-format picture
     VkRenderPass color_pass_wide_ = VK_NULL_HANDLE;  // the same at RGBA16F: the frame shown with float_scene_
     VkRenderPass present_pass_ = VK_NULL_HANDLE;  // the swapchain image, cleared, ends presentable
+    VkRenderPass hudless_pass_ = VK_NULL_HANDLE;  // present_pass_'s format, ends shader-readable (frame generation's HUD-less)
     VkSampler linear_clamp_ = VK_NULL_HANDLE;
     VkDescriptorPool persistent_pool_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorPool> persistent_overflow_;
@@ -945,6 +1043,9 @@ private:
     // into the display's range once. apply_window_size makes the sets again when it changes. The wide set and its camera
     // are not used then: the scene is already wide, and HDR wants no shoulder before the last write.
     bool float_scene_ = false;
+    bool light_scene_ = false;  // light_scene(); live_->wide is either
+    rt::LightBack rt_light_back_;
+    [[nodiscard]] bool denoiser_takes_light() const;  // DLSS Ray Reconstruction, by the settings and the device
     bool wide_base_sampled_ = false;
     // A set over the live scene target's depth at its size and samples, in `format` (the wide set's, or the 2D layer's).
     bool ensure_wide_set(SceneSet& set, VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT);
@@ -1002,7 +1103,10 @@ private:
     // end_output_scene gives it back its attachment layout.
     bool output_source_sampled_ = false;
     [[nodiscard]] FrameMap output_frame_for_window() const;
-    bool enter_output_scene(const FrameMap& output);
+    // How the output scene's first draw makes its picture: the conversion's one tap (a scene no larger than the output, or a
+    // rectangle of one), or the post chain's finish (PostProcessorVk::prepare_finish) of the scene or of the upscaler's picture.
+    enum class OutputPicture { Converted, Finished, Upscaled };
+    bool enter_output_scene(const FrameMap& output, OutputPicture from = OutputPicture::Converted);
     void swap_scene_sets();
     // The open pass's attachments: the slot's set, or the scene's again.
     void name_target_attachments(TargetSlot& slot);
@@ -1015,7 +1119,13 @@ private:
         gpu::TextureRef reactive;
         gpu::TextureRef layer_color;  // the effects layer: what its draws added, R16G16B16A16F
         gpu::TextureRef layer_trans;  // and the product of their destination factors
-        std::array<VkFramebuffer, 3> framebuffers{};
+        std::array<VkFramebuffer, vk::RenderLayout::kAuxPasses> framebuffers{};  // by vk::RenderLayout::aux_pass_index
+        // The visibility buffer's targets (vis_scene): the opaque word, the clear layer's first interface and its depth,
+        // at the scene's size, made while the tracer runs on a device that draws them (ensure_vis_targets).
+        gpu::TextureRef vis;
+        gpu::TextureRef water_vis;
+        gpu::TextureRef water_depth;
+        FrameMap vis_map{};
         VkImageView framebuffer_color = VK_NULL_HANDLE;
         VkImageView framebuffer_depth = VK_NULL_HANDLE;
         FrameMap map{};
@@ -1052,18 +1162,35 @@ private:
     bool layer_targets_ok_ = false;  // create_layouts: the format and the attachment count are there
     bool layer_window_ = false;
     bool reactive_scene_ = false;  // this scene's blended draws write the reactive mask (begin_motion_scene)
+    bool vis_scene_ = false;        // this scene's motion pass draws the visibility word (begin_motion_scene)
+    bool water_vis_drawn_ = false;  // the first interface was drawn this scene (rt_water_vis_begin)
+    void make_vis_passes(VkDevice device);
+    [[nodiscard]] bool ensure_vis_targets();
+    void retire_vis_targets();
+    void clear_vis_target(const vk::Texture& target, VkImageLayout from);
+    bool reactive_storable_ = false;  // the reactive mask is a storage image too (a device that traces: rt_reactive_begin)
     void destroy_motion_framebuffers();
     [[nodiscard]] VkFramebuffer motion_framebuffer(unsigned aux);
     void prepare_temporal_upscaler();
+    void report_upscaler();  // upscaler_status.h, once a frame
     // A creation still running (temporal_pending_) is handed to the release worker to finish and be dropped.
     void drop_pending_upscaler();
     // The upscaler replaced (temporal_kind_ its kind): to the retire ring with the frame slot last recorded.
     void retire_upscaler();
-    [[nodiscard]] bool record_temporal_upscale(const FrameMap& output);
+    // The upscaler's picture of the live scene into `picture`, `output` large.
+    [[nodiscard]] bool record_temporal_upscale(const vk::Texture& picture, const FrameMap& output);
+    // The upscaler's own picture (upscaled_), where the internal resolution is not the output's.
+    [[nodiscard]] bool ensure_upscaled(const FrameMap& map, bool storage);
     [[nodiscard]] bool ensure_output_set(const FrameMap& output, bool storage);
     std::unique_ptr<vk::TemporalUpscaler> temporal_;
     std::future<std::unique_ptr<vk::TemporalUpscaler>> temporal_pending_;
-    FrameMap upscale_output_{};
+    UpscalerReport upscaler_report_{UpscalerApi::Vulkan};
+    bool scene_denoised_ = false;  // the last scene's light went through the upscaler's denoiser
+    FrameMap upscale_output_{};  // the internal resolution, taken with the scene's size (RendererD3D12)
+    FrameMap content_output_{};  // the output the pictures are made for, as apply_window_size last saw it
+    gpu::TextureRef upscaled_;
+    bool upscaled_storage_ = false;
+    std::uint64_t upscaled_used_step_ = 0u;  // idle_clock() when it was last asked for
     unsigned temporal_render_w_ = 0u;
     unsigned temporal_render_h_ = 0u;
     unsigned temporal_output_w_ = 0u;
@@ -1071,6 +1198,7 @@ private:
     unsigned temporal_frame_ = 0u;
     unsigned temporal_kind_ = 0u;
     bool temporal_wide_ = false;  // made for the float scene (HDR output): colour past white
+    bool temporal_rr_ = false;    // DLSS made as Ray Reconstruction (the tracer running)
     unsigned temporal_quality_ = 0u;
     bool temporal_history_valid_ = false;
     bool scene_temporal_ = false;
@@ -1126,9 +1254,19 @@ private:
     // The renderer's own draws into the scene target pass, per scene target sample count (log2), made at first use: masked clears,
     // and whole-colour and depth clears as draws (DeviceQuirks::clear_with_draw only; null otherwise), and the output scene's
     // first draw, the scene resampled as conversion_pipeline_ and display_filter_pipeline_ do (enter_output_scene).
-    enum class SceneUtility : unsigned { ClearRgba, ClearDepth, Conversion, DisplayFilter, Count };
-    std::array<std::array<VkPipeline, kSceneVariantCount>, static_cast<std::size_t>(SceneUtility::Count)> scene_utility_pipelines_{};
+    // Multiply: a picture of the scene's size times the scene's colour (RGB; the alpha stays): the tracer's factor.
+    // Over: the clear layer's colour over the scene's by its alpha (rt_over).
+    enum class SceneUtility : unsigned { ClearRgba, ClearDepth, Conversion, DisplayFilter, Multiply, Add, Over, Count };
+    // By the scene pass open as it is drawn (aux 0 the plain pass, then a temporal one by its pass index plus one,
+    // vk::RenderLayout::aux_pass_index: their attachments differ, and a pipeline must be made for a pass of the same
+    // attachments, VUID-vkCmdDraw-renderPass-02684), then the variant.
+    std::array<std::array<std::array<VkPipeline, kSceneVariantCount>, 1u + vk::RenderLayout::kAuxPasses>,
+               static_cast<std::size_t>(SceneUtility::Count)>
+        scene_utility_pipelines_{};
     [[nodiscard]] VkPipeline scene_utility_pipeline(SceneUtility kind);
+    // rt_commands_end's draw of the factor or the traced light, rt_over's of the clear layer: `width` by `height` from the
+    // scene's corner.
+    void rt_draw_over(vk::Texture& image, SceneUtility kind, unsigned width, unsigned height);
     unsigned msaa_max_samples_ = 1u;  // create_layouts: the most the scene target's formats render and sample
     VkPipeline depth_resolve_pipeline_ = VK_NULL_HANDLE;
     VkPipeline blit_pipeline_ = VK_NULL_HANDLE;
@@ -1387,6 +1525,7 @@ private:
         bool ok = false;
     } gpu_clock_;
     bool calibrate_gpu_clock();
+    [[nodiscard]] long long runtime_moment(std::uint64_t ticks) const;
     void write_frame_record(std::FILE* records, const std::uint64_t ticks[2]);
     // --diagnostics gpu-passes: GPU time by pass for present-stats' gpu-pass-ms (RendererD3D12's). A mark starts a pass in
     // the frame's commands; the time to the next mark (or the frame's end) is that pass's. The curved surfaces' sort,

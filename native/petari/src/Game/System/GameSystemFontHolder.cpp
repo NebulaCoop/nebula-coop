@@ -3,10 +3,18 @@
 #include "Game/Util/FileUtil.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/System/AssetFolder.hpp"
-#include <cstdio>
+#include "Game/System/GameAssets.hpp"
+#include <nebula_format.h>
 #include <Game/Ui/ResFont.hpp>
 
-GameSystemFontHolder::GameSystemFontHolder() : mEmbeddedFontFolder(), mEmbeddedMessageFont(), mMessageFont(), mPictureFont(), mMenuFont(), mNumberFont() {
+// Every font here is the disc's own (or a mod's file in its place): the game's text and Nebula's own text draw with the
+// letters the disc's fonts have, cooked to distance sheets by the store.
+
+GameSystemFontHolder::GameSystemFontHolder() : mEmbeddedFontFolder(), mEmbeddedMessageFont(), mMessageFont(), mPictureFont(), mMenuFont(), mNumberFont(), mCinemaFont(), mMiiFont() {
+}
+
+Ui::Font* GameSystemFontHolder::getMiiFont() const {
+    return mMiiFont;
 }
 
 Ui::Font* GameSystemFontHolder::getMessageFont() const {
@@ -21,7 +29,12 @@ void GameSystemFontHolder::createFontFromEmbeddedData() {
     AssetFolder* pArchive = MR::getArchive("ErrorMessageArchive");
     NebulaArena* pArena = MR::getArchiveArena("ErrorMessageArchive");
 
-    const char* embeddedFontPath = "/LayoutData/EmbeddedFont";
+    // The Korean release keeps the font in the language's own folder of the archive, the others beside its layouts.
+    char embeddedFontPath[64];
+    nebula_snprintf(embeddedFontPath, sizeof(embeddedFontPath), "/%s/LayoutData/EmbeddedFont", MR::getCurrentLanguagePrefix());
+    if (pArchive->findFolder(embeddedFontPath) < 0) {
+        nebula_snprintf(embeddedFontPath, sizeof(embeddedFontPath), "/LayoutData/EmbeddedFont");
+    }
 
     mEmbeddedFontFolder = pArchive->getSubFolder(embeddedFontPath, pArena);
     mEmbeddedMessageFont = new (pArena, 4) Ui::ResFont();
@@ -54,6 +67,12 @@ void GameSystemFontHolder::createFontFromFile() {
     mMenuFont->SetAlternateChar('?');
     mNumberFont->SetAlternateChar('?');
     mCinemaFont->SetAlternateChar('?');
+
+    // The Korean release's font for Mii names, whose letters its message font has not all of.
+    if (GameAssets::find("/LayoutData/MiiFont/MiiFont26.brfnt") >= 0) {
+        mMiiFont = createFont(MR::getArchive("/LayoutData/MiiFont"), "/MiiFont26.brfnt");
+        mMiiFont->SetAlternateChar('?');
+    }
 
     if (mEmbeddedMessageFont != nullptr) {
         mEmbeddedMessageFont->RemoveResource();

@@ -1,6 +1,7 @@
 #include "galaxy/texture_categories.h"
 #include "galaxy/test_wait.h"
 #include "galaxy/test_temp.h"
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Texture packs: hashes, names, DDS layouts and decodes, PNG round trips, the index, loads, the budget and dumps, and
 // the texture cache swapping a replacement in on a WARP device.
@@ -513,9 +514,14 @@ void test_reload(const std::filesystem::path& root) {
     TexturePackSettings settings{};
     settings.packs = {folder};
     settings.budget_bytes = 64ull << 20;
+    expect(packs.replacing() == TexturePacks::Replacing::Off, "replacing: nothing before the packs are configured");
     packs.configure(settings);
+    expect(packs.replacing() == TexturePacks::Replacing::Pending && packs.live_generation() == 0u,
+           "replacing: pending while the first index is built (any map may be replaced)");
     std::vector<std::pair<std::uint32_t, TexturePackPixels>> uploads;
     expect(pump_until(packs, uploads, [&] { return packs.stats().names == 1u; }), "reload: first index, one texture");
+    const std::uint64_t first_generation = packs.live_generation();
+    expect(packs.replacing() == TexturePacks::Replacing::Live && first_generation != 0u, "replacing: live once the index is");
     expect(packs.live_reload() == 0u, "reload: the first index answers reload 0");
     expect(write_png(folder / "IconCmpr.png", 8u, 8u, pixels.data()), "reload: second picture written");
     packs.configure(settings);
@@ -526,11 +532,17 @@ void test_reload(const std::filesystem::path& root) {
     expect(packs.stats().names == 1u, "reload: the same settings build nothing");
     settings.reload = 1u;
     packs.configure(settings);
+    expect(packs.replacing() == TexturePacks::Replacing::Pending, "replacing: pending again while the new index is built");
     bool changed = false;
     expect(pump_until(packs, uploads, [&] { return packs.live_reload() == 1u; }, &changed) && changed,
            "reload: a new number builds the index again and the cache looks its textures up again");
     expect(packs.stats().names == 2u && packs.find(name_hash("IconCmpr")) != TexturePacks::kNone,
            "reload: the picture added since is found");
+    expect(packs.replacing() == TexturePacks::Replacing::Live && packs.live_generation() != first_generation,
+           "replacing: live with another generation once the new index is");
+    settings.enabled = false;
+    packs.configure(settings);
+    expect(packs.replacing() == TexturePacks::Replacing::Off, "replacing: nothing once the packs are off");
     packs.shutdown();
 }
 
@@ -805,6 +817,8 @@ void test_judged_once(Gpu& gpu) {
     };
     std::vector<std::byte> cooked = record(6u, NEBULA_TEXTURE_AUTHORED_LEVELS);  // RGBA8 on the disc
     std::vector<std::byte> made = record(NEBULA_TEXTURE_MADE, 0u);
+    reinterpret_cast<NebulaTexture*>(cooked.data())->image_id = 0xefb7885b915ac15aull;  // the game's LavaSun
+    reinterpret_cast<NebulaTexture*>(made.data())->image_id = 0xefb7885b915ac15bull;
     const auto image_of = [](std::vector<std::byte>& bytes) {
         NebulaTextureImage image{};
         image.bytes = bytes.data();
@@ -841,6 +855,7 @@ void test_judged_once(Gpu& gpu) {
     const TextureHandle cooked_whole = store.handle(cooked_id);
     const TextureHandle made_whole = store.handle(made_id);
     expect(cooked_whole.authored_levels && cooked_whole.mip_levels == 3u, "the cook's bit reaches the handle");
+    expect(cooked_whole.lava && !made_whole.lava, "a picture of lava reaches the handle as one, and no other image does");
     // Named by no walk for a few frames, then far over the budget: both are staged again with top levels left out.
     for (unsigned i = 0; i < 8u; ++i) {
         next_frame();
@@ -853,97 +868,9 @@ void test_judged_once(Gpu& gpu) {
     const TextureHandle cooked_reduced = store.handle(cooked_id);
     const TextureHandle made_reduced = store.handle(made_id);
     expect(cooked_reduced.mip_levels < 3u && cooked_reduced.authored_levels &&
-               made_reduced.mip_levels < 3u && made_reduced.authored_levels == made_whole.authored_levels,
+               made_reduced.mip_levels < 3u && made_reduced.authored_levels == made_whole.authored_levels &&
+               cooked_reduced.lava && !made_reduced.lava,
            "a reduced texture keeps the answer it was registered with");
-    gpu.run();
-    store.backend().set_upload_list(nullptr);
-    store.shutdown();
-}
-
-// P-216: the game paints each larger picture of its icon sheets in one buffer and hands it over (set_built_in) before
-// painting the next in the same memory: each texture shows its own painting. P-343: the store keeps no copy (one was
-// 5.3 MB an icon sheet for as long as the game ran): a device restart drops the paintings and counts in built_ins_lost,
-// and the game hands them again.
-void test_built_in_restart(Gpu& gpu) {
-    const auto record = [](std::uint32_t side) {
-        std::vector<std::byte> bytes(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(side, side, 1u, NEBULA_TEXTURE_RGBA8));
-        nebula_texture_init(bytes.data(), side, side, 1u, NEBULA_TEXTURE_RGBA8, 0u);
-        return bytes;
-    };
-    std::vector<std::byte> first = record(16u);
-    std::vector<std::byte> second = record(16u);
-    const auto image_of = [](std::vector<std::byte>& bytes) {
-        NebulaTextureImage image{};
-        image.bytes = bytes.data();
-        image.size = static_cast<std::uint32_t>(bytes.size());
-        image.width = 16u;
-        image.height = 16u;
-        image.format = NEBULA_TEXTURE_IMAGE;
-        image.levels = 1u;
-        return image;
-    };
-    // The painting buffer: the first texture's painting 64 texels square, then the second's 32 in the same memory.
-    std::vector<std::byte> painting(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(64u, 64u, 1u, NEBULA_TEXTURE_RGBA8));
-    const auto paint = [&](std::uint32_t side) { nebula_texture_init(painting.data(), side, side, 1u, NEBULA_TEXTURE_RGBA8, 0u); };
-    const auto owner = std::make_unique<TextureStore>();
-    TextureStore& store = *owner;
-    DeviceGate gate;
-    gate.set_device(gpu.device.Get());
-    expect(store.initialize(gpu.device.Get(), gate), "store initializes");
-    unsigned frame = 0;
-    std::vector<std::uint32_t> freed;
-    const auto next_frame = [&] {
-        if (frame != 0u) {
-            gpu.run();
-        }
-        store.begin_frame(frame++ % 2u, 2u);
-        store.backend().set_upload_list(gpu.list.Get());
-        if (const auto ops = store.take_ops()) {
-            store.apply_ops(*ops, freed);
-        }
-    };
-    const std::uint32_t first_id = store.register_image(image_of(first));
-    const std::uint32_t second_id = store.register_image(image_of(second));
-    paint(64u);
-    store.set_built_in(first_id, painting.data());
-    paint(32u);
-    store.set_built_in(second_id, painting.data());
-    next_frame();
-    const auto shown_width = [&](std::uint32_t id) {
-        const TextureHandle handle = store.handle(id);
-        return handle.resource != nullptr ? static_cast<std::uint32_t>(handle.resource->GetDesc().Width) : 0u;
-    };
-    expect(shown_width(first_id) == 64u && shown_width(second_id) == 32u, "each texture shows its own painting");
-    expect(store.built_ins_lost() == 0u, "no painting lost before a restart");
-    gpu.run();
-    store.backend().set_upload_list(nullptr);
-    store.shutdown();
-    store.restart(gpu.device.Get());
-    frame = 0u;
-    next_frame();
-    expect(shown_width(first_id) == 16u && shown_width(second_id) == 16u,
-           "after a device restart each texture shows the game's own until its painting is handed again");
-    expect(store.built_ins_lost() == 1u, "a restart that dropped paintings is counted");
-    // Handed again, as the game does when the count changes: each its own painting.
-    paint(64u);
-    store.set_built_in(first_id, painting.data());
-    paint(32u);
-    store.set_built_in(second_id, painting.data());
-    next_frame();
-    expect(shown_width(first_id) == 64u && shown_width(second_id) == 32u, "paintings handed again after a restart show");
-    // Taken back: the game's own texture again.
-    store.set_built_in(first_id, nullptr);
-    store.set_built_in(second_id, nullptr);
-    next_frame();
-    expect(shown_width(first_id) == 16u && shown_width(second_id) == 16u, "a painting taken back: the game's texture");
-    gpu.run();
-    store.backend().set_upload_list(nullptr);
-    store.shutdown();
-    store.restart(gpu.device.Get());
-    frame = 0u;
-    next_frame();
-    expect(shown_width(first_id) == 16u && shown_width(second_id) == 16u, "no painting after a restart once taken back");
-    expect(store.built_ins_lost() == 1u, "a restart that dropped none is not counted");
     gpu.run();
     store.backend().set_upload_list(nullptr);
     store.shutdown();
@@ -1014,11 +941,100 @@ void test_categories_off() {
 
 // nebula_texture_level_bytes counts in 64 bits (M-168): an image of more than 4 GB of texels does not wrap to a small
 // size that a record's size check would pass.
+// A computer's store holds BC7 blocks (nebula_cooked_texture.h NEBULA_TEXTURE_BC7): 16 bytes a block at every level, decoded
+// on a GPU without BC7 by bcdec (texture_blocks.h bc7_texels) to the texels the cook's own decoder gives (block_forms.rs
+// bc7_texels, held to the same blocks: modes 1, 5, 6 and 7 here).
+void test_bc7_records() {
+    namespace blocks = galaxy::render::texture_blocks;
+    expect(nebula_texture_level_bytes(8u, 8u, 4u, NEBULA_TEXTURE_BC7) == 16u * (4u + 1u + 1u + 1u), "BC7 levels: 16 bytes a block");
+    struct Vector {
+        std::uint8_t block[16];
+        std::uint8_t texels[64];
+    };
+    static const Vector kVectors[] = {
+        {{0x76, 0xB9, 0x54, 0xB6, 0x93, 0xC2, 0x71, 0x34, 0x74, 0xAB, 0x85, 0xDF, 0x64, 0xEC, 0xBE, 0x24}, {209, 73, 191, 255, 231, 78, 211, 255, 74, 42, 66, 255, 74, 42, 66, 255, 177, 112, 176, 255, 168, 112, 191, 255, 168, 112, 191, 255, 154, 112, 214, 255, 158, 112, 206, 255, 172, 112, 184, 255, 163, 112, 199, 255, 181, 112, 169, 255, 165, 63, 150, 255, 209, 73, 191, 255, 209, 73, 191, 255, 209, 73, 191, 255}},
+        {{0xE0, 0x2E, 0x98, 0xC1, 0xE6, 0x25, 0x2E, 0x90, 0x77, 0x55, 0x99, 0x83, 0xB1, 0x93, 0x49, 0x58}, {93, 44, 11, 172, 95, 77, 11, 154, 96, 108, 228, 137, 95, 77, 157, 154, 95, 77, 228, 154, 95, 77, 11, 154, 95, 77, 82, 154, 95, 77, 157, 154, 92, 12, 82, 189, 96, 108, 157, 137, 92, 12, 11, 189, 96, 108, 82, 137, 93, 44, 11, 172, 92, 12, 157, 189, 92, 12, 82, 189, 96, 108, 82, 137}},
+        {{0x40, 0x0E, 0x75, 0x5A, 0x58, 0x33, 0xC6, 0xDA, 0x2D, 0x78, 0x56, 0xB4, 0x2D, 0xE3, 0xC0, 0x10}, {103, 104, 138, 192, 73, 145, 188, 196, 117, 84, 114, 189, 110, 94, 126, 191, 103, 104, 138, 192, 94, 116, 153, 193, 87, 126, 165, 194, 139, 52, 75, 186, 153, 33, 52, 184, 73, 145, 188, 196, 80, 135, 176, 195, 162, 21, 37, 182, 57, 167, 215, 199, 146, 43, 64, 185, 57, 167, 215, 199, 64, 157, 203, 198}},
+        {{0x80, 0x6B, 0x7E, 0x73, 0xDB, 0xC8, 0xA5, 0x9D, 0x7B, 0x94, 0xA7, 0xDA, 0x06, 0x8C, 0x81, 0x09}, {180, 169, 174, 71, 207, 182, 182, 44, 154, 227, 219, 81, 154, 227, 219, 81, 154, 227, 219, 81, 125, 142, 158, 125, 154, 227, 219, 81, 200, 175, 91, 100, 177, 202, 156, 90, 154, 227, 219, 81, 207, 182, 182, 44, 200, 175, 91, 100, 177, 202, 156, 90, 200, 175, 91, 100, 207, 182, 182, 44, 207, 182, 182, 44}},
+    };
+    bool same = true;
+    for (const Vector& v : kVectors) {
+        blocks::Texel texels[16];
+        blocks::bc7_texels(v.block, texels);
+        same = same && std::memcmp(texels, v.texels, sizeof(v.texels)) == 0;
+        std::vector<RGBA8> expanded(16u);
+        detail::expand_record_level(NEBULA_TEXTURE_BC7, v.block, 4u, 4u, expanded.data());
+        same = same && std::memcmp(expanded.data(), v.texels, sizeof(v.texels)) == 0;
+    }
+    expect(same, "every BC7 block decodes as the cook decodes it, and a record level expands to the same texels");
+    expect(galaxy::render::texel_blocks(galaxy::render::TexelFormat::Bc7) &&
+               galaxy::render::texel_row_bytes(galaxy::render::TexelFormat::Bc7, 9u) == 48u &&
+               galaxy::render::texel_rows(galaxy::render::TexelFormat::Bc7, 9u) == 3u,
+           "BC7 copies by rows of 16-byte blocks");
+    expect(galaxy::render::TextureBackend::supports_bc7(), "Direct3D 12 samples BC7");
+}
+
 void test_level_bytes() {
     expect(nebula_texture_level_bytes(65536u, 65536u, 1u, NEBULA_TEXTURE_RGBA8) == (std::uint64_t{1} << 34u),
            "65536 x 65536 RGBA8 is 2^34 bytes, not 0");
     expect(nebula_texture_level_bytes(32u, 32u, 6u, NEBULA_TEXTURE_RGBA8) == 4u * (1024u + 256u + 64u + 16u + 4u + 1u),
            "the levels of 32 x 32 RGBA8");
+}
+
+// A device restart queues every live image again under its id: each shows its own texture on the new device.
+void test_restart(Gpu& gpu) {
+    const auto record = [](std::uint32_t side) {
+        std::vector<std::byte> bytes(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(side, side, 1u, NEBULA_TEXTURE_RGBA8));
+        nebula_texture_init(bytes.data(), side, side, 1u, NEBULA_TEXTURE_RGBA8, 0u);
+        return bytes;
+    };
+    std::vector<std::byte> first = record(16u);
+    std::vector<std::byte> second = record(32u);
+    const auto image_of = [](std::vector<std::byte>& bytes, std::uint32_t side) {
+        NebulaTextureImage image{};
+        image.bytes = bytes.data();
+        image.size = static_cast<std::uint32_t>(bytes.size());
+        image.width = side;
+        image.height = side;
+        image.format = NEBULA_TEXTURE_IMAGE;
+        image.levels = 1u;
+        return image;
+    };
+    const auto owner = std::make_unique<TextureStore>();
+    TextureStore& store = *owner;
+    DeviceGate gate;
+    gate.set_device(gpu.device.Get());
+    expect(store.initialize(gpu.device.Get(), gate), "store initializes");
+    unsigned frame = 0;
+    std::vector<std::uint32_t> freed;
+    const auto next_frame = [&] {
+        if (frame != 0u) {
+            gpu.run();
+        }
+        store.begin_frame(frame++ % 2u, 2u);
+        store.backend().set_upload_list(gpu.list.Get());
+        if (const auto ops = store.take_ops()) {
+            store.apply_ops(*ops, freed);
+        }
+    };
+    const auto shown_width = [&](std::uint32_t id) {
+        const TextureHandle handle = store.handle(id);
+        return handle.resource != nullptr ? static_cast<std::uint32_t>(handle.resource->GetDesc().Width) : 0u;
+    };
+    const std::uint32_t first_id = store.register_image(image_of(first, 16u));
+    const std::uint32_t second_id = store.register_image(image_of(second, 32u));
+    next_frame();
+    expect(shown_width(first_id) == 16u && shown_width(second_id) == 32u, "each image shows its own texture");
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
+    store.restart(gpu.device.Get());
+    frame = 0u;
+    next_frame();
+    expect(shown_width(first_id) == 16u && shown_width(second_id) == 32u, "after a device restart each image shows its own texture");
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
 }
 
 // G3.7 (N-1083): cooked images the GPU cannot sample in their block form (ASTC 4x4 on Direct3D 12; widened to RGBA8 while
@@ -1141,9 +1157,159 @@ void test_load_workers(Gpu& gpu, const std::filesystem::path& root) {
     expect(gpu.device->GetDeviceRemovedReason() == S_OK, "device alive after the load workers' textures");
 }
 
+// The levels the cook made follow the look: on the card in Enhanced and Ray Traced, not in Original (which reads the
+// first alone), and a change of look in play remakes the pictures a few each frame while each draws as it is.
+void test_made_levels(Gpu& gpu) {
+    const auto record = [](std::uint32_t side, std::uint32_t levels) {
+        std::vector<std::byte> bytes(NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(side, side, levels, NEBULA_TEXTURE_RGBA8));
+        nebula_texture_init(bytes.data(), side, side, levels, NEBULA_TEXTURE_RGBA8, NEBULA_TEXTURE_GENERATED_LEVELS);
+        reinterpret_cast<NebulaTexture*>(bytes.data())->source_format = 6u;  // cooked from the disc
+        return bytes;
+    };
+    const auto image_of = [](std::vector<std::byte>& bytes, std::uint32_t side) {
+        NebulaTextureImage image{};
+        image.bytes = bytes.data();
+        image.size = static_cast<std::uint32_t>(bytes.size());
+        image.width = side;
+        image.height = side;
+        image.format = NEBULA_TEXTURE_IMAGE;
+        image.levels = 1u;
+        return image;
+    };
+    constexpr std::uint32_t kMany = 80u;  // more than one frame remakes
+    static_assert(kMany > TextureStore::kFollowPerFrame * 2u);
+    std::vector<std::byte> ground = record(64u, 7u);
+    std::vector<std::byte> later = record(64u, 7u);
+    std::vector<std::vector<std::byte>> many(kMany, record(16u, 5u));
+    const auto owner = std::make_unique<TextureStore>();
+    TextureStore& store = *owner;
+    DeviceGate gate;
+    gate.set_device(gpu.device.Get());
+    expect(store.initialize(gpu.device.Get(), gate), "made levels: the store initializes");
+    store.follow_made_levels(false);
+    bool wanted = false;
+    unsigned frame = 0;
+    std::vector<std::uint32_t> freed;
+    const auto next_frame = [&] {
+        if (frame != 0u) {
+            gpu.run();
+        }
+        store.begin_frame(frame++ % 2u, 2u);
+        store.backend().set_upload_list(gpu.list.Get());
+        store.follow_made_levels(wanted);
+        if (const auto ops = store.take_ops()) {
+            store.apply_ops(*ops, freed);
+        }
+    };
+    const auto frames = [&](unsigned count) {
+        for (unsigned i = 0; i < count; ++i) {
+            next_frame();
+        }
+    };
+    const auto levels = [&](std::uint32_t id) {
+        const TextureHandle handle = store.handle(id);
+        return handle.resource != nullptr ? static_cast<std::uint32_t>(handle.resource->GetDesc().MipLevels) : 0u;
+    };
+    const std::uint32_t ground_id = store.register_image(image_of(ground, 64u));
+    std::vector<std::uint32_t> ids;
+    for (std::vector<std::byte>& bytes : many) {
+        ids.push_back(store.register_image(image_of(bytes, 16u)));
+    }
+    const auto upgraded = [&] {
+        std::uint32_t count = 0u;
+        for (const std::uint32_t id : ids) {
+            count += levels(id) == 5u ? 1u : 0u;
+        }
+        return count;
+    };
+    frames(1u);
+    expect(levels(ground_id) == 1u && store.handle(ground_id).generated_mips, "Original: the first level alone is on the card");
+    expect(upgraded() == 0u && store.budget_stats().made == kMany + 1u && store.budget_stats().made_held == 0u,
+           "Original: no picture holds the levels the cook made");
+
+    // The player turns Enhanced or ray tracing on: nothing is ever blank, and no frame remakes everything.
+    wanted = true;
+    frames(1u);
+    expect(levels(ground_id) != 0u && upgraded() <= TextureStore::kFollowPerFrame,
+           "the first frame of the change remakes a few, and each draws");
+    frames(1u);
+    expect(upgraded() < kMany, "the change takes more than a frame or two");
+    frames(8u);
+    expect(levels(ground_id) == 7u && upgraded() == kMany && store.budget_stats().made_held == kMany + 1u,
+           "Enhanced and Ray Traced: every made level is on the card");
+    const std::uint32_t later_id = store.register_image(image_of(later, 64u));
+    frames(1u);
+    expect(levels(later_id) == 7u, "a picture that arrives in Enhanced has its levels at once");
+
+    // And back: the first level alone again.
+    wanted = false;
+    frames(12u);
+    expect(levels(ground_id) == 1u && levels(later_id) == 1u && upgraded() == 0u && store.budget_stats().made_held == 0u,
+           "back in Original the made levels leave the card");
+
+    // A picture staged while Original stood and applied after the change is made again too; so is a change undone
+    // before its remakes landed.
+    std::vector<std::byte> queued = record(64u, 7u);
+    const std::uint32_t queued_id = store.register_image(image_of(queued, 64u));
+    wanted = true;
+    frames(12u);
+    expect(levels(queued_id) == 7u && levels(ground_id) == 7u, "a picture staged before the change follows it");
+    wanted = false;
+    frames(1u);
+    wanted = true;
+    frames(12u);
+    expect(levels(ground_id) == 7u && upgraded() == kMany, "a change undone in flight ends with the levels on the card");
+    gpu.run();
+    store.backend().set_upload_list(nullptr);
+    store.shutdown();
+    expect(gpu.device->GetDeviceRemovedReason() == S_OK, "made levels: the device is alive after the remakes");
+}
+
+// A sprite's mean colour (TextureStore::mean_colour, the tracer's particle lamps): each texel by its alpha, so a clear
+// half adds nothing; worked out again when the image's bytes change; nothing for an id with no image.
+void test_mean_colour(Gpu& gpu) {
+    const auto owner = std::make_unique<TextureStore>();
+    TextureStore& store = *owner;
+    DeviceGate gate;
+    gate.set_device(gpu.device.Get());
+    expect(store.initialize(gpu.device.Get(), gate), "mean colour: the store initializes");
+    std::vector<std::uint8_t> texels(8u * 8u * 4u);
+    for (std::size_t i = 0; i < 64u; ++i) {
+        const bool red = i < 32u;  // the top half opaque red, the bottom clear blue
+        texels[i * 4u + 0u] = red ? 240u : 0u;
+        texels[i * 4u + 1u] = red ? 120u : 0u;
+        texels[i * 4u + 2u] = red ? 0u : 255u;
+        texels[i * 4u + 3u] = red ? 255u : 0u;
+    }
+    NebulaTextureImage image{};
+    image.bytes = texels.data();
+    image.size = static_cast<std::uint32_t>(texels.size());
+    image.width = 8u;
+    image.height = 8u;
+    image.format = NEBULA_TEXTURE_LINEAR_RGBA8;
+    image.levels = 1u;
+    const std::uint32_t id = store.register_image(image);
+    const std::uint32_t mean = store.mean_colour(id);
+    expect(mean >> 24u == 240u && (mean >> 16u & 255u) == 120u && (mean >> 8u & 255u) == 0u,
+           "mean colour: the opaque half's colour, the clear half's blue left out");
+    expect((mean & 255u) == 128u, "mean colour: alpha the mean coverage");
+    std::vector<std::uint8_t> green(texels.size());
+    for (std::size_t i = 0; i < 64u; ++i) {
+        green[i * 4u + 1u] = 200u;
+        green[i * 4u + 3u] = 255u;
+    }
+    store.update_image(id, green.data(), static_cast<std::uint32_t>(green.size()));
+    const std::uint32_t after = store.mean_colour(id);
+    expect(after >> 24u == 0u && (after >> 16u & 255u) == 200u && (after & 255u) == 255u, "mean colour: worked out again after an update");
+    expect(store.mean_colour(id + 1000u) == 0u, "mean colour: none for an id with no image");
+    store.free_image(id);
+    expect(store.mean_colour(id) == 0u, "mean colour: none once freed");
+}
+
 int main() {
     set_names();
     test_level_bytes();
+    test_bc7_records();
     test_categories_off();
     const std::filesystem::path root = galaxy::test_temp_path("nebula-texture-pack-test");
     std::filesystem::remove_all(root);
@@ -1165,8 +1331,10 @@ int main() {
             test_packs(gpu, root);
             test_cache(gpu, root);
             test_judged_once(gpu);
-            test_built_in_restart(gpu);
+            test_restart(gpu);
             test_load_workers(gpu, root);
+            test_mean_colour(gpu);
+            test_made_levels(gpu);
         } catch (const std::exception& error) {
             std::cerr << "FAILED: threw: " << error.what() << std::endl;
             ++failures;

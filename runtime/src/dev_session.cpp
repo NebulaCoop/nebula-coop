@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Official Dev Mode's session (dev_session.h): where the file may be, its parent and its age; the start's take. The
 // file's form is read in luma.cpp, with the manifest's JSON reader.
@@ -9,9 +10,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <iterator>
 #include <system_error>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -23,7 +24,16 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#else
+#include <ctime>
+#include <fstream>
+#endif
 #endif
 
 namespace galaxy::dev_session {
@@ -60,16 +70,15 @@ bool within(const fs::path& inner, const fs::path& folder) {
     return true;
 }
 
-std::uint64_t parent_process() {
+std::uint64_t parent_of(std::uint64_t process) {
 #if defined(_WIN32)
-    const DWORD self = GetCurrentProcessId();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     std::uint64_t parent = 0;
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
-        if (entry.th32ProcessID == self) {
+        if (entry.th32ProcessID == process) {
             parent = entry.th32ParentProcessID;
             break;
         }
@@ -77,9 +86,91 @@ std::uint64_t parent_process() {
     CloseHandle(snapshot);
     return parent;
 #else
+    (void)process;  // Linux and macOS: only this process's parent is asked for
     const pid_t parent = getppid();
     return parent > 1 ? static_cast<std::uint64_t>(parent) : 0u;
 #endif
+}
+
+std::uint64_t own_process() {
+#if defined(_WIN32)
+    return GetCurrentProcessId();
+#else
+    return static_cast<std::uint64_t>(getpid());
+#endif
+}
+
+#if defined(_WIN32)
+std::wstring program_of(std::uint64_t process) {
+    const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(process));
+    if (handle == nullptr) return {};
+    std::wstring path(32768u, L'\0');
+    DWORD length = static_cast<DWORD>(path.size());
+    if (QueryFullProcessImageNameW(handle, 0, path.data(), &length) == FALSE) length = 0;
+    CloseHandle(handle);
+    path.resize(length);
+    return path;
+}
+
+// True when this process is <name>-x86-64-v2.exe and `process` is <name>.exe beside it: the AVX2 program, whose entry runs
+// this build in its place on an older CPU (host_entry_win32.cpp) before any of the program's own code.
+bool runs_in_place_of(std::uint64_t process) {
+    constexpr std::wstring_view kBaseline = L"-x86-64-v2.exe";
+    std::wstring own = program_of(GetCurrentProcessId());
+    const std::wstring other = program_of(process);
+    if (own.size() <= kBaseline.size() || other.empty()) return false;
+    const std::size_t stem = own.size() - kBaseline.size();
+    if (CompareStringOrdinal(own.c_str() + stem, -1, kBaseline.data(), -1, TRUE) != CSTR_EQUAL) return false;
+    own.resize(stem);
+    own += L".exe";
+    return CompareStringOrdinal(own.c_str(), -1, other.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+#endif
+
+// When a process started: `order` compares with another process's on this computer, `unix_seconds` with a clock's time.
+struct Started {
+    std::uint64_t order = 0;  // 0: it cannot be read
+    std::int64_t unix_seconds = 0;
+};
+
+Started started(std::uint64_t pid) {
+    Started out;
+#if defined(_WIN32)
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (process == nullptr) return out;
+    FILETIME made{}, ended{}, kernel{}, user{};
+    if (GetProcessTimes(process, &made, &ended, &kernel, &user) != FALSE) {
+        out.order = std::uint64_t{made.dwHighDateTime} << 32u | made.dwLowDateTime;  // 100 ns since 1601
+        out.unix_seconds = static_cast<std::int64_t>(out.order / 10000000u) - 11644473600;
+    }
+    CloseHandle(process);
+#elif defined(__APPLE__)
+    int name[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+    kinfo_proc info{};
+    std::size_t size = sizeof(info);
+    if (sysctl(name, 4u, &info, &size, nullptr, 0u) == 0 && size == sizeof(info)) {
+        const timeval& made = info.kp_proc.p_starttime;
+        out.order = static_cast<std::uint64_t>(made.tv_sec) * 1000000u + static_cast<std::uint64_t>(made.tv_usec);
+        out.unix_seconds = made.tv_sec;
+    }
+#else
+    // /proc/<pid>/stat: the name is in parentheses and may hold anything; the start is the 20th field after it, in clock
+    // ticks since this computer started. The two clocks beside each other give when that was.
+    std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
+    std::string text;
+    std::getline(stat, text, '\0');
+    std::size_t at = text.rfind(')');
+    for (int field = 0; field < 20 && at != std::string::npos; ++field) at = text.find(' ', at + 1u);
+    timespec wall{}, since_start{};
+    const long ticks = sysconf(_SC_CLK_TCK);
+    if (at != std::string::npos && ticks > 0 && clock_gettime(CLOCK_REALTIME, &wall) == 0 && clock_gettime(CLOCK_BOOTTIME, &since_start) == 0) {
+        const std::uint64_t start = std::strtoull(text.c_str() + at + 1u, nullptr, 10);
+        out.order = start + 1u;  // 0 is kept for "unknown"
+        out.unix_seconds = static_cast<std::int64_t>(wall.tv_sec) - static_cast<std::int64_t>(since_start.tv_sec) +
+                           static_cast<std::int64_t>(start / static_cast<std::uint64_t>(ticks));
+    }
+#endif
+    return out;
 }
 
 fs::path environment_folder(const char* name) {
@@ -127,6 +218,14 @@ Verdict check(const fs::path& file, std::string_view text, const Facts& facts) {
         verdict.why = "it was written for another start (its parent_pid is not the process that started the game)";
         return verdict;
     }
+    if (facts.parent_started == 0) {
+        verdict.why = "when the process that started the game started cannot be read";
+        return verdict;
+    }
+    if (facts.parent_started > session->created + kParentSlackSeconds) {
+        verdict.why = "it is older than the process that started the game, so another one wrote it";
+        return verdict;
+    }
     if (session->created < facts.now - kMostAgeSeconds) {
         verdict.why = "it is older than 120 seconds";
         return verdict;
@@ -154,7 +253,18 @@ Verdict check(const fs::path& file, std::string_view text, const Facts& facts) {
 
 Facts this_start() {
     Facts facts;
-    facts.parent_pid = parent_process();
+    // A process number is given again once its process ended: one that started after this start is no parent of it.
+    std::uint64_t parent = parent_of(own_process());
+#if defined(_WIN32)
+    // Started in the AVX2 program's place, the session was written for the start above that one.
+    if (runs_in_place_of(parent)) parent = parent_of(parent);
+#endif
+    const Started theirs = parent == 0u ? Started{} : started(parent);
+    const Started own = started(own_process());
+    if (theirs.order == 0u || own.order == 0u || theirs.order <= own.order) {
+        facts.parent_pid = parent;
+        facts.parent_started = own.order == 0u ? 0 : theirs.unix_seconds;
+    }
     facts.now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     std::error_code error;
     if (fs::path temporary = fs::temp_directory_path(error); !error && !temporary.empty()) facts.folders.push_back(temporary);
@@ -212,14 +322,6 @@ std::string utc_text(std::int64_t seconds) {
     return text;
 }
 
-std::uint64_t own_process() {
-#if defined(_WIN32)
-    return GetCurrentProcessId();
-#else
-    return static_cast<std::uint64_t>(getpid());
-#endif
-}
-
 }  // namespace
 
 std::string session_text(const Session& session) {
@@ -252,28 +354,80 @@ fs::path hand_on(const Session& session, std::uint64_t parent_pid) {
     return file;
 }
 
+std::optional<std::string> read_own(const fs::path& file, std::string& why) {
+    std::string text(static_cast<std::size_t>(kMostBytes) + 1u, '\0');
+    std::size_t have = 0;
+    why = "it cannot be read";
+#if defined(_WIN32)
+    // The system's temporary folder and LumaLink's are this user's own on Windows, by their permissions.
+    const HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);  // a folder opens too, to be told as one
+    if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
+    struct Close {
+        HANDLE handle;
+        ~Close() { CloseHandle(handle); }
+    } close{handle};
+    FILE_ATTRIBUTE_TAG_INFO kind{};
+    if (GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &kind, sizeof(kind)) == FALSE) return std::nullopt;
+    if ((kind.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0u) {
+        why = "it is a link or a folder, not a file";
+        return std::nullopt;
+    }
+    while (have < text.size()) {
+        DWORD got = 0;
+        if (ReadFile(handle, text.data() + have, static_cast<DWORD>(text.size() - have), &got, nullptr) == FALSE) return std::nullopt;
+        if (got == 0u) break;
+        have += got;
+    }
+#else
+    const int handle = ::open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (handle < 0) {
+        if (errno == ELOOP) why = "it is a link or a folder, not a file";
+        return std::nullopt;
+    }
+    struct Close {
+        int handle;
+        ~Close() { ::close(handle); }
+    } close{handle};
+    struct stat kind {};
+    if (::fstat(handle, &kind) != 0) return std::nullopt;
+    if (!S_ISREG(kind.st_mode)) {
+        why = "it is a link or a folder, not a file";
+        return std::nullopt;
+    }
+    // The temporary folder is every user's: a file another one made, or can write to, says nothing about this start. A
+    // group of this user's own (what a umask of 002 is for) is this user.
+    if (kind.st_uid != ::geteuid()) {
+        why = "it is another user's file";
+        return std::nullopt;
+    }
+    if ((kind.st_mode & S_IWOTH) != 0u || ((kind.st_mode & S_IWGRP) != 0u && kind.st_gid != ::getegid())) {
+        why = "other users can write to it";
+        return std::nullopt;
+    }
+    while (have < text.size()) {
+        const ssize_t got = ::read(handle, text.data() + have, text.size() - have);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) return std::nullopt;
+        if (got == 0) break;
+        have += static_cast<std::size_t>(got);
+    }
+#endif
+    if (have > kMostBytes) {
+        why = "it is larger than 64 KiB";
+        return std::nullopt;
+    }
+    why.clear();
+    text.resize(have);
+    return text;
+}
+
 Verdict take(const fs::path& file) {
     Verdict verdict;
     std::error_code error;
-    const std::uintmax_t bytes = fs::file_size(file, error);
-    if (error) {
-        verdict.why = "it cannot be read";
-        return verdict;
-    }
-    if (bytes > kMostBytes) {
-        verdict.why = "it is larger than 64 KiB";
-        return verdict;
-    }
-    std::string text;
-    {
-        // Closed before the file is removed: Windows keeps an open file.
-        std::ifstream in(file, std::ios::binary);
-        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-        if (!in.good() && !in.eof()) {
-            verdict.why = "it cannot be read";
-            return verdict;
-        }
-    }
+    const std::optional<std::string> read = read_own(file, verdict.why);  // closed here: Windows keeps an open file
+    if (!read) return verdict;
+    const std::string& text = *read;
     verdict = check(file, text, this_start());
     if (!verdict.ok) return verdict;
     fs::path ack = file;

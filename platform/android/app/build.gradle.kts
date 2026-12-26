@@ -144,7 +144,10 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        applicationId = "dev.nebula.galaxy"
+        // NebulaCoop: the player's app is its own (dev.nebulacoop.galaxy), so it installs beside upstream Nebula's
+        // dev.nebula.galaxy and never replaces it or reaches its saves. The test build keeps upstream's test id
+        // (dev.nebula.galaxy.test, below), which the gate's Android tools (tools/lumacore/luma_test_android.py) name.
+        applicationId = if (project.hasProperty("nebula.debuggable")) "dev.nebula.galaxy" else "dev.nebulacoop.galaxy"
         minSdk = 26
         targetSdk = 36
         versionCode = if (betaNumber == null) 126 else 26 + betaNumber

@@ -124,6 +124,8 @@ if(NEBULA_LUMA_HOOKS)
     if(NOT CMAKE_CROSSCOMPILING)
         add_executable(luma_describe tools/luma_describe.c)
         target_include_directories(luma_describe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        # A tool of the build, outside the module's diagnostics below: it too builds warning free.
+        target_compile_options(luma_describe PRIVATE -Wall -Wextra -Werror)
         target_link_libraries(luma_describe PRIVATE ${CMAKE_DL_LIBS})
         add_custom_command(OUTPUT "${luma_types}/luma_types_described.json"
             COMMAND luma_describe "$<TARGET_FILE:smg_game>" "${luma_types}/luma_types_described.json"
@@ -477,11 +479,12 @@ elseif(NEBULA_LTO)
     endif()
 endif()
 
-# CPU level. On Windows the module is built for x86-64-v3 (AVX2, FMA3, BMI1, BMI2, F16C, LZCNT, MOVBE), and
-# native/build.ps1 builds it again for x86-64-v2 (SSE4.2, POPCNT, the level Setup requires) into x86-64-v2/: the host
-# loads that one on a CPU without x86-64-v3. -ffp-contract=off (above) keeps every multiply and add a separate
-# rounding with FMA3 present, and nothing in the module tests the CPU: both builds give the same results.
-if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$")
+# CPU level. On x86-64 Windows and Linux the module is built for x86-64-v3 (AVX2, FMA3, BMI1, BMI2, F16C, LZCNT, MOVBE),
+# and native/build.ps1 and platform/linux/build_linux.sh build it again for x86-64-v2 (SSE4.2, POPCNT, the level Setup
+# requires) into x86-64-v2/: the host loads that one on a CPU without x86-64-v3 (host_main.cpp default_module_path).
+# -ffp-contract=off (above) keeps every multiply and add a separate rounding with FMA3 present, and nothing in the module
+# tests the CPU: both builds give the same results. Android and Apple keep their toolchain's level.
+if((WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)) AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$")
     set(nebula_cpu_level_default "x86-64-v3")
 else()
     set(nebula_cpu_level_default "")
@@ -498,9 +501,11 @@ message(STATUS "Nebula game module CPU level: ${NEBULA_CPU_LEVEL}")
 # Sanitizer builds (tests only): e.g. -DNEBULA_SANITIZE=address for the module and the host.
 set(NEBULA_SANITIZE "" CACHE STRING "Sanitizers for a test build (clang -fsanitize=...)")
 if(NEBULA_SANITIZE)
-    # A finding ends the run (no recovery): the harness and ctest see it as the crash it is.
+    # A finding ends the run (no recovery): the harness and ctest see it as the crash it is. sanitize-ignore.txt names the
+    # one check left out in one place (UBSan's alignment check in the Windows SDK's headers).
+    set(NEBULA_SANITIZE_IGNORE "-fsanitize-ignorelist=${CMAKE_CURRENT_SOURCE_DIR}/sanitize-ignore.txt")
     target_compile_options(smg_game_common INTERFACE -fsanitize=${NEBULA_SANITIZE} -fno-sanitize-recover=all
-                           -fno-omit-frame-pointer)
+                           -fno-omit-frame-pointer ${NEBULA_SANITIZE_IGNORE})
     # The module's operator new/delete are NebulaArena's; the sanitizer runtime's own definitions give way.
     target_link_options(smg_game_common INTERFACE -fsanitize=${NEBULA_SANITIZE} $<$<PLATFORM_ID:Windows>:LINKER:/force:multiple>)
     if(WIN32 AND NEBULA_SANITIZE MATCHES "address")
@@ -604,7 +609,7 @@ if(NEBULA_SANITIZE)
     # them (lld-link's /failifmismatch 'annotate_string'), and their code is checked too (N-1062).
     foreach(target nebula_native_host nebula_bssl_crypto nebula_bssl_ssl nebula_zinflate)
         target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=${NEBULA_SANITIZE}
-                               -fno-sanitize-recover=all -fno-omit-frame-pointer>)
+                               -fno-sanitize-recover=all -fno-omit-frame-pointer ${NEBULA_SANITIZE_IGNORE}>)
     endforeach()
     target_link_options(nebula_native_host PRIVATE -fsanitize=${NEBULA_SANITIZE})
 endif()

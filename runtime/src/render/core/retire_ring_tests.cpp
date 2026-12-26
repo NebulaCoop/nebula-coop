@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The retire ring (retire_ring.h): an owner is destroyed only at its own slot's release, never in the frame that retired
 // it, exactly once, oldest first; release_all destroys the rest; the bytes add up and fall. A fake renderer completes a
@@ -7,10 +8,41 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
+
+// Every allocation of this program counted (test_slot_keeps_room), except under a sanitizer that brings its own operator
+// new (audio_mixer_tests.cpp does the same).
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define NEBULA_SANITIZER_OWNS_NEW 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer) || __has_feature(memory_sanitizer)
+#define NEBULA_SANITIZER_OWNS_NEW 1
+#endif
+#endif
+#ifndef NEBULA_SANITIZER_OWNS_NEW
+#define NEBULA_SANITIZER_OWNS_NEW 0
+#endif
+static std::size_t g_allocations = 0u;
+#if !NEBULA_SANITIZER_OWNS_NEW
+void* operator new(std::size_t size) {
+    ++g_allocations;
+    if (void* const memory = std::malloc(size != 0u ? size : 1u)) {
+        return memory;
+    }
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
+#endif
 
 namespace {
 
@@ -111,8 +143,28 @@ void test_worker_hand() {
 
 }  // namespace
 
+// A slot released keeps its room: the next frame that retires as many owners allocates only their holders.
+void test_slot_keeps_room() {
+    RetireRing ring(2);
+    int destroyed = 0;
+    const auto retire_eight = [&] {
+        for (int i = 0; i < 8; ++i) {
+            ring.retire(0u, [&destroyed] { ++destroyed; });
+        }
+    };
+    retire_eight();
+    ring.release(0u);
+    const std::size_t before = g_allocations;
+    retire_eight();
+    check(NEBULA_SANITIZER_OWNS_NEW || g_allocations - before == 8u,
+          "a released slot keeps its room: only the owners' holders are allocated");
+    ring.release(0u);
+    check(destroyed == 16, "each owner destroyed once");
+}
+
 int main() {
     test_slot_and_order();
+    test_slot_keeps_room();
     test_frames();
     test_functions_and_all();
     test_worker_hand();

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // core::Pipelines on Direct3D 11 (core/pipelines.h; pipelines_d3d12.cpp is the model, state for state). A pipeline is the
 // two programs' shader objects, the input layout, and the blend, rasterizer and depth-stencil state objects; the encoder's
@@ -79,7 +80,7 @@ DXGI_FORMAT input_format(std::uint32_t format) noexcept {
 
 void fill_inputs(const PipelineEntry& entry, InputList& list) {
     const NebulaPipelineDesc& desc = entry.desc;
-    const bool site = (desc.vertex & NEBULA_PROGRAM_SITE) != 0u;
+    const bool site = program_written(desc.vertex);
     const bool wide = site && (desc.vertex & 1u) != 0u;
     list.add("POSITION", 0u, DXGI_FORMAT_R32G32B32_FLOAT, gpu::kStreamPosition, 0u);
     if (desc.position_stride == 0u) {
@@ -313,6 +314,11 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         depth.FrontFace.StencilFunc = kCompare[static_cast<unsigned>(stencil.front.compare)];
         depth.BackFace.StencilPassOp = kOp[static_cast<unsigned>(stencil.back.pass)];
         depth.BackFace.StencilFunc = kCompare[static_cast<unsigned>(stencil.back.compare)];
+        // A clamped volume (NEBULA_STENCIL_VOLUME_CLAMPED): its depth clamped, never clipped (a back face past the far
+        // plane still counts).
+        if (stencil.depth_clamp) {
+            raster.DepthClipEnable = FALSE;
+        }
     }
 
     auto pipeline = std::make_unique<gpu::Pipeline>();

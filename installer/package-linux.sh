@@ -1,7 +1,8 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # Packs a Linux build of Nebula for players: Nebula-Linux-<arch>.tar.gz (Nebula-Beta-Linux-<arch>.tar.gz for a beta). Unpacked, its install.sh asks for
-# the player's disc image and installs for the user (~/.local/share/Nebula, a menu entry, .luma files and nebula://
+# the player's disc image and installs for the user (~/.local/share/NebulaCoop, a menu entry, .luma files and nebula://
 # links opening in Nebula) or as a portable folder, in the layout LumaLink reads (current.json, versions/<version>,
 # content/game.pak). The game ships no test parts (tools/release_check.ps1); LumaLink's Setup has the test kit.
 # The unpacked folder holds what a person starts, install.sh and README.txt, and two folders: files (the program) and
@@ -15,7 +16,8 @@
 #                              [--appimage <appimagetool> [--runtime <file>]]
 #
 # --bin      a Linux build's program folder: nebula, libsmg_game.so, libsmg_game_plain.so, libSDL3.so.0,
-#            nebula-import, libnebula_import.so, and the game's self-description (luma/ or the files it is made of)
+#            nebula-import, libnebula_import.so, and the game's self-description (luma/ or the files it is made of);
+#            on x86-64 also x86-64-v2/ with both modules built for a CPU without x86-64-v3 (platform/linux/build_linux.sh)
 # --shipped  the mods the game comes with (*.luma: LumaKit), installed in luma/mods
 # --output   where the package goes (default: dist/)
 # --no-mods  a package with no mod support (also set by the environment variable NEBULA_MODS=OFF): no libsmg_game.so
@@ -70,6 +72,14 @@ for f in nebula $modules nebula-import libnebula_import.so; do
     [ -f "$bin/$f" ] || { echo "package-linux.sh: $bin has no $f" >&2; exit 1; }
     cp "$bin/$f" "$files/"
 done
+# The modules are built for x86-64-v3; a CPU without it loads the x86-64-v2 build (host_main.cpp default_module_path).
+if [ "$arch" = x64 ]; then
+    mkdir -p "$files/x86-64-v2"
+    for f in $modules; do
+        [ -f "$bin/x86-64-v2/$f" ] || { echo "package-linux.sh: $bin has no x86-64-v2/$f" >&2; exit 1; }
+        cp "$bin/x86-64-v2/$f" "$files/x86-64-v2/"
+    done
+fi
 cp -P "$bin"/libSDL3.so* "$files/" 2>/dev/null || { echo "package-linux.sh: $bin has no libSDL3.so" >&2; exit 1; }
 for f in libnebula_test_extension.so luma-test.so; do
     [ -f "$bin/$f" ] && echo "package-linux.sh: $f is a test part: left out"
@@ -103,11 +113,18 @@ if [ -z "$nomods" ]; then
         exit 1
     fi
 fi
-for f in LICENSE THIRD-PARTY-NOTICES.md README.md; do cp "$repo/$f" "$files/"; done
+cp "$repo/README.md" "$files/"
+# Nebula's license, the notices with the license texts they name, and the license lists they link to (docs/licenses):
+# the package holds none of the repository's other files, so they have to be in it. The check refuses a package without
+# one of them.
+python3 -I "$repo/tools/package_notices.py" "$files"
+python3 -I "$repo/tools/package_notices.py" --check "$files"
 # The form of the game.pak this importer writes (galaxy/store_version.inc): nebula-launch, install.sh and AppRun prepare
 # a game of another form again (an update), as the game cannot read it.
 tr -d ' \r\n' < "$repo/runtime/include/galaxy/store_version.inc" > "$files/STORE_VERSION"
 printf '\n' >> "$files/STORE_VERSION"
+# What install.sh, nebula-launch and AppRun share.
+cp "$here/linux/nebula-game.sh" "$files/nebula-game.sh"
 
 support=$pkg/support
 mkdir -p "$support"
@@ -124,6 +141,8 @@ fi
 printf '%s\n' "$version" > "$support/VERSION"
 # The processor family the programs are built for: install.sh refuses a computer of another.
 printf '%s\n' "$arch" > "$support/ARCH"
+# What install.sh downloads the ray tracing denoiser by; there is one for x64.
+[ "$arch" != x64 ] || python3 -I "$repo/tools/nrd_plugin/pack.py" list linux64 > "$support/denoiser"
 # The icon: the largest picture in installer/assets/nebula.ico (each is a PNG or a BMP; the PNG is taken).
 python3 - "$repo/installer/assets/nebula.ico" "$support/dev.nebula.galaxy.png" <<'EOF'
 import struct, sys
@@ -156,7 +175,7 @@ when it is started from the file manager, and then asks and answers in windows.
 Needs: a 64-bit Linux with a graphics driver that supports Vulkan, glibc 2.39 or newer (for example Ubuntu 24.04 or
 Fedora 40) and your own Super Mario Galaxy disc image.
 
-If the game does not start, its log is ~/.local/share/Nebula/logs/game.log (a portable folder: data/logs/game.log inside it).
+If the game does not start, its log is ~/.local/share/NebulaCoop/logs/game.log (a portable folder: data/logs/game.log inside it).
 Attach that file when you report the fault. ./install.sh --help lists the options. To remove Nebula later, run uninstall.sh in
 the folder it was installed to.
 EOF

@@ -1,4 +1,7 @@
 #include "Game/Util/DrawUtil.hpp"
+#include "Game/Animation/XanimeCore.hpp"
+#include "Game/Screen/ScreenLens.hpp"
+#include "Game/Util/GameLightSignal.hpp"
 #include "Game/LiveActor/MaterialUpdater.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/FrameList.hpp"
@@ -11,6 +14,7 @@
 #include "Game/Player/NebulaPalette.hpp"
 #include "Game/Render/Model.hpp"
 #include "Game/Render/ModelData.hpp"
+#include "Game/Player/DarkMask.hpp"
 #include "Game/Player/MarioActor.hpp"
 #include "Game/Player/MarioAccess.hpp"
 #include "Game/Util/SceneUtil.hpp"
@@ -25,8 +29,11 @@
 #include "Game/Player/TornadoMario.hpp"
 #include "Game/Scene/SceneFunction.hpp"
 #include "Game/System/ResourceHolder.hpp"
+#include "Game/System/LumaDrawInst.hpp"
+#include <initializer_list>
 #include "Game/Util/ActorShadowUtil.hpp"
 #include "Game/System/NebulaHost.hpp"
+#include "Game/Render/LookChoices.hpp"
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/Util/DemoUtil.hpp"
 #include "Game/Util/FileUtil.hpp"
@@ -81,7 +88,7 @@ void MarioActor::initDrawAndModel() {
     initModelManagerWithAnm(pArchive, "MarioAnime", true);
 
     PlayerModel* baseModel = static_cast< PlayerModel* >(MR::getModel(this));
-    baseModel->initExtraPoses(8);
+    baseModel->initExtraPoses(2 * PlayerModel::cPoseViews);
 
     MR::initMaterialFog(this, true);
     MR::prepareMaterials(this);
@@ -129,6 +136,10 @@ void MarioActor::initDrawAndModel() {
         }
         mWallShadeTexture = new GameTexture(8, 8, NEBULA_TEXTURE_LINEAR_LA8);
         mWallShadeTexture->setSampling(1, 1, NEBULA_FILTER_LINEAR, NEBULA_FILTER_LINEAR);
+        // The dark mask's tile, point-sampled and repeated over the mask's box.
+        mDarkMaskTexture = new GameTexture(DarkMask::cSize, DarkMask::cSize, NEBULA_TEXTURE_LINEAR_LA8);
+        mDarkMaskTexture->setSampling(1, 1, NEBULA_FILTER_NEAREST, NEBULA_FILTER_NEAREST);
+        makeDarkMaskTexture();
 
         mMaskIndex = 0;
         updateRandomTexture(1000.0f);
@@ -414,13 +425,13 @@ void MarioActor::calcViewAndEntry() {
 
     PlayerModel* model = getModel();
     model->mDrawPasses &= ~PlayerModel::Pass_BehindMark;
-    model->swapDrawBuffer(4);
-    getSimpleModel()->swapDrawBuffer(4);
+    model->swapDrawBuffer(PlayerModel::cPoseViews);
+    getSimpleModel()->swapDrawBuffer(PlayerModel::cPoseViews);
 
     calcViewMainModel();
     calcViewSilhouetteModel();
     calcViewWallShadowModel();
-    model->setDrawView(0);
+    model->setDrawView(PlayerModel::View_Body);
     calcViewBlurModel();
 
     if (mFootPrint != nullptr) {
@@ -430,6 +441,7 @@ void MarioActor::calcViewAndEntry() {
     if (mMario->isStatusActive(MarioStatus_FpView)) {
         calc1stPersonView();
     } else {
+        mLightTint.fade = NEBULA_ITEM_FADE_STEPS;
         calcFogLighting();
     }
 
@@ -489,6 +501,19 @@ void MarioActor::calcViewAndEntry() {
 
     mFaceModel->updateMtx(mFaceMtx.toMtxPtr());
 
+    // A mod's drawn scale of him (draw.inst): on his body's poses and on what hangs from it, about his base, once all
+    // are made. The body's own are the view's and the one behind a wall.
+    if (!mFlag.mIsNoCalcView) {
+        ModelPose* const pBody = model->mExtraPoses[model->mPoseBuffer];
+        luma::draw::inst::playerScale(this, pBody, pBody->mBase);
+        luma::draw::inst::playerScale(this, model->mExtraPoses[model->mPoseBuffer + 1], pBody->mBase);
+        for (ModelHolder* const pPart : {mHandL, mHandR, mIceHandL, mIceHandR, mInvincibleHandL, mInvincibleHandR, mFaceModel}) {
+            if (pPart != nullptr) {
+                luma::draw::inst::playerScale(this, MR::getModel(pPart)->getDrawPose(), pBody->mBase);
+            }
+        }
+    }
+
     updateDarkMask(0x96);
     updateDarkMask(0x96);
 
@@ -532,6 +557,9 @@ void MarioActor::drawMarioModel() const {
         model->mDrawPasses |= PlayerModel::Pass_OutsideDarkMask;
     }
 
+    // A mod's colour of him (draw.inst) on the lights, while his body, hands and face are drawn.
+    const luma::draw::inst::PlayerLight light(this);
+
     if (!mFlag.mIsHiddenModel) {
         model->mDrawPasses &= ~PlayerModel::Pass_BehindMark;
         if (mMario->isStatusActive(MarioStatus_FpView)) {
@@ -539,7 +567,7 @@ void MarioActor::drawMarioModel() const {
                 return;
             }
 
-            model->setDynamicList(&mAlphaTint);
+            model->setDynamicList(LookChoices::fadesPlayerSolid(NebulaHost::option(NEBULA_OPTION_LOOK)) ? &mLightTint : &mAlphaTint);
 
             MR::showJoint(model, "HandR0");
             MR::showJoint(model, "HandL0");
@@ -557,7 +585,7 @@ void MarioActor::drawMarioModel() const {
             Frame::setPassStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_ZERO);
         }
 
-        model->setDrawView(0);
+        model->setDrawView(PlayerModel::View_Body);
         model->directDraw();
         model->mDrawPasses = 0;
     }
@@ -570,7 +598,7 @@ void MarioActor::drawMarioModel() const {
 
     drawHand();
 
-    if (!MR::isHiddenModel(mFaceModel)) {
+    if (!MR::isHiddenModel(mFaceModel) && !luma::draw::inst::playerPartHidden(this, "Face0")) {
         PlayerModel* cool = static_cast< PlayerModel* >(MR::getModel(mFaceModel));
         cool->setDynamicList(&mLightTint);
         cool->directDraw();
@@ -758,7 +786,7 @@ void MarioActor::calcViewMainModel() {
         return;
     }
 
-    model->viewCalc3(0, nullptr);
+    model->viewCalc3(PlayerModel::View_Body, nullptr);
 
     Mtx invView;
     Mtx invBase;
@@ -773,7 +801,10 @@ void MarioActor::draw() const {
     }
 
     if (!isHidden() && !mPreWipeOn && !mDarkMaskOn) {
-        if (mWallShadeOn) {
+        // The wall shade stands in for the light a wall loses beside him: the traced light darkens the wall itself, and so
+        // does the enhanced look's ambient occlusion where the picture says it runs (NEBULA_PICTURE_TAKES_OCCLUSION). By
+        // the look alone an enhanced picture without the occlusion (its default) lost it.
+        if (mWallShadeOn && ScreenLens::drawsWallShade(NebulaHost::option(NEBULA_OPTION_LOOK), GameLightSignal::pictureTakes())) {
             drawWallShade(mWallShadePos, mWallShadeNormal, mWallShadeDist);
         }
 
@@ -842,13 +873,13 @@ void MarioActor::drawIndirectModel() const {
                 return;
             }
 
-            model->setDynamicList(&mAlphaTint);
+            model->setDynamicList(LookChoices::fadesPlayerSolid(NebulaHost::option(NEBULA_OPTION_LOOK)) ? &mLightTint : &mAlphaTint);
         } else {
             model->setDynamicList(&mLightTint);
         }
 
         MR::showJoint(model, "Face0");
-        model->setDrawView(0);
+        model->setDrawView(PlayerModel::View_Body);
         model->directDraw();
         model->mDrawPasses = 0;
     }
@@ -871,6 +902,12 @@ void MarioActor::drawReflectModel() const {
     }
 
     if (!(mShadowMode & 2)) {
+        return;
+    }
+
+    // The traced picture mirrors his traced body in the ice itself (LookChoices.hpp): no second body through the
+    // screen box's copy of the frame.
+    if (isUseScreenBox() && !LookChoices::reflectScreenBox(NebulaHost::option(NEBULA_OPTION_LOOK))) {
         return;
     }
 
@@ -905,7 +942,7 @@ void MarioActor::drawReflectModel() const {
         farther.depth(1.0f, 0.00001f);
         Frame::useView(farther);
         model->mDrawPasses |= PlayerModel::Pass_DepthOnly;
-        model->setDrawView(3);
+        model->setDrawView(PlayerModel::View_Mirror);
         model->directDraw();
         Frame::useViewId(plain);
         model->mDrawPasses &= ~PlayerModel::Pass_DepthOnly;
@@ -919,7 +956,7 @@ void MarioActor::drawReflectModel() const {
         model->mDrawPasses |= PlayerModel::Pass_Reflection;
     }
 
-    model->setDrawView(3);
+    model->setDrawView(PlayerModel::View_Mirror);
     model->directDraw();
     model->mDrawPasses = 0;
 
@@ -997,10 +1034,14 @@ void MarioActor::swapTexture(const char* pMaterialName, u8 texNo) const {
         }
     }
 
-    ModelData* modelData = MR::getModelData(this);
-    u32 materialNo = MR::getMaterialNo(modelData, pMaterialName);
+    // The material of the model he wears, whose own order it is.
+    PlayerModel* const pModel = mModels[mCurrModel];
+    const s32 materialNo = pModel->getModelData()->findMaterial(pMaterialName);
+    if (materialNo < 0) {
+        return;
+    }
 
-    mModels[mCurrModel]->mNextImages[materialNo] = mSwapImages[texNo];
+    pModel->mNextImages[materialNo] = mSwapImages[texNo];
 }
 
 void MarioActor::copyMaterial(Model* pModel, u32 materialNo, s32 packetIndex) {
@@ -1077,5 +1118,43 @@ namespace MR {
         }
         nebula_log("mod hidden carry: %u checks failed\n", failed);
         return failed;
+    }
+
+    u32 checkPlayerMirrorDraw() {
+        MarioActor* const pMario = MR::isExistSceneObj(SceneObj_MarioHolder) ? MarioAccess::getPlayerActor() : nullptr;
+        Model* const pModel = pMario != nullptr ? MR::getModel(pMario) : nullptr;
+        if (pModel == nullptr) {
+            return 0xffffffffu;
+        }
+        u32 failed = 0;
+        const auto expect = [&failed](bool good, const char* pWhat) {
+            if (!good) {
+                failed++;
+                nebula_log("player mirror draw: %s\n", pWhat);
+            }
+        };
+        expect(pModel->checkFlag(ModelFlag_Mirrored), "the animation mirrors him");
+        expect(pModel->getMtxCalcMode() == 0, "his model's joints stay in the world");
+        const ModelPose* pPose = pModel->getDrawPose();
+        expect(pPose != nullptr && pPose->mCalcMode == 0, "the pose drawn takes the camera");
+        if (pPose != nullptr && pPose->mJointCount != 0) {
+            const Vec3f root(pPose->mJoints[0][0][3], pPose->mJoints[0][1][3], pPose->mJoints[0][2][3]);
+            const f32 away = (root - pMario->mPosition).length();
+            nebula_log("player mirror draw: first joint %.1f from him\n", away);
+            expect(away < 300.0f, "his first joint is where he is");
+        } else {
+            expect(false, "a pose with joints");
+        }
+        nebula_log("player mirror draw: %u checks failed\n", failed);
+        return failed;
+    }
+
+    f32 getPlayerJointOffset(const char* pJoint) {
+        MarioActor* const pMario = MR::isExistSceneObj(SceneObj_MarioHolder) ? MarioAccess::getPlayerActor() : nullptr;
+        if (pMario == nullptr) {
+            return -1.0f;
+        }
+        XanimeCore* const pCore = pMario->mMarioAnim->mXanimePlayer->getCore();
+        return pCore->getJointTransform(MR::getJointIndex(pMario, pJoint))->mTranslateOffset.x;
     }
 }  // namespace MR

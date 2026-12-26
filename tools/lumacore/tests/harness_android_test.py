@@ -33,12 +33,15 @@ python -X utf8 -I tools/lumacore/tests/harness_android_test.py [--work <folder>]
   the runner fell over and remove said "not installed").
 - a test that names its window plays in a surface of that size (window.txt, "W H"); one that names none (the tablet's
   tour) has no window.txt and plays at the screen's size.
+- a run given an earlier start's pipeline library says so in its result ("warm"), and so does one that continues it;
+- run --warm on a device keeps the pipeline library of a start that had none that was good, and replaces no good one.
 Exit 0 when every case holds.
 """
 import importlib.util
 import inspect
 import io
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -383,8 +386,37 @@ def main():
               and (after / "appdata" / "Exchange").is_dir(),
               "a continued device run starts with the mods' data and Exchange where the test app keeps them (appdata/)")
     body = inspect.getsource(android.run_on_device)
+    check("lt.place_mods(test, settings, previous, frozen)" in body, "a device run's mods get the ports their options ask for")
     check("carry_device_data(lt, previous, run_folder)" in body and "lt.carry_data(" not in body,
           "a device run carries from the device's layout, not a computer's (appdata/Nebula)")
+    with tempfile.TemporaryDirectory() as tmp:
+        run, warm = pathlib.Path(tmp) / "run", pathlib.Path(tmp) / "warm"
+        made = run / "appdata" / "shadercache" / "RMGE01"
+        made.mkdir(parents=True)
+        (made / "vk_pipelines.bin").write_bytes(b"one")
+        cold = "[pipelines] the driver's cache is new or was refused: the start's set is prepared before play\n[pipelines] 6570 prepared by 6 workers\n"
+        kept = warm / "shadercache" / "RMGE01" / "vk_pipelines.bin"
+        check(not android.keep_warm(run, warm, cold.splitlines()[0]) and not warm.exists(), "a start that never prepared its set leaves nothing")
+        check(android.keep_warm(run, warm, cold) and kept.read_bytes() == b"one", "a cold start's pipeline library is kept")
+        (made / "vk_pipelines.bin").write_bytes(b"two")
+        for why in ("the driver's cache holds the start's set: loaded behind the game", "the cache is other settings': the start's set is prepared"):
+            check(not android.keep_warm(run, warm, "[pipelines] %s\n 6570 prepared by 6 workers" % why) and kept.read_bytes() == b"one",
+                  "a good library, or a run of other settings, does not replace the kept one: %s" % why)
+        check(android.keep_warm(run, warm, "[pipelines] the cache is another build's programs': x\n 6570 prepared by 6 workers")
+              and kept.read_bytes() == b"two" and [p.name for p in pathlib.Path(tmp).iterdir() if "part" in p.name] == [],
+              "another build's is replaced, whole")
+        before = pathlib.Path(tmp) / "before"
+        before.mkdir()
+        said = []
+        for text in (None, "{", '{"warm": false}', '{"warm": true}'):
+            if text is not None:
+                (before / "result.json").write_text(text, encoding="utf-8")
+            said.append(luma_test.started_warm(False, before))
+        check(said == [False, False, False, True] and luma_test.started_warm(True, None) and not luma_test.started_warm(False, None),
+              "a warm start is told in the result, and by the runs that continue it: %s" % said)
+    check('"warm": lt.started_warm(given, previous)' in body, "and a device run's record says it")
+    source = (HERE.parents[2] / "runtime" / "src" / "render" / "core" / "pipelines.cpp").read_text(encoding="utf-8")
+    check(all(why in source for why in android.STALE_WARM), "the reasons it knows are the renderer's own words")
     granted = StartDevice(alive=2, record=RECORD % (1, 0))
     android.grant_permissions(granted)
     asked = [c for c in granted.commands if c.startswith("pm grant ")]
@@ -507,6 +539,51 @@ def main():
     java = (HERE.parents[2] / "tools" / "test_driver" / "android" / "java" / "dev" / "nebula" / "galaxy" / "Harness.java").read_text(encoding="utf-8")
     check('"window.txt"' in java and "static int[] window(Activity activity)" in java,
           "the test app's Harness reads window.txt")
+
+    # env.txt (12-18): Harness.java takes GALAXY_TEST_ names from it and stops the game at its start on any other; the
+    # background mode's GALAXY_AUDIO_WAV_DUMP_ONLY=1 written there stopped every tablet run from 12-16 (tabaft 0 of 15).
+    rule = re.search(r'matches\("([^"]+)"\)', java)
+    check(rule is not None and all(re.fullmatch(rule.group(1), name) for name in luma_test.TEST_HOOKS),
+          "every hook a device run writes to env.txt is a name the test app takes")
+    check("GALAXY_AUDIO_WAV_DUMP_ONLY=1" not in inspect.getsource(android.run_on_device)
+          and '{"GALAXY_AUDIO_WAV_DUMP_ONLY", "1"}' in java,
+          "the device's silence is the test app's own setting, not an env.txt line")
+    # A Java crash whose process stays listed ends the run as a crash, not at its limit (tabaft: 180 s each).
+    crashed = ("--------- beginning of crash\nFATAL EXCEPTION: SDLThread\nProcess: dev.nebula.galaxy.test:game, PID: 20250\n"
+               "java.lang.IllegalStateException: harness run: env.txt takes GALAXY_TEST_ names only: X=1\n"
+               "\tat dev.nebula.galaxy.Harness.arguments(Harness.java:82)\n")
+
+    class CrashLogDevice(android.Device):
+        def __init__(self, text):
+            super().__init__("fake")
+            self.text, self.asked = text, []
+
+        def adb(self, *args, timeout=600, stdin=None):
+            self.asked.append(args)
+            text = self.text
+
+            class Done:
+                returncode, stdout, stderr = 0, text.encode("utf-8"), b""
+            return Done()
+
+    device = CrashLogDevice(crashed)
+    found = device.crash_log("20250")
+    check(found.startswith("FATAL EXCEPTION: SDLThread") and "Harness.java:82" in found and "beginning of crash" not in found,
+          "the crash log's Java crash is read from its FATAL EXCEPTION line")
+    check(device.asked and "crash" in device.asked[0] and "--pid=20250" in device.asked[0],
+          "the crash log is read from the crash buffer for the game's process only")
+    check(CrashLogDevice("--------- beginning of crash\nFatal signal 6 (SIGABRT)\n").crash_log("1") == ""
+          and android.java_crash("") == "", "a crash log with no Java crash is none")
+    other = crashed.replace("dev.nebula.galaxy.test:game", "com.example.other")
+    check(android.java_crash(other) == "" and android.java_crash(other + crashed).startswith("FATAL EXCEPTION: SDLThread\nProcess: dev.nebula.galaxy.test:game"),
+          "another process's crash is not the game's; the game's is found after it")
+    unseen = CrashLogDevice(crashed)
+    check(unseen.crash_log().startswith("FATAL EXCEPTION") and not any(a.startswith("--pid") for a in unseen.asked[0]),
+          "with no game pid seen the whole crash log is read")
+    body = inspect.getsource(android.run_on_device)
+    check("device.crash_log(now_pid)" in body and body.count("ended, gone = 134, True") == 2 and "device.crash_log()" in body
+          and '"java-crash.txt"' in body and '"logcat", "-b", "crash", "-c"' in body,
+          "a run whose game crashed in Java ends there as a crash, seen or not by pidof, its stack kept")
 
     print("\n".join(failed) if failed else "harness android: every case holds")
     return 1 if failed else 0

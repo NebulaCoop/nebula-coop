@@ -1,7 +1,9 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The iPhone and iPad host's own pieces beside SDL's (ios_host.h).
 #include "ios_host.h"
 #include "ios_touch.h"
+#include "galaxy/picked_files.h"
 
 #import <AVFAudio/AVFAudio.h>
 #import <UIKit/UIKit.h>
@@ -332,14 +334,45 @@ namespace {
 
 std::mutex g_imports_mutex;
 std::vector<std::filesystem::path> g_imports_ready;  // under g_imports_mutex
+// Each copy handed to the importer, and the mod it was made from in Documents/Imported: kept there until the import took
+// it (galaxy::imported_file), so a failed or refused import loses nothing the player put in the Files folder.
+std::vector<std::pair<std::filesystem::path, std::filesystem::path>> g_imports_kept;  // under g_imports_mutex
 bool g_imports_watched = false;  // main thread
+
+// The import's end for a file handed over (on the import's thread): a mod the import took is in the mods folder, so its
+// copy in Imported and the handed copy go; one it did not take stays in Imported.
+void files_folder_import_ended(const std::filesystem::path& handed, bool imported) {
+    std::filesystem::path kept;
+    {
+        std::lock_guard<std::mutex> lock(g_imports_mutex);
+        const auto it = std::find_if(g_imports_kept.begin(), g_imports_kept.end(), [&](const auto& one) { return one.first == handed; });
+        if (it == g_imports_kept.end()) {
+            return;  // not one of the Files folder's
+        }
+        kept = it->second;
+        g_imports_kept.erase(it);
+    }
+    if (!imported) {
+        std::fprintf(stderr, "[ios] %s was not imported: kept in Imported\n", kept.filename().c_str());
+        return;
+    }
+    std::error_code error;
+    std::filesystem::remove_all(kept, error);
+    std::error_code staged;
+    std::filesystem::remove_all(handed, staged);
+    if (error) {
+        std::fprintf(stderr, "[ios] %s imported; its copy in Imported stays (%s)\n", kept.filename().c_str(), error.message().c_str());
+    } else {
+        std::fprintf(stderr, "[ios] %s imported: its copy in Imported removed\n", kept.filename().c_str());
+    }
+}
 
 // One look in the Files folder (files_folder_imports): each mod there is moved into Documents/Imported first, so that a
 // later look never takes it twice, and the moved one is copied (an APFS clone) into the app's tmp folder for the
-// importer. A mod that cannot be moved stays where it is and is not taken.
-std::vector<std::filesystem::path> take_files_folder() {
+// importer. A mod that cannot be moved stays where it is and is not taken. Each pair: the copy, and the mod in Imported.
+std::vector<std::pair<std::filesystem::path, std::filesystem::path>> take_files_folder() {
     namespace fs = std::filesystem;
-    std::vector<fs::path> out;
+    std::vector<std::pair<fs::path, fs::path>> out;
     @autoreleasepool {
         NSArray<NSString*>* const folders = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         if (folders.count == 0u) {
@@ -350,8 +383,7 @@ std::vector<std::filesystem::path> take_files_folder() {
         const fs::path staging = fs::temp_directory_path() / "files-folder-imports";
         std::error_code error;
         // As the settings menu's picker offers them (host_window_sdl.cpp kMods).
-        static const char* const kEndings[] = {".luma", ".lumas", ".zip", ".7z", ".rar", ".tar", ".tgz", ".gz",
-                                               ".txz",  ".xz",    ".tbz2", ".bz2", ".tzst", ".zst"};
+        static const char* const kEndings[] = {".luma", ".lumas", ".zip", ".7z", ".rar"};
         std::vector<fs::path> found;
         for (auto it = fs::directory_iterator(documents, error); !error && it != fs::directory_iterator(); it.increment(error)) {
             const fs::path& entry = it->path();
@@ -391,7 +423,7 @@ std::vector<std::filesystem::path> take_files_folder() {
                 continue;
             }
             std::fprintf(stderr, "[ios] %s from the Files folder goes to the importer\n", entry.filename().c_str());
-            out.push_back(copy);
+            out.emplace_back(copy, kept);
         }
     }
     return out;
@@ -401,13 +433,14 @@ std::vector<std::filesystem::path> take_files_folder() {
 void look_in_files_folder() {
     static dispatch_queue_t s_queue = dispatch_queue_create("nebula.files-folder", DISPATCH_QUEUE_SERIAL);
     dispatch_async(s_queue, ^{
-      std::vector<std::filesystem::path> found = take_files_folder();
+      std::vector<std::pair<std::filesystem::path, std::filesystem::path>> found = take_files_folder();
       if (found.empty()) {
           return;
       }
       std::lock_guard<std::mutex> lock(g_imports_mutex);
-      for (std::filesystem::path& one : found) {
-          g_imports_ready.push_back(std::move(one));
+      for (auto& one : found) {
+          g_imports_ready.push_back(one.first);
+          g_imports_kept.push_back(std::move(one));
       }
     });
 }
@@ -419,6 +452,7 @@ std::vector<std::filesystem::path> files_folder_imports() {
     // the Files folder meanwhile.
     if (!g_imports_watched) {
         g_imports_watched = true;
+        galaxy::set_imported_file_hook(&files_folder_import_ended);
         look_in_files_folder();
         [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification
                                                         object:nil

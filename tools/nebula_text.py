@@ -3,6 +3,8 @@
     python tools/nebula_text.py            writes native/petari/src/Game/System/NebulaTextTable.inc
     python tools/nebula_text.py --check    exits 1 when the .inc does not match the table, a text has no row, or a
                                            cell does not read as its column's language (nebula_text_languages.py)
+    python tools/nebula_text.py --fonts    exits 1 when a text the game draws has a character the disc's message font lacks
+                                           (disc_font_metrics.py --check, from the font's measures kept in the tree)
     python tools/nebula_text.py --fonts <LayoutData/Font.arc, or the folder lumalink extract writes>
                                            exits 1 when a game row of a disc's language has a character the disc's
                                            message font lacks (it would draw as the font's alternate, '?')
@@ -31,7 +33,12 @@ HOST_TEXT = ['runtime/src/ui/settings_*_page.cpp', 'runtime/src/ui/settings_mode
              'runtime/src/ui/native_settings.cpp', 'runtime/src/mod_import.cpp', 'runtime/src/mods.cpp', 'runtime/src/luma.cpp',
              'runtime/src/mod_plugins.cpp', 'runtime/include/galaxy/mod_load_sentence.h', 'runtime/include/galaxy/picked_files.h', 'runtime/src/mii_formats.cpp',
              'runtime/src/mii_import.cpp', 'runtime/src/ui/benchmark_menu.cpp', 'platform/sdl/host_window_sdl.cpp',
-             'platform/apple/host_window_apple.mm', 'runtime/src/mod_check.cpp']
+             'platform/apple/host_window_apple.mm', 'runtime/src/mod_check.cpp', 'runtime/include/galaxy/ui/*.h',
+             'runtime/include/galaxy/ui/*.inc', 'runtime/src/render/post_process_settings.cpp']
+# Why anti-aliasing does not run, handed to the GRAPHICS and the SYSTEM page as a word: set_reason and fail in each renderer's post-process.
+REASON_TEXT = ['runtime/src/render/post_process*.cpp', 'runtime/src/render/*/post_process*', 'runtime/src/render/renderer_d3d12.cpp',
+               'runtime/src/render/*/renderer_*']
+REASON = re.compile(r'(?:\bset_reason\s*\(\s*status_\.\w+\s*,|\bfail(?:_self_test)?\s*\((?:[^";{}]*,)?|\bskip_reason\.size\(\)\s*,)([^;{}]*)\)\s*;')
 INSTALLER_TEXT = 'installer/native/*.cpp'
 # Capitals the menu does not show as text: pad names, a disc id, the home overlay and the DLSS footer the game replaces.
 HOST_NOT_SHOWN = {'SSAO', 'GTAO', 'SB4', 'SB5', '(BLUETOOTH)', '(BT)', '-OPTIONS', 'AIS', 'OL', 'LB/RB', 'RMGE01', 'S ARE', 'SHARE+OPTIONS',
@@ -42,6 +49,8 @@ HOST_NOT_SHOWN = {'SSAO', 'GTAO', 'SB4', 'SB5', '(BLUETOOTH)', '(BT)', '-OPTIONS
                   '-APPLY',
                   # pieces joined at run time whose whole texts have rows: "INPUT: AUTO (<device>)", "THE GAME RUNS AT 60. INTERPOLATION ..."
                   'INPUT: AUTO (', '. INTERPOLATION ADDS FRAMES BETWEEN',
+                  # heads of joined texts and their words: "NOT RUNNING (INIT FAILED)", "OFF (...)", "SMAA PASS"
+                  'NOT RUNNING (', 'OFF (', 'POST-PROCESS: OFF (', 'PASS', 'FAIL',
                   # the mods: unavailable buttons, hex digits, the game's id, the head of "ON (1 OF 2)"
                   '-ABOUT', '-DETAILS', '-PICK', '-REMOVE', '-BLOCK', '0123456789ABCDEF', 'RMG', 'ON (',
                   # HDR CALIBRATION's button while the picture is not HDR (the CALIBRATE row is its text)
@@ -228,8 +237,133 @@ def host_literals(root=ROOT, patterns=None):
                 yield re.sub('%%', '%', re.sub('%[.0-9]*[a-z]+', '0', text))
 
 
+# Pieces joined at run time that are no text of the menu: a fallback for a mod's words the table has (Mods.*), the
+# log's copy of the Controls rows (native_settings_row_text), what the host asks before the game's own question does.
+JOINED_NOT_SHOWN = {'SAME AS ', 'NOT USED: ', ' IS USED', '  ACTIVE', 'RESET ', ' TO DEFAULTS', 'DOWNLOAD ', 'DOWNLOADING ', ' LICENSE',
+                    ' WAS NOT INSTALLED', ' MB)? ENTER/Y YES  ESC/B NO', ' READY. RESTART NOW? ENTER/Y YES  ESC/B LATER',
+                    # whole texts with rows of their own: "SMAA LOW", "FXAA PASS", "12 TEXTURES, WITH 4 MIP LEVELS", "THE GAME RUNS AT 60. INTER..."
+                    'SMAA ', 'POST-PROCESS: SMAA ', ', FXAA ', ', WITH ', ' MIP LEVELS', 'THE GAME RUNS AT ', 'FXAA (SMAA: ',
+                    " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?-_'"}
+
+
+def joined_pieces(root=ROOT, patterns=None):
+    """The capitals the host joins with a number or a name at run time ("ADDED " + count, count + " NOT VALID", "IN USE: " + name), each
+    as the menu looks it up: a number in place of what is joined to it, the separators at its ends taken off."""
+    for pattern in HOST_TEXT if patterns is None else patterns:
+        for path in glob.glob(os.path.join(root, pattern)):
+            if path.endswith('_tests.cpp'):
+                continue
+            with open(path, encoding='utf-8') as f:
+                source = re.sub(r'//.*', '', f.read())
+            source = re.sub(r'"\s*\n\s*"', '', source)
+            source = COMPARED.sub(r'\1', LOG_LINE.sub('', ENVIRONMENT_CALL.sub(r'\1', source)))
+            for match in re.finditer(r'"((?:[^"\\\n]|\\.)*)"', source):
+                text = match.group(1)
+                if text == text.strip() or text in JOINED_NOT_SHOWN or '%s' in text or (text.startswith(' (') and text.endswith(')')):
+                    continue
+                if not re.search('[A-Z]{2}', text) or re.search('[a-z\\\\]', re.sub('%[a-z.0-9]+', '', text)):
+                    continue
+                text = re.sub(r'^(?:, |\. |: |\? | \(|  )', '', text)
+                if re.search(r'(?:: |\. |, | \()$', text):
+                    text = re.sub(r'(?:: |\. |, | \()$', '', text)
+                elif text.endswith(' '):
+                    text += '0'
+                if text.startswith(' '):
+                    text = '0' + text
+                if text.count('(') > text.count(')'):
+                    text += ')'
+                yield re.sub('%%', '%', re.sub('%[.0-9]*[a-z]+', '0', text))
+
+
+def unsplit_joins(root=ROOT, patterns=('runtime/src/ui/native_settings.cpp', 'runtime/src/ui/settings_*_page.cpp', 'runtime/src/mii_import.cpp',
+                                       'runtime/src/mod_import.cpp', 'runtime/include/galaxy/picked_files.h')):
+    """The lines that join two texts with "; ": the menu splits at ". ", ": ", ", " and " (", so both halves stayed English."""
+    for pattern in patterns:
+        for path in sorted(glob.glob(os.path.join(root, pattern))):
+            with open(path, encoding='utf-8') as f:
+                for number, line in enumerate(f, 1):
+                    if '"; "' in re.sub(r'//.*', '', line):
+                        yield '%s:%d' % (os.path.relpath(path, root).replace(os.sep, '/'), number)
+
+
+def reasons(root=ROOT, patterns=None):
+    """The words a renderer gives for anti-aliasing that does not run."""
+    for pattern in REASON_TEXT if patterns is None else patterns:
+        for path in glob.glob(os.path.join(root, pattern)):
+            if path.endswith('_tests.cpp'):
+                continue
+            with open(path, encoding='utf-8') as f:
+                source = re.sub(r'//.*', '', f.read())
+            for match in REASON.finditer(source):
+                for text in re.findall(r'"([^"\\\n]*)"', match.group(1)):
+                    if re.search('[A-Z]{2}', text):
+                        yield text
+
+
 # Rows the game's own table leaves out: the launcher's and Setup's, the crash dialog's, the mod validator's.
 NOT_THE_GAMES = ('L.', 'C.', 'Validator.')
+
+
+# The code that asks the crash table for its words, by their English (galaxy::crash::translated): a "C." row whose
+# English none of it holds is shown in no language, the code's own English instead (the editorial pass of 12-18 changed
+# four rows' English and not the code's, so the stall dialog stayed English everywhere).
+CRASH_ASKERS = ('native/host/*.cpp', 'platform/apple/*.mm', 'platform/ios/*.mm', 'platform/sdl/host_window_sdl.cpp',
+                'runtime/src/luma_net.cpp', 'runtime/src/render/host_window_win32.cpp', 'runtime/src/crash_report.cpp')
+
+
+def c_strings(source):
+    """Every string a C or C++ source holds, adjacent literals joined as the compiler joins them, escapes read."""
+    found = []
+    literal = re.compile(r'(?<![\w\'])(?:u8)?"((?:[^"\\\n]|\\.)*)"')
+    simple = {'n': b'\n', 't': b'\t', 'r': b'\r', '"': b'"', "'": b"'", '\\': b'\\', '0': b'\0', '?': b'?'}
+
+    def read(body):
+        out, i = bytearray(), 0
+        while i < len(body):
+            if body[i] != '\\':
+                out += body[i].encode('utf-8')
+                i += 1
+                continue
+            kind = body[i + 1]
+            if kind == 'x':
+                digits = re.match(r'[0-9A-Fa-f]{1,2}', body[i + 2:]).group(0)
+                out.append(int(digits, 16))
+                i += 2 + len(digits)
+            elif kind in 'uU':
+                width = 4 if kind == 'u' else 8
+                out += chr(int(body[i + 2:i + 2 + width], 16)).encode('utf-8')
+                i += 2 + width
+            else:
+                out += simple.get(kind, kind.encode('utf-8'))
+                i += 2
+        return out.decode('utf-8', 'replace')
+
+    last_end, current = None, None
+    for match in literal.finditer(source):
+        text = read(match.group(1))
+        if current is not None and source[last_end:match.start()].strip() == '':
+            current += text
+        else:
+            if current is not None:
+                found.append(current)
+            current = text
+        last_end = match.end()
+    if current is not None:
+        found.append(current)
+    return found
+
+
+def crash_unasked():
+    """The crash table's rows whose English no code asks for."""
+    asked = set()
+    for pattern in CRASH_ASKERS:
+        for path in glob.glob(os.path.join(ROOT, pattern)):
+            if path.endswith('_tests.cpp'):
+                continue
+            with open(path, encoding='utf-8') as f:
+                asked.update(c_strings(f.read()))
+    return ['crash text no code asks for (the code still holds other English): %s: %s' % (cells[0], cells[1])
+            for cells in table_rows() if cells[0].startswith('C.') and unescape(cells[1]) not in asked]
 
 
 def coverage():
@@ -240,6 +374,12 @@ def coverage():
     missing = set()
     for text in host_literals():
         missing.update('host: ' + piece for piece in host_missing(text, ids))
+    for text in joined_pieces():
+        missing.update('host, joined at run time: ' + piece for piece in host_missing(text, ids))
+    for text in reasons():
+        missing.update('host, why anti-aliasing does not run: ' + piece for piece in host_missing(text, ids))
+    missing.update('host, joined with "; ", where the menu does not split: ' + place for place in unsplit_joins())
+    missing.update(crash_unasked())
     for path in glob.glob(os.path.join(ROOT, INSTALLER_TEXT), recursive=True):
         with open(path, encoding='utf-8-sig') as f:
             for match in re.finditer(r'\bOf\(L"((?:[^"\\]|\\.)*)"', f.read()):
@@ -366,7 +506,13 @@ def font_gaps(font_arc, columns=None):
 def main():
     if '--fonts' in sys.argv:
         given = sys.argv[sys.argv.index('--fonts') + 1:]
-        if given and '=' not in given[0]:
+        if not given:
+            place = os.path.join(ROOT, 'tools', 'disc_font_metrics.py')
+            spec = importlib.util.spec_from_file_location('disc_font_metrics', place)
+            fonts = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(fonts)
+            return fonts.check()
+        if '=' not in given[0]:
             gaps = font_gaps(given[0])
         else:
             # COLUMN[,COLUMN...]=FONT, one for each font the game draws those languages with.

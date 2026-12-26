@@ -8,6 +8,7 @@
 #include "galaxy/controller_roster.h"
 #include "galaxy/host_pointer_events.h"
 
+#include <chrono>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -83,6 +84,9 @@ void wait_for_render_idle();
 // At a host's exit that ends the process without the renderer's shutdown: the pictures handed to an extension are
 // taken from the GPU and written first. False when the render thread did not answer within `limit_ms`.
 bool finish_pictures(std::uint32_t limit_ms);
+// At the same exit: the pipelines made since the start's set written to the driver cache's file, so the next start loads
+// them (ray tracing turned on in play: its passes take a cold driver half a minute). False when not done in `limit_ms`.
+bool save_pipelines_at_exit(std::uint32_t limit_ms);
 
 
 // The services' registries and texture store; any thread.
@@ -91,14 +95,33 @@ bool finish_pictures(std::uint32_t limit_ms);
 // from an earlier run (a load, not a compile), so nothing need wait for them.
 struct PipelineProgress {
     std::uint32_t done = 0u, left = 0u;
-    // Forms the start's set left for a load's wait (the narrow scene's motion forms, texture target forms no run has drawn):
-    // made only while a scene's load waits for its pipelines, which then waits for these too.
+    // Forms the start's set left out (the narrow scene's motion forms, texture target forms no run has drawn): made out of play, before
+    // the first scene's picture and beside what a scene's load waits for. No load waits for these: a draw that needs one first asks for it.
     std::uint32_t later = 0u;
+    std::uint32_t traced = 0u;                     // of `left`: the forms the tracer alone draws, while it does not draw yet
+    std::uint32_t passes_done = 0u, passes = 0u;  // the tracer's passes made, and being made
     bool warm = false;
+    bool compiles = false;  // the driver's cache does not hold the start's set: made from nothing (galaxy::start_wait_phase)
+
+    // What the first start's screen waits for: all of it, so the next start has nothing to compile.
+    [[nodiscard]] constexpr std::uint32_t left_for_start() const noexcept { return passes + (warm ? 0u : left + later); }
+    // What the benchmark waits for before it measures: not the forms left for later, which are made out of play alone, and its whole run is play.
+    [[nodiscard]] constexpr std::uint32_t left_for_benchmark() const noexcept { return passes + (warm ? 0u : left); }
+    // What a loaded scene waits for: its raster's. The tracer starts when its own are made, the raster drawing until then.
+    [[nodiscard]] constexpr std::uint32_t left_for_load() const noexcept { return left - traced; }
+    // How far it is, in 10,000ths. A pass counts as the pipelines a thread makes meanwhile (measured: 6 s against 23 ms).
+    [[nodiscard]] constexpr std::uint32_t share() const noexcept {
+        const std::uint64_t made = done + std::uint64_t{passes_done} * 256u;
+        const std::uint64_t all = made + left + later + std::uint64_t{passes} * 256u;
+        return all != 0u ? static_cast<std::uint32_t>(made * 10000u / all) : 0u;
+    }
 };
 [[nodiscard]] PipelineProgress pipeline_progress() noexcept;
 // While a scene's load waits for its pipelines: the pipeline workers at the normal priority, not the lowest. Any thread.
 void set_pipelines_hurried(bool hurried) noexcept;
+// The first start's preparing screen is over. With ray tracing off on a device that can trace, a first start (or the first after an
+// update or a new driver) makes the tracer's pipelines behind it too, so turning it on later finds them in the driver's cache.
+void set_start_prepared() noexcept;
 // Deterministic runs, at a scene's load gate: the render thread makes every pipeline registered so far and every form left
 // for a load before its next picture (the workers hurried, the render thread waiting), so the scene's pictures find them made. Any thread.
 void drain_pipelines() noexcept;
@@ -129,10 +152,9 @@ void pump_messages();
 // (Direct3D 12's present status; Vulkan on Windows reports none, so false there).
 void set_window_hidden(bool hidden) noexcept;
 [[nodiscard]] bool window_occluded() noexcept;
-// The window is open but not in front (another program is, or its own dialog is not the active one): the renderer shows the game's
-// own frames at the game's rate and makes no generated frames and no repeated pictures, so a window nobody is playing in costs
-// the GPU the least a moving picture needs. The host sets it from the OS's word on the foreground; false brings everything back.
-void set_window_background(bool background) noexcept;
+// A window in sight but not in front (another program is, or its own dialog is not the active one) is played and shown as in
+// front, in-between pictures included (PW4): a game on a second monitor is watched while the player works on the first. Only
+// minimised (set_window_hidden) or covered (window_occluded) stops the renderer's own pictures.
 
 // The latest pointer state of the native window, from its client-area mouse messages and the OS cursor position.
 [[nodiscard]] HostPointerState poll_host_pointer_state() noexcept;
@@ -169,6 +191,8 @@ struct DisplayPresentStats {
 // resolution while they show, whatever the HUD's (the game module's sharp_2d).
 // The renderer's start, step by step ("[boot] renderer ..." lines: milliseconds since the step before).
 void boot_step(const char* step) noexcept;
+// One part of such a step (a log line alone): how long since `from`. Parts on two threads may lie beside each other.
+void boot_part(const char* part, std::chrono::steady_clock::time_point from) noexcept;
 void request_sharp_2d(bool on) noexcept;
 [[nodiscard]] bool sharp_2d_requested() noexcept;
 // The scale the 2D layer was last drawn at (the scene target in use as the scene ended: the output scene target, else the render scene target),
@@ -200,6 +224,8 @@ void home_menu_choose(unsigned answer) noexcept;
 // `was_down` is Win32 LPARAM bit 30. Repeated F1 messages are consumed without
 // toggling so keyboard autorepeat cannot flap the overlay. `shift`: a Shift key was held (Shift+Tab turns the
 // settings back a page).
+// The window lost the keyboard: a CONTROLS row that waits for a press waits no longer.
+void native_settings_focus_lost() noexcept;
 [[nodiscard]] bool native_settings_handle_window_key(
     std::uintptr_t virtual_key,
     bool was_down,
@@ -231,6 +257,8 @@ void native_settings_display_mode_changed(unsigned mode);
 void lose_gpu_device() noexcept;
 // True while the renderer makes a new graphics device after a loss (a test run's stall watchdog leaves that time out).
 [[nodiscard]] bool device_rebuilding() noexcept;
+// The pipelines made while a preparation waited for them (the stall watchdog takes each as progress).
+[[nodiscard]] std::uint64_t pipelines_prepared() noexcept;
 // Delivers an overlay key to the window thread (controller navigation).
 void native_settings_post_key(std::uintptr_t virtual_key) noexcept;
 // The PLAYER page's name is being typed: the window's typing goes to it (native_settings_type), and its keys to the
@@ -241,6 +269,9 @@ bool native_settings_type(char32_t character);
 // Delivers a keyboard key to the window thread, as the keyboard gives it (a harness's `key` step): a keyboard binding
 // waiting for its key takes it, which a controller's key never does.
 void native_settings_post_keyboard_key(std::uintptr_t virtual_key) noexcept;
+// How many keys the window thread has given the menu and the menu is done with: a harness's `key` step with fixed steps
+// waits for its own.
+[[nodiscard]] std::uint64_t native_settings_window_keys_done() noexcept;
 // The bit the SDL and Apple hosts' menu-key queues mark a keyboard key with (above every key code).
 inline constexpr std::uintptr_t kMenuKeyKeyboard = std::uintptr_t{1} << 30;
 // The bit a controller's menu key carries when it is a held direction's repeat (native_settings_pad_step), not a press.
@@ -264,6 +295,7 @@ struct NativeSettingsViewRow {
     bool held = false;        // a mod picked up to move
     bool shared = false;      // shown red: a binding with an input another control is bound to as well (both act
                               // together), or a mod on the MODS page's lists with errors
+    bool changed = false;     // the player changed it and has not applied it
     unsigned slider_steps = 0u;  // a setting along a range: its steps, and the one it is at
     unsigned slider_at = 0u;
     bool text = false;           // a text (the player's name): pressed, it is edited in place
@@ -284,7 +316,8 @@ enum class NativeSettingsStatus : unsigned {
     LanguageRestart,  // the new language applies at the next start
     ModsRestart,      // the mod changes apply at the next start
     GpuRestart,       // the new graphics card applies at the next start
-    Leave,            // leaving with changes not applied: apply or discard them first
+    Leave,            // leaving with changes not applied: apply or discard them first? status_number: how many, its page
+                      // of the list << 16, the list's pages << 24; long_text: the page (ui/settings_diff.h changes_text)
     ModsRestartAsk,   // mod changes applied: restart now? (yes: Apply, later: Close)
     JoyCon,           // Pair Joy-Con: status_number has the halves (kJoyCon* bits); Close leaves
     DiagnosticsAsk,   // restart and record a diagnostics run? (yes: Apply, no: Close)
@@ -302,7 +335,8 @@ enum class NativeSettingsStatus : unsigned {
                       // (next: Apply, before: Revert, back: Close)
     ModRemoveAsk,     // remove the mod whose page is open? status_number 1: to the recycle bin; 2 more: the modpack it is a
                       // member of, with all its members (yes: Apply, no: Close)
-    ModForgetAsk,     // forget what a removed mod kept? (status_text: its id; yes: Apply, no: Close)
+    ModForgetAsk,     // forget what a removed mod kept? (status_text: its id), or, status_number 1, delete the profile
+                      // status_text names? (yes: Apply, no: Close)
     BenchmarkAsk,     // restart and run the benchmark? (yes: Apply, no: Close)
     BenchmarkResults, // the benchmark's results, a page at a time: status_text the title, long_text the table
                       // (settings_benchmark_page.h), status_number page << 8 | pages, the summary's picture its graph
@@ -316,6 +350,13 @@ enum class NativeSettingsStatus : unsigned {
     HdrCalibration,      // the HDR calibration (ui/hdr_calibration.h): status_number its step, the slider's place and its
                          // last place, status_text the level (next or save: Apply, back: Revert, cancel: Close; the
                          // slider: Change, SetValue)
+    KeepInput,           // keep this input mode? status_number the seconds left (yes: Apply, no: Close)
+    DenoiserAsk,         // ray tracing needs its denoiser, NVIDIA NRD: download it? status_number megabytes (yes: Apply, its
+                         // license: Revert, no: Close)
+    DenoiserInstalling,  // it downloads (status_number percent; Close stops it)
+    DenoiserRestart,     // it is installed: restart now? (yes: Apply, later: Close)
+    DenoiserNotInstalled, // it is not, and nothing was applied: status_number 1 without an internet connection (OK: Apply or
+                          // Close)
 };
 // A picture the menu shows (a mod's icon or one of its pictures): RGBA8 rows, tightly packed, straight alpha.
 struct NativeSettingsPicture {
@@ -331,11 +372,10 @@ inline constexpr int kJoyConRightHeldBit = 8;  // its R is held
 inline constexpr int kJoyConPairedBit = 16;    // a pair was just made
 inline constexpr int kJoyConLeftPressesShift = 8;    // 4 bits: the left halves' button presses, counted round
 inline constexpr int kJoyConRightPressesShift = 12;  // 4 bits: the right halves'
-// The benchmark's frame-time graph in a NativeSettingsView's picture (nebula_game_api.h graph_*): the plot in texels,
-// the scale in milliseconds, the column where each stage starts. All 0 when the picture is no graph.
+// The benchmark's frames as the results' summary draws them (nebula_game_api.h graph_*, bench::FrameGraph): each column's
+// mean and longest frame time in milliseconds, the column where each stage starts. Empty on any other page.
 struct NativeSettingsGraph {
-    unsigned left = 0u, top = 0u, right = 0u, bottom = 0u;
-    float top_fps = 0.0f, step_fps = 0.0f;
+    std::vector<float> mean_ms, longest_ms;
     std::vector<unsigned> stage_starts;
     bool operator==(const NativeSettingsGraph&) const = default;
 };
@@ -365,7 +405,7 @@ struct NativeSettingsView {
     std::string long_text;
     std::shared_ptr<const NativeSettingsPicture> picture;
     bool picture_header = false;  // the picture goes over the page's text (a mod's banner on its first ABOUT page)
-    NativeSettingsGraph graph;  // the picture's plot when it is the benchmark's frame-time graph
+    NativeSettingsGraph graph;
     // A question or a screen of its own is up (settings_subflow_locked): no page is turned, by key, button or swipe.
     bool locked = false;
     bool pending = false;  // changes wait to be applied
@@ -404,6 +444,14 @@ void set_gpu_timing(bool on) noexcept;
 // The process's use of the GPU's memory and the system's budget for it, in bytes (false before the renderer starts or where
 // the device cannot say). The render thread: the renderer keeps its last reading unguarded.
 [[nodiscard]] bool video_memory(std::uint64_t& usage, std::uint64_t& budget) noexcept;
+
+// What the renderer runs now, whatever the settings ask (the benchmark's result says both). The render thread: the scene
+// targets' samples a pixel; what cleans the traced light's noise: "ray reconstruction", "metalfx denoised", "built-in" (the
+// tracer's own filters), or "none" where nothing is traced; and the temporal upscaler (RenderConfig::upscaler's numbering, 0
+// none).
+[[nodiscard]] unsigned running_scene_samples() noexcept;
+[[nodiscard]] const char* running_denoiser() noexcept;
+[[nodiscard]] unsigned running_temporal_upscaler() noexcept;
 
 // The frames the game has shown (display copies) and how the presents met them.
 [[nodiscard]] std::uint64_t pictures_made() noexcept;

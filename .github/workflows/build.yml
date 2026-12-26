@@ -365,10 +365,22 @@ jobs:
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
       SCCACHE_GHA_ENABLED: "true"
     steps:
+      # Upstream's source checks read files byte for byte (a "\n" in what they look for), as its own clones are made
+      # (core.autocrlf=false): the Windows runner's git would check out CRLF.
+      - name: Check out with the repository's line endings
+        run: git config --global core.autocrlf false
       - uses: actions/Checkout@v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
+      # tools/rt_colour_invariants_test.py reads its captures with numpy, so the tests run with the Python it went into
+      # (CMake would otherwise find another of the runner's).
+      - name: Python packages for the tests
+        id: python
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check numpy
+          echo "exe=$(python -c 'import sys; print(sys.executable.replace(chr(92), "/"))')" >> "$GITHUB_OUTPUT"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -406,6 +418,7 @@ jobs:
         run: >-
           cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DNEBULA_VULKAN=${{ matrix.vulkan }}
           -DNEBULA_HOST_IPO=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          "-DPython3_EXECUTABLE=${{ steps.python.outputs.exe }}"
       - name: Build
         run: cmake --build build/host
       - name: Test
@@ -444,6 +457,10 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       LLVM_VERSION: '22.1.6'
     steps:
+      # Upstream's source checks read files byte for byte (a "\n" in what they look for), as its own clones are made
+      # (core.autocrlf=false): the Windows runner's git would check out CRLF.
+      - name: Check out with the repository's line endings
+        run: git config --global core.autocrlf false
       - uses: actions/Checkout@v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
@@ -966,6 +983,7 @@ jobs:
           inline constexpr const wchar_t kRepository[] = L"$env:GITHUB_REPOSITORY";
           inline constexpr const wchar_t kReleasePublicKeyXml[] = L"$key";
           inline constexpr unsigned kStoreVersion = $store;
+          inline constexpr long long kRoomNeeded = 300000000;
           }
           "@
           $cxx = @('/nologo', '/c', '/std:c++20', '/O2', '/MT', '/DNDEBUG', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8', '/Zc:__cplusplus',

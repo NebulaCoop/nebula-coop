@@ -21,6 +21,8 @@ namespace {
 
 using galaxy::SpeakerChoice;
 using galaxy::audio::AudioMixer;
+using galaxy::audio::DspProfile;
+using galaxy::audio::SpaceChoice;
 using galaxy::audio::PlayedLayout;
 using galaxy::audio::Speaker;
 using galaxy::audio::SpeakerStage;
@@ -39,7 +41,7 @@ constexpr std::uint32_t kRate = 48000u;
 
 // The scene of test 10 c: a sends voice with an effect send, a panner voice with a rear amount and echo, and sends to the
 // surround buses, the centre and the inverted right; 48 subframes at 48 kHz. Its two channels are hashed.
-std::uint64_t two_channel_hash(bool mono) {
+[[maybe_unused]] std::uint64_t two_channel_hash(bool mono) {  // read only where its numbers were recorded
     std::vector<NebulaVoice> voices(64);
     std::vector<NebulaEffectLine> effects(4);
     std::vector<std::int16_t> sound(32000);
@@ -81,6 +83,7 @@ std::uint64_t two_channel_hash(bool mono) {
     effects[3] = {1u, 3u, NEBULA_AUDIO_BUS_LEFT, NEBULA_AUDIO_BUS_RIGHT, 0.0f, 0.875f, {0, 0, 0, 0, 0, 0, 0.25f, 0}, 1u};
     AudioMixer mixer(kRate);
     mixer.setup(voices.data(), 64u, effects.data());
+    mixer.set_dsp({DspProfile::Authored, SpaceChoice::Auto, false});
     std::uint64_t hash = 1469598103934665603ull;
     for (int frame = 0; frame < 6; ++frame) {
         for (int i = 0; i < 8; ++i) {
@@ -391,6 +394,7 @@ bool make_frame(AudioMixer& mixer, SpeakerStage& stage) {
 std::vector<float> render(Scene& scene, const Layout& layout, SpeakerChoice choice, std::size_t calls, std::size_t frames) {
     AudioMixer mixer(kRate);
     mixer.setup(scene.voices.data(), static_cast<std::uint32_t>(scene.voices.size()), scene.effects.data());
+    mixer.set_dsp({DspProfile::Authored, SpaceChoice::Auto, false});
     SpeakerStage stage;
     const std::uint8_t kinds = galaxy::audio::speaker_kinds(layout.speakers);
     std::vector<float> out(calls * frames * layout.speakers.size());
@@ -521,9 +525,10 @@ void test_renders() {
 // runtime/src/audio_mixer.cpp at c8820d8be, built alone with this function): stereo, and its mean for mono.
 // Recorded with MSVC x64 and the mixer's own flags (/O2 /arch:AVX2): another compiler or processor may round the same
 // code differently, so the recorded numbers are checked where they were made; everywhere the stage's copy of the
-// mixer's two channels is checked bit for bit.
-constexpr std::uint64_t kTwoChannelsBefore = 0xd87b50e3aab53cfeull;
-constexpr std::uint64_t kMonoBefore = 0x1f4148eaa86e7dffull;
+// mixer's two channels is checked bit for bit. Recorded again with the voices' 32-tap kernel, read on the line between two
+// of its phases (audio_kernels.h): the buses and the matrix after it are the same code.
+[[maybe_unused]] constexpr std::uint64_t kTwoChannelsBefore = 0x1946e648fda822cfull;
+[[maybe_unused]] constexpr std::uint64_t kMonoBefore = 0x282c24196ba51937ull;
 
 // Test 10 c: the two-channel forms, bit for bit as before, through the stage onto the front pair of every layout.
 void test_two_channels() {
@@ -541,6 +546,7 @@ void test_two_channels() {
             AudioMixer reference(kRate);
             Scene same = scene;
             reference.setup(same.voices.data(), 64u, same.effects.data());
+            reference.set_dsp({DspProfile::Authored, SpaceChoice::Auto, false});
             std::vector<float> made;
             for (int frame = 0; frame < 4; ++frame) {
                 for (int i = 0; i < 8; ++i) {
@@ -551,14 +557,22 @@ void test_two_channels() {
             }
             const std::vector<float> out = render(scene, layout, choice, 4u, 960u);
             const std::size_t channels = layout.speakers.size();
+            // Under the ceiling the limiter passes every frame as it is, its lookahead later (AD2/AU7).
+            const std::size_t late = galaxy::audio::TruePeakLimiter{}.latency();
             bool same_bits = true;
-            for (std::size_t f = 0; f < made.size() / 2u; ++f) {
+            bool under = true;
+            for (std::size_t f = 0; f + late < made.size() / 2u; ++f) {
                 for (std::size_t side = 0; side < 2u; ++side) {
-                    const float want = std::clamp(made[f * 2u + side], -1.0f, 1.0f);
-                    const float got = out[f * channels + side];
+                    const float want = made[f * 2u + side];
+                    const float got = out[(f + late) * channels + side];
+                    under = under && std::fabs(want) < galaxy::audio::TruePeakLimiter::kCeiling;
                     same_bits = same_bits && std::memcmp(&want, &got, 4u) == 0;
                 }
             }
+            for (std::size_t f = 0; f < late; ++f) {
+                same_bits = same_bits && out[f * channels] == 0.0f && out[f * channels + 1u] == 0.0f;
+            }
+            expect(under, std::string("the scene is under the ceiling on ") + layout.name);
             expect(same_bits, std::string("the stage copies the two channels bit for bit on ") + layout.name);
         }
     }
@@ -592,6 +606,7 @@ void test_ramp_and_order() {
     scene.panner(0.0f, 0.0f, 0.25f);
     AudioMixer mixer(kRate);
     mixer.setup(scene.voices.data(), 64u, scene.effects.data());
+    mixer.set_dsp({DspProfile::Authored, SpaceChoice::Auto, false});
     mixer.set_layout(true, true);
     for (int i = 0; i < 8; ++i) {
         mixer.mix(1.0f);
@@ -633,6 +648,7 @@ void test_device_change() {
     scene.panner(0.3f, 0.4f, 0.25f);
     AudioMixer mixer(kRate);
     mixer.setup(scene.voices.data(), 64u, scene.effects.data());
+    mixer.set_dsp({DspProfile::Authored, SpaceChoice::Auto, false});
     SpeakerStage stage;
     const std::size_t fade = SpeakerStage::fade_frames(kRate);
     const double bound = 0.25 / static_cast<double>(fade + 1u) * 1.05 + 1e-6;
@@ -747,7 +763,79 @@ void test_channel_maps() {
            "7.1: Windows and SDL report the same speakers");
 }
 
+// The Native profile on the speakers: the game sends its rear amounts on every form but mono; the profile published for
+// the mixer reads back whole; the subwoofer feed reaches the low-frequency speaker and only it, silent in Authored.
+void test_native_profile() {
+    using galaxy::audio::DspSettings;
+    const std::uint8_t two = galaxy::audio::kSpeakersFront;
+    expect(galaxy::audio::game_sound_mode(galaxy::audio::resolve_speakers(SpeakerChoice::Stereo, two), DspProfile::Native) == 2u,
+           "Native: the game sends rear amounts on two channels (the mix is placed inside)");
+    expect(galaxy::audio::game_sound_mode(galaxy::audio::resolve_speakers(SpeakerChoice::Mono, two), DspProfile::Native) == 0u,
+           "Native: mono stays mono");
+    expect(galaxy::audio::game_sound_mode(galaxy::audio::resolve_speakers(SpeakerChoice::Stereo, two), DspProfile::Authored) == 1u,
+           "Authored: stereo stays mode 1");
+    expect(galaxy::audio::dsp_settings() == DspSettings{}, "nothing published: the defaults, the Native profile");
+    galaxy::audio::publish_dsp_settings({DspProfile::Native, SpaceChoice::Cave, true});
+    expect(galaxy::audio::dsp_settings() == DspSettings{DspProfile::Native, SpaceChoice::Cave, true}, "the published profile reads back whole");
+    galaxy::audio::publish_dsp_settings({});
+
+    const Layout* side = nullptr;
+    for (const Layout& layout : layouts()) {
+        if (std::string(layout.name) == "5.1 side") side = &layout;
+    }
+    expect(side != nullptr, "the 5.1 side layout");
+    if (side == nullptr) return;
+    const std::size_t channels = side->speakers.size();
+    const std::size_t lfe = static_cast<std::size_t>(std::find(side->speakers.begin(), side->speakers.end(), Speaker::LowFrequency) -
+                                                     side->speakers.begin());
+    for (const DspProfile profile : {DspProfile::Authored, DspProfile::Native}) {
+        Scene scene;
+        scene.centre(0.2f);  // 0.5 x 0.2 = 0.1 on the centre bus
+        AudioMixer mixer(kRate);
+        mixer.setup(scene.voices.data(), static_cast<std::uint32_t>(scene.voices.size()), scene.effects.data());
+        mixer.set_dsp({profile, SpaceChoice::OpenSpace, false});
+        SpeakerStage stage;
+        const std::uint8_t kinds = galaxy::audio::speaker_kinds(side->speakers);
+        std::vector<float> out(4u * 960u * channels);
+        for (std::size_t call = 0; call < 4u; ++call) {
+            stage.render(out.data() + call * 960u * channels, side->speakers, kinds, SpeakerChoice::Auto, 960u, kRate,
+                         [&] {
+                             for (int i = 0; i < 8; ++i) mixer.mix(1.0f);
+                             const std::span<const float> front = mixer.end_frame();
+                             stage.push(front, mixer.surround(), mixer.low_frequency());
+                             return !front.empty();
+                         },
+                         [&](const PlayedLayout& played) { mixer.set_layout(played.placed(), played.rear()); });
+        }
+        const float at = out[3u * 960u * channels + lfe];
+        if (profile == DspProfile::Authored) {
+            expect(at == 0.0f, "Authored: the low-frequency speaker is silent", at);
+        } else {
+            expect(std::fabs(at - 0.1 * 0.31622777) < 2e-3, "Native: the low-frequency speaker takes the buses' lows at -10 dB", at);
+            const std::size_t centre = static_cast<std::size_t>(std::find(side->speakers.begin(), side->speakers.end(), Speaker::Center) -
+                                                                side->speakers.begin());
+            expect(std::fabs(out[3u * 960u * channels + centre] - 0.1) < 2e-3, "Native: the centre still plays the centre", out[3u * 960u * channels + centre]);
+        }
+    }
+}
+
+// RC12: player 1's speaker sound plays on the real remote only while it is in use and its speaker took its setup.
+void test_remote_speaker_sink() {
+    using galaxy::audio::RemoteSpeakerSink;
+    using galaxy::audio::remote_speaker_sink;
+    static_assert(remote_speaker_sink(0u, true, true) == RemoteSpeakerSink::Remote);
+    expect(remote_speaker_sink(0u, true, true) == RemoteSpeakerSink::Remote, "RC12: the remote in use with its speaker set up plays it");
+    expect(remote_speaker_sink(0u, false, true) == RemoteSpeakerSink::Output, "RC12: switched to a pad: the computer plays it");
+    expect(remote_speaker_sink(0u, true, false) == RemoteSpeakerSink::Output, "RC12: a speaker that refused its setup: the computer");
+    expect(remote_speaker_sink(1u, true, true) == RemoteSpeakerSink::Output, "RC12: another player's sound: the computer");
+    using galaxy::audio::remote_speaker_heard;
+    expect(!remote_speaker_heard(RemoteSpeakerSink::Output, 0.0f), "no real remote and no volume: nobody hears the speaker");
+    expect(remote_speaker_heard(RemoteSpeakerSink::Output, 0.05f), "a volume above 0 is heard from the computer");
+    expect(remote_speaker_heard(RemoteSpeakerSink::Remote, 0.0f), "a real remote's speaker is heard whatever the computer's volume");
+}
+
 int main() {
+    test_remote_speaker_sink();
     test_channel_maps();
     test_law_grid();
     test_choices();
@@ -756,6 +844,7 @@ int main() {
     test_no_inversion();
     test_ramp_and_order();
     test_device_change();
+    test_native_profile();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failures\n", g_failures);
         return 1;

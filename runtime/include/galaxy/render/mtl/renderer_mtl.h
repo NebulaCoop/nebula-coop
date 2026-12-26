@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The renderer on Metal, with the interface RenderCore uses on RendererD3D12 and RendererVk.
 //
@@ -37,6 +38,7 @@
 #include "galaxy/render/mtl/utility_msl.h"
 #include "galaxy/render/post_process_settings.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/upscaler_status.h"
 #include "galaxy/render/frame_schedule.h"
 #include "galaxy/render/present_slots.h"
 #include "galaxy/render/renderer_common.h"
@@ -46,7 +48,10 @@
 #include "galaxy/render/mod_post.h"
 #include "galaxy/render/idle_clock.h"
 #include "galaxy/render/dynamic_resolution.h"
+#include "galaxy/render/rt/rt_backend.h"
+#include "galaxy/render/rt/rt_denoiser.h"
 #include <nebula_frame_list.h>
+#include "render/core/ao_misses.h"
 #include "render/core/draw_record.h"
 #include "render/core/retire_ring.h"
 #include "render/core/gpu_encoder.h"
@@ -59,6 +64,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -97,10 +103,77 @@ public:
     // SMAA or FXAA of the 3D scene in the scene target before the 2D layer draws (mtl::PostProcessor).
     void record_scene_aa();
     // Ambient occlusion of the opaque scene (mtl::AmbientOcclusion).
-    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ao_.ready(); }
+    // Not while it holds its occlusion off after misses (core/ao_misses.h): the game draws its own shade then.
+    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ao_.ready() && !ao_misses_.holds(frame_index_); }
     void set_scene_ao_view(const SceneView& view) noexcept { scene_ao_view_ = view; }
     void set_scene_ao_objects(std::vector<ao::ObjectOccluder>& objects) noexcept { scene_ao_objects_.swap(objects); }
     void record_scene_ao();
+    // Ray tracing's hooks (core/rt_walk.h), as RendererVk's: the frame's command buffer and the texture table for the
+    // tracer's passes (rt_mtl_backend.mm Backend::begin: the array's buffer, and what makes its textures resident on a
+    // compute encoder), and the scene's depth as a pass reads it, between rt_depth_begin and rt_depth_end, with its size
+    // in pixels. False without a single-sampled scene. rt_commands_end opens the scene pass again.
+    struct RtCommands {
+        void* commands = nullptr;
+        void* descriptors = nullptr;
+        void* queue = nullptr;  // unused: the tracer runs no async queue on Metal
+    };
+    [[nodiscard]] RtCommands rt_commands_begin();
+    void rt_commands_end();
+    [[nodiscard]] bool rt_depth_begin(rt::TextureView& depth, unsigned& width, unsigned& height);
+    void rt_depth_end() noexcept {}
+    // The visibility buffer (renderer_d3d12.h): vis_scene, this scene's motion pass draws the word (aux 5 and 6);
+    // rt_water_vis_begin and _end around the clear draws' first interface (aux 7); rt_vis_begin and _end around the
+    // tracer's reading of both (Metal tracks the textures' uses itself: nothing to change).
+    [[nodiscard]] bool vis_scene() const noexcept { return vis_scene_; }
+    // Whether a traced scene draws it here: its forms are made as soon as ray tracing is wanted (follow_vis_forms).
+    [[nodiscard]] bool draws_vis() const noexcept { return true; }
+    // HDR output keeps the scene in the wide format, in every look (prepared_scene_variants): not here.
+    [[nodiscard]] bool float_scene() const noexcept { return false; }
+    // The 3D scene's target in half floats, its values the display's still, for a denoiser that takes light (MetalFX's
+    // denoised scaler): the traced light past white is kept (RendererD3D12::light_scene).
+    [[nodiscard]] bool light_scene() const noexcept { return light_scene_; }
+    [[nodiscard]] bool rt_water_vis_begin();
+    void rt_water_vis_end();
+    [[nodiscard]] bool rt_vis_begin(rt::TextureView& vis, rt::TextureView& water_vis);
+    void rt_vis_end() noexcept {}
+    // The tracer's factor over the scene's colour (renderer_d3d12.h rt_apply): `factor` its mtl::Texture, drawn by
+    // rt_commands_end in the scene's pass when it opens again.
+    void rt_apply(void* factor, unsigned width, unsigned height) noexcept;
+    // What the tracer adds over the factor's product (renderer_d3d12.h rt_add): every traced surface's colour where
+    // the factor is 0, the lamps' and the glows' light: `added` its mtl::Texture, drawn after the factor.
+    void rt_add(void* added, unsigned width, unsigned height) noexcept;
+    // The upscaler's reactive mask as the tracer's pass writes it (RendererD3D12::rt_reactive_begin), in a temporal scene with one.
+    [[nodiscard]] bool rt_reactive_begin(rt::TextureView& reactive);
+    void rt_reactive_end() noexcept {}
+    // The scene's target as the tracer's pass reads it, and what shows the denoised light right after the upscaler
+    // (RendererD3D12::rt_scene_color_begin, set_rt_light_back).
+    [[nodiscard]] bool rt_scene_color_begin(rt::ScenePicture& scene);
+    void rt_scene_color_end() noexcept {}
+    void set_rt_light_back(rt::LightBack back) { rt_light_back_ = std::move(back); }
+    // A target the walk drew as a pass, read by the tracer's passes (renderer_d3d12.h rt_target_read_begin: the sky
+    // picture, kRtSkyPicture): its colour's MTLTexture, the scene pass ended; Metal orders the reads after its writes.
+    // False with no such target, or while its own pass is open.
+    [[nodiscard]] bool rt_target_read_begin(std::uint64_t key, rt::TextureView& view);
+    void rt_target_read_end(std::uint64_t) noexcept {}
+    // The clear layer's traced colour over the scene by its alpha (renderer_d3d12.h rt_over), in the open scene pass;
+    // ready with a single-sampled scene.
+    void rt_over(void* picture, unsigned width, unsigned height);
+    [[nodiscard]] bool rt_over_ready() const noexcept;
+    void rt_wait_idle() { wait_for_gpu_idle(); }
+    // MetalFX's denoised scaler while it upscales (rt::DenoiserTier::MetalFxDenoised); else null: the built-in filters.
+    [[nodiscard]] rt::Denoiser* rt_denoiser() noexcept { return temporal_ ? temporal_->denoiser() : nullptr; }
+    // Whether a denoiser outside the tracer will take its light once the tracer draws, by the settings and the device: the warming
+    // makes that denoiser's guides ahead (core/rt_warming.h).
+    [[nodiscard]] bool rt_denoiser_ahead() const;
+    [[nodiscard]] void* rt_texture_layout() const noexcept { return nullptr; }  // Vulkan's alone
+    // The tracer's async compute queue (rt_backend.h use_async_queue) and its family, null where the back end makes its
+    // own (Direct3D 12) or the device has none; the next frame submission's wait for the async queue's timeline
+    // (Backend::async_semaphore at its value: Vulkan alone orders a wait only inside the submission that names it).
+    [[nodiscard]] void* rt_async_queue(std::uint32_t& family) const noexcept {
+        family = 0u;
+        return nullptr;
+    }
+    void rt_wait_async(void*, std::uint64_t) noexcept {}
     // The game's bloom (mtl::GameBloom): `kind` a NEBULA_PASS_BLOOM_*, `a` and `b` its values.
     [[nodiscard]] bool game_bloom_ready() const noexcept { return bloom_.ready(); }
     void game_bloom(std::uint32_t kind, const bloom::Values& v);
@@ -112,6 +185,10 @@ public:
     void suspend_temporal_interpolation(double ms_per_frame);
     [[nodiscard]] bool temporal_interpolation() const noexcept { return temporal_interp_; }
     [[nodiscard]] unsigned temporal_output_width() const noexcept { return temporal_output_w_; }
+    [[nodiscard]] unsigned temporal_output_height() const noexcept { return temporal_output_h_; }
+    // Why MetalFX's denoised scaler does not take the traced light though the settings ask for it; null when they do not, or
+    // when it does.
+    [[nodiscard]] const char* rt_denoiser_refusal() const;
     // The settings' level bias the samplers cannot take (before macOS 26 and iOS 26), for the programs to add.
     [[nodiscard]] float program_mip_bias() const;
     void set_scene_view(const std::array<float, 12>* view) noexcept {
@@ -129,6 +206,8 @@ public:
     bool begin_wide_scene(bool wanted, const SceneClearValues* initial_clear = nullptr);
     void end_wide_scene();
     [[nodiscard]] bool temporal_mode() const;
+    // The temporal upscaler that runs (RenderConfig::upscaler's numbering), 0 none, whatever the settings ask.
+    [[nodiscard]] unsigned temporal_running() const noexcept { return temporal_ ? temporal_kind_ : 0u; }
     // The upscaler reads the motion but no reactive mask (SGSR 2): every draw of the scene shares the motion pass.
     [[nodiscard]] bool motion_pass_only() const;
     [[nodiscard]] bool has_layer_targets() const noexcept { return draw_layout_.layer_targets; }
@@ -305,7 +384,7 @@ public:
         return static_cast<std::uint8_t>(std::countr_zero(live_->samples));
     }
     [[nodiscard]] std::uint8_t scene_variant() const noexcept {
-        return static_cast<std::uint8_t>(scene_samples_log2() | (live_->wide ? kSceneVariantHdr : 0u) |
+        return static_cast<std::uint8_t>(scene_samples_log2() | (live_->half ? kSceneVariantHdr : 0u) |
                                          (target_pass_active_ ? kSceneVariantTarget : 0u));
     }
     [[nodiscard]] void* pipeline_root() noexcept { return &draw_layout_; }
@@ -413,7 +492,8 @@ private:
         gpu::TextureRef ms_depth;
         bool depth_dirty = false;
         std::uint64_t depth_serial = 0;  // its depth target's
-        bool wide = false;               // the wide scene's colour (kSceneVariantHdr), over the scene target's own depth
+        bool wide = false;               // the wide scene's colour, over the scene target's own depth
+        bool half = false;               // half floats: the wide scene's, and the light scene's (kSceneVariantHdr)
         bool samples_dead = false;       // its multisampled colour was left unstored: the next pass on it writes it whole
     };
     struct TargetSlot {
@@ -437,6 +517,12 @@ private:
         gpu::TextureRef layer_color;  // the effects layer: what its draws added, RGBA16F
         gpu::TextureRef layer_trans;  // and the product of their destination factors
         FrameMap map{};
+        // The visibility buffer's targets (vis_scene): the opaque word, the clear layer's first interface and its depth,
+        // at the scene's size, made while the tracer runs (ensure_vis_targets).
+        gpu::TextureRef vis;
+        gpu::TextureRef water_vis;
+        gpu::TextureRef water_depth;
+        FrameMap vis_map{};
     };
     // The window's CAMetalLayer as the renderer set it.
     struct Layer {
@@ -447,6 +533,9 @@ private:
         bool hdr_asked = false;
         bool hdr = false;  // HDR10: BGR10A2 drawables of PQ values (ITU-R BT.2100 PQ), extended range on
     };
+    // How one of the renderer's own draws meets the first colour (RGB; the target's alpha kept but with None):
+    // Multiply the colour times the output, Add the output added, Over the output over it by its alpha.
+    enum class UtilityBlend : std::uint8_t { None, Multiply, Add, Over };
     // A pipeline of the renderer's own passes: a full-screen triangle (no vertex input) into `colors` (and depth).
     struct UtilityKey {
         mtl::UtilityShader vertex = mtl::UtilityShader::BlitVs;
@@ -456,6 +545,7 @@ private:
         std::uint8_t write_mask = 0;  // of the first colour (MTLColorWriteMask); the others are never written
         std::uint8_t samples = 1;
         bool depth = false;           // a depth and stencil target is attached
+        UtilityBlend blend = UtilityBlend::None;  // how the shader's output meets the first colour
         friend bool operator==(const UtilityKey&, const UtilityKey&) = default;
     };
     struct UtilityKeyHasher {
@@ -479,12 +569,17 @@ private:
     // The renderer's own pipelines every frame can ask for, made at the start on a worker (initialize).
     void prepare_utility_pipelines();
     void resolve_scene_depth();
-    [[nodiscard]] bool scene_fits_memory(const FrameMap& map) const;
+    // RendererD3D12::scene_fits_memory.
+    [[nodiscard]] bool scene_fits_memory(const FrameMap& scene, const FrameMap& target, unsigned samples) const;
     void apply_window_size();
     [[nodiscard]] mtl::Object utility_pipeline(const UtilityKey& key);          // id<MTLRenderPipelineState>
     [[nodiscard]] mtl::Object utility_function(mtl::UtilityShader shader);     // id<MTLFunction>
     // The pipeline of one of the renderer's own draws in the open scene pass (its targets and samples).
-    [[nodiscard]] mtl::Object scene_pass_pipeline(mtl::UtilityShader fragment, std::uint8_t write_mask);
+    [[nodiscard]] mtl::Object scene_pass_pipeline(mtl::UtilityShader fragment, std::uint8_t write_mask,
+                                                  UtilityBlend blend = UtilityBlend::None);
+    // One of the tracer's pictures over the open scene pass, one pixel to one from the scene's corner (rt_commands_end,
+    // rt_over), its RGB by `blend`.
+    void rt_draw_over(const mtl::Texture& picture, UtilityBlend blend, unsigned width, unsigned height);
     // A draw of three vertices with `pipeline` in `encoder` (an id<MTLRenderCommandEncoder>): the depth use, the
     // viewport over `width` x `height`, `scissor`, `constants` pushed to both functions, and `texture` at index 0 with
     // the linear clamp sampler. `viewport`: the viewport when it is not the whole target.
@@ -519,7 +614,7 @@ private:
     [[nodiscard]] mtl::Object scene_pass_descriptor(unsigned aux, const SceneClearValues* clear, bool discard_color,
                                                     unsigned clears, bool store_later = false);
     [[nodiscard]] unsigned effective_draw_aux(unsigned aux) const noexcept {
-        return aux == 4u ? 1u : aux == 3u ? (layer_window_ ? 3u : 2u) : aux;
+        return aux == 4u ? 1u : aux == 6u ? 5u : aux == 3u ? (layer_window_ ? 3u : 2u) : aux;
     }
     void end_scene_pass(const char* caller = __builtin_FUNCTION());
     const char* scene_pass_closed_by_ = "frame start";
@@ -561,6 +656,15 @@ private:
     unsigned frame_slot_ = 0;
     Frame* frame_ = &frames_[0];
     mtl::Object commands_ = nullptr;  // id<MTLCommandBuffer> where work records (frame_->lists.back())
+    // Ray tracing (rt_commands_begin): the table handed to the tracer and what makes its textures resident; rt_apply's
+    // factor and rt_add's picture until rt_commands_end draws them. The device's record (rt_caps.h) is written once the
+    // device exists.
+    void rt_record_caps();
+    rt::Backend::TextureTable rt_textures_{};
+    std::function<void(void*)> rt_resident_;
+    const mtl::Texture* rt_factor_ = nullptr;
+    const mtl::Texture* rt_added_ = nullptr;
+    unsigned rt_factor_width_ = 0u, rt_factor_height_ = 0u;
     mtl::Object pass_ = nullptr;      // id<MTLRenderCommandEncoder>: the open scene pass
     // id<MTLParallelRenderCommandEncoder>: the open scene pass when it is a parallel one (pass_ is then one of its
     // encoders). A tile-based GPU's scene passes are, once a walk has recorded a pass in chunks: the chunks then run in
@@ -642,7 +746,9 @@ private:
     bool target_pass_active_ = false;
     bool output_scene_active_ = false;
     [[nodiscard]] FrameMap output_frame_for_window() const;
-    bool enter_output_scene(const FrameMap& output);
+    // How the output scene's first draw makes its picture (RendererVk::OutputPicture).
+    enum class OutputPicture { Converted, Finished, Upscaled };
+    bool enter_output_scene(const FrameMap& output, OutputPicture from = OutputPicture::Converted);
     void swap_scene_sets();
     // The open pass's attachments: the slot's set, or the scene's again.
     void name_target_attachments(TargetSlot& slot);
@@ -668,11 +774,35 @@ private:
     void clear_textures(const mtl::Texture* const* textures, const float (*values)[4], unsigned count);
     bool layer_window_ = false;
     bool reactive_scene_ = false;
+    bool vis_scene_ = false;        // this scene's motion pass draws the visibility word (begin_motion_scene)
+    bool water_vis_drawn_ = false;  // the first interface was drawn this scene (rt_water_vis_begin)
+    [[nodiscard]] bool ensure_vis_targets();
+    void retire_vis_targets();
+    void clear_vis_word(const mtl::Texture& target);
     void prepare_temporal_upscaler();
-    [[nodiscard]] bool record_temporal_upscale(const FrameMap& output);
+    void report_upscaler();  // upscaler_status.h, once a frame
+    // Whether the settings and this device have MetalFX's denoised scaler take the scene as light.
+    [[nodiscard]] bool denoiser_takes_light() const;
+    // The upscaler's picture of the live scene into `picture`, `output` large.
+    [[nodiscard]] bool record_temporal_upscale(const mtl::Texture& picture, const FrameMap& output);
+    // The upscaler's own picture (upscaled_), where the internal resolution is not the output's.
+    [[nodiscard]] bool ensure_upscaled(const FrameMap& map, bool storage);
     [[nodiscard]] bool ensure_output_set(const FrameMap& output, bool storage);
     std::unique_ptr<mtl::TemporalUpscaler> temporal_;
-    FrameMap upscale_output_{};
+    // The denoised scaler being made on a worker (its first compile takes seconds); the plain one upscales until it is ready.
+    std::future<std::unique_ptr<mtl::TemporalUpscaler>> temporal_pending_;
+    UpscalerReport upscaler_report_{UpscalerApi::Metal};
+    bool scene_denoised_ = false;  // the last scene's light went through the upscaler's denoiser
+    std::vector<std::future<std::unique_ptr<mtl::TemporalUpscaler>>> temporal_dropped_;  // for sizes no longer wanted: let go once made
+    mtl::Format temporal_color_ = mtl::Format::None;  // the scene's, which the upscaler was made for
+    bool temporal_denoises_ = false;  // the denoised scaler asked for at these sizes
+    bool denoised_refused_ = false;   // and refused: the plain scaler and the built-in filters, until the sizes change
+    bool light_scene_ = false;
+    rt::LightBack rt_light_back_;
+    FrameMap upscale_output_{};  // the internal resolution, taken with the scene's size (RendererD3D12)
+    FrameMap content_output_{};  // the output the pictures are made for, as apply_window_size last saw it
+    gpu::TextureRef upscaled_;
+    std::uint64_t upscaled_used_step_ = 0u;  // idle_clock() when it was last asked for
     unsigned temporal_render_w_ = 0u;
     unsigned temporal_render_h_ = 0u;
     unsigned temporal_output_w_ = 0u;
@@ -717,6 +847,7 @@ private:
     mtl::PostProcessor post_;
     mtl::GameBloom bloom_;
     mtl::AmbientOcclusion ao_;
+    core::AoMisses ao_misses_;
     mtl::SceneCamera scene_camera_;
     mtl::ComposeRows compose_;
     SceneView scene_ao_view_{};
@@ -862,10 +993,6 @@ private:
     std::chrono::milliseconds link_retry_wait_{1'000};
     bool window_unseen_ = false;  // the last frame presented nothing: the window could not be seen
     int display_fills_ = -1;
-    // A test's late render thread (NEBULA_TEST_RENDER_DELAY_MS, I-006's proof): that many milliseconds slept before
-    // every 30th picture's drawable is asked.
-    unsigned test_delay_ms_ = 0u;
-    std::uint64_t test_delay_count_ = 0;
     struct PresentStats {
         std::int64_t window_start_qpc = 0;
         std::int64_t last_present_qpc = 0;

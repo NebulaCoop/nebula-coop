@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/render/vk/scene_camera_vk.h"
 
@@ -98,6 +99,12 @@ void SceneCameraVk::shutdown() noexcept {
     if (set_layout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, set_layout_, nullptr);
     layout_ = VK_NULL_HANDLE;
     set_layout_ = VK_NULL_HANDLE;
+}
+
+bool SceneCameraVk::can_show(VkRenderPass scene, VkRenderPass output, VkRenderPass wide, unsigned samples_log2) {
+    return ready_ && pipeline(kWiden, wide, samples_log2) != VK_NULL_HANDLE &&
+           pipeline(samples_log2 != 0u ? kCameraSamples : kCamera, scene, samples_log2) != VK_NULL_HANDLE &&
+           (samples_log2 == 0u || pipeline(kCameraResolve, output, 0u) != VK_NULL_HANDLE);
 }
 
 VkPipeline SceneCameraVk::pipeline(Kind kind, VkRenderPass pass, unsigned samples_log2) {

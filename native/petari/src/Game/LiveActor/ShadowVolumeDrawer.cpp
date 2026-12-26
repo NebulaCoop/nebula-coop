@@ -9,6 +9,7 @@
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/Util/DrawUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
+#include "Game/Util/GameLightSignal.hpp"
 #include "Game/System/LumaCore.hpp"
 
 namespace {
@@ -93,12 +94,28 @@ void ShadowVolumeDrawer::draw() const {
         // The host's life and the shape's run of smooth steps name the draws: a host renewed in place, or a shape that
         // jumped, is never blended from where it was (world-space shapes carry no teleport test of their own).
         beginDrawObject();
+        // For a renderer that traces this shadow instead of filling its volume: where it falls and whose it is, in the
+        // ray-tracing record (nothing the game reads). A drawer whose own isDraw does not ask a controller may have none:
+        // its shadow stays the game's.
+        if (const ShadowController* pController = getController()) {
+            Vec3f position;
+            Vec3f direction;
+            calcBaseDropPosition(&position, pController);
+            pController->getDropDir(&direction);
+            const LiveActor* pHost = pController->getHost();
+            const Model* pModel = pHost != nullptr && pHost->mModelManager != nullptr ? pHost->mModelManager->getModel() : nullptr;
+            GameLightSignal::dropShadow(position, direction, calcBaseDropLength(pController), pModel != nullptr ? pModel->getSlot() : 0,
+                                        Frame::objectSlot());
+        }
         NebulaColor8 shapeColor = ::sShapeColor;
         SiteMaterial material;
         MR::initShadowVolumeMaterial(material, shapeColor);
         const u32 first = shapeVariant() * 2 * ::cPartsPerPass;
-        // One draw (P-143): back faces add and front faces take, wrapping, no face culled (NEBULA_STENCIL_VOLUME).
-        material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_VOLUME);
+        // One draw (P-143), no face culled: back faces add and front faces take, wrapping, where the depth passes, which
+        // under the volume material's GEQUAL is behind the surface (Carmack's reverse: right with the camera inside the
+        // shadow too). Clamped (NEBULA_STENCIL_VOLUME_CLAMPED): the shape's depth clamped, never clipped, so a long
+        // shadow reaching past the far plane keeps its back faces and its count.
+        material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_VOLUME_CLAMPED);
         material.mState.cull = NEBULA_CULL_NONE;
         TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
         loadModelDrawMtx(site);

@@ -1,10 +1,11 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # Builds Nebula for macOS and packs it as Nebula.app: the Metal renderer and Apple's own
 # host, the game module beside it. Nothing of another system's is in the app.
 #
 #   build_macos.sh -t <tools> -w <work folder> [-a "x86_64 arm64"] [-r] [-s <macOS SDK>] [-j <jobs>] [-x <Xcode>]
-#                  [-m <shipped mods>] [-n]
+#                  [-m <shipped mods>] [-n] [-R <tracer SPIR-V>] [-T]
 #
 #   <tools>  holds toolchain/llvm (LLVM 19+), toolchain/libcxx (build_libcxx.sh's output) and deps (the dependency
 #            checkouts platform/apple/CMakeLists.txt names). cmake, ninja and cargo are taken from PATH.
@@ -19,6 +20,13 @@
 #   -n       an app with no mod support (CMake NEBULA_MODS=OFF; the environment variable NEBULA_MODS=OFF does the same): only
 #            the plain game module, no LumaKit (-m is refused), no .luma type, mod archive type or nebula: link in the
 #            Info.plist, no microphone or camera entitlement and no usage text.
+#   -R       the tracer's SPIR-V at its Metal places, for a Mac with no dxc: the WORK folder of
+#            `tools/dev/translate_rt_shaders_msl.py bound DXC WORK` run where there is one (bound.tsv in it). The build
+#            turns it into the tracer's MSL (SPIRV-Cross, then Apple's compiler over every shader): the app traces on a
+#            Mac that can (macOS 14, Apple silicon or a GPU with ray tracing). Without it, or a dxc with SPIR-V code
+#            generation on the PATH (the Vulkan SDK's), the app holds no tracer shaders and ray tracing does not start.
+#   -T       after the build, the tests on this Mac's GPU: the tracer's (galaxy_rt_mtl_context_tests: every pass and water
+#            program made, none refused, a program run and timed on the GPU); a failure stops the build.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,8 +41,10 @@ jobs=
 xcode=
 shipped=
 nomods=
+rt_spirv=
+rt_test=
 [ "${NEBULA_MODS:-}" = OFF ] && nomods=1
-while getopts "t:w:a:rs:j:x:m:n" option; do
+while getopts "t:w:a:rs:j:x:m:nR:T" option; do
     case "$option" in
     t) tools=$OPTARG ;;
     w) work=$OPTARG ;;
@@ -44,12 +54,19 @@ while getopts "t:w:a:rs:j:x:m:n" option; do
     x) xcode=$OPTARG ;;
     m) shipped=$OPTARG ;;
     n) nomods=1 ;;
-    *) sed -n '6,23p' "$0" >&2; exit 2 ;;
+    R) rt_spirv=$OPTARG ;;
+    T) rt_test=1 ;;
+    *) sed -n '6,30p' "$0" >&2; exit 2 ;;
     esac
 done
 if [ -z "$tools" ] || [ -z "$work" ]; then
-    sed -n '6,23p' "$0" >&2
+    sed -n '6,30p' "$0" >&2
     exit 2
+fi
+rt_option=
+if [ -n "$rt_spirv" ]; then
+    [ -f "$rt_spirv/bound.tsv" ] || { echo "build_macos.sh: -R $rt_spirv has no bound.tsv (a whole translate_rt_shaders_msl.py bound run makes it)" >&2; exit 2; }
+    rt_option="-DGALAXY_RT_SPIRV_FOR_METAL=$(cd "$rt_spirv" && pwd)"
 fi
 if [ -n "$nomods" ]; then
     # Every CMake project reads this (cmake/nebula_options.cmake).
@@ -73,6 +90,11 @@ for arch in $archs; do
     [ "$arch" = "$host_arch" ] || ordered="$ordered $arch"
 done
 
+# The source paths Rust keeps (panic texts) name no build machine's folders, as in build_linux.sh.
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
+export RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo --remap-path-prefix=$rustup_home=rustup --remap-path-prefix=$root=nebula"
+
 host_tree=
 for arch in $ordered; do
     common="-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$here/toolchain.cmake -DNEBULA_APPLE_LLVM=$tools/toolchain/llvm -DNEBULA_APPLE_LIBCXX=$tools/toolchain/libcxx -DNEBULA_APPLE_PLATFORM=macos -DNEBULA_APPLE_ARCH=$arch -DNEBULA_APPLE_SDK=$sdk"
@@ -91,7 +113,7 @@ for arch in $ordered; do
     tree="$work/macos-$arch/host"
     if [ "$arch" = "$host_arch" ]; then
         # shellcheck disable=SC2086
-        cmake -S "$here" -B "$tree" $common "-DNEBULA_DEPS=$tools/deps" "-DNEBULA_METAL_DEVELOPER_DIR=$xcode"
+        cmake -S "$here" -B "$tree" $common "-DNEBULA_DEPS=$tools/deps" "-DNEBULA_METAL_DEVELOPER_DIR=$xcode" $rt_option
         host_tree=$tree
     else
         if [ -z "$host_tree" ]; then
@@ -105,10 +127,15 @@ for arch in $ordered; do
         cp -Rp "$host_tree/generated/." "$tree/generated/"
         # shellcheck disable=SC2086
         cmake -S "$here" -B "$tree" $common "-DNEBULA_DEPS=$tools/deps" "-DNEBULA_HOST_TOOLS=$host_tree/host-tools" \
-            "-DNEBULA_METAL_DEVELOPER_DIR=$xcode"
+            "-DNEBULA_METAL_DEVELOPER_DIR=$xcode" $rt_option
     fi
     # shellcheck disable=SC2086
     cmake --build "$tree" --target nebula_native $jobs
+    if [ -n "$rt_test" ] && [ "$arch" = "$host_arch" ]; then
+        # shellcheck disable=SC2086
+        cmake --build "$tree" --target galaxy_rt_mtl_context_tests $jobs
+        "$tree/galaxy_rt_mtl_context_tests"
+    fi
 done
 
 # The app: the program, and in Contents/Frameworks the game module.
@@ -140,6 +167,10 @@ else
     cp "$work/macos-$1/game/libsmg_game_plain.dylib" "$app/Contents/Frameworks/libsmg_game_plain.dylib"
 fi
 
+# The debug map names the build machine's object files: out, before the signature. The symbol table stays (a crash report
+# reads it).
+strip -S "$app/Contents/MacOS/Nebula" "$app/Contents/Frameworks/"*.dylib
+
 # The programs' and the renderer's own Metal libraries, when the build machine had Apple's compiler to make them (the
 # same for every processor: the first build's).
 for library in programs_2_4.metallib programs_3_0.metallib utility.metallib; do
@@ -170,6 +201,7 @@ fi
 # Nebula's license and the notices of what the app carries, with the license texts they name (BoringSSL's, FidelityFX FSR
 # 1's, ...): the app holds none of the repository's other files. Before the signature, which covers them.
 python3 -I "$root/tools/package_notices.py" "$app/Contents/Resources"
+python3 -I "$root/tools/package_notices.py" --check "$app/Contents/Resources"
 
 # The icon: every size of the iconset from the 1024 px picture.
 iconset="$work/Nebula.iconset"
@@ -206,38 +238,39 @@ codesign --verify --deep --strict "$app"
 package="$work/Nebula-macOS"
 rm -rf "$package" "$work/Nebula-macOS.zip"
 mkdir -p "$package"
-ditto --norsrc --noextattr "$app" "$package/Nebula.app"
+# NebulaCoop: NebulaCoop.app in the download, so it goes into Applications beside upstream Nebula.app, never over it.
+ditto --norsrc --noextattr "$app" "$package/NebulaCoop.app"
 case " $ordered " in
     *" arm64 "*" x86_64 "* | *" x86_64 "*" arm64 "*) macs="Intel and Apple silicon" ;;
     *" arm64 "*) macs="Apple silicon" ;;
     *) macs="Intel" ;;
 esac
-echo "Nebula for Mac ($macs, macOS 12 or later)" > "$package/How to open Nebula.txt"
-cat >> "$package/How to open Nebula.txt" <<'TEXT'
+echo "NebulaCoop for Mac ($macs, macOS 12 or later)" > "$package/How to open NebulaCoop.txt"
+cat >> "$package/How to open NebulaCoop.txt" <<'TEXT'
 
-1. Unzip the download by opening it in the Finder (macOS's own unzip), and move Nebula.app to your Applications folder.
+1. Unzip the download by opening it in the Finder (macOS's own unzip), and move NebulaCoop.app to your Applications folder.
    Another program's unzip can break the app's signature.
 2. Open it. macOS says it cannot check the app for malicious software (it is not from the App Store or a registered
    developer): choose Done, then open System Settings > Privacy & Security, scroll down, and choose "Open Anyway"
-   next to Nebula. On macOS 14 or earlier you can instead Control-click the app and choose Open.
+   next to NebulaCoop. On macOS 14 or earlier you can instead Control-click the app and choose Open.
 3. The first start asks for your Super Mario Galaxy disc image (.iso, or a folder it was extracted to) and sets the
    game up from it, once. Then the game prepares its graphics for your Mac (a bar shows how far) and starts.
 
-The game's data, saves and settings are in ~/Library/Application Support/Nebula.
+The game's data, saves and settings are in ~/Library/Application Support/NebulaCoop.
 
-If macOS will not open Nebula, or Nebula says that the system refused a part of it: macOS marks every downloaded file as
+If macOS will not open NebulaCoop, or it says that the system refused a part of it: macOS marks every downloaded file as
 coming from the internet, and it can refuse files with that mark that are not signed by Apple. Open Terminal and run the
-next line (change the folder if Nebula.app is not in Applications), then open Nebula again:
+next line (change the folder if NebulaCoop.app is not in Applications), then open it again:
 
-    xattr -dr com.apple.quarantine /Applications/Nebula.app
+    xattr -dr com.apple.quarantine /Applications/NebulaCoop.app
 
-It only removes that mark from Nebula's files. If Nebula still does not start, send us the file
-~/Library/Application Support/Nebula/logs/game.log
+It only removes that mark from NebulaCoop's files. If it still does not start, send us the file
+~/Library/Application Support/NebulaCoop/logs/game.log
 TEXT
 # No file's extended attributes go in: an unzip tool other than macOS's own writes them as "._" files inside the app,
 # which breaks its signature. The signature needs none of them.
 xattr -cr "$package"
 ditto -c -k --norsrc --noextattr --keepParent "$package" "$work/Nebula-macOS.zip"
-codesign --verify --deep --strict "$package/Nebula.app"
+codesign --verify --deep --strict "$package/NebulaCoop.app"
 echo "$app"
 echo "$work/Nebula-macOS.zip"

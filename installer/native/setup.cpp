@@ -1,10 +1,12 @@
 // Nebula-Setup.exe [--update [--yes] | --apply-update [--launch] | --uninstall | --rollback] [--input PATH] [--root PATH]
-//   [--portable] [--desktop-shortcut] [--unattended] [--remove-user-data]
+//   [--portable] [--desktop-shortcut] [--no-denoiser] [--unattended] [--remove-user-data]
 // Nebula-Setup.exe --finish-uninstall PID --root PATH (the temporary copy that removes Setup after an uninstall)
 //
 // --update checks GitHub for a newer release, downloads its Setup, checks its signature and version and runs it with
 // --apply-update. --yes (the game's Update button, where the player already chose) asks nothing and starts Nebula again
 // once the update is in place, or when there is nothing to install.
+#include "ownership.h"
+#include "release_channel.h"
 #include "setup_engine.h"
 #include "text.h"
 #include "ui.h"
@@ -79,6 +81,7 @@ private:
     void UpdateKind();
     void OnStart();
     void StartWork(InstallMode mode);
+    bool AskOlder(const wstring& question, const wstring& older, const wstring& newer);
     void Finished(std::optional<wstring> failure, bool canceled);
     void Warn(const wstring& message) { Message(this, message, (wstring(paths::kProductName) + L" Setup"), MB_OK | MB_ICONWARNING); }
     void CheckForUpdate();
@@ -99,11 +102,13 @@ private:
     bool portableInstalled_ = false;
     // The game's Update button started this run: no questions, and Nebula starts again at the end.
     bool fromGame_ = false;
+    // The player said yes to installing this older Nebula over a newer one.
+    bool older_ = false;
     wstring installFolder_, portableFolder_;
     std::vector<HWND> choose_, work_;
     HWND importNebula_ = nullptr;     // NebulaCoop: take an installed Nebula's game, saves and settings
     std::optional<wstring> upstreamRoot_;  // that Nebula's install folder, when one was found
-    HWND input_ = nullptr, root_ = nullptr, folderLabel_ = nullptr, log_ = nullptr, desktop_ = nullptr, modeRepair_ = nullptr,
+    HWND input_ = nullptr, root_ = nullptr, folderLabel_ = nullptr, log_ = nullptr, desktop_ = nullptr, denoiser_ = nullptr, modeRepair_ = nullptr,
          modeRestore_ = nullptr, modeUninstall_ = nullptr, modeInstall_ = nullptr, modePortable_ = nullptr, step_ = nullptr,
          elapsed_ = nullptr, overall_ = nullptr, stepBar_ = nullptr, start_ = nullptr, cancelButton_ = nullptr, launch_ = nullptr,
          openLog_ = nullptr, openFolder_ = nullptr;
@@ -129,7 +134,8 @@ private:
 };
 
 SetupForm::SetupForm(const Options& options)
-    : Form((wstring(paths::kProductName) + L" Setup"), 760, 640, ui::Font(9.5)), options_(options), layout_(InitialLayout(options)) {
+    // Small enough for 768 lines at 125 % and 1080 at 175 % (ui_fit.h lays a yet smaller screen out smaller).
+    : Form((wstring(paths::kProductName) + L" Setup"), 760, 520, ui::Font(9.5)), options_(options), layout_(InitialLayout(options)) {
     portableInstalled_ = paths::IsPortableRoot(layout_.root);
     if (portableInstalled_) paths::UsePortableRoot(layout_.root);
     fromGame_ = Has(options_, L"update") && Has(options_, L"yes");
@@ -189,6 +195,9 @@ void SetupForm::ShowChoose(bool visible) {
         if (desktop_) Visible(desktop_, !(modePortable_ && Checked(modePortable_)));
         UpdateChoices();
     }
+    // Enter presses a button of the page shown; while work runs there is none, so it starts nothing a second time.
+    SetAccept(visible ? start_ : nullptr);
+    if (!visible) SetFocus(Handle());
 }
 
 // The start button names the chosen action.
@@ -200,7 +209,8 @@ void SetupForm::UpdateChoices() {
                     : restore   ? Of(L"Restore")
                     : uninstall ? (portableInstalled_ ? Of(L"Remove") : Of(L"Uninstall"))
                     : mode == InstallMode::Update ? Of(L"Update")
-                                                  : Of(L"Repair"));
+                    : CompareReleaseVersions(installed_->Version, build::kVersion) > 0 ? Of(L"Install")
+                                                                                        : Of(L"Repair"));
 }
 
 // On this PC or portable: the folder, its label and the desktop shortcut follow the choice. A folder the player typed
@@ -233,7 +243,9 @@ void SetupForm::BuildChoosePage() {
         bool update = ForPackage(installed_->Version, build::kVersion) == InstallMode::Update;
         auto changed = [this] { UpdateChoices(); };
         modeRepair_ = Add(choose_, Radio(form, update ? Of(L"Update to Nebula {0}", {build::kVersion})
-                                                      : Of(L"Reinstall Nebula {0}", {build::kVersion}),
+                                               : InstallEngine::NewerInstalled(layout_)
+                                                   ? Of(L"Install the older Nebula {0}", {build::kVersion})
+                                                   : Of(L"Reinstall Nebula {0}", {build::kVersion}),
                                          28, y, 710, 24, true, changed));
         SetChecked(modeRepair_, true);
         y += 26;
@@ -315,13 +327,28 @@ void SetupForm::BuildChoosePage() {
         desktop_ = Add(choose_, Check(form, Of(L"Create a desktop shortcut"), 20, y, 700, 24));
         y += 28;
     }
+    // The ray tracing denoiser, ticked; an install that has it keeps it without a question. Without a connection the install
+    // goes on without it.
+    if (!installed_ || !denoiser::Holds(layout_.VersionDir(installed_->Version))) {
+        denoiser_ = Add(choose_, Check(form, Of(L"Download the ray tracing denoiser, NVIDIA NRD ({0})",
+                                                {text::Size(static_cast<long long>(denoiser::Package().size))}),
+                                       20, y, 700, 24));
+        SetChecked(denoiser_, true);
+        y += 24;
+        Add(choose_, Link(form, Of(L"By downloading, you accept the NVIDIA RTX SDKs License."), 38, y, 680, 22, [] {
+            try {
+                OpenWithShell(L"https://github.com/NVIDIA-RTX/NRD/blob/v4.18.0/LICENSE.txt");
+            } catch (const std::exception&) {
+            }
+        }));
+        y += 26;
+    }
 
     Add(choose_, Label(form, Of(L"Requires Windows 7 SP1 or later (64-bit), 4 GB of RAM and {0} of free space.",
-                                {FormatBytes(InstallEngine::kRequiredFreeBytes)}),
-                       20, y, 720, std::max(40, 590 - y)));
-    start_ = Add(choose_, Button(form, Of(L"Install"), 530, 596, 100, 32, [this] { OnStart(); }));
-    Add(choose_, Button(form, Of(L"Close"), 640, 596, 100, 32, [this] { Close(); }));
-    SetAccept(start_);
+                                {text::Size(InstallEngine::RequiredFreeBytes(true))}),
+                       20, y, 720, std::max(40, 470 - y)));
+    start_ = Add(choose_, Button(form, Of(L"Install"), 530, 476, 100, 32, [this] { OnStart(); }));
+    Add(choose_, Button(form, Of(L"Close"), 640, 476, 100, 32, [this] { Close(); }));
 }
 
 void SetupForm::BuildWorkPage() {
@@ -331,22 +358,22 @@ void SetupForm::BuildWorkPage() {
     overall_ = Add(work_, Form::Progress(form, 20, 50, 720, 22));
     stepBar_ = Add(work_, Form::Progress(form, 20, 80, 720, 14));
     elapsed_ = Add(work_, Label(form, L"", 20, 100, 720, 22));
-    log_ = Add(work_, Edit(form, L"", 20, 126, 720, 460, true, true));
+    log_ = Add(work_, Edit(form, L"", 20, 126, 720, 340, true, true));
     SetFont(log_, ui::Font(8.5, FW_NORMAL, L"Consolas"));
     SendMessageW(log_, EM_SETLIMITTEXT, 0, 0);
-    cancelButton_ = Add(work_, Button(form, Of(L"Cancel"), 640, 596, 100, 32, [this] { Close(); }));
-    launch_ = Add(work_, Button(form, Of(L"Play Nebula"), 530, 596, 100, 32, [this] {
+    cancelButton_ = Add(work_, Button(form, Of(L"Cancel"), 640, 476, 100, 32, [this] { Close(); }));
+    launch_ = Add(work_, Button(form, Of(L"Play Nebula"), 530, 476, 100, 32, [this] {
         if (!StartNebula(layout_)) Message(this, Of(L"Nebula.exe is in {0}.", {layout_.root}), (wstring(paths::kProductName) + L" Setup"), MB_OK | MB_ICONWARNING);
         Close();
     }));
     // A portable copy's folder, where its Nebula.exe is.
-    openFolder_ = Add(work_, Button(form, Of(L"Open folder"), 410, 596, 110, 32, [this] {
+    openFolder_ = Add(work_, Button(form, Of(L"Open folder"), 410, 476, 110, 32, [this] {
         try {
             OpenWithShell(layout_.root);
         } catch (const std::exception&) {
         }
     }));
-    openLog_ = Add(work_, Button(form, Of(L"Open log"), 20, 596, 100, 32, [this] {
+    openLog_ = Add(work_, Button(form, Of(L"Open log"), 20, 476, 100, 32, [this] {
         if (!engine_ || engine_->LogPath.empty()) return;
         try {
             StartProgram(PathCombine(KnownFolder(FOLDERID_System), L"notepad.exe"), QuoteArg(engine_->LogPath), L"");
@@ -362,10 +389,15 @@ void SetupForm::OnStart() {
             return;
         }
         if (installed_ && modeRestore_ && Checked(modeRestore_)) {
+            if (installed_->Previous && CompareReleaseVersions(installed_->Version, *installed_->Previous) > 0 &&
+                !AskOlder(Of(L"Restore Nebula {0}?", {*installed_->Previous}), *installed_->Previous, installed_->Version))
+                return;
             std::vector<wstring> failures;
-            wstring version = integration::Rollback(layout_, &failures);
+            wstring copy;
+            wstring version = integration::Rollback(layout_, &failures, &copy);
             // The shortcuts that could not be written, by their file names and the system's own words.
             wstring said = Of(L"Nebula {0} was restored.", {version});
+            if (!copy.empty()) said += L"\n" + Of(L"A copy of the saves and settings is in {0}.", {copy});
             for (const wstring& failure : failures) said += L"\n" + failure;
             Message(this, said, (wstring(paths::kProductName) + L" Setup"));
             Close();
@@ -389,13 +421,29 @@ void SetupForm::OnStart() {
             } else if (!installed_ && paths::IsPortableRoot(layout_.root)) {
                 Warn(Of(L"{0} contains portable Nebula. Choose Portable to update it.", {layout_.root}));
                 return;
+            } else if (!paths::IsPortableRoot(layout_.root) && !owned::MayInstallInto(layout_)) {
+                Warn(Of(L"{0} is not empty. Choose an empty folder.", {layout_.root}));
+                return;
             }
         }
         installed_ = InstalledInfo::Read(layout_);
+        older_ = false;
+        if (const std::optional<wstring> newer = InstallEngine::NewerInstalled(layout_)) {
+            older_ = AskOlder(Of(L"Install Nebula {0} over Nebula {1}?", {build::kVersion, *newer}), build::kVersion, *newer);
+            if (!older_) return;
+        }
         StartWork(ForPackage(installed_ ? std::optional<wstring>(installed_->Version) : std::nullopt, build::kVersion));
     } catch (const std::exception& error) {
         Message(this, ErrorText(error), (wstring(paths::kProductName) + L" Setup"), MB_OK | MB_ICONERROR);
     }
+}
+
+// An older Nebula over a newer one: said before anything changes, with No the answer unless the player picks Yes.
+bool SetupForm::AskOlder(const wstring& question, const wstring& older, const wstring& newer) {
+    return Ask(this, (wstring(paths::kProductName) + L" Setup"), question,
+               Of(L"Nebula {0} is older than Nebula {1} and may not be able to read saves and settings made by it. Nothing is deleted, and a copy of the saves and settings is kept in {2}.",
+                  {older, newer, PathCombine(portableInstalled_ ? paths::PortableData(layout_.root) : paths::DataRoot(), L"update-backup")}),
+               false);
 }
 
 void SetupForm::StartClock() {
@@ -424,7 +472,8 @@ void SetupForm::StartWork(InstallMode mode) {
         return;
     }
     // The drive is checked where the folder will be: its parent when the folder does not exist yet.
-    auto problems = InstallEngine::CheckRequirements(layout_.root.size() > 3 && !DirName(layout_.root).empty() ? DirName(layout_.root) : layout_.root);
+    auto problems = InstallEngine::CheckRequirements(layout_.root.size() > 3 && !DirName(layout_.root).empty() ? DirName(layout_.root) : layout_.root,
+                                                     InstallEngine::PacksTheGame(layout_, game));
     if (!problems.empty()) {
         Warn(Join(problems, L"\r\n"));
         return;
@@ -435,11 +484,13 @@ void SetupForm::StartWork(InstallMode mode) {
     request.GameInput = game;
     request.InstallRoot = layout_.root;
     request.DesktopShortcut = desktop_ && Checked(desktop_) && !portableInstalled_;
+    request.Denoiser = denoiser_ && Checked(denoiser_);
     request.Portable = portableInstalled_;
     if (importNebula) {
         request.ImportFrom = upstreamRoot_;
         request.ImportData = true;
     }
+    request.Older = older_;
 
     ShowChoose(false);
     cancel_ = std::make_unique<CancelToken>();
@@ -479,6 +530,8 @@ void SetupForm::Finished(std::optional<wstring> failure, bool canceled) {
         SetProgress(overall_, 1000);
         Visible(openFolder_, portableInstalled_);
         Visible(launch_, true);
+        SetAccept(launch_);
+        SetFocus(launch_);
         if (Has(options_, L"launch") && StartNebula(layout_)) Close();
         return;
     }
@@ -599,7 +652,7 @@ void SetupForm::CheckForUpdate() {
                                                     int part = int(std::min<long long>(1000, bytes * 1000 / info.SetupSize));
                                                     SetProgress(overall_, part);
                                                     SetProgress(stepBar_, part);
-                                                    SetText(elapsed_, Of(L"{0} of {1}", {FormatBytes(bytes), FormatBytes(info.SetupSize)}));
+                                                    SetText(elapsed_, Of(L"{0} of {1}", {text::Size(bytes), text::Size(info.SetupSize)}));
                                                 });
                                             },
                                             *cancel_);
@@ -680,7 +733,10 @@ static int Unattended(const Options& options) {
         if (Has(options, L"input")) request.GameInput = options.at(L"input");
         request.InstallRoot = layout.root;
         request.DesktopShortcut = Has(options, L"desktop-shortcut");
+        // A first install gets the denoiser; an update or repair keeps what is there.
+        request.Denoiser = !current && !Has(options, L"no-denoiser");
         request.Portable = Has(options, L"portable");
+        request.Older = Has(options, L"allow-older");
         if (request.Portable && DirExists(layout.root) && !paths::IsPortableRoot(layout.root) && !IsDirectoryEmpty(layout.root))
             Fail(ErrorKind::InvalidOperation, L"A portable copy goes into an empty folder: " + layout.root);
         SilentProgress progress;

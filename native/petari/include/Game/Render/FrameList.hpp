@@ -7,6 +7,7 @@
 #include <nebula_model.h>
 #include <new>
 #include "Game/Render/RenderPath.hpp"
+#include "Game/Render/ObliqueClip.hpp"
 
 class ModelData;
 
@@ -144,6 +145,7 @@ namespace Frame {
         f32 mViewport[6];  // left, top, width, height in parts of the pass's target; the depth range's near and far
         f32 mScissor[4];   // left, top, width, height in parts of the pass's target
         bool mOrthographic;
+        f32 mClipPlane[4];  // the near plane's plane in the eye's space (NebulaFrameView clip_plane); all 0: none
 
         // All of the target, depths 0 to 1, under the orthographic projection of [-1, 1] across and down.
         static View whole();
@@ -153,6 +155,15 @@ namespace Frame {
         // The depth range scaled and moved (the console's z scale and offset): near * scale + offset, far likewise.
         void depth(f32 scale, f32 offset);
         void scissor(f32 left, f32 top, f32 width, f32 height);
+        // The near plane moved onto `pPlane` (eye space, its kept side >= 0; ObliqueClip.hpp): only the depth row
+        // changes. A plane that keeps nothing ahead leaves the view as it was.
+        void clipPlane(const f32 pPlane[4]) {
+            if (!mOrthographic && ObliqueClip::apply(mProjection, pPlane, 1.0f, 0.0f)) {
+                for (u32 i = 0; i < 4; i++) {
+                    mClipPlane[i] = pPlane[i];
+                }
+            }
+        }
     };
 
     // The view draws take from now on: a record (listed at the next draw), or one this list holds by its id.
@@ -165,6 +176,17 @@ namespace Frame {
     // their views are listed with the move. The game's rules keep the step's place.
     void moveBegin(const NebulaFrameMove& rMove);
     void moveEnd();
+    // A print pressed into the scene's surfaces (NebulaSurfaceDecal, W4d), in the scene camera's eye space: the enhanced
+    // and traced looks put it on before any light. Past NEBULA_SURFACE_DECALS_MOST in a list the rest are dropped.
+    void addSurfaceDecal(const NebulaSurfaceDecal& rDecal);
+    u32 surfaceDecalCount();
+    // The bodies moving through the water at this world step (NebulaWaterContact; WaterContacts::gather): the next list
+    // made carries them, a later one none. Past NEBULA_WATER_CONTACTS_MOST the rest are dropped.
+    void setWaterContacts(const NebulaWaterContact* pContacts, u32 count);
+    // The stage's zones and their placed layers in the scenario `scenario` (StageDataHolder, once it is chosen): every
+    // list made after carries them until the next call; none (count 0, scenario 0) when the stage ends. Past
+    // NEBULA_ZONES_MOST the rest are dropped.
+    void setZones(const NebulaZoneLayers* pZones, u32 count, u32 scenario);
 
     // A light as a record (FRAME-MODEL 2.14): its values in the world, or in the eye for one that follows the camera, and
     // a stamp that moves only when they do (no two contents share a stamp). Its owner keeps it, with the source it is made
@@ -190,6 +212,11 @@ namespace Frame {
         cMorePointLights = 8,
     };
     void usePointLights(const LightRecord* const* ppRecords, u32 count);
+    // Each light draws take now in a colour (r g b times pColor, 0-1), until untintLights puts back what this saved
+    // into pSaved and pStamps (room for cTintedLights each); returns how many it saved.
+    enum { cTintedLights = 32 };
+    u32 tintLights(const f32* pColor, NebulaFrameLight* pSaved, u32* pStamps);
+    void untintLights(const NebulaFrameLight* pSaved, const u32* pStamps, u32 count);
     // The lights' ambient colours now (0-1), channels 0 and 1 (FRAME-MODEL 2.14: a set is its lights and its ambient): a
     // material with its own sets them (MaterialDraw::send), an actor's light channel 0's after it; they stay for the draws
     // after them. A material record that reads the ambient names this pair (currentAmbient).
@@ -225,6 +252,9 @@ namespace Frame {
     u32 shapePipeline(u32 pixelShader, u32 state);
 
     bool pixelLit();
+    // Whether the effects take the light about them, give their own past white and meet surfaces softly this frame
+    // (NEBULA_OPTION_EFFECT_LIGHT): enhanced lighting and ray tracing.
+    bool effectLight();
     void notDrawn(const ModelData* pData, u32 material, u32 replace, u32 pass);
 
     // Whose drawing follows, from frame to frame.
@@ -281,6 +311,9 @@ namespace Frame {
     void sceneBegin(const f32 (*pView)[4]);  // rows of the camera, then the player's up and 1, or zeros
     // The scene's view is the view draws take now: its projection and viewport, named by the scene's begin (FM 1.9).
     void sceneView();
+    // The scene's camera is inside a body of water this frame (`inWater`: NEBULA_FRAME_CAMERA_IN_WATER) or a little over one, `pPoint`
+    // of its still surface and `pUp` the way out there, world space.
+    void sceneByWater(const f32* pPoint, const f32* pUp, bool inWater);
     // Draws ordered far to near at `camera` (NebulaFrameSortRun): each entry's draws come after its sortEntry, at `point`
     // (world space) with `bias` added to its depth and `rank` before it; sortEnd ends the run. An in-between picture
     // orders the entries again at its own camera.
@@ -313,4 +346,6 @@ namespace Frame {
     // draw.native: `fn(pUser, frame)` called by the host at draw point `point`.
     void native(u32 point, void (*fn)(void*, const NebulaFrame*), void* pUser);
     void cameraCut(u32 cuts);
+    // The list's world_steps (nebula_frame_list.h), before its end.
+    void worldSteps(u32 steps);
 }  // namespace Frame

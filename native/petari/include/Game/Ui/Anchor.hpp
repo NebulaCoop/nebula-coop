@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Game/Screen/HudFrame.hpp"
 #include "Game/Ui/UiTypes.hpp"
 
 namespace Ui {
@@ -24,6 +25,7 @@ namespace Ui {
         AnchorFill = 1 << 12,         // a full-screen backing: its draw size is the canvas (wide canvas only)
         AnchorCinemaUpper = 1 << 13,  // a cinema bar at the canvas top (wide canvas only)
         AnchorCinemaLower = 1 << 14,  // a cinema bar at the canvas bottom (wide canvas only)
+        AnchorHud = 1 << 15,          // a corner display: the player's size, about the edges it follows
     };
 
     struct Anchor {
@@ -42,5 +44,40 @@ namespace Ui {
         f32 mScaleX;  // mWidth over the authored width
         f32 mScaleY;
         bool mWide;  // a 16:9 picture on a wide display: the backings and cinema bars follow it
+        HudFrame::Edges mEdges;  // where AnchorLeft, Right, Top and Bottom go
     };
+
+    // How far an anchored pane's branch moves for the edges it follows (square units, y up): a corner's button or display
+    // (AnchorLeft, AnchorRight, AnchorHud) out to the edges HudFrame::edges gives. A menu's bar along the top or the bottom
+    // (the file select's Copy, Icon and Erase) is drawn against the picture's own edge and stays on it, whatever a corner
+    // keeps clear of and whatever margin the player gives the HUD: moved in with those, a strip of sky showed above it.
+    inline void edgeOffset(u32 fit, const Canvas& rCanvas, f32* pX, f32* pY) {
+        const HudFrame::Edges& rEdges = rCanvas.mEdges;
+        const bool corner = (fit & (AnchorLeft | AnchorRight | AnchorHud)) != 0;
+        *pX = (fit & AnchorLeft) ? -rEdges.mLeft : (fit & AnchorRight) ? rEdges.mRight : 0.0f;
+        *pY = (fit & AnchorTop)      ? (corner ? rEdges.mTop : rCanvas.mVerticalDelta)
+              : (fit & AnchorBottom) ? -(corner ? rEdges.mBottom : rCanvas.mVerticalDelta)
+                                     : 0.0f;
+    }
+
+    // A cinema bar (AnchorCinemaUpper, AnchorCinemaLower) of authored or animated height `height` on a canvas taller than
+    // 456: its draw height and how far its branch moves, so its outer edge stays on the canvas's. Wait, Appear and End
+    // author a 60-unit bar; Close and Open animate it to 250 to meet at the centre, so a closing bar also gains its share
+    // of the extra half height.
+    struct CinemaBar {
+        f32 mDrawHeight;
+        f32 mShift;
+    };
+
+    inline CinemaBar cinemaBar(const Canvas& rCanvas, f32 height, bool upper) {
+        CinemaBar bar = {height, 0.0f};
+        if (rCanvas.mVerticalDelta == 0.0f || !(height > 0.0f)) {
+            return bar;
+        }
+        f32 closing = (height - 60.0f) / 190.0f;
+        closing = closing < 0.0f ? 0.0f : closing > 1.0f ? 1.0f : closing;
+        bar.mDrawHeight = height + closing * rCanvas.mVerticalDelta;
+        bar.mShift = upper ? rCanvas.mVerticalDelta : -rCanvas.mVerticalDelta;
+        return bar;
+    }
 }  // namespace Ui

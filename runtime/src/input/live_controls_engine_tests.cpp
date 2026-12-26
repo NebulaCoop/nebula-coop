@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/input/live_controls_engine.h"
 
@@ -273,8 +274,115 @@ void no_look_no_host_work() {
     for (int i = 0; i < 10; ++i) { host.advance(); (void)engine.sample(frame, host); }
     check(host.looks == 0, "with no look, the host's look motion is never asked");
 }
+// A2.3: a resting or barely held pad's gyro (0.3 rad/s of tremor or a bump of the desk) never takes the button icons; a
+// hand's turn (1.5 rad/s) does, at any sensitivity and either axis. The console-era test (0.003 pointer units a read)
+// took them at 0.06 rad/s.
+void resting_gyro_keeps_icons() {
+    const float read = 1.0f / 60.0f;
+    const float aspect = 16.0f / 9.0f;
+    for (const float sensitivity : {0.5f, 1.0f, 3.0f}) {
+        // Pointer units per radian across: a picture width (2) per 40 degrees, times the sensitivity.
+        const float per_radian = 2.0f / (40.0f * 3.14159265f / 180.0f) * sensitivity;
+        const float tremor = 0.3f * read * per_radian;
+        const float hand = 1.5f * read * per_radian;
+        check(!gyro_takes_icons(tremor, 0.0f, sensitivity, aspect, read), "a pad trembling at 0.3 rad/s keeps the icons where they are");
+        check(!gyro_takes_icons(0.0f, tremor * aspect, sensitivity, aspect, read), "and so up and down");
+        check(gyro_takes_icons(hand, 0.0f, sensitivity, aspect, read), "a hand turning a pad at 1.5 rad/s takes the icons");
+        check(gyro_takes_icons(0.0f, hand * aspect, sensitivity, aspect, read), "and so up and down");
+        // The same motion summed over a read twice as long is half the rate.
+        check(!gyro_takes_icons(hand * 1.2f, 0.0f, sensitivity, aspect, 2.0f * read), "the rate is over the read's own time");
+    }
+    check(!gyro_takes_icons(std::nanf(""), 0.0f, 1.0f, aspect, read), "a motion that is not a number takes nothing");
+}
+
+// A3.4: the game's pictures of the remote's gestures show for a controller that makes them by its own motion, and for
+// no other: a DualSense or Pro Controller with motion on (shake to spin; its tilt steers in a tilt section), not an Xbox
+// pad or a pad with its motion shake off, which spin by a button and steer by the stick.
+void gesture_pictures_by_device() {
+    auto config = default_controls_config();
+    LivePad motion; motion.sample.connected = true; motion.sample.scheme = ControlScheme::SwitchPro;
+    motion.imu_live = true; motion.gravity_valid = true;
+    config.tune(ControlScheme::SwitchPro).motion_shake = MotionShake::Remote;
+    check(pad_gestures_by_motion(motion, config.tune(ControlScheme::SwitchPro), false), "a motion controller shakes to spin: the spin picture shows");
+    check(pad_gestures_by_motion(motion, config.tune(ControlScheme::SwitchPro), true), "its tilt steers: the tilt picture shows");
+    config.tune(ControlScheme::SwitchPro).motion_shake = MotionShake::Off;
+    check(!pad_gestures_by_motion(motion, config.tune(ControlScheme::SwitchPro), false), "motion shake off spins by a button: no shake picture");
+    LivePad xbox; xbox.sample.connected = true; xbox.sample.scheme = ControlScheme::Xbox;
+    check(!pad_gestures_by_motion(xbox, config.tune(ControlScheme::Xbox), false) && !pad_gestures_by_motion(xbox, config.tune(ControlScheme::Xbox), true),
+          "an Xbox pad spins by a button and steers by its stick: no remote pictures");
+    LivePad gone = motion; gone.sample.connected = false;
+    check(!pad_gestures_by_motion(gone, config.tune(ControlScheme::SwitchPro), true), "a controller gone shows none");
+    // Through the engine: the controller in use is the one the verdict is for.
+    config.tune(ControlScheme::SwitchPro).motion_shake = MotionShake::Remote;
+    LiveControlsFrame frame{config}; frame.pads = std::span(&motion, 1); frame.use_pads = true; frame.window_focused = true;
+    LiveControlsEngine engine; Host host;
+    motion.sample.buttons = 1u;
+    check(engine.sample(frame, host).gestures_by_motion, "the engine tells the game a motion controller is in use");
+    LiveControlsFrame xframe{config}; xframe.pads = std::span(&xbox, 1); xframe.use_pads = true; xframe.window_focused = true;
+    xbox.sample.buttons = 1u; LiveControlsEngine xengine; host.clock += 16'667;
+    check(!xengine.sample(xframe, host).gestures_by_motion, "and an Xbox pad's none");
+    // A3.3 through the engine: an Xbox pad in hand, a motion controller resting beside it trembling at 0.3 rad/s: the
+    // Xbox pad keeps the controls (no remote pictures); a hand turning the other at 1.5 rad/s takes them.
+    LivePad pair[2] = {xbox, motion};
+    pair[1].sample.buttons = 0u; pair[1].device_slot = 1u;
+    const float per_radian = 2.0f / (40.0f * 3.14159265f / 180.0f);
+    LiveControlsFrame pframe{config}; pframe.pads = std::span(pair, 2); pframe.use_pads = true; pframe.window_focused = true;
+    LiveControlsEngine pengine;
+    host.clock += 16'667;
+    check(!pengine.sample(pframe, host).gestures_by_motion, "the Xbox pad in hand has the controls");
+    pair[0].sample.buttons = 0u;
+    for (int i = 0; i < 30; ++i) {
+        pair[1].gyro_x = 0.3f * per_radian / 60.0f;
+        host.clock += 16'667;
+        check(!pengine.sample(pframe, host).gestures_by_motion, "a resting motion controller's tremor takes nothing");
+    }
+    pair[1].gyro_x = 1.5f * per_radian / 60.0f;
+    host.clock += 16'667;
+    check(pengine.sample(pframe, host).gestures_by_motion, "a hand's turn of the motion controller takes the controls");
+}
+
+// Only a pointer the gyro hid in play waits for recenter (GH/87: on Linux no mouse owns the pointer at the start, so it
+// hid during the first seconds at rest and the gyro then never showed it).
+void gyro_shows_a_pointer_it_did_not_hide() {
+    auto config = default_controls_config();
+    const auto scheme = ControlScheme::PlayStation;
+    LivePad pad; pad.sample.connected = true; pad.sample.scheme = scheme; pad.imu_live = true; pad.gravity_valid = true;
+    LiveControlsFrame frame{config}; frame.use_pads = true; frame.window_focused = true; frame.pads = std::span(&pad, 1);
+    const auto hold = [&](LiveControlsEngine& engine, Host& host, float turn, int frames) {
+        pad.gyro_x = turn;
+        LiveControlsResult result;
+        for (int i = 0; i < frames; ++i) { host.advance(); result = engine.sample(frame, host); }
+        return result;
+    };
+    const int rest = static_cast<int>(kDefaultPointerHideSeconds * 60.0f) + 60;
+    for (const auto context : {PlayContext::Menu, PlayContext::Play}) {
+        LiveControlsEngine engine; Host host;
+        frame.context = context;
+        auto result = hold(engine, host, 0.0f, rest);
+        check(!result.input.pointer_on, "a pointer at rest from the start hides");
+        result = hold(engine, host, 0.02f, 30);
+        check(result.pointer_owner == PointerSource::Gyro && result.input.pointer_on && result.input.pointer_x > 0.2f,
+              "the gyro's first turn shows a pointer it did not hide");
+    }
+    LiveControlsEngine menu; Host host;
+    frame.context = PlayContext::Menu;
+    (void)hold(menu, host, 0.02f, 30);
+    check(!hold(menu, host, 0.0f, rest).input.pointer_on, "the gyro's pointer hides at rest in a menu");
+    check(hold(menu, host, -0.02f, 30).input.pointer_on, "in a menu a turn shows it again: there it is needed");
+    check(!hold(menu, host, 0.0f, rest).input.pointer_on, "and it hides at rest again");
+    frame.context = PlayContext::Play;
+    check(hold(menu, host, 0.02f, 30).input.pointer_on, "hidden in the menu, it shows with the first turn in play");
+    check(!hold(menu, host, 0.0f, rest).input.pointer_on, "the gyro's pointer hides at rest in play");
+    check(!hold(menu, host, -0.02f, 30).input.pointer_on, "hidden by the gyro in play it waits for recenter");
+    frame.context = PlayContext::Menu;
+    check(hold(menu, host, 0.02f, 30).input.pointer_on, "a menu opened then has its pointer");
+}
+
 int main() {
     try {
+        gyro_shows_a_pointer_it_did_not_hide();
+        resting_gyro_keeps_icons();
+        gesture_pictures_by_device();
         families_and_keyboard(); mouse_samples(); motion_context_and_instances(); host_controls_and_device_motion();
         no_look_no_host_work(); resting_mouse_over_host_menu();
         std::cout << "live controls families, mouse, motion, context, host controls and independent state passed\n";

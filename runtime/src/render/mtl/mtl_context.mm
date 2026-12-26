@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The Metal device (mtl_context.h).
 #include "galaxy/render/mtl/mtl_context.h"
@@ -41,6 +42,7 @@ static_assert(static_cast<std::uint32_t>(Format::Rgba8) == MTLPixelFormatRGBA8Un
 static_assert(static_cast<std::uint32_t>(Format::Bgra8) == MTLPixelFormatBGRA8Unorm);
 static_assert(static_cast<std::uint32_t>(Format::Rgb10a2) == MTLPixelFormatRGB10A2Unorm);
 static_assert(static_cast<std::uint32_t>(Format::Bgr10a2) == MTLPixelFormatBGR10A2Unorm);
+static_assert(static_cast<std::uint32_t>(Format::R16) == MTLPixelFormatR16Unorm);
 static_assert(static_cast<std::uint32_t>(Format::R16f) == MTLPixelFormatR16Float);
 static_assert(static_cast<std::uint32_t>(Format::Rg16f) == MTLPixelFormatRG16Float);
 static_assert(static_cast<std::uint32_t>(Format::Rgba16f) == MTLPixelFormatRGBA16Float);
@@ -52,6 +54,7 @@ static_assert(static_cast<std::uint32_t>(Format::Stencil8) == MTLPixelFormatSten
 static_assert(static_cast<std::uint32_t>(Format::Astc4x4) == MTLPixelFormatASTC_4x4_LDR);
 #if TARGET_OS_OSX
 static_assert(static_cast<std::uint32_t>(Format::Bc1) == MTLPixelFormatBC1_RGBA);
+static_assert(static_cast<std::uint32_t>(Format::Bc7) == MTLPixelFormatBC7_RGBAUnorm);
 #endif
 static_assert(std::uint32_t{kUseSample} == std::uint32_t{MTLTextureUsageShaderRead} &&
               std::uint32_t{kUseWrite} == std::uint32_t{MTLTextureUsageShaderWrite} &&
@@ -125,6 +128,7 @@ DeviceCaps caps_of(id<MTLDevice> device) {
         // reset after it left every surface with another's texture (LAB-SIGNOFF.md: 4 of 7 shipped starts, 3 of 6 with
         // tile memory and MetalFX off; with the tables, 0 of 6 and 0 of 10). Tables until the array's fault is understood.
         caps.texture_arrays = false;
+        caps.argument_buffers_tier2 = device.argumentBuffersSupport == MTLArgumentBuffersTier2;
         caps.language_major = 3u;
         caps.language_minor = 0u;
         caps.recommended_memory = device.recommendedMaxWorkingSetSize;
@@ -156,6 +160,9 @@ DeviceCaps caps_of(id<MTLDevice> device) {
     caps.metalfx_temporal = features.metalfx_temporal;
     caps.metalfx_interpolation = features.metalfx_interpolation;
     caps.binary_archives = true;  // macOS 11, iOS 14: every system this is built for
+    // The denoising scaler only where the plain temporal one is (an Apple GPU), and where its descriptor takes the device:
+    // after apple_gpu_features' answers, which end at binary_archives (tools/check_apple_gpu_features_test.py).
+    caps.metalfx_denoised = caps.metalfx_temporal && metalfx_supports("MTLFXTemporalDenoisedScalerDescriptor", device);
     caps.max_buffer_bytes = device.maxBufferLength;
     // Metal's feature tables: 8192 on an A8, 32768 from the A19 and the M5, 16384 between and on an Intel Mac.
     caps.max_texture_size = caps.apple_gpu && caps.apple_family <= 2u ? 8192u : caps.apple_family >= 10u ? 32768u : 16384u;
@@ -338,9 +345,9 @@ bool Context::initialize(const std::string& chosen_gpu) {
                  caps_.apple_gpu ? "Apple" : "Mac", caps_.apple_gpu ? caps_.apple_family : 2u, caps_.metal3 ? " Metal3" : "",
                  caps_.unified_memory ? "unified" : "discrete", caps_.language_major, caps_.language_minor);
     std::fprintf(stderr,
-                 "[metal] features: texture-arrays=%d sampler-array=%u bc=%d msaa=%u memoryless=%d metalfx-spatial=%d "
+                 "[metal] features: texture-arrays=%d argument-buffers-tier2=%d sampler-array=%u bc=%d msaa=%u memoryless=%d metalfx-spatial=%d "
                  "metalfx-temporal=%d metalfx-interpolation=%d max-texture=%u budget=%lluMB\n",
-                 caps_.texture_arrays ? 1 : 0, caps_.sampler_array_max, caps_.bc_textures ? 1 : 0, caps_.max_samples,
+                 caps_.texture_arrays ? 1 : 0, caps_.argument_buffers_tier2 ? 1 : 0, caps_.sampler_array_max, caps_.bc_textures ? 1 : 0, caps_.max_samples,
                  caps_.memoryless ? 1 : 0, caps_.metalfx_spatial ? 1 : 0, caps_.metalfx_temporal ? 1 : 0,
                  caps_.metalfx_interpolation ? 1 : 0, caps_.max_texture_size,
                  static_cast<unsigned long long>(caps_.recommended_memory >> 20u));

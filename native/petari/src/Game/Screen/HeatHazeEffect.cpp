@@ -1,4 +1,5 @@
 #include "Game/Screen/HeatHazeEffect.hpp"
+#include "Game/Util/GameLightSignal.hpp"
 #include "Game/LiveActor/ModelManager.hpp"
 #include "Game/Render/Model.hpp"
 #include "Game/AreaObj/HazeCube.hpp"
@@ -8,6 +9,8 @@
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/System/LumaCore.hpp"
+#include "Game/System/NebulaHost.hpp"
+#include "Game/Screen/ScreenLens.hpp"
 
 HeatHazeEffect::HeatHazeEffect(const char* pName) : LiveActor(pName), mHazeDistance(1500.0f) {
     lumacore::setClass(this, lumacore::kClassId< HeatHazeEffect >);
@@ -26,6 +29,18 @@ void HeatHazeEffect::calcAndSetBaseMtx() {
     NebulaMtxIdentity(base);
     base[2][3] = -mHazeDistance;
     MR::setBaseTRMtx(this, base);
+}
+
+// The enhanced and traced pictures shimmer their own light behind the board (ScreenLens.hpp): the board is not entered
+// into the indirect list, which would copy the frame for it.
+void HeatHazeEffect::calcViewAndEntry() {
+    if (!ScreenLens::heatHazeBoard(NebulaHost::option(NEBULA_OPTION_LOOK), GameLightSignal::pictureTakes())) {
+        if (!MR::isDead(this)) {
+            ScreenLens::haze(ScreenLens::record(), mHazeDistance);
+        }
+        return;
+    }
+    LiveActor::calcViewAndEntry();
 }
 
 void HeatHazeEffect::control() {

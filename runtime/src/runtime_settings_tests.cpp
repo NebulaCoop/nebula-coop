@@ -228,6 +228,22 @@ int main() {
             galaxy::RuntimeInputMode::Controller,
         "input_mode=controller is accepted");
 
+    // A choice still asked about (row 887): every write keeps the mode before it, until the question is answered.
+    {
+        galaxy::RuntimeSettings asked = galaxy::get_runtime_settings();
+        asked.input_mode = galaxy::RuntimeInputMode::KeyboardMouse;
+        const auto written = [&asked](std::string_view line) {
+            return galaxy::runtime_settings_text_to_apply(asked, galaxy::input::ControlsConfig{}, "").find(line) !=
+                   std::string::npos;
+        };
+        galaxy::hold_unconfirmed_input_mode(galaxy::RuntimeInputMode::Controller);
+        passed &= expect(written("input_mode=controller\n"), "an input mode still asked about is not written");
+        galaxy::note_runtime_settings_written(asked);
+        passed &= expect(written("input_mode=controller\n"), "nor after a write that happened meanwhile");
+        galaxy::hold_unconfirmed_input_mode(std::nullopt);
+        passed &= expect(written("input_mode=keyboard_mouse\n"), "kept, the choice is written");
+    }
+
     // Without a link to a remote (wiimote_link.h: macOS, Linux, iOS) a Wii Remote mode reads as the mode before it.
     constexpr bool kRemote = galaxy::host::wiimote_link::kBuilt;
     append_text(settings_path, "input_mode=wiimote\n");
@@ -319,6 +335,56 @@ int main() {
         galaxy::save_runtime_settings_to_file() &&
             read_text(settings_path).find("audio_wiimote_speaker_gain=0.5") != std::string::npos,
         "the Wiimote sounds gain is saved with the other audio settings");
+
+    // The sound profile (audio_dsp.h): Native, Auto and speakers by default; each choice written reads back; an unknown
+    // word leaves the default.
+    write_text(settings_path, "audio_master_gain=1\n");
+    galaxy::load_runtime_settings_from_file();
+    passed &= expect(galaxy::get_runtime_settings().audio.profile == galaxy::SoundProfile::Native &&
+                         galaxy::get_runtime_settings().audio.space == galaxy::SoundSpace::Auto &&
+                         !galaxy::get_runtime_settings().audio.headphones,
+                     "the sound profile is Native, its space Auto, on speakers, by default");
+    write_text(settings_path, "audio_profile=authored\naudio_space=open_space\naudio_headphones=1\n");
+    galaxy::load_runtime_settings_from_file();
+    passed &= expect(galaxy::get_runtime_settings().audio.profile == galaxy::SoundProfile::Authored &&
+                         galaxy::get_runtime_settings().audio.space == galaxy::SoundSpace::OpenSpace &&
+                         galaxy::get_runtime_settings().audio.headphones,
+                     "the Authored profile, a fixed space and headphones read from the file");
+    {
+        const bool saved = galaxy::save_runtime_settings_to_file();
+        const std::string written = read_text(settings_path);
+        passed &= expect(saved && written.find("audio_profile=authored\n") != std::string::npos &&
+                             written.find("audio_space=open_space\n") != std::string::npos &&
+                             written.find("audio_headphones=1\n") != std::string::npos,
+                         "the sound profile, space and headphones are written back");
+    }
+    write_text(settings_path, "audio_profile=loud\naudio_space=hall\n");
+    galaxy::load_runtime_settings_from_file();
+    passed &= expect(galaxy::get_runtime_settings().audio.profile == galaxy::SoundProfile::Native &&
+                         galaxy::get_runtime_settings().audio.space == galaxy::SoundSpace::Auto,
+                     "an unknown profile or space word leaves the default");
+
+    // A newer build's settings, of any kind, stay in the file this build writes; the last of two is the one kept.
+    write_text(settings_path, "video_hologram=1\naudio_master_gain=0.5\nvideo_hologram=on, twice\nbind.hoverpad.jump=pad:south\n# a note\n");
+    galaxy::load_runtime_settings_from_file();
+    {
+        const bool saved = galaxy::save_runtime_settings_to_file();
+        const std::string written = read_text(settings_path);
+        passed &= expect(saved && written.find("\nvideo_hologram=on, twice\n") != std::string::npos &&
+                             written.find("video_hologram=1") == std::string::npos &&
+                             written.find("\nbind.hoverpad.jump=pad:south\n") != std::string::npos &&
+                             written.find("audio_master_gain=0.5") != std::string::npos,
+                         "settings this build does not know are written back");
+        passed &= expect(galaxy::get_sound_settings().audio == galaxy::get_runtime_settings().audio,
+                         "the sound thread's copy is the settings'");
+    }
+    write_text(settings_path, "audio_master_gain=1\n");
+    galaxy::load_runtime_settings_from_file();
+    {
+        const bool saved = galaxy::save_runtime_settings_to_file();
+        passed &= expect(saved && read_text(settings_path).find("hologram") == std::string::npos,
+                         "a file without them brings none back");
+    }
 
     // Speakers (the surround law, test 11): the old audio_sound_output is read once into audio_speakers and never
     // written again; a stored choice reads back.
@@ -547,7 +613,8 @@ int main() {
             !std::filesystem::exists(settings_path) && read_text(aside) == overlong,
         "an overlong line gives the defaults and replaces the older .unreadable file");
 
-    write_text(settings_path, "input_mode=real_wiimote\n");
+    // A mode every platform takes: a real Wii Remote is read only where its link is built.
+    write_text(settings_path, "input_mode=controller\n");
 #if defined(_WIN32)
     HANDLE unreadable = CreateFileW(
         settings_path.c_str(), GENERIC_READ, 0u, nullptr, OPEN_EXISTING,
@@ -562,21 +629,30 @@ int main() {
     }
 #endif
     if (fixture) {
-        bool read_rejected = false;
+        // A file another program holds: the game goes on with what it has, and writes nothing over the file.
+        bool load_threw = false;
         try {
             galaxy::load_runtime_settings_from_file();
         } catch (const std::exception&) {
-            read_rejected = true;
+            load_threw = true;
         }
+        const bool saved_while_held = galaxy::save_runtime_settings_to_file();
 #if defined(_WIN32)
         (void)CloseHandle(unreadable);
 #else
         (void)chmod(settings_path.string().c_str(), 0644);
 #endif
         passed &= expect(
-            read_rejected &&
+            !load_threw && !saved_while_held && read_text(settings_path) == "input_mode=controller\n" &&
                 galaxy::get_runtime_input_mode_state().generation == after_unreadable.generation,
-            "file access error preserves the prior published settings generation");
+            "a held settings file does not stop the game, keeps the prior settings and is not written");
+        // Once it can be read, the player's settings are taken and saves work again.
+        passed &= expect(
+            galaxy::save_runtime_settings_to_file() &&
+                galaxy::get_runtime_input_mode_state().mode == galaxy::RuntimeInputMode::Controller &&
+                read_text(settings_path).find("input_mode=controller") != std::string::npos,
+            "a settings file let go is read before the next save, and keeps the player's choice");
+        galaxy::load_runtime_settings_from_file();
     }
 
     const auto before_invalid = galaxy::get_runtime_input_mode_state();
@@ -723,6 +799,16 @@ int main() {
     galaxy::RuntimeSettings french = galaxy::get_runtime_settings();
     french.language = "French";
     galaxy::set_runtime_settings(french);
+    passed &= expect(galaxy::language_restart_pending(french) && !galaxy::language_restart_pending(spanish), "which waits for a restart");
+    {
+        galaxy::RuntimeSettings other = spanish;
+        other.language = "Korean";
+        other.story_language = "Spanish";
+        passed &= expect(galaxy::language_restart_pending(other), "the menus' language alone waits for one too");
+        passed &= expect(galaxy::text_column_for_boot() == galaxy::host_text_language() &&
+                             galaxy::text_column_for_boot().ends_with("Spanish"),
+                         "the session keeps its column");
+    }
     passed &= expect(galaxy::game_language_for_boot() == "Spanish" && galaxy::running_game_language(running) &&
                          running == "Spanish" && galaxy::get_runtime_settings().language == "French",
                      "a change while playing is saved but the session keeps its language");
@@ -856,7 +942,8 @@ int main() {
                      "North America's release reads its own folders");
 
     // P-106: the host's own texts read the column of the language, in the system's region where the table has two.
-    passed &= expect(galaxy::host_text_column("English", "GB") == "UsEnglish" && galaxy::host_text_column("german", "AT") == "EuGerman" &&
+    passed &= expect(galaxy::host_text_column("English", "GB") == "EuEnglish" && galaxy::host_text_column("English", "IN") == "UsEnglish" &&
+                         galaxy::host_text_column("english", "US") == "UsEnglish" && galaxy::host_text_column("german", "AT") == "EuGerman" &&
                          galaxy::host_text_column("Japanese", "") == "JpJapanese",
                      "a language the host table has: its column");
     passed &= expect(galaxy::host_text_column("French", "CA") == "UsFrench" && galaxy::host_text_column("French", "FR") == "EuFrench" &&
@@ -872,11 +959,86 @@ int main() {
                      "no column: none (the system's language, then English)");
     {
         const std::string column = galaxy::host_text_language();
-        static constexpr std::string_view kColumns[] = {"UsEnglish", "UsFrench", "EuFrench", "UsSpanish", "EuSpanish",
-                                                        "EuGerman", "EuItalian", "EuDutch", "UsPortuguese", "JpJapanese",
-                                                        "KrKorean", "CnSimpChinese", "TwTradChinese"};
-        passed &= expect(std::find(std::begin(kColumns), std::end(kColumns), column) != std::end(kColumns),
+        passed &= expect(std::any_of(std::begin(galaxy::kTextLanguages), std::end(galaxy::kTextLanguages),
+                                     [&column](const galaxy::TextLanguage& language) { return language.column == column; }),
                          "the host's language is always one of the table's columns");
+    }
+    {
+        // The systems' names: the script first, then the region.
+        struct Case {
+            std::string_view locale, language, region, column;
+        };
+        static constexpr Case kCases[] = {
+            {"zh-Hant", "TradChinese", "", "TwTradChinese"},        {"zh-Hans", "SimpChinese", "", "CnSimpChinese"},
+            {"zh-Hant-TW", "TradChinese", "TW", "TwTradChinese"},   {"zh-Hant-CN", "TradChinese", "CN", "TwTradChinese"},
+            {"zh-Hans-HK", "SimpChinese", "HK", "CnSimpChinese"},   {"zh_TW.UTF-8", "TradChinese", "TW", "TwTradChinese"},
+            {"zh-HK", "TradChinese", "HK", "TwTradChinese"},        {"zh_CN.GB18030", "SimpChinese", "CN", "CnSimpChinese"},
+            {"zh", "SimpChinese", "", "CnSimpChinese"},             {"zh-CHT", "TradChinese", "", "TwTradChinese"},
+            {"yue-Hant-HK", "TradChinese", "HK", "TwTradChinese"},  {"fr-CA", "French", "CA", "UsFrench"},
+            {"fr_BE@euro", "French", "BE", "EuFrench"},             {"es-419", "Spanish", "419", "UsSpanish"},
+            {"es-ES", "Spanish", "ES", "EuSpanish"},                {"en_GB.UTF-8", "English", "GB", "EuEnglish"},
+            {"pt-BR", "Portuguese", "BR", "UsPortuguese"},          {"ko-KR", "Korean", "KR", "KrKorean"},
+            {"ja", "Japanese", "", "JpJapanese"},                   {"uz-Latn-UZ", "", "UZ", ""},
+            {"ru-RU", "Russian", "RU", ""},                         {"C.UTF-8", "", "", ""},
+            {"POSIX", "", "", ""},                                  {"", "", "", ""},
+        };
+        for (const Case& one : kCases) {
+            const galaxy::SystemLanguage read = galaxy::read_locale(one.locale);
+            passed &= expect(read.language == one.language && read.region == one.region &&
+                                 galaxy::host_text_column(read.language, read.region) == one.column,
+                             std::string("the system's \"").append(one.locale).append("\" is ").append(one.column).c_str());
+        }
+    }
+    {
+        // All 14 can be chosen with each disc, are saved, and come back: the menus in that column where the disc's fonts
+        // draw it (Korean and Chinese only with data that has them), the story in what the disc has.
+        const std::vector<std::vector<std::string>> discs = {{"UsEnglish", "UsFrench", "UsSpanish"},
+                                                             {"EuEnglish", "EuFrench", "EuGerman", "EuItalian", "EuSpanish"},
+                                                             {"JpJapanese"}, {"KrKorean"}};
+        for (const std::vector<std::string>& disc : discs) {
+            galaxy::set_game_languages(disc);
+            for (const galaxy::TextLanguage& language : galaxy::kTextLanguages) {
+                galaxy::RuntimeSettings chosen = galaxy::get_runtime_settings();
+                chosen.language = language.name;
+                chosen.story_language.clear();
+                galaxy::set_runtime_settings(chosen);
+                passed &= expect(galaxy::save_runtime_settings_to_file(), "the language is written");
+                galaxy::set_runtime_settings(galaxy::RuntimeSettings{});
+                galaxy::load_runtime_settings_from_file();
+                const galaxy::RuntimeSettings back = galaxy::get_runtime_settings();
+                const std::string name(language.name);
+                passed &= expect(back.language == language.name && back.story_language.empty(), (name + " comes back").c_str());
+                const bool own_script = language.game == "Korean" || language.game == "SimpChinese" || language.game == "TradChinese";
+                const bool drawn = !own_script || (disc[0] == "KrKorean" && language.game == "Korean");
+                passed &= expect(galaxy::text_language_drawn(language) == drawn, (name + ": drawn where the disc's fonts have it").c_str());
+                passed &= expect(galaxy::text_column(back.language) == (drawn ? language.column : galaxy::text_column("")),
+                                 (name + ": its own column where it is drawn, else Auto's").c_str());
+                const GameLanguage story = galaxy::story_language_resolved(back.language, back.story_language);
+                const char* const release = disc[0][0] == 'E' ? "RMGP01" : disc[0][0] == 'J' ? "RMGJ01" : disc[0][0] == 'K' ? "RMGK01" : "RMGE01";
+                const std::string folder = galaxy::game_language_folder(release, story);
+                passed &= expect(std::find(disc.begin(), disc.end(), folder) != disc.end(), (name + ": the story from a folder the disc has").c_str());
+                passed &= expect(!galaxy::game_language_available(language.game) || story == language.game,
+                                 (name + ": the story in it where the disc has it").c_str());
+            }
+        }
+        galaxy::set_game_languages(discs[1]);
+        passed &= expect(galaxy::story_language_resolved("Korean", "German") == "German" &&
+                             galaxy::story_language_resolved("German", "Korean") == "German" &&
+                             galaxy::story_language_resolved("FrenchCanada", "") == "French",
+                         "the story's own choice where the disc has it, else the one that fits the menus");
+        galaxy::set_game_languages(std::vector<std::string>{"EuEnglish", "CnChinese"});
+        passed &= expect(galaxy::story_language_resolved("TradChinese", "") == "Chinese", "a pack's one Chinese serves both scripts");
+        passed &= expect(galaxy::text_column("TradChinese") == "TwTradChinese" && galaxy::text_column("SimpChinese") == "CnSimpChinese",
+                         "and its font draws Nebula's text in both");
+        write_text(settings_path, "language=simp_chinese\nstory_language=english\n");
+        galaxy::load_runtime_settings_from_file();
+        passed &= expect(galaxy::get_runtime_settings().language == "SimpChinese" && galaxy::get_runtime_settings().story_language == "English",
+                         "the two languages load by name");
+        write_text(settings_path, "language=tradchinese\nstory_language=_\n");
+        galaxy::load_runtime_settings_from_file();
+        passed &= expect(galaxy::get_runtime_settings().language == "TradChinese" && galaxy::get_runtime_settings().story_language.empty(),
+                         "a name as one word loads; a name of no letters does not");
+        galaxy::set_runtime_settings(galaxy::RuntimeSettings{});
     }
 
     // P-234: a language a pack or mod adds is one more name in the list, read from its own folder; a release's own

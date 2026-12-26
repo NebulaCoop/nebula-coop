@@ -28,6 +28,10 @@ import sys
 TREE = pathlib.Path(__file__).resolve().parent.parent.parent
 LIST = TREE / "tools" / "verify" / "tours" / "tour_enterable.txt"
 FRAMES = 600
+# The stops whose play loses a life just before its end: the picture "after" is the fade's black, on every disc and
+# renderer. The harness refuses a picture of one colour unless its test says so (luma_test.py), so these tests do.
+# tools/gate/tests/gate_tour_test.py holds this list to the approved pictures.
+BLACK_AFTER = {("PhantomGalaxy", 4), ("SandClockGalaxy", 3)}
 
 
 def stops():
@@ -87,6 +91,10 @@ def test_for(index, stage, scenario, disc=None, window=None, paths=None):
                                                                              FRAMES),
             "save": dict({"spin": True}, **stops_with_save()[index][2]), "stage": {"name": stage, "scenario": scenario},
             "limit_seconds": 240, "steps": steps, "expect": []}
+    if (stage, scenario) in BLACK_AFTER:
+        # The box lies where a tablet draws no touch control, in a window of any of the tour's sizes.
+        test["expect"].append({"picture": "after", "box": [560, 280, 160, 160], "mean_rgb": [0, 0, 0], "within": 0,
+                               "one_colour": True})
     if disc:
         test["disc"] = disc
     if window:

@@ -279,6 +279,50 @@ fn a_gltf_camera_is_a_camera_animation() {
     assert_eq!(why(&other), "Cook.Anim.TooLong");
 }
 
+/// C-44: solid ground faces as its drawn model does and is whole, whatever way its file lists it.
+#[test]
+fn solid_ground_faces_up_and_is_whole() {
+    let floor = |mode: u32, indices: &[u16], node: Value| {
+        let mut data: Vec<u8> = [0.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        data.extend(indices.iter().flat_map(|v| v.to_le_bytes()));
+        let mut nodes = vec![serde_json::json!({ "mesh": 0 })];
+        nodes[0].as_object_mut().unwrap().extend(node.as_object().unwrap().clone());
+        serde_json::json!({
+            "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0] }], "nodes": nodes,
+            "buffers": [{ "byteLength": data.len(), "uri": format!("data:application/octet-stream;base64,{}", encode(&data)) }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 48 }, { "buffer": 0, "byteOffset": 48, "byteLength": indices.len() * 2 }],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 0, 1] },
+                { "bufferView": 1, "componentType": 5123, "count": indices.len(), "type": "SCALAR" }
+            ],
+            "meshes": [{ "primitives": [{ "mode": mode, "indices": 1, "attributes": { "POSITION": 0 } }] }]
+        })
+    };
+    let plain = serde_json::json!({});
+    let (list, strip, fan): (&[u16], &[u16], &[u16]) = (&[0, 1, 2, 2, 1, 3], &[0, 1, 2, 3], &[0, 1, 3, 2]);
+    for (what, document) in [
+        ("a list", floor(4, list, plain.clone())),
+        ("a strip", floor(5, strip, plain.clone())),
+        ("a fan", floor(6, fan, plain.clone())),
+        ("a mirrored list", floor(4, list, serde_json::json!({ "scale": [-1, 1, 1] }))),
+        ("a mirrored strip", floor(5, strip, serde_json::json!({ "scale": [1, 1, -1] }))),
+        ("turned in, not mirrored", floor(4, list, serde_json::json!({ "scale": [-1, 1, -1] }))),
+    ] {
+        let (ground, _) = to_collision(&serde_json::to_vec(&document).unwrap(), None).unwrap();
+        let ncol = super::super::kcl::Ncol::from_ncol(&ground).unwrap();
+        assert_eq!(ncol.prisms.len(), 2, "{what}");
+        for prism in &ncol.prisms {
+            assert!(ncol.normals[prism.normal as usize][1] > 0.999, "{what}: {:?}", ncol.normals[prism.normal as usize]);
+        }
+    }
+    // What the drawn model is refused for, its ground is too.
+    let lines = serde_json::to_vec(&floor(1, &[0, 1], plain.clone())).unwrap();
+    assert_eq!(refused(&to_collision(&lines, None).unwrap_err()).0, "Cook.Model.NotTriangles");
+    let mut needs = floor(4, list, plain);
+    needs["extensionsRequired"] = serde_json::json!(["KHR_draco_mesh_compression"]);
+    assert_eq!(refused(&to_collision(&serde_json::to_vec(&needs).unwrap(), None).unwrap_err()).0, "Cook.Model.Extension");
+}
+
 #[test]
 fn a_damaged_model_is_refused_by_name_never_a_panic() {
     let collision = |doc: &[u8]| refused(&to_collision(doc, None).unwrap_err()).0;
@@ -672,10 +716,10 @@ fn the_metal_smooth_sphere_is_lit_as_metal() {
     assert_eq!((lit.metal, lit.roughness), (1.0, 0.05));
 }
 
-/// A glTF material's `extras.nebula.ray` (the shelved ray tracing's rows): taken whatever it holds and not read, so the
-/// model is the same byte for byte, and the cook notes Cook.RayData once.
+/// A glTF material's `extras.nebula.ray` (the ray placeholders): checked, then cooked into its hit record (RTMT's
+/// record, rt_measure.rs); none given, `{}` or `auto`, the model is the same byte for byte.
 #[test]
-fn a_materials_ray_values_are_not_read() {
+fn a_materials_ray_values_are_checked_and_set_its_hit_record() {
     // The test takes what the cook notes (refuse::reading).
     let _reading = crate::cook::refuse::reading();
     let mut document = document_of(&triangle(1));
@@ -687,26 +731,48 @@ fn a_materials_ray_values_are_not_read() {
         d
     };
     let model_of = |d: &Value| to_files(&serde_json::to_vec(d).unwrap(), None, "raymat").unwrap().0;
-    let notes = || crate::cook::refuse::take_notes().into_iter().filter(|f| f.args.first().is_some_and(|(_, a)| matches!(a, luma_validate::Arg::Phrase("Cook.RayData")))).count();
-    crate::cook::refuse::take_notes();
     let plain = model_of(&document);
-    assert_eq!(notes(), 0);
-    for given in [
-        serde_json::json!({}),
-        serde_json::json!({"vertex_colour": "light"}),
-        serde_json::json!({"ior": 1.33, "thickness": 40.0, "body": 0.5, "shine": 2.0, "tint_keep": 0.25, "traced": "hidden",
-            "sun_through": 0.5, "metal_kind": "gold", "glow": {"color": [1.0, 0.5, 0.0], "candela": 100.0}}),
-        // Values the checks of the shelved rows refused: a key a material did not take, out of range, no object.
-        serde_json::json!({"class": "metal"}),
-        serde_json::json!({"ior": 0.5, "vertex_colour": "paint"}),
-        serde_json::json!({"glow": {"color": "own"}}),
-        serde_json::json!(3),
-    ] {
-        assert!(model_of(&with(given.clone())) == plain, "{given}");
-        assert_eq!(notes(), 1, "{given}");
+    for same in [serde_json::json!({}), Value::Null, serde_json::json!({"vertex_colour": "auto"})] {
+        assert!(model_of(&with(same.clone())) == plain, "{same}");
     }
-    assert!(model_of(&with(Value::Null)) == plain);
-    assert_eq!(notes(), 0);
+    let (ir, _, _) = cook(&with(Value::Null), None).unwrap();
+    assert_eq!(ir.materials[0].ray, crate::cook::model_ir::RayRows::default());
+    // The record of material 0 (RTMT's first): the numbers in it, the rest as without them.
+    let record = |m: &[u8]| {
+        let table = super::super::model_write::sections(m).unwrap();
+        let at = super::super::model_write::section(&table, b"RTMT").unwrap().at as usize;
+        m[at..at + super::super::rt_measure::RTMT_BYTES].to_vec()
+    };
+    let float = |r: &[u8], at: usize| f32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+    let (model, plain_record) = (model_of(&with(serde_json::json!({"ior": 1.33, "thickness": 40.0, "body": 0.5, "shine": 2.0, "tint_keep": 0.25,
+        "glow": {"color": [1.0, 0.5, 0.0], "candela": 100.0}}))), record(&plain));
+    let r = record(&model);
+    assert_eq!((float(&r, 12), float(&r, 68)), (1.33, 40.0));
+    assert_eq!([104, 108, 112].map(|k| float(&r, k)), [0.5, 2.0, 0.25]);
+    assert_eq!([72, 76, 80, 84].map(|k| float(&r, k)), [1.0, 0.5, 0.0, 100.0]);
+    assert_eq!(r[..12], plain_record[..12]);
+    // A vertex colour that is albedo (glTF's own meaning): no environment share, no painted-light bit.
+    let albedo = with(serde_json::json!({"vertex_colour": "albedo"}));
+    let (ir, _, _) = cook(&albedo, None).unwrap();
+    let (plain_ir, _, _) = cook(&document, None).unwrap();
+    assert!(ir.materials[0].ray.vertex_albedo() && !super::super::debake::debakes(&ir.materials[0]));
+    assert!(super::super::debake::debakes(&plain_ir.materials[0]), "without the row, its vertex colour is painted light");
+    let r = record(&model_of(&albedo));
+    assert_eq!((r[2] & 1 << 3, r[101] & super::super::rt_measure::HIT2_PAINTED_LIT, float(&r, 44)), (1 << 3, 0, 0.0));
+    // `light` says the cook's rule.
+    assert!(model_of(&with(serde_json::json!({"vertex_colour": "light"}))) == plain);
+    // A key the material does not take (its factors are glTF's own), one out of range, or no object: refused.
+    for (ray, key) in [
+        (serde_json::json!({"class": "metal"}), "/materials/0/extras/nebula/ray/class"),
+        (serde_json::json!({"through": 0.5}), "/materials/0/extras/nebula/ray/through"),
+        (serde_json::json!({"ior": 0.5}), "/materials/0/extras/nebula/ray/ior"),
+        (serde_json::json!({"vertex_colour": "paint"}), "/materials/0/extras/nebula/ray/vertex_colour"),
+        (serde_json::json!({"glow": {"color": "own"}}), "/materials/0/extras/nebula/ray/glow"),
+        (serde_json::json!(3), "/materials/0/extras/nebula/ray"),
+    ] {
+        let error = cook(&with(ray.clone()), None).err().unwrap();
+        assert_eq!(crate::cook::refuse::said(&error), ("Cook.Material.Ray", vec![own(("material", "material")), own(("key", key))]), "{ray}");
+    }
 }
 
 #[test]
@@ -1082,7 +1148,7 @@ fn a_lit_material_is_drawn_by_the_pbr_template() {
         let t = generate(m, *form, false, &Registers::of(m)).unwrap();
         let px = &t.pixel;
         for wanted in ["#include \"program_pbr.hlsli\"", "pbr_begin(", "pbr_add_light(i.lit_light, 0u",
-                       "ENV_FETCH(pbr_reflection(", "pbr_finish(prev.rgb", "pbr_metal *= pbr_mr.b", "pbr_ao = 1.0 + 0.7"] {
+                       "pbr_env = pbr_reflection(prev.rgb,", "pbr_finish(prev.rgb", "pbr_metal *= pbr_mr.b", "pbr_ao = 1.0 + 0.7"] {
             assert!(px.contains(wanted), "{form:?} lacks {wanted}:\n{px}");
         }
         // Not the game's enhanced finish: the template's own; and the light before the glow (stage 1).
@@ -1129,6 +1195,8 @@ fn a_lit_material_is_drawn_by_the_pbr_template() {
 fn dump_the_pbr_template() {
     use super::super::programs::{finish_text, forms_of, generate, Registers};
     let Ok(dir) = std::env::var("NEBULA_PBR_DUMP") else { return };
+    // The template takes what the cook notes (refuse::reading).
+    let _reading = crate::cook::refuse::reading();
     let dir = std::path::PathBuf::from(dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut black = lit_document();
@@ -1443,4 +1511,28 @@ fn a_model_is_drawn_under_the_replacing_passes_its_content_declares() {
     assert_eq!(refused(&bad), ("Cook.Model.Invalid", vec![("where", "/extras/nebula/passes/1".to_string())]));
     let bad = cook(&declared(serde_json::json!("player")), None).err().expect("refused");
     assert_eq!(refused(&bad), ("Cook.Model.Invalid", vec![("where", "/extras/nebula/passes".to_string())]));
+}
+
+/// C-45: a small file may hold a large picture: its pixels are charged from its header, before they are made.
+#[test]
+fn a_picture_costs_its_pixels() {
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 512, 512);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&vec![7u8; 512 * 512 * 4]).unwrap();
+    }
+    let over_budget = || {
+        let error = decode_image(&png, "a.png").unwrap_err();
+        let why = ("why", luma_validate::Arg::Phrase("Cook.Budget"));
+        super::super::refuse::refusal_of(&error).is_some_and(|f| f.args.first() == Some(&why))
+    };
+    let limits = |bytes| crate::cook::budget::Limits { bytes, ..crate::cook::budget::MOD_FILE };
+    {
+        let _room = crate::cook::budget::scope(limits(512 * 512 * 4));
+        assert_eq!(decode_image(&png, "a.png").unwrap().2, vec![7u8; 512 * 512 * 4]);
+        assert!(over_budget(), "a second picture is charged too");
+    }
+    let _none = crate::cook::budget::scope(limits(512 * 512 * 4 - 1));
+    assert!(over_budget());
 }

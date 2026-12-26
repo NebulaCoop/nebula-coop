@@ -11,6 +11,7 @@
 #include "Game/Render/GameTexture.hpp"
 #include "Game/Util/Array.hpp"
 #include "Game/System/LumaCore.hpp"
+#include "Game/System/NebulaHost.hpp"
 
 namespace {
     const u16 sTextureSize = 128;
@@ -61,12 +62,15 @@ void SnowFloor::init(const TableIter& rIter) {
     }
 
     initLocalPoint(rIter);
+    // The enhanced look's snow takes the floor's lights (draw): a planet's, as its neighbours' surfaces take.
+    MR::initLightCtrlNoDrawMapObj(this);
     drawSetup();
-    mTextures[0] = new GameTexture(::sTextureSize, ::sTextureSize);
-    mTextures[1] = new GameTexture(::sTextureSize, ::sTextureSize);
+    mTextures[0] = new GameTexture(::sTextureSize, ::sTextureSize, NEBULA_TEXTURE_LINEAR_LA8);
+    mTextures[1] = new GameTexture(::sTextureSize, ::sTextureSize, NEBULA_TEXTURE_LINEAR_LA8);
     mTexture = mTextures[0];
     mTextureIndex = 0;
     mImage = mTexture->image();
+    mField.init();
     mWalkingResist = 0.0f;
     mResistFrames = 0;
     mCheckCount = 0;
@@ -361,6 +365,8 @@ namespace {
 }  // namespace
 
 f32 SnowFloor::doMove(Vec2f from, Vec2f to, f32 radius, f32 amount) {
+    // The same walk on the GPU's field: its coordinates are the sheet's, its radius a share of it.
+    mField.walk(from.x, from.y, to.x, to.y, radius / static_cast< f32 >(::sTextureSize), amount);
     f32 removed = 0.0f;
     f32 weightTotal = 0.0f;
     f32 depthTotal = 0.0f;
@@ -433,6 +439,7 @@ f32 SnowFloor::doMove(Vec2f from, Vec2f to, f32 radius, f32 amount) {
 }
 
 void SnowFloor::doErase(Vec2f point, f32 radius, f32 amount) {
+    mField.dig(point.x, point.y, radius / static_cast< f32 >(::sTextureSize), amount);
     point.x *= ::sTextureSize;
     point.y *= ::sTextureSize;
     u32 minX;
@@ -480,13 +487,13 @@ void SnowFloor::createTexture() {
 
         for (u32 y = 0; y < ::sTextureSize; y++) {
             for (u32 x = 0; x < ::sTextureSize; x++) {
-                mImage[index] = MR::clamp(static_cast< s32 >(mSnowDepth[index]), 0, 255);
+                SnowFields::writeHeight(mImage, index, mSnowDepth[index]);
                 index++;
             }
         }
 
         // The depths as rows of texels (nebula_cooked_texture.h): the renderer reads them as they are.
-        RenderTexture::linear(mImage, NEBULA_TEXTURE_LINEAR_L8, ::sTextureSize, ::sTextureSize, 1);
+        RenderTexture::linear(mImage, NEBULA_TEXTURE_LINEAR_LA8, ::sTextureSize, ::sTextureSize, 1);
     }
 }
 
@@ -612,12 +619,35 @@ void SnowFloor::draw() const {
     MR::resetDrawState();
     // runtime/src/render/materials/color_tex_alpha.hlsl: each layer its colour at the snow texture's alpha, drawn
     // where that is above the layer's threshold; blended by alpha, back faces culled, depth tested and written.
+    // The enhanced and traced looks (Game/Render/SnowField.hpp): the GPU's field pressed, the layers lit as snow from it
+    // (runtime/src/render/materials/snow_surface.hlsl), the floor a drum about its axis.
+    const bool field = SnowFields::drawsField(NebulaHost::option(NEBULA_OPTION_LOOK));
+    if (field) {
+        mField.press(mTexture);
+        // snow_surface.hlsl is lit by lights 0 and 1: without this, by whatever the last draw left in them.
+        MR::loadActorLight(this);
+    }
     SiteMaterial material;
     TDDraw::setupNative(&material, 1, 1, false);
-    material.setShader(NEBULA_SHADER_COLOR_TEX_ALPHA);
+    material.setShader(field ? NEBULA_SHADER_SNOW_SURFACE : NEBULA_SHADER_COLOR_TEX_ALPHA);
     material.mState.cull = NEBULA_CULL_BACK;
     material.setDepth(true, NEBULA_COMPARE_LEQUAL, true);
-    material.setTexture(0, mTexture);
+    material.setTexture(0, field ? mField.field() : mTexture);
+    if (field) {
+        material.setTexture(1, mTexture);  // the tracer's: it reads no target (rt_walk.h rt_snow_layer)
+    }
+    SnowFields::Layer layer;
+    layer.unitsADepth = static_cast< f32 >(::sLayerHeight) / static_cast< f32 >(240 / ::sLayerCount);
+    layer.extent[0] = 2.0f * mHalfAngle * mRadius;
+    layer.extent[1] = 2.0f * mHalfLength;
+    layer.drum = true;
+    layer.axisA[0] = mPosition.x;
+    layer.axisA[1] = mPosition.y;
+    layer.axisA[2] = mPosition.z;
+    layer.axisB[0] = mAxis.x;
+    layer.axisB[1] = mAxis.y;
+    layer.axisB[2] = mAxis.z;
+    layer.axisC[0] = layer.axisC[1] = layer.axisC[2] = 0.0f;
 
     // On the quads' new path every layer's quads are one mesh the floor keeps, handed again only when they change; each
     // layer draws its run of it (R4.1).
@@ -637,7 +667,20 @@ void SnowFloor::draw() const {
         s32 a = ::sColorA + i * ::sColorStepA;
         // Every layer's channels stay within 0..255.
         Color8 color(r, g, b, a);
-        material.setColor(0, color.r, color.g, color.b, color.a);
+        if (field) {
+            layer.threshold = static_cast< f32 >(threshold);
+            layer.color[0] = static_cast< f32 >(color.r) / 255.0f;
+            layer.color[1] = static_cast< f32 >(color.g) / 255.0f;
+            layer.color[2] = static_cast< f32 >(color.b) / 255.0f;
+            layer.color[3] = static_cast< f32 >(color.a) / 255.0f;
+            f32 constants[32];
+            SnowFields::layerConstants(constants, layer);
+            for (u32 k = 0; k < 32; k++) {
+                material.constants[k] = constants[k];
+            }
+        } else {
+            material.setColor(0, color.r, color.g, color.b, color.a);
+        }
         TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
         mLayerMesh.draw(site, i * layerIndices, layerIndices);
     }

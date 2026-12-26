@@ -1,9 +1,15 @@
 #include "galaxy/controller_hid.h"
+#include "galaxy/windows_power.h"
 #include "galaxy/windows_later.h"
 #include "galaxy/launch_args.h"
+#include "galaxy/input/report_burst.h"
 #include "galaxy/input/rumble_route.h"
+#include "galaxy/input/co_star.h"
+#include "galaxy/input/device_presence.h"
+#include "galaxy/input/haptics_bus.h"
 #include "galaxy/content_viewport.h"
 #include "galaxy/generic_hid.h"
+#include "galaxy/hid_output_queue.h"
 #include "galaxy/playstation_controller.h"
 #include "galaxy/simple_pads.h"
 #include "galaxy/switch2_ble.h"
@@ -224,6 +230,9 @@ struct Device {
     // Steady-clock microsecond of the light bar write (0: none pending).
     std::uint64_t ps_led_due_us = 0;
     bool ps_led_released = false;
+    std::array<std::uint8_t, 3> ps_led_shown = input::haptics::kNeutralLight;  // the light bar's colour as last queued
+    std::uint64_t ps_led_retry_us = 0;  // a colour that did not arrive, or was refused, is sent again then (0: none)
+    bool ps_refused_logged = false;     // the report that does not fit this connection: said once
     // Bluetooth: the short report is still arriving; the calibration feature
     // report that switches it to full reports is asked for again, a few times.
     unsigned ps_mode_attempts = 0;
@@ -254,33 +263,33 @@ struct Device {
     // it and the last values (a device may spread them over several reports).
     UniquePreparsed preparsed;
     gh::Layout generic_layout{};
-    gh::Raw generic_raw{};
+    gh::Raw generic_raw{.unread = (1u << (gh::kAxisCount + 1u)) - 1u};
     std::array<USAGE, gh::kMaxButtons> generic_usages{};
     // Vibration last sent to this controller.
     bool rumble_on = false;
+    bool rumble_waiting = false;  // CT5: a motor change held for the write gap
     std::uint8_t rumble_level = 0;
     std::uint8_t rumble_strength = 0;
     std::uint16_t rumble_value = 0;  // PlayStation and Steam motor speed
+    std::uint8_t ps_rumble_left = 0;  // a PlayStation pad's heavy motor (rumble_value: the light one)
     std::uint8_t rumble_sequence = 0;
     std::uint64_t rumble_sent_us = 0;
     UniqueHandle write_event;
-    // Output sent without waiting (queue_output): the reports waiting, and the one in flight.
-    struct Queued {
-        std::vector<std::uint8_t> bytes;
-        bool feature = false;  // a feature report, else an output report
-        bool motor = false;    // a motor's: a newer one replaces it while it waits
-        std::uint8_t get = 0;  // a feature report read (its id): the reply goes to take_playstation_feature
-    };
-    std::deque<Queued> outputs;
+    // Output sent without waiting (queue_output): the reports waiting and what was lost of them, and the one in flight. A
+    // feature report's reply goes to take_playstation_feature.
+    HidOutputQueue outputs;
     std::vector<std::uint8_t> post_buffer;
     OVERLAPPED post_ov{};
     UniqueHandle post_event;
     bool post_pending = false;
     bool post_ready = false;     // its completion came to the port
     std::uint8_t post_get = 0;   // the feature report read in flight (its id), else 0
+    HidOutput post_kind = HidOutput::Plain;  // what is in flight
     std::uint64_t post_started_us = 0;
     std::uint64_t post_limit_us = 0;  // past this it is cancelled
+    std::uint64_t reading_since_us = 0;
 
+    input::PadBattery battery{};  // as its last report said it
     Device() = default;
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
@@ -309,6 +318,8 @@ enum class OffKind : std::uint8_t {
     WiiUPro,
     DualShock4Usb,
     DualShock4Bluetooth,
+    DualShock4Licensed,  // takes one report for everything
+    DualShock4LicensedBluetooth,
     DualSenseUsb,
     DualSenseBluetooth,
     Steam,
@@ -329,6 +340,8 @@ struct Hub {
     SRWLOCK rumble_lock = SRWLOCK_INIT;
     RumbleRequest rumble_request{};
     std::uint64_t rumble_published_us = 0;
+    RumbleRequest co_star_rumble_request{};  // player 2 (co-star), the same way
+    std::uint64_t co_star_rumble_published_us = 0;
     // The worker's completion port: created once and never replaced. publish_rumble_request posts a change to it from
     // the game thread, once until the worker has taken it (rumble_posted).
     UniqueHandle port;
@@ -342,9 +355,15 @@ struct Hub {
     std::array<std::atomic<HANDLE>, kMaxHidPads> hid_rumble_handles{};
     std::array<std::atomic<std::uint16_t>, kMaxHidPads> hid_rumble_lengths{};
     std::array<std::atomic<std::uint8_t>, kMaxHidPads> hid_rumble_off{};
+    // CT4: a Switch 2 controller over Bluetooth LE while its motor may run (its link, owned by the device; cleared under
+    // rumble_device_lock, exclusive, before the device lets it go), and the motor packet's sequence it last sent.
+    std::array<std::atomic<ble::Link*>, kMaxHidPads> ble_rumble_links{};
+    std::array<std::atomic<std::uint8_t>, kMaxHidPads> ble_rumble_sequence{};
     // Joy-Con halves and pairs (under `lock`) and the Pair Joy-Con screen.
     JoyConStatus joycon{};
     std::atomic<bool> joycon_pairing{false};
+    // A test's one controller (detail::set_only_hid_pad_for_tests), null in the game: the setup thread takes it in place of a scan.
+    std::atomic<HANDLE> only_pad{nullptr};
 };
 
 // Never destroyed: the worker may still be blocked when the process exits.
@@ -356,6 +375,13 @@ Hub& hub() {
 // A Bluetooth LE controller's report or loss (ble::Link's wake): its read completes at the worker's port.
 void wake_ble_device(void* device) noexcept {
     PostQueuedCompletionStatus(hub().port.get(), 0, kKeyIo, &static_cast<Device*>(device)->read_ov);
+}
+
+// Every controller attached or let go (galaxy/input/device_presence.h): the presence thread's lists and the worker's
+// pads, counted once their change is readable.
+std::atomic<std::uint32_t> g_controllers_generation{0u};
+void controllers_changed() noexcept {
+    g_controllers_generation.fetch_add(1u, std::memory_order_release);
 }
 
 DWORD CALLBACK on_device_change(HCMNOTIFICATION, PVOID context, CM_NOTIFY_ACTION action,
@@ -554,10 +580,11 @@ bool decode_generic(Device& device, std::span<const std::uint8_t> report, sw::De
         device.generic_raw.buttons = mask;
         any = true;
     }
-    const auto read = [&](USAGE page, USAGE usage, std::uint32_t& out) {
+    const auto read = [&](USAGE page, USAGE usage, std::uint32_t& out, std::size_t at) {
         ULONG value = 0;
         if (HidP_GetUsageValue(HidP_Input, page, 0, usage, &value, preparsed, bytes, size) == HIDP_STATUS_SUCCESS) {
             out = value;
+            device.generic_raw.unread &= ~(1u << at);
             any = true;
         }
     };
@@ -572,9 +599,11 @@ bool decode_generic(Device& device, std::span<const std::uint8_t> report, sw::De
         {gh::kUsagePageSimulation, gh::kUsageBrake},
     }};
     for (std::size_t i = 0; i < gh::kAxisCount; ++i) {
-        if (device.generic_layout.axes[i].present) read(kAxisUsages[i].first, kAxisUsages[i].second, device.generic_raw.axes[i]);
+        if (device.generic_layout.axes[i].present) read(kAxisUsages[i].first, kAxisUsages[i].second, device.generic_raw.axes[i], i);
     }
-    if (device.generic_layout.hat.present) read(gh::kUsagePageGenericDesktop, gh::kUsageHatSwitch, device.generic_raw.hat);
+    if (device.generic_layout.hat.present) {
+        read(gh::kUsagePageGenericDesktop, gh::kUsageHatSwitch, device.generic_raw.hat, gh::kAxisCount);
+    }
     if (!any) return false;
     gh::map_report(device.generic_layout, device.generic_raw, decoded);
     return true;
@@ -1039,7 +1068,7 @@ DWORD get_feature_report(HANDLE handle, HANDLE event, std::uint8_t* buffer, DWOR
     return GetOverlappedResult(handle, &ov, &done, FALSE) != FALSE ? done : 0;
 }
 
-constexpr std::size_t kLargestOutputReport = 600;
+constexpr std::size_t kLargestOutputReport = HidOutputQueue::kLargest;
 
 // The DualShock 3 sends nothing until asked, by reading these features.
 void init_sixaxis(Device& device) {
@@ -1119,6 +1148,14 @@ std::size_t build_rumble_off(OffKind kind, std::uint16_t output_length,
     case OffKind::DualShock4Bluetooth:
         built = ps::build_output_report(ps::Model::DualShock4, ps::Transport::Bluetooth, stop, out);
         break;
+    case OffKind::DualShock4Licensed:
+    case OffKind::DualShock4LicensedBluetooth: {
+        ps::Capabilities licensed;
+        licensed.official = false;
+        built = ps::build_pad_report(ps::Model::DualShock4, kind == OffKind::DualShock4Licensed ? ps::Transport::Usb : ps::Transport::Bluetooth,
+                                     licensed, stop, out);
+        break;
+    }
     case OffKind::DualSenseUsb:
         built = ps::build_output_report(ps::Model::DualSense, ps::Transport::Usb, stop, out);
         break;
@@ -1174,6 +1211,9 @@ OffKind off_kind_of(const Device& device) noexcept {
                                                           : OffKind::Steam;
     case ControlScheme::PlayStation: {
         const bool bluetooth = device.ps_transport == ps::Transport::Bluetooth;
+        if (device.ps_model == ps::Model::DualShock4 && !device.ps_caps.official) {
+            return bluetooth ? OffKind::DualShock4LicensedBluetooth : OffKind::DualShock4Licensed;
+        }
         if (device.ps_model == ps::Model::DualShock4) {
             return bluetooth ? OffKind::DualShock4Bluetooth : OffKind::DualShock4Usb;
         }
@@ -1183,14 +1223,24 @@ OffKind off_kind_of(const Device& device) noexcept {
     }
 }
 
-// The 0..255 speed of the light motor that PlayStation controllers are driven
-// with, as the Xbox light motor is.
-std::uint8_t playstation_motor(std::uint8_t level, std::uint8_t strength) noexcept {
-    return static_cast<std::uint8_t>(input::rumble::xinput_motor_speeds(level, strength).right >> 8);
+// The 0..255 speeds of a PlayStation controller's two motors, as the Xbox motors are driven: the light (right) motor
+// carries the Wii Remote's buzz, the heavy (left) one joins it by strength (rumble.cpp, A2.2).
+struct PlayStationMotors {
+    std::uint8_t left = 0;
+    std::uint8_t right = 0;
+};
+PlayStationMotors playstation_motors(std::uint8_t level, std::uint8_t strength) noexcept {
+    const input::rumble::XInputMotors speeds = input::rumble::xinput_motor_speeds(level, strength);
+    return {static_cast<std::uint8_t>(speeds.left >> 8), static_cast<std::uint8_t>(speeds.right >> 8)};
 }
 
-// A neutral light bar colour, set once.
-constexpr std::array<std::uint8_t, 3> kLightBarColor{0x20, 0x20, 0x20};
+// The light bar's colour for this controller (haptics_bus.h): its player's light; in co-star mode the player colours.
+std::array<std::uint8_t, 3> wanted_light(const Device& device) noexcept {
+    const CoStarRumble co_star = co_star_rumble();
+    const bool second = co_star.on && co_star.device == input::DeviceKey{device.scheme, static_cast<std::uint32_t>(device.slot)};
+    const std::uint32_t player = second ? 1u : 0u;
+    return input::haptics::light_of(player, input::haptics::bus().read(player), co_star.on);
+}
 // A DualSense ignores its light bar until the pairing animation is over.
 constexpr std::uint64_t kDualSenseBluetoothLightDelayUs = 4'000'000;
 
@@ -1202,9 +1252,15 @@ constexpr std::uint64_t kPostStuckUs = 100'000;
 // A feature report read is given as long as the setup thread's (get_feature_report's 200 ms).
 constexpr std::uint64_t kFeatureReadStuckUs = 200'000;
 constexpr DWORD kIoctlHidSetFeature = 0x000b0191;  // IOCTL_HID_SET_FEATURE
-constexpr std::size_t kMostQueued = 8;
+// A light bar's colour that did not arrive waits this long before it is sent again.
+constexpr std::uint64_t kLightRetryUs = 250'000;
 
 void take_playstation_feature(Device& device, std::uint8_t id, std::span<const std::uint8_t> reply);
+
+// Before a controller's motor is looked at: a stop that did not reach it leaves the motor running, so it counts as on.
+void resend_lost_stop(Device& device) noexcept {
+    if (device.outputs.take_lost_motor(!device.rumble_on && !device.failed)) device.rumble_on = true;
+}
 
 // The write or read in flight: taken when done; cancelled when `wait`, or once past its limit.
 void finish_post(Device& device, bool wait) {
@@ -1217,6 +1273,7 @@ void finish_post(Device& device, bool wait) {
         ok = GetOverlappedResult(device.handle.get(), &device.post_ov, &done, TRUE) != FALSE;
     }
     device.post_pending = false;
+    device.outputs.done(std::exchange(device.post_kind, HidOutput::Plain), ok);
     if (const std::uint8_t get = std::exchange(device.post_get, std::uint8_t{0}); get != 0u) {
         const std::size_t got = ok ? std::min<std::size_t>(done, device.post_buffer.size()) : 0u;
         take_playstation_feature(device, get, std::span<const std::uint8_t>(device.post_buffer.data(), got));
@@ -1227,8 +1284,7 @@ void pump_output(Device& device) {
     finish_post(device, false);
     if (!device.post_event && !device.outputs.empty()) device.post_event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     while (!device.post_pending && !device.outputs.empty() && device.post_event) {
-        Device::Queued next = std::move(device.outputs.front());
-        device.outputs.pop_front();
+        HidOutputQueue::Report next = *device.outputs.take();
         device.post_buffer = std::move(next.bytes);
         device.post_ov = OVERLAPPED{};
         device.post_ov.hEvent = device.post_event.get();
@@ -1247,6 +1303,7 @@ void pump_output(Device& device) {
         if (!done && GetLastError() == ERROR_IO_PENDING) {
             device.post_pending = true;
             device.post_get = next.get;
+            device.post_kind = next.kind;
             device.post_started_us = steady_us();
             device.post_limit_us = next.get != 0u ? kFeatureReadStuckUs : kPostStuckUs;
         } else if (next.get != 0u) {
@@ -1255,60 +1312,64 @@ void pump_output(Device& device) {
             const bool ok = done && GetOverlappedResult(device.handle.get(), &device.post_ov, &got, FALSE);
             const std::size_t taken = ok ? std::min<std::size_t>(got, device.post_buffer.size()) : 0u;
             take_playstation_feature(device, next.get, std::span<const std::uint8_t>(device.post_buffer.data(), taken));
+        } else {
+            device.outputs.done(next.kind, done != FALSE);
         }
     }
 }
 
-// `report` (`built` bytes; an output report goes out at the handle's full length) after the device's others; a motor
-// report (`motor`) replaces the motor reports waiting unless `replace` is false (the second of a pair).
-void queue_output(Device& device, const std::uint8_t* report, std::size_t built, bool feature, bool motor,
-                  bool replace = true) {
-    const std::size_t length = feature ? built : device.output_length;
-    if (built == 0 || built > length || length > kLargestOutputReport) return;
-    if (motor && replace) {
-        std::erase_if(device.outputs, [](const Device::Queued& queued) { return queued.motor; });
-    }
-    Device::Queued queued;
-    queued.bytes.assign(report, report + built);
-    queued.bytes.resize(length, 0u);
-    queued.feature = feature;
-    queued.motor = motor;
-    if (device.outputs.size() >= kMostQueued) device.outputs.pop_front();
-    device.outputs.push_back(std::move(queued));
+// `report` (`built` bytes; an output report goes out at the handle's full length) after the device's others
+// (HidOutputQueue::add). False: it does not fit the handle and is not sent.
+[[nodiscard]] bool queue_output(Device& device, const std::uint8_t* report, std::size_t built, bool feature, HidOutput kind,
+                                bool replace = true) {
+    if (!device.outputs.add(report, built, device.output_length, feature, kind, replace)) return false;
     pump_output(device);
+    return true;
 }
 
 // A feature report read sent without waiting (P-083): `size` bytes asked for, the reply taken by
 // take_playstation_feature when it comes.
 void queue_feature_read(Device& device, std::uint8_t id, std::size_t size) {
-    Device::Queued queued;
-    queued.bytes.assign(size, 0u);
-    queued.bytes[0] = id;
-    queued.get = id;
-    if (device.outputs.size() >= kMostQueued) device.outputs.pop_front();
-    device.outputs.push_back(std::move(queued));
+    device.outputs.add_read(id, size);
     pump_output(device);
 }
 
 // The motor-off report queued like any write (P-083): after the writes waiting, in place of their motor reports.
 void queue_rumble_off(Device& device) {
-    if (device.ble) return;
+    if (device.ble) {
+        // CT4: Bluetooth LE takes no queued write: an explicit zero motor packet now (a write without response).
+        device.ble->send_motor(ble::motor_value(device.rumble_sequence++, 0u, 0u));
+        return;
+    }
     std::array<std::uint8_t, kLargestOutputReport> report{};
     bool feature = false;
     const std::size_t built = build_rumble_off(off_kind_of(device), device.output_length, report, feature);
-    if (built != 0) queue_output(device, report.data(), built, feature, true);
+    if (built != 0) (void)queue_output(device, report.data(), built, feature, HidOutput::Motor);
 }
 
-bool send_playstation_effects(Device& device, ps::Effects effects) {
+// A PlayStation pad's report queued; false when the pad takes no such report or it does not fit its handle: nothing was
+// sent, and the caller keeps what it knew the pad to show.
+[[nodiscard]] bool queue_playstation(Device& device, ps::Effects effects, HidOutput kind) {
+    effects.sequence = device.ps_sequence;
+    std::array<std::uint8_t, kLargestOutputReport> report{};
+    const std::size_t built = ps::build_pad_report(device.ps_model, device.ps_transport, device.ps_caps, effects, report);
+    if (!queue_output(device, report.data(), built, false, kind)) {
+        if (!std::exchange(device.ps_refused_logged, true)) {
+            std::cerr << "[controller] " << device.model_name << ": a report of " << built << " bytes does not fit its "
+                      << device.output_length << ": no light and no vibration\n";
+        }
+        return false;
+    }
+    ++device.ps_sequence;
+    return true;
+}
+
+[[nodiscard]] bool send_playstation_effects(Device& device, const ps::Effects& effects) {
     if (!device.ps_caps.effects || (effects.apply_led && !device.ps_caps.lightbar) ||
         (effects.apply_rumble && !device.ps_caps.vibration)) {
         return false;
     }
-    effects.sequence = device.ps_sequence++;
-    std::array<std::uint8_t, kLargestOutputReport> report{};
-    const std::size_t built = ps::build_output_report(device.ps_model, device.ps_transport, effects, report);
-    queue_output(device, report.data(), built, false, false);
-    return built != 0;
+    return queue_playstation(device, effects, effects.apply_led ? HidOutput::Light : HidOutput::Plain);
 }
 
 // Reads the calibration (and a DualSense's firmware version); over Bluetooth
@@ -1377,6 +1438,14 @@ void queue_playstation_features(Device& device) {
     for (std::size_t i = 0; i < count; ++i) queue_feature_read(device, ids[i], 64);
 }
 
+// The way the pad is connected, by what it sends and takes rather than by its path's name.
+void use_playstation_transport(Device& device, ps::Transport transport) {
+    device.ps_transport = transport;
+    device.bluetooth = transport == ps::Transport::Bluetooth;
+    device.link = device.bluetooth ? ControllerLink::Bluetooth : ControllerLink::Usb;
+    device.ps_refused_logged = false;  // its reports are another length now
+}
+
 void init_playstation(Device& device) {
     read_playstation_features(device);
     std::cerr << "[controller] " << device.model_name << " ("
@@ -1391,20 +1460,52 @@ void schedule_light_bar(Device& device, std::uint64_t now) {
     device.ps_led_due_us = now + (slow ? kDualSenseBluetoothLightDelayUs : 0u) + 1u;
 }
 
+// The light bar set to `want`. One that was refused, or that does not arrive, is due again after kLightRetryUs.
+void show_light(Device& device, const std::array<std::uint8_t, 3>& want) {
+    ps::Effects effects;
+    effects.led = want;
+    effects.apply_led = true;
+    effects.full_range_rumble = device.ps_full_range_rumble;
+    // A licensed pad takes its motors and its light together: what the motors do now goes with it.
+    if (!device.ps_caps.official && device.ps_caps.vibration) {
+        effects.rumble_left = device.ps_rumble_left;
+        effects.rumble_right = device.rumble_on ? static_cast<std::uint8_t>(device.rumble_value) : std::uint8_t{0};
+        effects.apply_rumble = true;
+    }
+    if (send_playstation_effects(device, effects)) device.ps_led_shown = want;
+}
+
 void send_light_bar(Device& device) {
     device.ps_led_due_us = 0;
     device.ps_led_released = true;
     if (rumble_output_disabled()) return;
-    ps::Effects effects;
     if (device.ps_model != ps::Model::DualShock4) {
+        ps::Effects effects;
         effects.release_led = true;
         (void)send_playstation_effects(device, effects);
-        effects = {};
     }
-    effects.led = kLightBarColor;
-    effects.apply_led = true;
-    effects.full_range_rumble = device.ps_full_range_rumble;
-    (void)send_playstation_effects(device, effects);
+    if (device.ps_caps.lightbar) show_light(device, wanted_light(device));
+}
+
+// A light bar already set that should show another colour now (co-star began or ended, a light set on the bus), or whose
+// last colour did not arrive. The time it is due again (0: none).
+std::uint64_t refresh_light_bar(Device& device, std::uint64_t now) {
+    if (!device.ps_led_released || !device.ps_caps.lightbar || !device.ps_caps.effects || device.ps_refused_logged ||
+        rumble_output_disabled()) {
+        return 0u;
+    }
+    const std::array<std::uint8_t, 3> want = wanted_light(device);
+    if (device.outputs.light_lost()) {
+        if (device.ps_led_retry_us == 0u) device.ps_led_retry_us = now + kLightRetryUs;
+        if (want == device.ps_led_shown && now < device.ps_led_retry_us) return device.ps_led_retry_us;
+        (void)device.outputs.take_lost_light();
+    } else if (want == device.ps_led_shown) {
+        device.ps_led_retry_us = 0u;
+        return 0u;
+    }
+    device.ps_led_retry_us = 0u;
+    show_light(device, want);
+    return 0u;
 }
 
 // The settings a Steam controller needs from the host: its keyboard and mouse off, its sensors on. The 2026 one and
@@ -1413,15 +1514,16 @@ void send_light_bar(Device& device) {
 // A Valve feature report, a segment at a time over Bluetooth.
 void queue_valve_feature(Device& device, std::span<const std::uint8_t> report, std::size_t built, bool motor, bool replace = true) {
     if (built == 0u) return;
+    const HidOutput kind = motor ? HidOutput::Motor : HidOutput::Plain;
     if (device.scheme != ControlScheme::Steam || !device.bluetooth || device.steam_model != sv::Model::Classic) {
-        queue_output(device, report.data(), built, true, motor, replace);
+        (void)queue_output(device, report.data(), built, true, kind, replace);
         return;
     }
     std::array<std::uint8_t, sv::kClassicBleSegmentBytes> segment{};
     for (unsigned i = 0;; ++i) {
         const std::size_t size = sv::build_classic_ble_segment(report.first(built), i, segment);
         if (size == 0u) return;
-        queue_output(device, segment.data(), size, true, motor, replace);
+        (void)queue_output(device, segment.data(), size, true, kind, replace);
     }
 }
 
@@ -1432,7 +1534,7 @@ void send_steam_settings(Device& device, std::uint64_t now) {
     if (device.steam_model == sv::Model::Controller) {
         std::array<std::uint8_t, sv::kFeatureReportBytes> report{};
         const std::size_t built = sv::build_settings_report(report);
-        queue_output(device, report.data(), built, true, false);
+        (void)queue_output(device, report.data(), built, true, HidOutput::Plain);
         return;
     }
     std::array<std::uint8_t, sv::kValveFeatureBytes> report{};
@@ -1450,12 +1552,18 @@ public:
     // holds back another controller's input.
     void run(HANDLE stop, HANDLE rescan, HANDLE port) {
         port_ = port;
-        setup_ = std::thread([this, stop, rescan] {
+        const HANDLE only_pad = hub().only_pad.load(std::memory_order_acquire);
+        setup_ = std::thread([this, stop, rescan, only_pad] {
+            (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
             ::galaxy::win::set_thread_description(GetCurrentThread(), L"nebula-controller-setup");
-            setup_main(stop, rescan);
+            if (only_pad) {
+                give_only_pad(only_pad);
+            } else {
+                setup_main(stop, rescan);
+            }
         });
         // A test session (a hidden window) never takes the player's controllers over Bluetooth LE.
-        const bool ble_wanted = !hidden_test_session();
+        const bool ble_wanted = !hidden_test_session() && !only_pad;
         if (ble_wanted) ble::start(rescan);
         service_device_timers();
         std::array<OVERLAPPED_ENTRY, 64> entries{};
@@ -1519,16 +1627,41 @@ private:
         }
     }
 
+    // The setup thread of a test (detail::set_only_hid_pad_for_tests): a DualSense on a cable that reads from `reader`.
+    void give_only_pad(HANDLE reader) {
+        auto device = std::make_unique<Device>();
+        device->path = L"test";
+        device->scheme = ControlScheme::PlayStation;
+        device->model_name = "test";
+        device->ps_model = ps::Model::DualSense;
+        device->link = ControllerLink::Usb;
+        device->handle.reset(reader);
+        device->buffer.resize(64);
+        device->read_event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        device->write_event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        AcquireSRWLockExclusive(&setup_lock_);
+        setup_ready_.push_back(std::move(device));
+        ReleaseSRWLockExclusive(&setup_lock_);
+        PostQueuedCompletionStatus(port_, 0, kKeySetup, nullptr);
+    }
+
     // The setup thread: at each device change (and every kGripProbeMs while a charging grip has an empty rail), the
     // controllers listed; the new ones opened and set up, then handed to the worker with the paths seen.
     void setup_main(HANDLE stop, HANDLE rescan) {
         std::vector<std::wstring> refused;      // could not be opened: reported once
         std::vector<std::wstring> empty_rails;  // a charging grip's interface with no Joy-Con: asked again
+        std::uint64_t paused_until_us = 0;      // a controller waits for its pause (note_read_failure)
         for (bool first = true;; first = false) {
             if (!first) {
                 const HANDLE waits[2] = {stop, rescan};
-                const DWORD result =
-                    WaitForMultipleObjects(2, waits, FALSE, empty_rails.empty() ? INFINITE : kGripProbeMs);
+                DWORD wait = empty_rails.empty() ? INFINITE : kGripProbeMs;
+                if (paused_until_us != 0u) {
+                    const std::uint64_t now = steady_us();
+                    const std::uint64_t left = paused_until_us > now ? paused_until_us - now : 0u;
+                    wait = std::min(wait, static_cast<DWORD>(left / 1000u + 1u));
+                }
+                paused_until_us = 0;
+                const DWORD result = WaitForMultipleObjects(2, waits, FALSE, wait);
                 if (result != WAIT_OBJECT_0 + 1 && result != WAIT_TIMEOUT) return;
             }
             const std::uint64_t scan_start = steady_us();
@@ -1550,11 +1683,19 @@ private:
                 if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return;
                 bool known = false;
                 std::size_t open = 0;
+                std::uint64_t again_us = 0;
                 AcquireSRWLockShared(&setup_lock_);
+                for (const ReadFailure& failure : read_failures_) {
+                    if (failure.path == candidate.path) again_us = failure.again_us;
+                }
                 known = std::find(open_paths_.begin(), open_paths_.end(), candidate.path) != open_paths_.end();
                 open = open_paths_.size();
                 ReleaseSRWLockShared(&setup_lock_);
                 if (known) continue;
+                if (again_us > steady_us()) {
+                    paused_until_us = paused_until_us == 0u ? again_us : std::min(paused_until_us, again_us);
+                    continue;
+                }
                 if (open >= kMaxHidPads) {
                     static std::atomic<bool> told{false};
                     if (!told.exchange(true)) {
@@ -1582,6 +1723,7 @@ private:
             setup_seen_.clear();
             for (const HidCandidate& candidate : candidates) setup_seen_.push_back(candidate.path);
             setup_seen_fresh_ = true;
+            std::erase_if(read_failures_, [&](const ReadFailure& failure) { return !listed(failure.path); });
             ReleaseSRWLockExclusive(&setup_lock_);
             PostQueuedCompletionStatus(port_, 0, kKeySetup, nullptr);
         }
@@ -1632,6 +1774,7 @@ private:
             if (ref.joycon == sw::JoyConSide::None && !ref.puck && !ref.grip) {
                 publish_device(ref);
             }
+            ref.reading_since_us = steady_us();
             issue_read(ref);
         }
         update_joycon_pairs();
@@ -1649,6 +1792,7 @@ private:
                 continue;
             }
             again = again || !device.gone;
+            if (!device.gone) note_read_failure(device.path, device.reading_since_us);
             halves = halves || device.joycon != sw::JoyConSide::None;
             if (Device* partner = device.partner) {
                 unpublish_device(*partner);
@@ -1661,6 +1805,20 @@ private:
         }
         if (halves) update_joycon_pairs();
         if (again) SetEvent(rescan_handle_);
+    }
+
+    // A controller whose reads fail is opened again after a pause that grows while it goes on (kReopenPausesUs), and from
+    // the first one again once it has been read for kReadWellUs.
+    void note_read_failure(const std::wstring& path, std::uint64_t since_us) {
+        const std::uint64_t now = steady_us();
+        AcquireSRWLockExclusive(&setup_lock_);
+        auto it = std::find_if(read_failures_.begin(), read_failures_.end(),
+                               [&](const ReadFailure& failure) { return failure.path == path; });
+        if (it == read_failures_.end()) it = read_failures_.insert(it, ReadFailure{path});
+        if (since_us != 0u && now - since_us >= kReadWellUs) it->times = 0;
+        it->again_us = now + kReopenPausesUs[std::min<std::size_t>(it->times, kReopenPausesUs.size() - 1u)];
+        ++it->times;
+        ReleaseSRWLockExclusive(&setup_lock_);
     }
 
     void forget_path(const std::wstring& path) {
@@ -1735,6 +1893,9 @@ private:
             }
         }
         device->buffer.resize(std::max<USHORT>(caps.InputReportByteLength, 64));
+        // The system keeps 32 reports for a reader by default, 32 ms of a 1000 Hz pad's, and drops the oldest past them: a
+        // press among those would be lost. The most it keeps covers half a second.
+        (void)HidD_SetNumInputBuffers(device->handle.get(), kInputReportsKept);
         device->output_length = std::max<USHORT>(caps.OutputReportByteLength, 2);
         device->bluetooth = device->link == ControllerLink::Bluetooth;
         device->read_event.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -1757,7 +1918,8 @@ private:
             }
             break;
         case ControlScheme::PlayStation:
-            device->ps_transport = device->bluetooth ? ps::Transport::Bluetooth : ps::Transport::Usb;
+            device->ps_transport = ps::transport_of(device->vendor, device->bluetooth, caps.InputReportByteLength);
+            if ((device->ps_transport == ps::Transport::Bluetooth) != device->bluetooth) use_playstation_transport(*device, device->ps_transport);
             init_playstation(*device);
             break;
         case ControlScheme::Generic:
@@ -1784,6 +1946,7 @@ private:
     void publish_device(Device& device) {
         const std::uint64_t now = steady_us();
         device.published = true;
+        device.battery = {};
         device.last_report_us = 0;
         device.steam_clock = {};
         {
@@ -1811,6 +1974,7 @@ private:
             published.info.icons = icon_model(device.scheme, device.simple, device.gamecube, device.ps_model);
             ReleaseSRWLockExclusive(&hub().lock);
         }
+        controllers_changed();
         if (device.scheme == ControlScheme::Steam && device.simple == simple::Layout::None) {
             device.steam_settings_due_us = now;
             device.steam_configured = false;
@@ -1883,6 +2047,7 @@ private:
         AcquireSRWLockExclusive(&hub().lock);
         hub().pads[device.slot] = {};
         ReleaseSRWLockExclusive(&hub().lock);
+        controllers_changed();
         std::cerr << "[controller] disconnected " << input::control_scheme_id(device.scheme) << ' '
                   << device.model_name << '\n';
     }
@@ -1892,6 +2057,7 @@ private:
         if (device.slot < kMaxHidPads) {
             AcquireSRWLockExclusive(&hub().rumble_device_lock);
             hub().hid_rumble_handles[device.slot].store(nullptr);
+            hub().ble_rumble_links[device.slot].store(nullptr);
             ReleaseSRWLockExclusive(&hub().rumble_device_lock);
         }
         if (device.rumble_on) {
@@ -1912,6 +2078,7 @@ private:
             AcquireSRWLockExclusive(&hub().lock);
             hub().pads[device.slot] = {};
             ReleaseSRWLockExclusive(&hub().lock);
+            controllers_changed();
         }
         if (device.published) {
             std::cerr << "[controller] disconnected " << input::control_scheme_id(device.scheme) << ' '
@@ -1962,41 +2129,41 @@ private:
     }
 
     void issue_read(Device& device) {
+        // The reports waiting are handled here, a burst of them at most (report_burst.h).
+        device.read_pending = true;
         if (device.ble) {
-            device.read_pending = true;
             std::array<std::uint8_t, sw::kSwitch2ReportBytes> report{};
-            while (device.ble->next_report(report)) {
+            const bool more = input::take_report_burst([&] {
+                if (!device.ble->next_report(report)) return false;
                 std::copy(report.begin(), report.end(), device.buffer.begin());
                 handle_report(device, static_cast<DWORD>(report.size()));
-            }
+                return true;
+            });
             if (device.ble->lost()) {
                 device.read_pending = false;
                 device.failed = true;
-            }
-            return;  // the next report wakes it (wake_ble_device)
-        }
-        // A synchronous completion is processed inline; bound the loop so
-        // a device flooding reports cannot starve the other waits.
-        for (int burst = 0; burst < 8; ++burst) {
-            device.read_ov = OVERLAPPED{};
-            device.read_ov.hEvent = device.read_event.get();
-            ResetEvent(device.read_event.get());
-            DWORD got = 0;
-            if (ReadFile(device.handle.get(), device.buffer.data(), static_cast<DWORD>(device.buffer.size()), &got,
-                         &device.read_ov)) {
-                handle_report(device, got);
-                continue;
-            }
-            if (GetLastError() == ERROR_IO_PENDING) {
-                device.read_pending = true;
                 return;
             }
-            device.read_pending = false;
-            device.failed = true;
+            if (!more) return;  // the next report wakes it (wake_ble_device)
+        } else if (!input::take_report_burst([&] {
+                       device.read_ov = OVERLAPPED{};
+                       device.read_ov.hEvent = device.read_event.get();
+                       ResetEvent(device.read_event.get());
+                       DWORD got = 0;
+                       if (ReadFile(device.handle.get(), device.buffer.data(), static_cast<DWORD>(device.buffer.size()), &got,
+                                    &device.read_ov)) {
+                           handle_report(device, got);
+                           return true;
+                       }
+                       if (GetLastError() != ERROR_IO_PENDING) {
+                           device.read_pending = false;
+                           device.failed = true;
+                       }
+                       return false;
+                   })) {
             return;
         }
         device.resume = true;
-        device.read_pending = true;
         PostQueuedCompletionStatus(port_, 0, kKeyIo, &device.read_ov);  // continue after the other completions waiting
     }
 
@@ -2016,12 +2183,7 @@ private:
 
     void complete_read(Device& device) {
         device.read_pending = false;
-        if (device.ble) {
-            issue_read(device);
-            return;
-        }
-        if (device.resume) {
-            device.resume = false;
+        if (std::exchange(device.resume, false) || device.ble) {
             issue_read(device);
             return;
         }
@@ -2063,7 +2225,7 @@ private:
         if (device.vendor == sw::kNintendoVendorId && device.product == sw::kN64ProductId) {
             sw::silence_neutral_rumble(out);
         }
-        queue_output(device, report.data(), built, false, false);
+        (void)queue_output(device, report.data(), built, false, HidOutput::Plain);
     }
 
     // The [controller-motion] log line: after a shake starts (at most once a second), and every 10 s while the
@@ -2088,6 +2250,15 @@ private:
         device.motion_peak_rate = 0.0f;
     }
 
+    // The battery a report names, published when it moves.
+    static void note_battery(Device& device, input::PadBattery battery) noexcept {
+        if (battery == device.battery || !device.published) return;
+        device.battery = battery;
+        AcquireSRWLockExclusive(&hub().lock);
+        hub().pads[device.slot].info.battery = battery;
+        ReleaseSRWLockExclusive(&hub().lock);
+    }
+
     bool decode(Device& device, std::span<const std::uint8_t> report, sw::DecodedState& decoded) {
         if (device.simple != simple::Layout::None) {
             return simple::decode_report(device.simple, report, device.simple_state, decoded);
@@ -2098,8 +2269,25 @@ private:
             if (device.gamecube) sw::apply_gamecube_triggers(report, device.gamecube_zero, decoded);
             return true;
         case ControlScheme::PlayStation:
-            return ps::decode_report(device.ps_model, device.ps_transport, report, device.ps_cal, device.ps_clock,
-                                     decoded, device.ps_caps);
+            // A path that does not name Bluetooth (another driver's, a bridge's) and a pad that sends Bluetooth's reports: the
+            // reports say how it is connected, and what it is sent follows. Its sensors' limits are asked for again.
+            if (device.ps_transport == ps::Transport::Usb && ps::is_bluetooth_report(device.ps_model, report)) {
+                use_playstation_transport(device, ps::Transport::Bluetooth);
+                std::cerr << "[controller] " << device.model_name << ": sends Bluetooth reports\n";
+                if (device.published) {
+                    AcquireSRWLockExclusive(&hub().lock);
+                    hub().pads[device.slot].info.link = device.link;
+                    ReleaseSRWLockExclusive(&hub().lock);
+                    controllers_changed();
+                }
+                queue_playstation_features(device);
+            }
+            if (!ps::decode_report(device.ps_model, device.ps_transport, report, device.ps_cal, device.ps_clock, decoded,
+                                   device.ps_caps)) {
+                return false;
+            }
+            note_battery(device, ps::report_battery(device.ps_model, device.ps_transport, report));
+            return true;
         case ControlScheme::Steam: {
             const bool classic = device.steam_model == sv::Model::Classic;
             if (classic && device.bluetooth) {
@@ -2128,7 +2316,9 @@ private:
         case ControlScheme::Generic:
             return decode_generic(device, report, decoded);
         default:
-            return sw::decode_pro_report(report, device.imu, decoded);
+            if (!sw::decode_pro_report(report, device.imu, decoded)) return false;
+            note_battery(device, input::switch_battery(report));
+            return true;
         }
     }
 
@@ -2238,9 +2428,9 @@ private:
         published.connected = true;
         HidPadState& state = published.state;
         state.connected = true;
+        state.reported = true;
         state.scheme = target->scheme;
-        state.decoded = decoded;
-        state.pressed |= decoded.buttons;
+        keep_hid_report(state, decoded);
         state.left = target->partner != nullptr ? target->partner->left : target->left;
         state.right = target->right;
         if (shake_started) state.shake_until_us = now + sw::SwitchMotion::kShakeHoldUs;
@@ -2267,38 +2457,37 @@ private:
     void service_rumble() {
         Hub& h = hub();
         AcquireSRWLockShared(&h.rumble_lock);
-        const RumbleRequest request = h.rumble_request;
-        const std::uint64_t published = h.rumble_published_us;
+        const RumbleRequest requests[2] = {h.rumble_request, h.co_star_rumble_request};
+        const std::uint64_t published[2] = {h.rumble_published_us, h.co_star_rumble_published_us};
         ReleaseSRWLockShared(&h.rumble_lock);
         const std::uint64_t now = steady_us();
-        input::rumble::GateInputs gate{};
-        gate.game_motor_on = request.level != 0u;
-        gate.now_us = now;
-        gate.published_us = published;
-        gate.focused = request.focused;
-        gate.paused = request.paused;
-        gate.strength = request.strength;
-        const bool run = !rumble_output_disabled() && !h.rumble_shutdown.load(std::memory_order_acquire) &&
-                         input::rumble::motor_should_run(gate);
-        const std::uint8_t level = run ? request.level : 0u;
+        const bool output = !rumble_output_disabled() && !h.rumble_shutdown.load(std::memory_order_acquire);
+        // Each player's motor through the gate (a stale, unfocused or paused one stops), then each controller at its
+        // own player's level: player 1's controller, and in co-star mode player 2's (rumble_route.h).
+        PlayerMotor players[2];
+        for (std::size_t p = 0; p < 2u; ++p) {
+            input::rumble::GateInputs gate{};
+            gate.game_motor_on = requests[p].level != 0u;
+            gate.now_us = now;
+            gate.published_us = published[p];
+            gate.focused = requests[p].focused;
+            gate.paused = requests[p].paused;
+            gate.strength = requests[p].strength;
+            const bool run = output && published[p] != 0u && input::rumble::motor_should_run(gate);
+            players[p] = {requests[p].target, run ? requests[p].level : std::uint8_t{0}, requests[p].strength};
+        }
         // XInput motors hold their speed: one call per change. A call that
         // fails (no controller in that slot) is not repeated until the
         // wanted state changes, since XInput calls on empty slots are slow.
-        const bool xinput = level != 0u && request.target.kind == RumbleTarget::Kind::XInput &&
-                            request.target.slot < XUSER_MAX_COUNT;
-        const std::uint8_t want_mask = xinput ? static_cast<std::uint8_t>(1u << request.target.slot) : 0u;
-        const std::uint8_t want_level = xinput ? level : 0u;
-        const std::uint8_t want_strength = xinput ? request.strength : 0u;
-        if (want_mask != xinput_want_mask_ || want_level != xinput_want_level_ ||
-            want_strength != xinput_want_strength_) {
-            xinput_want_mask_ = want_mask;
-            xinput_want_level_ = want_level;
-            xinput_want_strength_ = want_strength;
+        std::array<MotorRun, XUSER_MAX_COUNT> want{};
+        for (DWORD slot = 0; slot < XUSER_MAX_COUNT; ++slot) want[slot] = xinput_slot_run(players, slot);
+        if (want != xinput_want_) {
+            xinput_want_ = want;
             for (DWORD slot = 0; slot < XUSER_MAX_COUNT; ++slot) {
                 const std::uint8_t bit = static_cast<std::uint8_t>(1u << slot);
-                if ((want_mask & bit) != 0u) {
+                if (want[slot].level != 0u) {
                     const input::rumble::XInputMotors speeds =
-                        input::rumble::xinput_motor_speeds(want_level, want_strength);
+                        input::rumble::xinput_motor_speeds(want[slot].level, want[slot].strength);
                     XINPUT_VIBRATION vibration{};
                     vibration.wLeftMotorSpeed = speeds.left;
                     vibration.wRightMotorSpeed = speeds.right;
@@ -2323,9 +2512,12 @@ private:
             const std::size_t slot = device->joycon == sw::JoyConSide::Left && device->partner != nullptr
                                          ? device->partner->slot
                                          : device->slot;
-            const bool target = rumble_targets_hid_device(request.target,{device->scheme,static_cast<std::uint32_t>(slot)});
-            if (service_hid_rumble(*device, target ? level : std::uint8_t{0}, request.strength, now)) {
-                const DWORD period = device->scheme == ControlScheme::SwitchPro2 ? 10u : 25u;
+            const MotorRun run = hid_device_run(players, {device->scheme, static_cast<std::uint32_t>(slot)});
+            if (service_hid_rumble(*device, run.level, run.level != 0u ? run.strength : requests[0].strength, now)) {
+                // CT5: a change waiting for its gap is looked at again in 5 ms, not at the next 25 ms refresh.
+                const DWORD period = device->rumble_waiting                            ? 5u
+                                     : device->scheme == ControlScheme::SwitchPro2 ? 10u
+                                                                                   : 25u;
                 timer_ms = timer_ms == 0u ? period : std::min(timer_ms, period);
             }
         }
@@ -2333,6 +2525,13 @@ private:
     }
 
     bool service_hid_rumble(Device& device, std::uint8_t level, std::uint8_t strength, std::uint64_t now) {
+        resend_lost_stop(device);
+        const bool runs = service_scheme_rumble(device, level, strength, now);
+        // A stop refused at once is looked at again with the timer.
+        return runs || (device.outputs.motor_lost() && !device.failed);
+    }
+
+    bool service_scheme_rumble(Device& device, std::uint8_t level, std::uint8_t strength, std::uint64_t now) {
         if (device.simple != simple::Layout::None) return service_simple_rumble(device, level, strength, now);
         switch (device.scheme) {
         case ControlScheme::PlayStation: return service_playstation_rumble(device, level, strength, now);
@@ -2350,12 +2549,18 @@ private:
         h.hid_rumble_handles[device.slot].store(device.handle.get(), std::memory_order_release);
     }
 
+    // A motor report that did not fit its handle: the motor is as it was, and nothing is left for a crash to stop.
+    bool motor_refused(Device& device) {
+        device.rumble_on = false;
+        hub().hid_rumble_handles[device.slot].store(nullptr, std::memory_order_release);
+        return false;
+    }
+
     bool queue_simple_motor(Device& device, std::uint16_t speed) {
         std::array<std::uint8_t, kLargestOutputReport> report{};
         const std::size_t built = simple::build_motor_report(device.simple, speed, report);
         if (built == 0u || built > device.output_length || device.output_length > report.size()) return false;
-        queue_output(device, report.data(), device.output_length, false, true);
-        return true;
+        return queue_output(device, report.data(), device.output_length, false, HidOutput::Motor);
     }
 
     // The pads of simple_pads.h run a motor until told otherwise; a held rumble is repeated now and then.
@@ -2369,10 +2574,7 @@ private:
         if (!changed && since < kPlayStationRumbleRefreshUs) return true;
         if (device.rumble_sent_us != 0u && since < kPlayStationRumbleGapUs) return true;
         if (want) arm_crash_stop(device, device.output_length, off_kind_of(device));
-        if (!queue_simple_motor(device, speed)) {
-            device.rumble_on = false;
-            return false;
-        }
+        if (!queue_simple_motor(device, speed)) return motor_refused(device);
         device.rumble_sent_us = now;
         device.rumble_on = want;
         device.rumble_value = speed;
@@ -2391,10 +2593,30 @@ private:
                              (want && (level != device.rumble_level || strength != device.rumble_strength));
         const std::uint64_t since = now - device.rumble_sent_us;
         if (!changed && since < (pro2 ? kSwitch2RumbleRefreshUs : kSwitchRumbleRefreshUs)) return true;
-        if (!pro2 && device.rumble_sent_us != 0u && since < kSwitchRumbleGapUs) return true;
+        // CT5: a stop or a rise (the motor starting, or stronger) goes at once, one Pro Controller report interval
+        // after the last write at the least; any other change (weaker, another strength) and the repeats keep the 30 ms
+        // gap. The gap held stops too: short pulses were stretched or merged and a stop lagged 30 to 55 ms.
+        const bool urgent = !want || !device.rumble_on || level > device.rumble_level;
+        const std::uint64_t gap = urgent ? kSwitchRumbleUrgentGapUs : kSwitchRumbleGapUs;
+        device.rumble_waiting = !pro2 && device.rumble_sent_us != 0u && since < gap;
+        if (device.rumble_waiting) return true;
         if (device.ble) {
-            const auto value = ble::motor_value(device.rumble_sequence++, level, strength);
+            const std::uint8_t sequence = device.rumble_sequence++;
+            const auto value = ble::motor_value(sequence, level, strength);
+            if (device.slot < kMaxHidPads) {
+                // CT4: the crash-time stop knows this link while its motor may run.
+                Hub& h = hub();
+                h.ble_rumble_sequence[device.slot].store(sequence, std::memory_order_release);
+                if (want) {
+                    h.ble_rumble_links[device.slot].store(device.ble.get(), std::memory_order_release);
+                }
+            }
             device.ble->send_motor(value);
+            if (!want && device.slot < kMaxHidPads) {
+                AcquireSRWLockExclusive(&hub().rumble_device_lock);
+                hub().ble_rumble_links[device.slot].store(nullptr);
+                ReleaseSRWLockExclusive(&hub().rumble_device_lock);
+            }
             device.rumble_sent_us = now;
             device.rumble_on = want;
             device.rumble_level = level;
@@ -2418,7 +2640,7 @@ private:
             return false;
         }
         if (want) arm_crash_stop(device, length, off_kind_of(device));
-        queue_output(device, report.data(), built, false, true);
+        if (!queue_output(device, report.data(), built, false, HidOutput::Motor)) return motor_refused(device);
         device.rumble_sent_us = now;
         device.rumble_on = want;
         device.rumble_level = level;
@@ -2433,35 +2655,32 @@ private:
     // rumble is repeated now and then, and changes are spaced for Bluetooth.
     bool service_playstation_rumble(Device& device, std::uint8_t level, std::uint8_t strength, std::uint64_t now) {
         if (device.failed) level = 0u;
-        const std::uint8_t motor = playstation_motor(level, strength);
+        const PlayStationMotors motors = playstation_motors(level, strength);
+        const std::uint8_t motor = motors.right;
         const bool want = motor != 0u;
         if (!want && !device.rumble_on) return false;
+        // The light motor's speed stands for both: the heavy one follows from the same level and strength.
         const bool changed = want != device.rumble_on || (want && motor != device.rumble_value);
         const std::uint64_t since = now - device.rumble_sent_us;
         if (!changed && since < kPlayStationRumbleRefreshUs) return true;
         if (device.rumble_sent_us != 0u && since < kPlayStationRumbleGapUs) return true;
         if (!device.ps_caps.effects || !device.ps_caps.vibration) return false;
         ps::Effects effects;
+        effects.rumble_left = motors.left;
         effects.rumble_right = motor;
         effects.apply_rumble = true;
         // A licensed pad takes both or neither.
         if (!device.ps_caps.official && device.ps_caps.lightbar) {
-            effects.led = kLightBarColor;
+            effects.led = device.ps_led_shown;
             effects.apply_led = true;
         }
         effects.full_range_rumble = device.ps_full_range_rumble;
-        effects.sequence = device.ps_sequence++;
-        std::array<std::uint8_t, kLargestOutputReport> report{};
-        const std::size_t built = ps::build_output_report(device.ps_model, device.ps_transport, effects, report);
-        if (built == 0u || built > device.output_length || device.output_length > report.size()) {
-            device.rumble_on = false;
-            return false;
-        }
         if (want) arm_crash_stop(device, device.output_length, off_kind_of(device));
-        queue_output(device, report.data(), built, false, true);
+        if (!queue_playstation(device, effects, HidOutput::Motor)) return motor_refused(device);
         device.rumble_sent_us = now;
         device.rumble_on = want;
         device.rumble_value = motor;
+        device.ps_rumble_left = motors.left;
         if (!want) hub().hid_rumble_handles[device.slot].store(nullptr, std::memory_order_release);
         return want;
     }
@@ -2495,16 +2714,14 @@ private:
         } else if (device.steam_model == sv::Model::Deck) {
             std::array<std::uint8_t, sv::kValveFeatureBytes> report{};
             if (want) arm_crash_stop(device, report.size(), OffKind::SteamDeck);
-            queue_output(device, report.data(), sv::build_deck_rumble_report(0, speed, report), true, true);
+            if (!queue_output(device, report.data(), sv::build_deck_rumble_report(0, speed, report), true, HidOutput::Motor)) {
+                return motor_refused(device);
+            }
         } else {
             std::array<std::uint8_t, kLargestOutputReport> report{};
             const std::size_t built = sv::build_rumble_report(0, speed, report);
-            if (built == 0u || built > device.output_length || device.output_length > report.size()) {
-                device.rumble_on = false;
-                return false;
-            }
             if (want) arm_crash_stop(device, device.output_length, OffKind::Steam);
-            queue_output(device, report.data(), built, false, true);
+            if (!queue_output(device, report.data(), built, false, HidOutput::Motor)) return motor_refused(device);
         }
         device.rumble_sent_us = now;
         device.rumble_on = want;
@@ -2526,6 +2743,8 @@ private:
             if (device->ps_led_due_us != 0u) {
                 if (now >= device->ps_led_due_us) send_light_bar(*device);
                 else consider(device->ps_led_due_us);
+            } else if (device->scheme == ControlScheme::PlayStation) {
+                if (const std::uint64_t again = refresh_light_bar(*device, now); again != 0u) consider(again);
             }
             if (device->scheme == ControlScheme::Steam && device->published && device->steam_settings_due_us != 0u) {
                 if (now >= device->steam_settings_due_us) send_steam_settings(*device, now);
@@ -2558,9 +2777,7 @@ private:
             hub().xinput_rumbling.fetch_and(static_cast<std::uint8_t>(~bit), std::memory_order_acq_rel);
         }
         xinput_on_ = 0u;
-        xinput_want_mask_ = 0u;
-        xinput_want_level_ = 0u;
-        xinput_want_strength_ = 0u;
+        xinput_want_ = {};
     }
 
 public:
@@ -2572,6 +2789,9 @@ private:
     // held rumble so it does not fade; the Pro Controller 2 takes a fresh motor
     // packet every 12 ms.
     static constexpr std::uint64_t kSwitchRumbleGapUs = 30'000;
+    // CT5: a stop or a rise waits only for the Pro Controller's own report interval (15 ms, its full-mode rate): the
+    // link takes one write a report.
+    static constexpr std::uint64_t kSwitchRumbleUrgentGapUs = 15'000;
     static constexpr std::uint64_t kSwitchRumbleRefreshUs = 40'000;
     static constexpr std::uint64_t kSwitch2RumbleRefreshUs = 12'000;
     // PlayStation: Bluetooth reports take one write per 4 ms interval at most;
@@ -2582,7 +2802,10 @@ private:
     static constexpr unsigned kPlayStationModeAttempts = 5;
 
     static constexpr DWORD kGripProbeMs = 2000;
+    static constexpr std::array<std::uint64_t, 3> kReopenPausesUs{100'000, 1'000'000, 5'000'000};
+    static constexpr std::uint64_t kReadWellUs = 5'000'000;
     static constexpr std::uint64_t kExitDrainUs = 100'000;
+    static constexpr ULONG kInputReportsKept = 512;
 
     std::vector<std::unique_ptr<Device>> devices_;
     std::vector<std::unique_ptr<Device>> closing_;  // leaving: open until their writes are out (begin_close)
@@ -2595,6 +2818,12 @@ private:
     std::vector<std::wstring> setup_seen_;
     bool setup_seen_fresh_ = false;
     std::vector<std::wstring> open_paths_;
+    struct ReadFailure {
+        std::wstring path;
+        std::uint32_t times = 0;
+        std::uint64_t again_us = 0;  // not opened before this
+    };
+    std::vector<ReadFailure> read_failures_;
     input::ControlsConfig config_ = input::default_controls_config();
     std::uint64_t config_generation_ = 0;
     DWORD rumble_timer_ms_ = 0;
@@ -2603,9 +2832,7 @@ private:
     std::uint32_t joycon_paired_ = 0;
     std::uint64_t timer_due_us_ = 0;
     std::uint8_t xinput_on_ = 0;        // XInput motors this worker turned on
-    std::uint8_t xinput_want_mask_ = 0;
-    std::uint8_t xinput_want_level_ = 0;
-    std::uint8_t xinput_want_strength_ = 0;
+    std::array<MotorRun, XUSER_MAX_COUNT> xinput_want_{};  // each slot's motors as last set
 };
 
 }  // namespace
@@ -2635,6 +2862,7 @@ void ensure_controller_hid_started() noexcept {
         HANDLE rescan = h.rescan_event.get();
         HANDLE port = h.port.get();
         h.worker = std::thread([stop, rescan, port] {
+            (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
             ::galaxy::win::set_thread_description(GetCurrentThread(), L"nebula-controller-hid");
             Worker worker;
             worker.rescan_handle_ = rescan;
@@ -2645,28 +2873,22 @@ void ensure_controller_hid_started() noexcept {
     }
 }
 
-std::size_t read_hid_pads(std::vector<HidPadState>& out, bool consume_gyro) noexcept {
+std::size_t read_hid_pads(std::vector<HidPadState>& out, HidRead how) noexcept {
     Hub& h = hub();
     out.clear();
     if (!h.started.load(std::memory_order_acquire)) return 0;
-    std::size_t count = 0;
-    if (consume_gyro) AcquireSRWLockExclusive(&h.lock); else AcquireSRWLockShared(&h.lock);
+    const bool looks = how == HidRead::Look;
+    out.reserve(kMaxHidPads);  // nothing is allocated under the lock the worker takes for every report
+    if (looks) AcquireSRWLockShared(&h.lock); else AcquireSRWLockExclusive(&h.lock);
     for (Published& published : h.pads) {
-        if (!published.connected) continue;
-        out.push_back(published.state);
-        // A press that came and went between two reads is down for this one (P-075).
-        out.back().decoded.buttons |= published.state.pressed;
-        ++count;
-        if (consume_gyro) {
-            published.state.pressed = 0u;
-            published.state.gyro_x = 0.0f;
-            published.state.gyro_y = 0.0f;
-            published.state.touch_dx = 0.0f;
-            published.state.touch_dy = 0.0f;
-        }
+        if (published.connected && published.state.reported) out.push_back(read_hid_pad(published.state, how));
     }
-    if (consume_gyro) ReleaseSRWLockExclusive(&h.lock); else ReleaseSRWLockShared(&h.lock);
-    return count;
+    if (looks) ReleaseSRWLockShared(&h.lock); else ReleaseSRWLockExclusive(&h.lock);
+    return out.size();
+}
+
+void detail::set_only_hid_pad_for_tests(void* reader) noexcept {
+    hub().only_pad.store(reader, std::memory_order_release);
 }
 
 std::uint64_t controller_hid_now_us() noexcept {
@@ -2700,14 +2922,14 @@ std::vector<std::wstring> hid_interface_paths(std::uint16_t vendor, std::span<co
     return found;
 }
 
-void publish_rumble_request(const RumbleRequest& published) noexcept {
-    RumbleRequest request = published;
+namespace {
+void publish_player_rumble(const RumbleRequest& request, RumbleRequest Hub::* slot, std::uint64_t Hub::* stamp) noexcept {
     Hub& h = hub();
     const std::uint64_t now = steady_us();
     AcquireSRWLockExclusive(&h.rumble_lock);
-    const RumbleRequest previous = h.rumble_request;
-    h.rumble_request = request;
-    h.rumble_published_us = now;
+    const RumbleRequest previous = h.*slot;
+    h.*slot = request;
+    h.*stamp = now;
     ReleaseSRWLockExclusive(&h.rumble_lock);
     const bool changed = previous.level != request.level || previous.strength != request.strength ||
                          !(previous.target == request.target) || previous.focused != request.focused ||
@@ -2717,6 +2939,15 @@ void publish_rumble_request(const RumbleRequest& published) noexcept {
         !PostQueuedCompletionStatus(h.port.get(), 0, kKeyRumble, nullptr)) {
         h.rumble_posted.store(false, std::memory_order_release);
     }
+}
+}  // namespace
+
+void publish_rumble_request(const RumbleRequest& request) noexcept {
+    publish_player_rumble(request, &Hub::rumble_request, &Hub::rumble_published_us);
+}
+
+void publish_co_star_rumble_request(const RumbleRequest& request) noexcept {
+    publish_player_rumble(request, &Hub::co_star_rumble_request, &Hub::co_star_rumble_published_us);
 }
 
 void stop_all_rumble() noexcept {
@@ -2743,6 +2974,22 @@ void stop_all_rumble() noexcept {
         ReleaseSRWLockShared(&h.rumble_device_lock);
     }
     if (event != nullptr) CloseHandle(event);
+    // CT4: Switch 2 controllers over Bluetooth LE: an explicit zero motor packet (a write without response, never waited
+    // on), else the motor runs on until the firmware times it out.
+    for (std::size_t slot = 0; slot < kMaxHidPads; ++slot) {
+        if (h.ble_rumble_links[slot].load(std::memory_order_acquire) == nullptr) continue;
+        if (!TryAcquireSRWLockShared(&h.rumble_device_lock)) continue;
+        ble::Link* const link = h.ble_rumble_links[slot].load(std::memory_order_acquire);
+        if (link != nullptr) {
+            const std::uint8_t sequence =
+                static_cast<std::uint8_t>(h.ble_rumble_sequence[slot].load(std::memory_order_acquire) + 1u);
+            link->send_motor(ble::motor_value(sequence, 0u, 0u));
+        }
+        ReleaseSRWLockShared(&h.rumble_device_lock);
+    }
+    // CT1: the real Wii Remote: its worker sends the rumble-off, waited for at most 30 ms (the worker may be the thread
+    // that crashed).
+    (void)real_wiimote_stop_rumble(30u);
 }
 
 namespace {
@@ -2754,6 +3001,7 @@ struct Presence {
     std::once_flag start;
     std::atomic<bool> running{false};
     std::atomic<std::uint32_t> xinput{0u};
+    std::array<std::atomic<std::uint16_t>, XUSER_MAX_COUNT> batteries{};  // pack(PadBattery), of the slots `xinput` has
     SRWLOCK lock = SRWLOCK_INIT;
     std::vector<input::ControllerInfo> hid;  // under `lock`
     UniqueHandle changed;
@@ -2766,15 +3014,30 @@ Presence& presence() {
 }
 
 void probe_xinput(Presence& p) noexcept {
+    bool changed = false;
     for (DWORD slot = 0; slot < XUSER_MAX_COUNT; ++slot) {
         XINPUT_STATE state{};
         const std::uint32_t bit = 1u << slot;
-        if (XInputGetState(slot, &state) == ERROR_SUCCESS) {
-            p.xinput.fetch_or(bit, std::memory_order_acq_rel);
-        } else {
-            p.xinput.fetch_and(~bit, std::memory_order_acq_rel);
+        const bool there = XInputGetState(slot, &state) == ERROR_SUCCESS;
+        const std::uint32_t was = there ? p.xinput.fetch_or(bit, std::memory_order_acq_rel)
+                                        : ~p.xinput.fetch_and(~bit, std::memory_order_acq_rel);
+        // `was` holds the slot's old bit, inverted for a slot asked to go: a change when it was not as it is now.
+        changed = changed || (was & bit) == 0u;
+        if (there) {
+            // The library this links (xinput9_1_0) has no battery call; the system's own XInput does.
+            static const auto read_battery = [] {
+                const HMODULE library = LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                return library != nullptr ? reinterpret_cast<decltype(&XInputGetBatteryInformation)>(
+                                                reinterpret_cast<void*>(GetProcAddress(library, "XInputGetBatteryInformation")))
+                                          : nullptr;
+            }();
+            XINPUT_BATTERY_INFORMATION battery{};
+            const bool told = read_battery != nullptr && read_battery(slot, BATTERY_DEVTYPE_GAMEPAD, &battery) == ERROR_SUCCESS;
+            p.batteries[slot].store(input::pack(told ? input::xinput_battery(battery.BatteryType, battery.BatteryLevel) : input::PadBattery{}),
+                                    std::memory_order_relaxed);
         }
     }
+    if (changed) controllers_changed();
 }
 
 void list_hid(Presence& p) {
@@ -2808,6 +3071,7 @@ void ensure_presence_started() noexcept {
                 p.notification = nullptr;
             }
             std::thread([&p] {
+                (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
                 ::galaxy::win::set_thread_description(GetCurrentThread(), L"nebula-controller-presence");
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 for (;;) {
@@ -2818,6 +3082,7 @@ void ensure_presence_started() noexcept {
                             list_hid(p);
                         } catch (...) {
                         }
+                        controllers_changed();
                     } else if (woke != WAIT_OBJECT_0 && woke != WAIT_TIMEOUT) {
                         return;  // WAIT_FAILED: leave rather than spin
                     }
@@ -2840,6 +3105,13 @@ std::uint32_t xinput_present_mask() noexcept {
 
 void xinput_slot_lost(std::uint32_t slot) noexcept {
     if (slot < XUSER_MAX_COUNT) presence().xinput.fetch_and(~(1u << slot), std::memory_order_acq_rel);
+}
+
+input::PadBattery xinput_battery(std::uint32_t slot) noexcept {
+    if (slot >= XUSER_MAX_COUNT || (xinput_present_mask() & (1u << slot)) == 0u) return {};
+    const Presence& p = presence();
+    if (!p.running.load(std::memory_order_acquire)) return {};
+    return input::unpack_battery(p.batteries[slot].load(std::memory_order_relaxed));
 }
 
 std::size_t hid_controllers(std::span<input::ControllerInfo> out) noexcept {
@@ -2877,3 +3149,7 @@ void set_joycon_pairing(bool on) noexcept {
 }
 
 }  // namespace galaxy::host
+
+std::uint32_t galaxy::input::controllers_generation() noexcept {
+    return galaxy::host::g_controllers_generation.load(std::memory_order_acquire);
+}

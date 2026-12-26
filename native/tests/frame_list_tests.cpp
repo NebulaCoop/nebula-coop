@@ -23,6 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <map>
+
 namespace {
     int sFailures;
 
@@ -52,13 +54,35 @@ namespace {
             sHeapPageSized++;
         }
     }
+    // The heap's blocks in use and their bytes: what texts/7001 reads of the process's.
+    std::map< void*, size_t > sHeapBlocks;
+    u64 sHeapLive;
+
+    void heapLost(void* p) {
+        const auto at = sHeapBlocks.find(p);
+        if (at != sHeapBlocks.end()) {
+            sHeapLive -= at->second;
+            sHeapBlocks.erase(at);
+        }
+    }
+    void heapGot(void* p, size_t size) {
+        if (p != nullptr) {
+            sHeapBlocks[p] = size;
+            sHeapLive += size;
+        }
+    }
     void* heapAlloc(void*, size_t size) {
         countHeap(nullptr, size);
-        return sHeapEmpty ? nullptr : malloc(size);
+        void* const pNew = sHeapEmpty ? nullptr : malloc(size);
+        heapGot(pNew, size);
+        return pNew;
     }
     void* heapRealloc(void*, void* p, size_t size) {
         countHeap(p, size);
-        return realloc(p, size);
+        heapLost(p);
+        void* const pNew = realloc(p, size);
+        heapGot(pNew, size);
+        return pNew;
     }
 
     using frame_pages_host::inSpan;
@@ -66,6 +90,7 @@ namespace {
     using frame_pages_host::sHighest;
     using frame_pages_host::sReserveCalls;
     void heapFree(void*, void* p) {
+        heapLost(p);
         free(p);
     }
     void log(void*, const char*) {
@@ -97,9 +122,7 @@ namespace {
         if (sReleaseAtOnce) {
             pList->released = 1;
         }
-        if (sSubmitCount < 8) {
-            sSubmitted[sSubmitCount] = pList;
-        }
+        sSubmitted[sSubmitCount % 8] = pList;  // the last eight (lastList)
         sSubmitCount++;
     }
 
@@ -226,6 +249,7 @@ int main() {
     expect(Frame::camera(cView, 1) != Frame::camera(cView, 2), "another role is another camera");
     expect(Frame::camera(cOtherView, 1) != Frame::camera(cView, 1), "another view is another camera");
     Frame::cameraCut(7);
+    Frame::worldSteps(41);
     Frame::show();
     Frame::end();
 
@@ -250,6 +274,7 @@ int main() {
     expect(cat0 == 2 && cat1 == 2 && cat2 == 3, "each item's category by its run");
     expect(pFirst->camera_count == 3, "three cameras");
     expect(pFirst->camera_epoch == 7, "the cuts so far on the list");
+    expect(pFirst->world_steps == 41, "the world's steps on the list");
 
     // Frame memory: aligned as asked; a block past a page gets one of its own.
     Frame::begin();
@@ -367,6 +392,90 @@ int main() {
     expect(sLastItemCount == 100000 && sLastItemMesh == 63, "a trimmed list grows again");
     sReleaseAtOnce = false;
 
+    // DUO1/F-034: a renderer holding more lists takes no more of the heap than each one's own record (8 KB): its lists of
+    // 4 KB and more lie in the span with its pages. Let go of and idle, they go back, and the next lists take the same
+    // addresses. In the heap those lists were 1,085 KB for these 24.
+    {
+        NebulaFrameList* held[24] = {};
+        const auto holdLists = [&held](u32 mesh) {
+            for (u32 l = 0; l < 24; l++) {
+                Frame::begin();
+                for (u32 i = 0; i < 40; i++) {
+                    Frame::addItem().mesh = mesh + l * 40 + i;
+                }
+                static_cast< u8* >(Frame::arena(16, 16))[0] = 1;
+                Frame::end();
+                held[l] = lastList();
+            }
+            for (u32 l = 0; l < 24; l++) {
+                bool kept = held[l]->item_count == 40 && inSpan(held[l]->items);
+                for (u32 i = 0; kept && i < 40; i++) {
+                    kept = held[l]->items[i].mesh == mesh + l * 40 + i;
+                }
+                expect(kept, "a held list's own 40 items, in the span");
+            }
+        };
+        const auto settle = [] {
+            sReleaseAtOnce = true;
+            for (u32 f = 0; f < 1300; f++) {
+                Frame::begin();
+                Frame::addItem().mesh = 72;
+                Frame::end();
+            }
+            sReleaseAtOnce = false;
+        };
+        const auto letGo = [&held, &settle] {
+            for (NebulaFrameList*& rHeld : held) {  // each once: settled, its record is the heap's again
+                if (rHeld != nullptr) {
+                    rHeld->released = 1;
+                    rHeld = nullptr;
+                }
+            }
+            settle();
+        };
+        for (NebulaFrameList* const p : sSubmitted) {  // whatever the tests above still held
+            p->released = 1;
+        }
+        settle();
+        const u64 heapBefore = sHeapLive;
+        const u64 heapMost = heapBefore + 24u * (12u << 10);
+        const u64 committedBefore = sCommitted;
+        holdLists(1000);
+        const u64 committedHeld = sCommitted;
+        expect(sHeapLive < heapMost, "24 lists held: the heap holds no more than a record for each (DUO1/F-034)");
+        expect(committedHeld > committedBefore + (24u << 14), "their lists and pages committed in the span");
+        u8* const pHighest = sHighest;
+        letGo();
+        // A run of each small class may stay for the next block of it.
+        const u64 committedMost = committedBefore + 4u * (256u << 10);
+        expect(committedHeld > committedMost, "what the lists held is more than what may stay");
+        expect(sCommitted <= committedMost, "let go of and idle, they go back to the host");
+        holdLists(5000);
+        expect(sHighest == pHighest, "the next lists take the same addresses");
+        expect(sHeapLive < heapMost, "and again no more than that");
+        letGo();
+        for (u32 round = 0; round < 6; round++) {
+            holdLists(9000 + round);
+            letGo();
+        }
+        expect(sHighest == pHighest && sHeapLive < heapMost, "nor does holding and letting go over and over");
+        expect(sCommitted <= committedMost, "and it goes back every time");
+        // One more list held each round, so runs are made at every place among the 64 KB pages.
+        for (u32 count = 1; count <= 24; count++) {
+            for (u32 l = 0; l < count; l++) {
+                Frame::begin();
+                for (u32 i = 0; i < 40u * count; i++) {
+                    Frame::addItem().mesh = i;
+                }
+                static_cast< u8* >(Frame::arena(60u << 10, 16))[0] = 1;
+                Frame::end();
+                held[l] = lastList();
+            }
+            letGo();
+        }
+        expect(sCommitted <= committedMost, "nor is any kept however many lists of whatever length there were");
+    }
+
     // A test's setting of the switch (FRAME-MODEL 2.7.3, set after begin) is the list's; the next list starts from main's
     // defaults again. No group is switched now (R3.13), so the setting is a set of bits no group reads.
     Frame::begin();
@@ -378,6 +487,86 @@ int main() {
     expect(Frame::paths().mNew == RenderPath::defaultNew(), "the next list by main's defaults");
     Frame::addItem().mesh = 42;
     Frame::end();
+
+    // The world step's bodies in the water (RB-04): the next list carries a copy, the one after none; past the most, the
+    // nearest NEBULA_WATER_CONTACTS_MOST.
+    {
+        NebulaWaterContact contacts[NEBULA_WATER_CONTACTS_MOST + 3] = {};
+        for (u32 i = 0; i < NEBULA_WATER_CONTACTS_MOST + 3; i++) {
+            contacts[i].now[1] = static_cast< float >(i);
+            contacts[i].radius = 40.0f;
+        }
+        Frame::setWaterContacts(contacts, 2);
+        contacts[0].now[1] = -1.0f;  // the caller's buffer is its own again
+        Frame::begin();
+        Frame::addItem().mesh = 43;
+        Frame::end();
+        const NebulaFrameList* pList = lastList();
+        expect(pList->water_contact_count == 2 && pList->water_contacts != contacts && pList->water_contacts[0].now[1] == 0.0f &&
+                   pList->water_contacts[1].now[1] == 1.0f && pList->water_contacts[1].radius == 40.0f,
+               "a step's bodies in the water reach the next list, copied");
+        // The renderer reads a list after the game's next step: the list keeps its own bodies.
+        NebulaWaterContact moved[1] = {};
+        moved[0].now[1] = 99.0f;
+        Frame::setWaterContacts(moved, 1);
+        expect(pList->water_contacts[0].now[1] == 0.0f, "a list keeps its bodies when the next step's are set");
+        Frame::setWaterContacts(moved, 0);
+        Frame::begin();
+        Frame::addItem().mesh = 44;
+        Frame::end();
+        expect(lastList()->water_contact_count == 0, "a list after it has none (the world did not step)");
+        Frame::setWaterContacts(contacts, NEBULA_WATER_CONTACTS_MOST + 3);
+        Frame::begin();
+        Frame::addItem().mesh = 45;
+        Frame::end();
+        expect(lastList()->water_contact_count == NEBULA_WATER_CONTACTS_MOST, "at most NEBULA_WATER_CONTACTS_MOST bodies");
+    }
+
+    // The stage's zones (RB-28): set once the scenario is chosen, carried by every list until the stage ends.
+    {
+        static NebulaZoneLayers zones[NEBULA_ZONES_MOST + 2] = {};
+        for (u32 i = 0; i < NEBULA_ZONES_MOST + 2; i++) {
+            zones[i].zone_hash = 1000u + i;
+            zones[i].layers = 1u | (2u << i % 16u);
+            zones[i].zone_id = static_cast< s32 >(i);
+            zones[i].placement[0][3] = static_cast< float >(i) * 10.0f;
+        }
+        Frame::begin();
+        Frame::addItem().mesh = 46;
+        Frame::end();
+        const NebulaFrameList* pBefore = lastList();
+        expect(pBefore->zone_count == 0 && pBefore->scenario == 0, "no zones before a stage sets them");
+        Frame::setZones(zones, 2, 3);
+        zones[1].layers = 0;  // the caller's array is its own again
+        Frame::begin();
+        Frame::addItem().mesh = 47;
+        Frame::end();
+        const NebulaFrameList* pFirst = lastList();
+        expect(pFirst->zone_count == 2 && pFirst->zones != zones && pFirst->scenario == 3 && pFirst->zones[1].zone_hash == 1001u &&
+                   pFirst->zones[1].layers == (1u | 4u) && pFirst->zones[1].placement[0][3] == 10.0f,
+               "the zones reach the next list, copied, with the scenario");
+        const u32 stamp = pFirst->zones_stamp;
+        expect(stamp != pBefore->zones_stamp, "the stamp moves when the zones are set");
+        Frame::begin();
+        Frame::addItem().mesh = 48;
+        Frame::end();
+        expect(lastList()->zone_count == 2 && lastList()->zones_stamp == stamp && lastList()->zones[0].zone_hash == 1000u,
+               "a later list carries the same zones and stamp (they last the stage)");
+        const NebulaZoneLayers* pKept = pFirst->zones;
+        Frame::setZones(zones + 5, 1, 4);
+        expect(pKept[0].zone_hash == 1000u, "a list keeps its zones when new ones are set");
+        Frame::setZones(nullptr, 0, 0);
+        Frame::begin();
+        Frame::addItem().mesh = 49;
+        Frame::end();
+        expect(lastList()->zone_count == 0 && lastList()->scenario == 0 && lastList()->zones_stamp != stamp, "none once the stage ends");
+        Frame::setZones(zones, NEBULA_ZONES_MOST + 2, 1);
+        Frame::begin();
+        Frame::addItem().mesh = 50;
+        Frame::end();
+        expect(lastList()->zone_count == NEBULA_ZONES_MOST, "at most NEBULA_ZONES_MOST zones");
+        Frame::setZones(nullptr, 0, 0);
+    }
 
     // Pipelines.bin: whole; then claiming more records than it holds, cut inside a record and inside an input, and
     // claiming more inputs than are left. Each registers the whole records only and reads nothing past the end.

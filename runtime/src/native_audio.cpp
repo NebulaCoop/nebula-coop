@@ -5,6 +5,7 @@
 #include "galaxy/launch_args.h"
 
 #include "galaxy/audio_device.h"
+#include "galaxy/audio_kernels.h"
 #include "galaxy/audio_mixer.h"
 #include "galaxy/audio_pacing.h"
 #include "galaxy/benchmark_cover.h"
@@ -104,26 +105,30 @@ std::unique_ptr<AudioDevice> open_null_audio_device(std::uint32_t rate) {
 }
 
 struct NativeGameAudio::State {
-    std::unique_ptr<AudioDevice> device;
+    // The device, set once at the setup and never cleared: its render calls go on until its destructor returns, and by then
+    // `owned` holds nothing (a unique_ptr's reset clears it before it deletes).
+    AudioDevice* device{};
+    std::unique_ptr<AudioDevice> owned;
     std::unique_ptr<galaxy::audio::AudioMixer> mixer;
     float master{1.0f};
     bool master_started{};
     // 1 while heard, 0 while the window is in the background with focus_loss=mute; ramped across a frame on a change.
-    float audible{1.0f};
-    std::vector<float> speaker_frame;  // the remote speaker's frame on its own, while `audible` ramps
+    std::vector<float> speaker_frame;  // the remote speaker's frame on its own, while the master ramps
     std::vector<float> mods;           // the mods' voices and streams (luma_audio::mix), before the master
     // The frames made and not yet pulled, in the form they were made in, and their placing on the device's speakers
     // (speaker_law.h); the device's thread only.
     galaxy::audio::SpeakerStage stage;
     std::vector<float> front;  // a frame's left and right, then its center and rear (placed), on their way to the stage
     std::vector<float> apart;
+    std::vector<float> low_frequency;  // the Native profile's subwoofer feed (placed), on its way to the stage
     std::function<void()> tick;
     std::atomic<bool> running{false};
     bool started{};
     std::uint64_t output_changes_told{};  // the output's report last said (take_output_note)
+    OutputReport output_told{};
+    std::uint64_t restarts_told{};
+    std::chrono::steady_clock::time_point restarts_due{}, underruns_due{};  // when a count alone may be said again
 
-    // The device first: its render calls read everything here, and its destructor returns only when none runs.
-    ~State() { device.reset(); }
 
     void render(float* out, std::uint32_t frames, std::uint32_t rate) {
         const std::span<const Speaker> speakers = device->speakers();
@@ -131,7 +136,7 @@ struct NativeGameAudio::State {
         // speaker it has (the law, points 2 and 10).
         const std::uint8_t reported = device->reported();
         galaxy::audio::publish_device_speakers(reported);
-        const galaxy::SpeakerChoice choice = galaxy::get_runtime_settings().audio.speakers;
+        const galaxy::SpeakerChoice choice = galaxy::get_sound_settings().audio.speakers;
         device->set_all_speakers(galaxy::audio::resolve_speakers(choice, reported).placed());
         // What waits was made at another rate: it is dropped, and the next frames fade in.
         if (mixer->rate() != rate) {
@@ -148,15 +153,17 @@ struct NativeGameAudio::State {
                 return stage.waiting() > before;
             },
             [this](const galaxy::audio::PlayedLayout& played) { mixer->set_layout(played.placed(), played.rear()); });
-        // What the mixer made and has not been played: what waits here, what just went out and what the device holds. A
-        // movie's picture follows this.
-        const std::uint64_t unplayed = stage.waiting() + frames + device->queued_frames();
+        // What the mixer made and has not been played: what waits here, what waits in the limiter's lookahead, what just
+        // went out and what the device holds. A movie's picture follows this.
+        const std::uint64_t unplayed = stage.waiting() + stage.latency() + frames + device->queued_frames();
         mixer->movie().set_unplayed(unplayed, rate);
     }
 };
 
 NativeGameAudio::NativeGameAudio() : state_(std::make_unique<State>()) {}
-NativeGameAudio::~NativeGameAudio() = default;
+// The device first, while state_ is still held: its render calls read everything there and make the game's frames through
+// this object, and its destructor returns only when none runs.
+NativeGameAudio::~NativeGameAudio() { state_->owned.reset(); }
 
 void NativeGameAudio::setup(NebulaVoice* voices, std::uint32_t count, const NebulaEffectLine* effects,
                             bool device) {
@@ -164,19 +171,20 @@ void NativeGameAudio::setup(NebulaVoice* voices, std::uint32_t count, const Nebu
     std::uint32_t rate = 48000u;
     if (device) {
         // An extension's NEBULA_EXT_NO_SOUND_DEVICE: the clock pulls, nothing reaches a device.
-        s.device = (galaxy::extensions::flags() & NEBULA_EXT_NO_SOUND_DEVICE) != 0u ? open_null_audio_device(rate)
-                                                                                    : open_audio_device();
+        s.owned = (galaxy::extensions::flags() & NEBULA_EXT_NO_SOUND_DEVICE) != 0u ? open_null_audio_device(rate)
+                                                                                   : open_audio_device();
+        s.device = s.owned.get();
         rate = s.device->rate();
     }
     if (s.device != nullptr) {
         const std::uint8_t reported = s.device->reported();
         galaxy::audio::publish_device_speakers(reported);
         s.device->set_all_speakers(
-            galaxy::audio::resolve_speakers(galaxy::get_runtime_settings().audio.speakers, reported).placed());
+            galaxy::audio::resolve_speakers(galaxy::get_sound_settings().audio.speakers, reported).placed());
     }
     s.mixer = std::make_unique<galaxy::audio::AudioMixer>(rate);
     s.mixer->setup(voices, count, effects);
-    const galaxy::RuntimeAudioSettings audio = galaxy::get_runtime_settings().audio;
+    const galaxy::RuntimeAudioSettings audio = galaxy::get_sound_settings().audio;
     s.mixer->set_category_gains({1.0f, audio.music, audio.voice, audio.sfx, audio.ambience, audio.cutscene});
 }
 
@@ -215,7 +223,10 @@ void NativeGameAudio::frame() {
     State& s = *state_;
     const std::span<const float> samples = s.mixer->end_frame();
     const std::span<const float> apart = s.mixer->surround();
-    const galaxy::RuntimeAudioSettings audio = galaxy::get_runtime_settings().audio;
+    const std::span<const float> low_frequency = s.mixer->low_frequency();
+    // The player's sound profile (audio_dsp.h), taken between frames: the next frame is mixed in it.
+    s.mixer->set_dsp(galaxy::audio::dsp_settings());
+    const galaxy::RuntimeAudioSettings audio = galaxy::get_sound_settings().audio;
     // A mod's music (audio.music) fades the game's own out and back.
     s.mixer->set_category_gains({1.0f, audio.music * galaxy::luma_audio::game_music_share(), audio.voice, audio.sfx, audio.ambience, audio.cutscene});
     // Muted in the background: the mix goes on at full pace and the master ramps to silence, so nothing clicks. Under
@@ -225,9 +236,6 @@ void NativeGameAudio::frame() {
     const float start = s.master_started ? s.master : target;
     s.master_started = true;
     s.master = target;
-    const float audible = muted ? 0.0f : 1.0f;
-    const float audible_start = s.audible;
-    s.audible = audible;
     const std::size_t frames = samples.size() / 2u;
     if (frames == 0u) {
         return;
@@ -253,16 +261,23 @@ void NativeGameAudio::frame() {
             }
         }
     }
-    // The remote speaker is summed after the master, so the mute fades it on its own; silent, it stops listening and
-    // drops what arrived meanwhile.
+    s.low_frequency.resize(low_frequency.size() == frames ? frames : 0u);
+    for (std::size_t i = 0; i < s.low_frequency.size(); ++i) {
+        const float gain = start + (target - start) * static_cast<float>(i + 1u) / static_cast<float>(frames);
+        s.low_frequency[i] = low_frequency[i] * gain;
+    }
+    // The remote speaker has no bus in the mix: the master volume (the mute and the benchmark's cover with it) is applied to it
+    // here, up to 1. Silent, it stops listening and drops what arrived meanwhile.
+    const float speaker_target = std::min(target, 1.0f);
+    const float speaker_start = std::min(start, 1.0f);
     galaxy::input::speaker::Speaker& speaker = galaxy::input::speaker::game_speaker();
-    if (audible_start == audible) {
-        speaker.mix(out, s.mixer->rate(), audible > 0.0f ? audio.wiimote_speaker : 0.0f);
+    if (speaker_start == speaker_target) {
+        speaker.mix(out, s.mixer->rate(), audio.wiimote_speaker * speaker_target);
     } else {
         s.speaker_frame.assign(frames * 2u, 0.0f);
         speaker.mix(s.speaker_frame, s.mixer->rate(), audio.wiimote_speaker);
         for (std::size_t i = 0; i < frames; ++i) {
-            const float gain = audible_start + (audible - audible_start) * static_cast<float>(i + 1u) / static_cast<float>(frames);
+            const float gain = speaker_start + (speaker_target - speaker_start) * static_cast<float>(i + 1u) / static_cast<float>(frames);
             out[i * 2u] += s.speaker_frame[i * 2u] * gain;
             out[i * 2u + 1u] += s.speaker_frame[i * 2u + 1u] * gain;
         }
@@ -271,11 +286,11 @@ void NativeGameAudio::frame() {
     const galaxy::audio::PlayedLayout form =
         s.device != nullptr ? s.stage.form() : galaxy::audio::resolve_speakers(audio.speakers, galaxy::audio::kSpeakersFront);
     if (form.two == galaxy::audio::TwoChannel::Mono) {
-        for (std::size_t i = 0; i < frames; ++i) {
-            const float both = 0.5f * (out[i * 2u] + out[i * 2u + 1u]);
-            out[i * 2u] = both;
-            out[i * 2u + 1u] = both;
-        }
+        galaxy::audio::fold_to_mono(out, {});
+    }
+    // MONO SOUND (accessibility): on any speakers or headphones, the remote speaker's and the mods' sound with the rest.
+    if (galaxy::get_sound_settings().mono_audio) {
+        galaxy::audio::fold_to_mono(out, s.apart);
     }
     galaxy::luma_audio::tap_output(out.data(), frames, s.mixer->rate());  // what the player hears, to mods' taps
     const bool trace_first = ::galaxy::diagnosing(::galaxy::kDiagnoseFileReads);
@@ -287,12 +302,10 @@ void NativeGameAudio::frame() {
     if (galaxy::extensions::hears_sound()) {
         galaxy::extensions::sound(out.data(), static_cast<std::uint32_t>(frames), 2u, s.mixer->rate());
     }
-    for (float& value : out) {
-        value = std::clamp(value, -1.0f, 1.0f);
-    }
-    // Without a device nothing pulls: the frame goes no further than the extensions.
+    // AD2/AU7: no clip here. The stage's true-peak limiter, on the device's speakers as placed, keeps the sound under
+    // -1 dBTP without clipping it (audio_limiter.h). Without a device nothing pulls: the frame goes no further than the extensions.
     if (s.device != nullptr) {
-        s.stage.push(out, s.apart);
+        s.stage.push(out, s.apart, s.low_frequency);
     }
 }
 
@@ -362,10 +375,11 @@ std::string NativeGameAudio::stats_line() const {
          << " oscillators=" << s.oscillator_renders << " noise=" << s.noise_renders << " fir=" << s.fir_renders
          << " iir=" << s.iir_renders << " panner=" << s.panner_renders << " effect-subframes=" << s.effect_subframes
          << " stream-frames=" << s.stream_frames << " unresolved=" << s.unresolved_reads
-         << " mix-ms=" << s.mix_ns / 1000000u;
+         << " mix-ms=" << s.mix_ns / 1000000u << " mix-most-us=" << s.mix_most_ns / 1000u << " late-mixes=" << s.late_mixes;
     if (state_->device != nullptr) {
         const OutputReport output = state_->device->report();
-        line << " fill=" << output.fill_frames << " underruns=" << output.underruns;
+        line << " fill=" << output.fill_frames << " underruns=" << output.underruns << " low=" << output.low_frames
+             << " refused=" << output.refused;
     }
     return line.str();
 }
@@ -375,15 +389,37 @@ std::string NativeGameAudio::take_output_note() {
     if (s.device == nullptr) {
         return {};
     }
+    // A count that only grows (a voice's filter started again, or the output ran dry with nothing else changed) is said
+    // once a minute at most: a player's log shows it, and a machine that keeps failing does not fill the log.
+    const auto now = std::chrono::steady_clock::now();
+    const std::uint64_t restarts = s.mixer != nullptr ? s.mixer->filter_restarts() : 0u;
+    std::ostringstream line;
+    if (restarts != s.restarts_told && now >= s.restarts_due) {
+        s.restarts_told = restarts;
+        s.restarts_due = now + std::chrono::minutes(1);
+        line << "voice filters gave a value that was not a number and started again, " << restarts << " times so far";
+        return line.str();
+    }
     const OutputReport output = s.device->report();
     if (output.changes == s.output_changes_told) {
         return {};
     }
+    const OutputReport& told = s.output_told;
+    const bool only_dry = output.underruns != told.underruns && output.rate == told.rate && output.channels == told.channels &&
+                          output.buffer_frames == told.buffer_frames && output.period_frames == told.period_frames &&
+                          output.fill_frames == told.fill_frames && output.refused == told.refused;
+    if (only_dry && now < s.underruns_due) {
+        return {};
+    }
     s.output_changes_told = output.changes;
-    std::ostringstream line;
+    s.output_told = output;
+    s.underruns_due = now + std::chrono::minutes(1);
     line << "output " << output.rate << " Hz, " << output.channels << " channels, buffer " << output.buffer_frames
          << ", period " << output.period_frames << ", fill " << output.fill_frames << " frames, under-runs "
          << output.underruns;
+    if (output.refused != 0u) {
+        line << ", writes refused " << output.refused;
+    }
     return line.str();
 }
 

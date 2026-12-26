@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Save import and export in the game, on every platform: a save from anywhere read, checked and placed where the game
 // reads it, and the save folder written to one zip that this import reads back.
@@ -51,6 +52,7 @@ enum class Error : std::int32_t {
     kTooLarge,      // a file, an entry or the source past its bound
     kNoSaves,       // a zip or folder without a Super Mario Galaxy save; export: no save to export
     kIo,            // the file system refused a read, write or move
+    kNewerHere,     // import: the save it would replace is a newer Nebula's, which is never moved away
 };
 
 // What a source is, as read.
@@ -111,6 +113,11 @@ struct ImportPlan {
 // holds no Nebula.sav, .1 or .2; empty otherwise. The file is left where it is, as it was (its backup is itself): the
 // game converts it once (nebula_save_import_start) and writes Nebula.sav, after which this finds none.
 [[nodiscard]] std::vector<std::byte> left_console_save(const std::filesystem::path& save_root, std::string_view code) noexcept;
+// A folder of saves copied whole or not at all: the copy is made beside `to` and takes its name only when every file is in it. A folder
+// already at `to` becomes `before` (one there goes); with an empty `before` `to` must not be there. False: nothing at `to` changed. A copy
+// cut off between its last two steps leaves `to` gone and the old one at `before`: asked again, it keeps that one.
+[[nodiscard]] bool copy_folder_whole(const std::filesystem::path& from, const std::filesystem::path& to,
+                                     const std::filesystem::path& before) noexcept;
 // A mod's save folder made from the player's (the host's clone): the NAND layout folder of `code` copied from
 // `from_root` to `to_root` when it holds a GameData.bin (files already there kept), so the clone's start converts it as
 // the player's would.
@@ -125,6 +132,8 @@ void copy_left_console_save(const std::filesystem::path& from_root, const std::f
 
 // Whether committing `plan` replaces a save the save root holds (ask the player first).
 [[nodiscard]] bool replaces_saves(const ImportPlan& plan, const std::filesystem::path& save_root) noexcept;
+// Whether it would move away a save a newer Nebula wrote: commit_import refuses that (kNewerHere), so say so at once.
+[[nodiscard]] bool newer_save_in_place(const ImportPlan& plan, const std::filesystem::path& save_root) noexcept;
 
 // Whether `source`, read as `plan`, is a save, so that a file dropped on the window or opened with the game goes to the
 // save import rather than the mod or Mii import: a file named GameData.bin or Nebula.sav, a file of a save's own form
@@ -145,8 +154,9 @@ struct ImportResult {
 
 // At the start, before the game reads its save: an import that stopped half way (its journal is still there: the
 // process ended, the power went) is undone, the replaced files put back and the new ones and the import's folders
-// removed. Returns what it did, for the log; empty when there was no journal.
-[[nodiscard]] std::string recover_import(const std::filesystem::path& save_root) noexcept;
+// removed. Returns what it did, for the log; empty when there was no journal. `unfinished` (when given): the journal is
+// still there, so the saves are half changed: nothing of them is read, written or exported until a later call undoes it.
+[[nodiscard]] std::string recover_import(const std::filesystem::path& save_root, bool* unfinished = nullptr) noexcept;
 
 // The install's achievements and stats as their files hold them (achievements::text, stats::text); an export carries
 // them as nebula-achievements.ini and nebula-stats.ini, an empty one left out.
@@ -173,7 +183,9 @@ struct ExportResult {
 
 // The running game's save root and release ("RMGE"), for the settings' SAVES rows: the host sets them once the disc
 // is open. Empty before, and in a run without a save folder.
-void set_game_saves(const std::filesystem::path& save_root, std::string_view code);
+// `of_mod`: the root is a mod's own save folder (the game plays that save, so export and import act on it alone).
+void set_game_saves(const std::filesystem::path& save_root, std::string_view code, bool of_mod = false);
+[[nodiscard]] bool game_saves_of_mod();
 [[nodiscard]] std::filesystem::path game_save_root();
 [[nodiscard]] std::string game_code();
 
@@ -225,6 +237,8 @@ void set_commit_fault(int step) noexcept;
 // Tests: commit_import stops at its `step`th move as if the process ended there (0: never): nothing is undone and its
 // journal stays.
 void set_commit_crash(int step) noexcept;
+// Tests: the `look`th time recover_import asks whether a file is there, the file system gives no answer (0: never).
+void set_status_fault(int look) noexcept;
 // Tests: an import's journal cannot be removed (as when another program holds it open).
 void set_journal_stays(bool stays) noexcept;
 

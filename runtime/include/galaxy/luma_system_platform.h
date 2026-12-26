@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // LumaCore's system services, host side (docs/modding/reference/services/system.md): the tables `system`, `system.clipboard` and
 // `system.links` (luma_system.cpp) and what a platform layer gives them (section 7). The platform layer is a table the
@@ -7,6 +8,8 @@
 
 #include <luma_service_provider.h>
 #include <luma_system.h>
+
+#include "galaxy/ui/safe_area.h"
 
 #include <cstdint>
 #include <functional>
@@ -64,6 +67,10 @@ void apple_window_changed(void* window) noexcept;
 void display_changed(const LumaSystemDisplay& now) noexcept;
 // The last snapshot (zero before the first). Any thread.
 [[nodiscard]] LumaSystemDisplay current_display() noexcept;
+// The display's cutouts in the window's pixels, from a platform that knows where they stand (Android), whenever they change; none anywhere
+// else. corner_insets: what the game's corner displays keep clear of (ui::corner_insets), in pixels too. Any thread.
+void set_cutouts(std::span<const ui::Cutout> cutouts) noexcept;
+[[nodiscard]] ui::SafeInsets corner_insets() noexcept;
 // The renderer, once its device is made (render_config's record_render_adapter): LumaSystemRenderer and the device's
 // name.
 void set_renderer(std::uint32_t renderer, std::string_view gpu) noexcept;

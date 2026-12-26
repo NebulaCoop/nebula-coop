@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Mod import (mod_import.h): libarchive (third_party/archive) reads the archives.
 
@@ -7,6 +8,7 @@
 #include "galaxy/path_text.h"
 
 #include "galaxy/mod_import.h"
+#include "galaxy/mod_archive_formats.h"
 
 #include "galaxy/luma.h"
 #include "galaxy/mods.h"
@@ -26,6 +28,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <system_error>
@@ -34,12 +37,17 @@
 #include <shellapi.h>
 #else
 #include <cerrno>
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
 #endif
 
 namespace galaxy::mods {
 namespace fs = std::filesystem;
+
+namespace detail {
+void (*g_import_file_closed)(const std::filesystem::path& file) = nullptr;
+}
 
 namespace {
 
@@ -61,9 +69,6 @@ fs::path from_utf8(const std::string& text) {
 
 // A folder name from a file or folder name: no characters a file system refuses, no trailing dots or spaces.
 std::string folder_name(std::string name) {
-    for (const char* suffix : {".tar"}) {
-        if (lower(name).ends_with(suffix)) name.resize(name.size() - std::strlen(suffix));
-    }
     std::string out;
     for (const char c : name) {
         const auto u = static_cast<unsigned char>(c);
@@ -104,22 +109,145 @@ std::uint64_t import_room(const fs::path& staging) {
     return std::min(kImportByteLimit, space.available > kFreeReserve ? space.available - kFreeReserve : 0u);
 }
 
-// An entry's path inside the staging folder; empty when it would leave it (absolute, a drive, `..`) or is clutter.
-fs::path safe_relative(std::string name) {
+// An entry's path inside the staging folder; empty when it would leave it (absolute, a drive, `..`), names nothing, or is
+// clutter. `harmless` (optional): whether an empty answer is one of the last two.
+fs::path safe_relative(std::string name, bool* harmless = nullptr) {
+    if (harmless != nullptr) *harmless = false;
     std::replace(name.begin(), name.end(), '\\', '/');
     if (name.empty() || name.front() == '/') return {};
     fs::path out;
+    bool clutter = false;
     std::size_t at = 0;
     while (at <= name.size()) {
         const std::size_t slash = std::min(name.find('/', at), name.size());
         const std::string part = name.substr(at, slash - at);
         at = slash + 1u;
         if (part.empty() || part == ".") continue;
-        if (!safe_path_part(part) || system_clutter(part)) return {};
+        if (!safe_path_part(part)) return {};
+        clutter = clutter || system_clutter(part);
         out /= from_utf8(part);
     }
-    return out;
+    if (harmless != nullptr) *harmless = clutter || out.empty();
+    return clutter ? fs::path() : out;
 }
+
+// An entry's name fit to show: control characters as '?', at most 120 bytes, cut between characters.
+std::string shown_name(std::string name) {
+    for (char& c : name) {
+        if (static_cast<unsigned char>(c) < 0x20u || c == '\x7f') c = '?';
+    }
+    if (name.size() > 120u) {
+        std::size_t end = 120u;
+        while (end > 0u && (static_cast<unsigned char>(name[end]) & 0xC0u) == 0x80u) --end;
+        name.resize(end);
+        name += "...";
+    }
+    return name;
+}
+
+// A file an import wrote, closed: what the disk holds is what was written. The last of a stream's bytes reach the system
+// at its close, so a disk that ran full shows there or in the file's size, never in the writes before it (M-18).
+bool whole_after_close(std::ofstream& out, const fs::path& file, std::uint64_t written) {
+    out.close();
+    if (out.fail()) return false;
+    if (detail::g_import_file_closed != nullptr) detail::g_import_file_closed(file);
+    std::error_code error;
+    const std::uintmax_t size = fs::file_size(file, error);
+    return !error && size == written;
+}
+
+#if defined(_WIN32)
+
+// Every file under `root` written to the disk itself: each one's data handed to it, then one flush of the disk's own
+// cache with the last (NtFlushBuffersFileEx with FLUSH_FLAGS_NO_SYNC, which a texture pack of a hundred thousand files
+// needs: a full flush for each would take minutes). False when one could not be written.
+bool on_the_disk(const fs::path& root) {
+    struct StatusBlock {
+        void* status;
+        ULONG_PTR information;
+    };
+    using FlushEx = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, StatusBlock*);
+    constexpr ULONG kNoSync = 2u;
+    static const FlushEx flush_ex = [] {
+        const HMODULE system = GetModuleHandleW(L"ntdll.dll");
+        return system == nullptr ? nullptr
+                                 : reinterpret_cast<FlushEx>(reinterpret_cast<void*>(GetProcAddress(system, "NtFlushBuffersFileEx")));
+    }();
+    const auto flush = [&](const fs::path& file, bool disk) {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        // A program that looks at new files (a virus check) may hold one for a moment.
+        for (int tries = 0; tries < 20; ++tries) {
+            handle = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+            Sleep(25);
+        }
+        if (handle == INVALID_HANDLE_VALUE) {
+            // A file copied with its read-only mark takes no write handle; its size was compared.
+            const DWORD attributes = GetFileAttributesW(file.c_str());
+            return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0u;
+        }
+        bool done = false;
+        if (!disk && flush_ex != nullptr) {
+            StatusBlock block{};
+            done = flush_ex(handle, kNoSync, nullptr, 0u, &block) >= 0;
+        }
+        done = done || FlushFileBuffers(handle) != FALSE;
+        CloseHandle(handle);
+        return done;
+    };
+    std::error_code error;
+    fs::path last;
+    for (auto it = fs::recursive_directory_iterator(root, error); !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+        std::error_code kind;
+        if (!it->is_regular_file(kind)) continue;
+        if (!last.empty() && !flush(last, false)) return false;
+        last = it->path();
+    }
+    return !error && (last.empty() || flush(last, true));
+}
+
+// Windows keeps a folder's names in its file system's own log: nothing to ask for.
+void names_on_the_disk(const fs::path&) {}
+
+#else
+
+bool flush_path(const fs::path& path, bool folder) {
+    const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (folder ? O_DIRECTORY : 0));
+    if (file < 0) return false;
+    const bool done = ::fsync(file) == 0 || (folder && (errno == EINVAL || errno == ENOTSUP));
+    ::close(file);
+    return done;
+}
+
+bool on_the_disk(const fs::path& root) {
+#if defined(__linux__) && (!defined(__ANDROID__) || __ANDROID_API__ >= 28)
+    // The file system as a whole, once: a texture pack may hold a hundred thousand files. (Android has syncfs from
+    // API 28; a build for an older one flushes each file, below.)
+    const int folder = ::open(root.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+    if (folder < 0) return false;
+    const bool done = ::syncfs(folder) == 0;
+    ::close(folder);
+    return done;
+#else
+    std::error_code error;
+    for (auto it = fs::recursive_directory_iterator(root, error); !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+        std::error_code kind;
+        const bool folder = it->is_directory(kind);
+        if ((folder || it->is_regular_file(kind)) && !flush_path(it->path(), folder)) return false;
+    }
+    return !error && flush_path(root, true);
+#endif
+}
+
+// A rename in `folder` kept across a power cut.
+void names_on_the_disk(const fs::path& folder) {
+    (void)flush_path(folder, true);
+}
+
+#endif
+
+constexpr const char* kDiskRefused = "CANNOT WRITE THE MOD TO THE DISK. IS THE DISK FULL?";
 
 unsigned long long process_id() {
 #if defined(_WIN32)
@@ -153,6 +281,19 @@ fs::path staging_folder(const fs::path& mods_folder, const std::string& id) {
 // Where an update waits while its mod's folder is in use.
 fs::path pending_folder(const fs::path& mods_folder, const std::string& id) {
     return mods_folder / from_utf8(".update-" + id);
+}
+
+// The start's check kept its report of each mod's files as they were (mod_log.cpp): gone with them, so the next import meets
+// the files there are now. `id`: a mod's, or a pack's with its members ("<id>+").
+void forget_checks(const fs::path& mods_folder, const std::string& id) {
+    const fs::path kept = mods_folder / ".cooked" / "validate";
+    std::error_code error;
+    std::vector<fs::path> old;
+    for (auto it = fs::directory_iterator(kept, error); !error && it != fs::directory_iterator(); it.increment(error)) {
+        const std::string name = utf8(it->path().filename());
+        if (name == id + ".kept" || name == id + ".check" || name.starts_with(id + "+")) old.push_back(it->path());
+    }
+    for (const fs::path& file : old) fs::remove(file, error);
 }
 
 // Notes that may sit beside an archive's one top folder (it is still the mod's folder).
@@ -315,24 +456,41 @@ struct Writer {
     [[nodiscard]] bool cancelled() const { return cancel != nullptr && cancel->load(std::memory_order_relaxed); }
 };
 
-// One archive into `writer.staging`; false with `message` on a failure.
-bool extract_archive(const fs::path& source, Writer& writer, ImportResult& result) {
-    archive* reader = archive_read_new();
-    archive_read_support_filter_all(reader);
-    archive_read_support_format_all(reader);
-    struct Close {
-        archive* a;
-        ~Close() { archive_read_free(a); }
-    } close{reader};
+struct ArchiveClose {
+    void operator()(archive* a) const { archive_read_free(a); }
+};
+using ArchiveReader = std::unique_ptr<archive, ArchiveClose>;
+
+// A reader on a file from a stranger: the formats the manual names, zip, 7z and rar (mod_archive_formats.h, D-33), and no
+// other format or filter: for one it was built without (bzip2, zstd, lz4, lzop, lrzip, grzip) libarchive starts a program of that
+// name, found beside the game, in the current folder or on PATH, on the file's bytes (D-34). A call that does not answer ARCHIVE_OK is
+// one that would (ARCHIVE_WARN, "using external program"): nothing is opened then. Null when the file does not open; `error` gets
+// libarchive's words.
+ArchiveReader open_archive(const fs::path& source, std::size_t block, std::string* error = nullptr) {
+    ArchiveReader reader(archive_read_new());
+    if (reader == nullptr) return nullptr;
+    archive* const a = reader.get();
+    bool ok = read_mod_archive_formats(a);
 #if defined(_WIN32)
-    const int opened = archive_read_open_filename_w(reader, source.c_str(), 1u << 20);
+    ok = ok && archive_read_open_filename_w(a, source.c_str(), block) == ARCHIVE_OK;
 #else
-    const int opened = archive_read_open_filename(reader, source.c_str(), 1u << 20);
+    ok = ok && archive_read_open_filename(a, source.c_str(), block) == ARCHIVE_OK;
 #endif
-    if (opened != ARCHIVE_OK) {
-        result.message = std::string("CANNOT OPEN THE ARCHIVE: ") + (archive_error_string(reader) ? archive_error_string(reader) : "");
+    if (ok) return reader;
+    if (error != nullptr && archive_error_string(a) != nullptr) *error = archive_error_string(a);
+    return nullptr;
+}
+
+// One archive into `writer.staging`; false with `message` on a failure. An entry whose name would leave the folder, names a
+// device or is a link is never written; it is counted in result.skipped.
+bool extract_archive(const fs::path& source, Writer& writer, ImportResult& result) {
+    std::string refused;
+    const ArchiveReader opened = open_archive(source, 1u << 20, &refused);
+    if (opened == nullptr) {
+        result.message = "CANNOT OPEN THE ARCHIVE: " + refused;
         return false;
     }
+    archive* const reader = opened.get();
     std::error_code error;
     writer.state.total = fs::file_size(source, error);
     const std::uint64_t room = import_room(writer.staging);
@@ -375,11 +533,15 @@ bool extract_archive(const fs::path& source, Writer& writer, ImportResult& resul
             name = narrow;
         }
 #endif
-        const fs::path relative = safe_relative(name);
+        bool harmless = false;
+        const fs::path relative = safe_relative(name, &harmless);
         const auto type = archive_entry_filetype(entry);
+        if (harmless) continue;  // clutter, or the archive's own top folder
         if (relative.empty() || archive_entry_hardlink(entry) != nullptr || type == AE_IFLNK ||
             (type != AE_IFREG && type != AE_IFDIR)) {
-            continue;  // unsafe, clutter or a link: not extracted
+            if (result.skipped_names.size() < kSkippedNamed) result.skipped_names.push_back(shown_name(name));
+            ++result.skipped;
+            continue;
         }
         const fs::path target = writer.staging / relative;
         if (type == AE_IFDIR) {
@@ -398,6 +560,7 @@ bool extract_archive(const fs::path& source, Writer& writer, ImportResult& resul
             return false;
         }
         writer.state.current = utf8(relative);
+        std::uint64_t wrote = 0;
         for (;;) {
             const la_ssize_t read = archive_read_data(reader, buffer.data(), buffer.size());
             if (read == 0) break;
@@ -411,6 +574,7 @@ bool extract_archive(const fs::path& source, Writer& writer, ImportResult& resul
                 result.message = "CANNOT WRITE: " + utf8(relative.filename()) + ". IS THE DISK FULL?";
                 return false;
             }
+            wrote += static_cast<std::uint64_t>(read);
             result.bytes += static_cast<std::uint64_t>(read);
             const auto packed = static_cast<std::uint64_t>(std::max<la_int64_t>(archive_filter_bytes(reader, -1), 0));
             if (result.bytes > kImportByteLimit || (result.bytes > kRatioFree && result.bytes / kRatioMost > packed)) {
@@ -428,9 +592,24 @@ bool extract_archive(const fs::path& source, Writer& writer, ImportResult& resul
                 return false;
             }
         }
+        if (!whole_after_close(out, target, wrote)) {
+            result.message = "CANNOT WRITE: " + utf8(relative.filename()) + ". IS THE DISK FULL?";
+            return false;
+        }
         ++result.files;
     }
     return true;
+}
+
+// The import of a package that holds entries no mod may have: refused, with each of them as a finding when the check did
+// not say it itself (`why` in the rules' words, L102 and L104).
+void refuse_skipped(ImportResult& result, const std::string& file) {
+    result.ok = false;
+    result.refused = true;
+    if (!result.findings.empty() && std::any_of(result.findings.begin(), result.findings.end(), [](const ImportResult::Finding& f) { return f.error; })) return;
+    for (const std::string& name : result.skipped_names) {
+        result.findings.push_back({true, 102u, file, file + " holds " + name + ", a name or a kind no mod may have.", 0u, 0u});
+    }
 }
 
 bool copy_folder(const fs::path& source, Writer& writer, ImportResult& result) {
@@ -467,6 +646,11 @@ bool copy_folder(const fs::path& source, Writer& writer, ImportResult& result) {
             return false;
         }
         const std::uint64_t size = it->file_size(error);
+        if (detail::g_import_file_closed != nullptr) detail::g_import_file_closed(target);
+        if (const std::uintmax_t copied = fs::file_size(target, copy_error); copy_error || copied != size) {
+            result.message = "CANNOT WRITE: " + utf8(relative.filename()) + ". IS THE DISK FULL?";
+            return false;
+        }
         result.bytes += size;
         ++result.files;
         writer.state.done += size;
@@ -537,6 +721,10 @@ ImportResult import_pack(const fs::path& source, const fs::path& mods_folder, co
         return result;
     };
     if (!extract_archive(source, writer, result)) return fail(result.message);
+    if (result.skipped != 0u) {
+        refuse_skipped(result, utf8(source.filename()));
+        return fail("NOT IMPORTED: " + result.title);
+    }
     // Each bundled member unpacked for the game (members/<id>), from its .luma as shipped; external members are the
     // player's to fetch and are not placed.
     for (const PackFacts::Member& member : facts.members) {
@@ -548,10 +736,17 @@ ImportResult import_pack(const fs::path& source, const fs::path& mods_folder, co
         fs::create_directories(unpack.staging, error);
         ImportResult inner;
         if (!extract_archive(writer.staging / safe_relative(member.file), unpack, inner)) return fail(inner.message);
+        if (inner.skipped != 0u) {
+            refuse_skipped(inner, member.file);
+            result.refused = true;
+            result.findings = std::move(inner.findings);
+            return fail("NOT IMPORTED: " + result.title);
+        }
         lift_top_folder(unpack.staging);
         const std::optional<galaxy::luma::Manifest> manifest = galaxy::luma::read_manifest(unpack.staging);
         if (!manifest || manifest->id != member.id) return fail("THIS DOWNLOAD IS DAMAGED. DOWNLOAD IT AGAIN");
     }
+    if (!on_the_disk(writer.staging)) return fail(kDiskRefused);
     const fs::path final_folder = packs / from_utf8(facts.id);
     if (fs::exists(final_folder, error)) {
         const auto read = [](const fs::path& file) {
@@ -581,7 +776,7 @@ ImportResult import_pack(const fs::path& source, const fs::path& mods_folder, co
             std::error_code pending_error;
             fs::remove_all(waiting, pending_error);
             fs::rename(writer.staging, waiting, pending_error);
-            if (pending_error) return fail("IN USE: " + facts.id + ". CLOSE WHAT HAS ITS FILES OPEN AND TRY AGAIN");
+            if (pending_error) return fail("IN USE: " + facts.id + ". CLOSE ANY PROGRAM USING ITS FILES AND TRY AGAIN");
             result.pending = true;
         } else {
             fs::rename(writer.staging, final_folder, error);
@@ -595,6 +790,8 @@ ImportResult import_pack(const fs::path& source, const fs::path& mods_folder, co
         fs::rename(writer.staging, final_folder, error);
         if (error) return fail("CANNOT MOVE THE MOD INTO PLACE");
     }
+    names_on_the_disk(packs);
+    forget_checks(mods_folder, facts.id);
     if (!result.pending) fs::remove_all(pending_folder(packs, facts.id), error);
     writer.state.done = writer.state.total;
     writer.report(true);
@@ -607,20 +804,10 @@ ImportResult import_pack(const fs::path& source, const fs::path& mods_folder, co
 bool is_mod_archive(const fs::path& path) {
     std::error_code error;
     if (!fs::is_regular_file(path, error)) return false;
-    archive* reader = archive_read_new();
-    archive_read_support_filter_all(reader);
-    archive_read_support_format_all(reader);
-#if defined(_WIN32)
-    bool ok = archive_read_open_filename_w(reader, path.c_str(), 1u << 16) == ARCHIVE_OK;
-#else
-    bool ok = archive_read_open_filename(reader, path.c_str(), 1u << 16) == ARCHIVE_OK;
-#endif
+    const ArchiveReader reader = open_archive(path, 1u << 16);
     archive_entry* entry = nullptr;
-    // A plain file opens as libarchive's "raw" or "empty" format: an archive gives a header of a known format.
-    ok = ok && archive_read_next_header(reader, &entry) == ARCHIVE_OK && archive_format(reader) != ARCHIVE_FORMAT_RAW &&
-         archive_format(reader) != ARCHIVE_FORMAT_EMPTY;
-    archive_read_free(reader);
-    return ok;
+    // An archive gives a header of one of the formats open_archive reads; a plain file gives none.
+    return reader != nullptr && archive_read_next_header(reader.get(), &entry) == ARCHIVE_OK;
 }
 
 ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
@@ -654,7 +841,7 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
         return refuse_luma();
     }
     if (!folder && !is_mod_archive(source)) {
-        result.message = "NOT AN ARCHIVE NEBULA READS (ZIP, 7Z, RAR OR TAR): " + utf8(source.filename());
+        result.message = "NOT AN ARCHIVE NEBULA READS (ZIP, 7Z OR RAR): " + utf8(source.filename());
         return result;
     }
     if (folder) {
@@ -665,9 +852,29 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
             result.message = "THIS FOLDER IS ALREADY IN THE MODS FOLDER";
             return result;
         }
+        // One that holds the mods folder would be copied into itself.
+        if (std::mismatch(canonical_source.begin(), canonical_source.end(), canonical_mods.begin(), canonical_mods.end()).first ==
+            canonical_source.end()) {
+            result.message = "THIS FOLDER HOLDS THE MODS FOLDER";
+            return result;
+        }
     }
     fs::create_directories(mods_folder, error);
     result.id = folder_name(utf8(folder ? source.filename() : source.stem()));
+    // A .luma is checked as the player gave it, before anything of it is unpacked: the rules on its names, links, sizes and
+    // checksums are about the zip, which the folder it unpacks to no longer shows (M-7).
+    if (luma_file && check) {
+        const ImportPeek there = peek_import(source, mods_folder);
+        // As the folder it would be placed in: the one it replaces, else its own id.
+        const std::string& as = !there.folder.empty() ? there.folder : !there.id.empty() ? there.id : result.id;
+        if (!check(source, std::string(as), result) && result.refused) {
+            result.ok = false;
+            result.id.clear();
+            result.title = there.name.empty() ? utf8(source.filename()) : there.name;
+            result.message = "NOT IMPORTED: " + result.title;  // the result page lists the findings under it
+            return result;
+        }
+    }
     Writer writer;
     writer.staging = staging_folder(mods_folder, result.id);
     writer.progress = &progress;
@@ -690,6 +897,15 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
         return result;
     }
     if (!folder) lift_top_folder(writer.staging);
+    if (result.skipped != 0u && (luma_file || fs::is_regular_file(writer.staging / "luma.json", error))) {
+        // A package is placed whole or not at all.
+        refuse_skipped(result, utf8(source.filename()));
+        fs::remove_all(writer.staging, error);
+        result.id.clear();
+        result.title = utf8(source.filename());
+        result.message = "NOT IMPORTED: " + result.title;
+        return result;
+    }
     // A Riivolution, files or loose mod where only converted mods play (M-105): never placed to show a problem later.
     if (!plays_unconverted_mods() && unconverted_mod(writer.staging)) {
         fs::remove_all(writer.staging, error);
@@ -736,6 +952,8 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
     // added or replaced, and the player is told where it is.
     if (const std::string same = identical_mod(writer.staging, mods_folder, result.id); !same.empty()) {
         fs::remove_all(writer.staging, error);
+        // The version that waits for the next start is not the one the player wants: the last import decides.
+        fs::remove_all(pending_folder(mods_folder, same), error);
         result.id = same;
         result.already = true;
         result.ok = true;
@@ -752,13 +970,25 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
         result.message = "OLDER VERSION: " + result.title + " (" + result.old_version + " TO " + result.new_version + ")";
         return result;
     }
-    // A package passes the check before anything is placed (validator.md 2 "at import"): refused, nothing is added.
-    if (manifest && check && !check(writer.staging, result.id, result) && result.refused) {
+    // A package passes the check before anything is placed (validator.md 2 "at import"): refused, nothing is added. A .luma
+    // passed as a file already; the folder is what will be played, so it is checked as well, and its findings are the ones
+    // shown (the file's own notes before them).
+    std::vector<ImportResult::Finding> of_the_file;
+    of_the_file.swap(result.findings);
+    std::erase_if(of_the_file, [](const ImportResult::Finding& f) { return f.code < 100u || f.code > 108u; });
+    const bool passed = !manifest || !check || check(writer.staging, result.id, result) || !result.refused;
+    result.findings.insert(result.findings.begin(), std::make_move_iterator(of_the_file.begin()), std::make_move_iterator(of_the_file.end()));
+    if (!passed) {
         fs::remove_all(writer.staging, error);
         result.ok = false;
         const std::string name = manifest->name.fallback.empty() ? manifest->id : manifest->name.fallback;
         result.title = name;
         result.message = "NOT IMPORTED: " + name;  // the result page lists the findings under it
+        return result;
+    }
+    if (!on_the_disk(writer.staging)) {
+        fs::remove_all(writer.staging, error);
+        result.message = kDiskRefused;
         return result;
     }
     // In place: an existing mod of that name is replaced (its settings, kept by name, stay).
@@ -782,7 +1012,7 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
             fs::rename(writer.staging, waiting, pending_error);
             if (pending_error) {
                 fs::remove_all(writer.staging, error);
-                result.message = "IN USE: " + result.id + ". CLOSE WHAT HAS ITS FILES OPEN AND TRY AGAIN";
+                result.message = "IN USE: " + result.id + ". CLOSE ANY PROGRAM USING ITS FILES AND TRY AGAIN";
                 return result;
             }
             previous.clear();
@@ -799,6 +1029,8 @@ ImportResult import_mod(const fs::path& source, const fs::path& mods_folder,
         result.replaced = false;
         return result;
     }
+    names_on_the_disk(mods_folder);
+    forget_checks(mods_folder, result.id);
     if (!previous.empty()) fs::remove_all(previous, error);
     // An update that waited from before is older than this one.
     if (!result.pending) fs::remove_all(pending_folder(mods_folder, result.id), error);
@@ -829,19 +1061,9 @@ ImportPeek peek_import(const fs::path& source, const fs::path& mods_folder) {
     if (fs::is_directory(source, error)) {
         manifest = galaxy::luma::read_manifest(source);
     } else {
-        archive* reader = archive_read_new();
-        archive_read_support_filter_all(reader);
-        archive_read_support_format_all(reader);
-        struct Close {
-            archive* a;
-            ~Close() { archive_read_free(a); }
-        } close{reader};
-#if defined(_WIN32)
-        const int opened = archive_read_open_filename_w(reader, source.c_str(), 1u << 16);
-#else
-        const int opened = archive_read_open_filename(reader, source.c_str(), 1u << 16);
-#endif
-        if (opened != ARCHIVE_OK) return peek;
+        const ArchiveReader opened = open_archive(source, 1u << 16);
+        if (opened == nullptr) return peek;
+        archive* const reader = opened.get();
         archive_entry* entry = nullptr;
         for (std::uint64_t entries = 0; entries < kImportEntryLimit && archive_read_next_header(reader, &entry) == ARCHIVE_OK;
              ++entries) {
@@ -864,6 +1086,7 @@ ImportPeek peek_import(const fs::path& source, const fs::path& mods_folder) {
     if (!manifest || manifest->id.empty()) return peek;
     peek.id = manifest->id;
     peek.version = manifest->version;
+    peek.name = manifest->name.fallback.empty() ? manifest->id : manifest->name.fallback;
     // The installed one: the folder of its id first, else any folder whose manifest has it (as import_mod finds it).
     const auto version_in = [&](const fs::path& folder) {
         const std::optional<galaxy::luma::Manifest> there = galaxy::luma::read_manifest(folder);
@@ -872,6 +1095,7 @@ ImportPeek peek_import(const fs::path& source, const fs::path& mods_folder) {
     std::optional<std::string> found;
     if (fs::is_directory(mods_folder / from_utf8(folder_name(manifest->id)), error)) {
         found = version_in(mods_folder / from_utf8(folder_name(manifest->id)));
+        if (found) peek.folder = folder_name(manifest->id);
     }
     std::error_code walk_error;
     for (auto it = fs::directory_iterator(mods_folder, walk_error); !found && !walk_error && it != fs::directory_iterator();
@@ -879,6 +1103,7 @@ ImportPeek peek_import(const fs::path& source, const fs::path& mods_folder) {
         const std::string name = utf8(it->path().filename());
         if (name.empty() || name.front() == '.' || !it->is_directory(error)) continue;
         found = version_in(it->path());
+        if (found) peek.folder = name;
     }
     if (found) peek.installed = *found;
     return peek;
@@ -948,6 +1173,12 @@ bool remove_mod(const fs::path& mods_folder, const std::string& id, std::string*
         return false;
     }
     const fs::path folder = mods_folder / from_utf8(id);
+    // What goes with it: an update that waits, and the start's report. (A pack's folder is one above its members' reports.)
+    const auto gone = [&] {
+        fs::remove_all(pending_folder(mods_folder, id), error);
+        const bool pack = utf8(mods_folder.filename()) == "packs";
+        forget_checks(pack ? mods_folder.parent_path() : mods_folder, id);
+    };
 #if defined(_WIN32)
     // To the recycle bin, so it can be restored.
     std::wstring from = folder.wstring();
@@ -957,6 +1188,7 @@ bool remove_mod(const fs::path& mods_folder, const std::string& id, std::string*
     operation.pFrom = from.c_str();
     operation.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
     if (SHFileOperationW(&operation) == 0 && !operation.fAnyOperationsAborted && !fs::exists(folder, error)) {
+        gone();
         if (message != nullptr) *message = "MOVED TO THE RECYCLE BIN: " + id;
         return true;
     }
@@ -965,10 +1197,10 @@ bool remove_mod(const fs::path& mods_folder, const std::string& id, std::string*
     const fs::path aside = staging_folder(mods_folder, id + "-removed");
     fs::rename(folder, aside, error);
     if (error) {
-        if (message != nullptr) *message = "IN USE: " + id + ". CLOSE WHAT HAS ITS FILES OPEN AND TRY AGAIN";
+        if (message != nullptr) *message = "IN USE: " + id + ". CLOSE ANY PROGRAM USING ITS FILES AND TRY AGAIN";
         return false;
     }
-    fs::remove_all(pending_folder(mods_folder, id), error);
+    gone();
     fs::remove_all(aside, error);
     if (message != nullptr) *message = "REMOVED: " + id;
     return true;

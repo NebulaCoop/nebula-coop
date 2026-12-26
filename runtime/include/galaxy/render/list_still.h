@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 // Telling a picture that repeats the one before it (G10.13, M-034): a refresh missed while the screen shows the same
@@ -49,8 +50,8 @@ private:
 };
 
 // Everything of a list a walk reads, by content: the arrays, and what a block's and a constants' pointers name (the
-// pointers themselves are left out, as are the fields between that hold nothing, and the host's own game_frame and
-// released).
+// pointers themselves are left out, as are the fields between that hold nothing, the world's step count, and the host's
+// own game_frame and released).
 [[nodiscard]] inline std::uint64_t list_draws_hash(const NebulaFrameList& l) noexcept {
     DrawsHash h;
     for (std::uint32_t i = 0u; i < l.pass_count; ++i) {
@@ -102,6 +103,8 @@ private:
     h.value(l.camera_epoch);
     h.value(l.sky_up_known);
     h.add(l.sky_up, sizeof(l.sky_up));
+    h.add(l.water_point, sizeof(l.water_point));
+    h.add(l.water_up, sizeof(l.water_up));
     return h.result();
 }
 

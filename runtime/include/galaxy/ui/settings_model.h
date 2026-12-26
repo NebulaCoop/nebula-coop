@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "galaxy/game_step.h"
@@ -44,7 +45,6 @@ std::string game_language_name(std::string_view language);
 unsigned native_settings_first_row(unsigned first, unsigned selected, unsigned count);
 float step_gain(float current, int delta);
 bool display_settings_differ(const RenderConfig& a, const RenderConfig& b);
-float quality_render_fraction(unsigned quality);
 std::string percent_text(float value);
 std::string mods_ui_text(std::string_view text, std::size_t width);
 std::string upper_ascii(std::string text);
@@ -72,6 +72,8 @@ struct FrameRateCaps {
 inline constexpr unsigned kUnlimitedTarget = std::numeric_limits<unsigned>::max();
 unsigned frame_rate_target(float max_fps);
 float frame_rate_of_target(unsigned target);
+// The choice and what the renderers read of it.
+void set_frame_generation(RenderConfig& render, render::FrameGeneration mode);
 Interpolation interpolation_of(const RenderConfig& render);
 // The mode as the renderer runs it with these caps: a saved frame generation it does not offer is never read (Direct3D 11,
 // Metal, or no DLSS frame generation installed), and Nebula's own frames run only where a target above the step rate is

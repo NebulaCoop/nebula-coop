@@ -8,6 +8,8 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 class Host final : public galaxy::ui::DisplayPageHost {
@@ -19,10 +21,10 @@ public:
     bool hdr_active = false;
     bool hdr_in_use = false;
     bool display_on = true;  // the display in HDR mode (false: Windows HDR off, turned on by the game)
-    bool held = false;
     bool refused = false;
     bool vsync_fixed = false;
     bool variable = false;
+    bool fast = false;
     bool ten_bit = false;
     bool ten_bit_in_use = false;
     bool ten_bit_active = false;
@@ -38,11 +40,11 @@ public:
         state.frame_rates.refresh_hz = refresh_hz;
         state.frame_rates.vsync_fixed = vsync_fixed;
         state.frame_rates.variable_refresh = variable;
+        state.fast_offered = fast;
         state.hdr_offered = hdr;
         state.hdr_active = hdr_active;
         state.hdr_in_use = hdr_in_use;
         state.hdr_display_on = hdr && display_on;
-        state.hdr_held_sdr = held;
         state.hdr_refused = refused;
         state.ten_bit_offered = ten_bit;
         state.ten_bit_in_use = ten_bit_in_use;
@@ -60,7 +62,8 @@ galaxy::ui::SettingsRow& row(std::vector<galaxy::ui::SettingsRow>& rows, const c
     if (found == rows.end()) throw std::runtime_error(label);
     return *found;
 }
-}
+
+}  // namespace
 
 int main() {
     try {
@@ -93,14 +96,15 @@ int main() {
         host.variable = true;
         rows = galaxy::ui::display_page(config, host);
         check(row(rows, "REFRESH RATE").value == "144 HZ (VARIABLE)", "a variable display is said so");
-        check(row(rows, "REFRESH RATE").help == "THE DISPLAY REFRESHES AS EACH PICTURE COMES", "a variable display's help");
+        check(row(rows, "REFRESH RATE").help == "THE DISPLAY REFRESHES WHEN EACH FRAME IS READY", "a variable display's help");
         host.variable = false;
         rows = galaxy::ui::display_page(config, host);
         check(row(rows, "REFRESH RATE").value == "144 HZ" &&
                   row(rows, "REFRESH RATE").help == "SET IN THE SYSTEM DISPLAY SETTINGS",
               "a fixed display's row");
         // A display that always waits for its refresh: VSYNC is ON whatever was chosen, with no choice and the reason.
-        config.vsync_interval = 0u;
+        config.chosen.present_mode = galaxy::render::PresentMode::Immediate;
+        galaxy::render::derive_engine_fields(config, 0u);
         host.vsync_fixed = true;
         rows = galaxy::ui::display_page(config, host);
         check(row(rows, "VSYNC").value == "ON" && !row(rows, "VSYNC").change, "vsync fixed on such a display");
@@ -135,12 +139,6 @@ int main() {
         check(!row(rows, "HDR CALIBRATION").press && row(rows, "HDR CALIBRATION").help.find("WAITING") != std::string::npos,
               "calibration waits while the chain is not HDR");
         check(row(rows, "HDR").help == "WAITING FOR THE DISPLAY TO SWITCH TO HDR", "the display's switch waited for");
-        host.held = true;
-        rows = galaxy::ui::display_page(config, host);
-        check(row(rows, "HDR").help == "WAITING: FRAME GENERATION KEEPS THE PICTURE SDR" &&
-                  row(rows, "HDR CALIBRATION").help == "WAITING: FRAME GENERATION KEEPS THE PICTURE SDR",
-              "frame generation named");
-        host.held = false;
         host.refused = true;
         rows = galaxy::ui::display_page(config, host);
         check(row(rows, "HDR").help == "WINDOWS HDR IS OFF FOR THIS DISPLAY" && !row(rows, "HDR CALIBRATION").press,
@@ -164,14 +162,14 @@ int main() {
             ten.ten_bit = true;
             ten_rows = galaxy::ui::display_page(plain, ten);
             check(row(ten_rows, "10-BIT OUTPUT").value == "OFF" &&
-                      row(ten_rows, "10-BIT OUTPUT").help == "TEN BITS A CHANNEL TO THE DISPLAY: SMOOTHER SKIES AND SHADOWS",
+                      row(ten_rows, "10-BIT OUTPUT").help == "SENDS 10-BIT COLOR TO THE DISPLAY FOR SMOOTHER SKIES AND SHADOWS",
                   "the 10-bit row, off");
             row(ten_rows, "10-BIT OUTPUT").change(plain, 1);
             check(plain.ten_bit_output, "the 10-bit row turns it on");
             ten.ten_bit_in_use = true;
             ten_rows = galaxy::ui::display_page(plain, ten);
             check(row(ten_rows, "10-BIT OUTPUT").value == "ON" &&
-                      row(ten_rows, "10-BIT OUTPUT").help == "WAITING: THE DISPLAY OR FRAME GENERATION KEEPS IT AT EIGHT BITS",
+                      row(ten_rows, "10-BIT OUTPUT").help == "THE DISPLAY IS STILL USING 8-BIT OUTPUT",
                   "8 bits kept: named");
             ten.ten_bit_active = true;
             ten_rows = galaxy::ui::display_page(plain, ten);
@@ -200,6 +198,35 @@ int main() {
             check(galaxy::ui::hdr_offered(writes, true, false) && galaxy::ui::hdr_offered(writes, false, true),
                   "an HDR renderer offers HDR on an HDR display or one Windows can switch");
             check(!galaxy::ui::hdr_offered(writes, false, false), "no HDR display: none offered");
+        }
+        // VSYNC in the order of how long a picture waits; FAST only where the renderer can, and one saved elsewhere says so.
+        {
+            using galaxy::render::PresentMode;
+            Host waits;
+            galaxy::ui::RenderConfig set;
+            set.chosen.present_mode = PresentMode::Vsync;
+            galaxy::render::derive_engine_fields(set, 0u);
+            const auto step = [&](int delta) {
+                auto page = galaxy::ui::display_page(set, waits);
+                row(page, "VSYNC").change(set, delta);
+                return set.chosen.present_mode;
+            };
+            check(step(1) == PresentMode::Immediate && set.vsync_interval == 0u, "ON, then OFF where there is no FAST");
+            check(step(1) == PresentMode::Immediate, "OFF is the end");
+            waits.fast = true;
+            check(step(-1) == PresentMode::Fast && set.vsync_interval == 0u, "FAST before OFF where it is offered");
+            auto page = galaxy::ui::display_page(set, waits);
+            check(row(page, "VSYNC").value == "FAST", "FAST shown");
+            check(step(-1) == PresentMode::Vsync && set.vsync_interval == 1u, "then ON");
+            check(step(-1) == PresentMode::Half && set.vsync_interval == 2u, "then half the refresh rate");
+            check(step(-1) == PresentMode::Half, "which is the start");
+            set.chosen.present_mode = PresentMode::Fast;
+            waits.fast = false;
+            page = galaxy::ui::display_page(set, waits);
+            check(row(page, "VSYNC").value == "FAST (NOT ON THIS DISPLAY)", "FAST saved on another display says so");
+            check(step(1) == PresentMode::Immediate, "and steps from ON, which is what runs");
+            check(std::none_of(page.begin(), page.end(), [](const auto& r) { return r.label == "HUD RESOLUTION"; }),
+                  "no HUD RESOLUTION row: the HUD is always at the output's size");
         }
         std::cout << "Display page: passed\n";
         return 0;

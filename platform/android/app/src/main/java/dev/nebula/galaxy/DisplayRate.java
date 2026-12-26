@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy;
 
@@ -20,6 +21,20 @@ public final class DisplayRate {
         for (final Display.Mode mode : display.getSupportedModes()) {
             if (mode.getPhysicalWidth() == current.getPhysicalWidth() &&
                 mode.getPhysicalHeight() == current.getPhysicalHeight() && mode.getRefreshRate() > best.getRefreshRate()) {
+                best = mode;
+            }
+        }
+        return best;
+    }
+
+    /** The slowest mode that shows the game's step on a whole number of refreshes (FrameRates.even), or null. */
+    public static Display.Mode evenMode(Display display, float stepRate) {
+        final Display.Mode current = display.getMode();
+        Display.Mode best = null;
+        for (final Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth() &&
+                mode.getPhysicalHeight() == current.getPhysicalHeight() && FrameRates.even(mode.getRefreshRate(), stepRate) &&
+                (best == null || mode.getRefreshRate() < best.getRefreshRate())) {
                 best = mode;
             }
         }

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // RendererMtl's helpers shared by its Objective-C++ sources: mtl::Object back to Metal's own types.
 #pragma once
@@ -7,6 +8,8 @@
 
 #include "galaxy/render/mtl/mtl_context.h"
 #include "galaxy/render/mtl/renderer_mtl.h"
+#include "galaxy/render/program_table.h"
+#include "galaxy/render/rt/rt_active.h"
 
 namespace galaxy::render::mtl_detail {
 

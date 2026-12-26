@@ -3,7 +3,9 @@
 #include "Game/Render/ModelData.hpp"
 #include "Game/Render/RenderTexture.hpp"
 #include "Game/System/NebulaHost.hpp"
+#include "Game/Screen/ScreenLens.hpp"
 #include <nebula_format.h>
+#include <algorithm>
 #include <atomic>
 #include <string.h>
 #if defined(__has_feature)
@@ -180,6 +182,15 @@ namespace PassStates {
 }  // namespace PassStates
 
 namespace {
+    // The world step's bodies in the water until the next list takes them (Frame::setWaterContacts).
+    NebulaWaterContact sWaterContacts[NEBULA_WATER_CONTACTS_MOST];
+    u32 sWaterContactCount;
+    // The stage's zones in its scenario (Frame::setZones), kept until the next call; the stamp moves at each.
+    NebulaZoneLayers sZones[NEBULA_ZONES_MOST];
+    u32 sZoneCount;
+    u32 sScenario;
+    u32 sZonesStamp;
+
     const NebulaHostServices* host() {
         return nebula_host();
     }
@@ -200,8 +211,8 @@ namespace {
         }
     }
 
-    // A frame's block of cFirstPageBytes to cSpanMostBytes comes from the frame pages' addresses (spanTake), decommitted
-    // when given back (spanGive); a smaller or longer one from the heap. Where a block lies says which it came from.
+    // A frame's block of cSpanLeastBytes to cSpanMostBytes comes from the frame pages' addresses (spanTake) and goes back
+    // to them (spanGive); a smaller or longer one from the heap. Where a block lies says which it came from.
     void* spanTake(u32 bytes, size_t* pGot);
     void spanGive(void* pData, size_t bytes);
     bool spanFits(size_t bytes);
@@ -345,15 +356,26 @@ namespace {
     // moved its size with what the renderer was doing and hid what the heap keeps. A page given back is decommitted and
     // its addresses kept for the next page of its size. A page past cPageBytes (one block's own length) stays the heap's.
     // Pages are taken by the writers of the category runs on the workers too (G3.6 part 2c-3): a spin, each holding short.
-    // The stores' lists of 64 KB and more and their rings come from the same addresses (blockResize), up to 16 MB: a store
-    // is let go of whole once idle, with all its lists, and in the heap those moved it by tens of MB as stores came and went.
+    // The stores' lists and rings come from the same addresses (blockResize), up to 16 MB: a store is let go of whole once
+    // idle, with all its lists, and in the heap those moved it by tens of MB as stores came and went.
+    // DUO1/F-034: their lists of 4 KB to 32 KB too. Those stayed in the heap, and a renderer holding more lists moved its
+    // blocks in use by 50 MB (texts/7001, the heap's blocks by the stacks that made them). They are cut from runs of
+    // cSmallRunBytes of one class, committed whole, since a system's page may be 16 KB; a piece given back stays committed for
+    // the next block of its class, and a run goes back once all its pieces have (giveSmallRuns).
+    const u32 cSpanLeastBytes = 4u << 10;
     const u32 cSpanMostBytes = 16u << 20;
-    const u32 cPageClasses = 9;        // 64 KB, 128 KB, ... 16 MB
+    const u32 cPageClasses = 13;   // 4 KB, 8 KB, ... 16 MB
+    const u32 cSmallClasses = 4;   // of them, the ones cut from runs: 4 KB to 32 KB
+    const u32 cSmallRunBytes = 256u << 10;
+    static_assert((cSpanLeastBytes << cSmallClasses) == cFirstPageBytes && (cSpanLeastBytes << (cPageClasses - 1)) == cSpanMostBytes,
+                  "the small classes end where a store's first page begins, the classes at the longest block");
     const u64 cPageSpan = 1ull << 36;  // 64 GB of addresses, reserved at the first page
     bool sPagesLocked = false;
     u8* sPageBase = nullptr;
     u64 sPageUsed = 0;  // of the span, the addresses a page has had
-    Grown< u8*, false > sPagesFree[cPageClasses];
+    Grown< u8*, false > sPagesFree[cPageClasses];  // a small class's stay committed
+    Grown< u8*, false > sRunsFree;                 // small runs given back, decommitted
+    u64 sSmallCommitted = 0;                       // in runs, whether their pieces are used or free
 
     struct PagesHeld {
         PagesHeld() {
@@ -367,10 +389,10 @@ namespace {
         }
     };
 
-    // The class of a page of `bytes` (at most cSpanMostBytes): the smallest of cFirstPageBytes doubled that holds it.
+    // The class of a block of `bytes` (at most cSpanMostBytes): the smallest of cSpanLeastBytes doubled that holds it.
     u32 pageClass(u32 bytes, u32* pRoom) {
         u32 k = 0;
-        u32 room = cFirstPageBytes;
+        u32 room = cSpanLeastBytes;
         while (room < bytes) {
             room *= 2;
             k++;
@@ -380,7 +402,7 @@ namespace {
     }
 
     bool spanFits(size_t bytes) {
-        return bytes >= cFirstPageBytes && bytes <= cSpanMostBytes;
+        return bytes >= cSpanLeastBytes && bytes <= cSpanMostBytes;
     }
 
     // Set once, at the first page, before any block from the pages exists: a thread holding one reads it set.
@@ -390,37 +412,77 @@ namespace {
         return pBase != nullptr && p >= pBase && p < pBase + cPageSpan;
     }
 
+    // `bytes` more of the span's addresses, the span reserved at the first. Pages held.
+    u8* spanMore(u32 bytes) {
+        if (sPageBase == nullptr) {
+            u8* const pBase = static_cast< u8* >(host()->memory_reserve(host()->user, cPageSpan));
+            if (pBase == nullptr) {
+                NEBULA_PANIC("no addresses left for a frame's memory");
+            }
+            __atomic_store_n(&sPageBase, pBase, __ATOMIC_RELEASE);
+#ifdef NEBULA_FRAME_PAGES_LSAN
+            __lsan_register_root_region(sPageBase, cPageSpan);
+#endif
+        }
+        if (sPageUsed + bytes > cPageSpan) {
+            NEBULA_PANIC("a frame's memory used all of its %llu bytes of addresses", static_cast< unsigned long long >(cPageSpan));
+        }
+        u8* const pMore = sPageBase + sPageUsed;
+        sPageUsed += bytes;
+        return pMore;
+    }
+
+    // A small run's addresses, at a whole number of runs from the span's start (giveSmallRuns tells a piece's run by it); the
+    // 64 KB blocks passed over are free ones of their class. Pages held.
+    u8* runMore() {
+        if (sRunsFree.mCount != 0) {
+            return sRunsFree.mData[--sRunsFree.mCount];
+        }
+        while (sPageUsed % cSmallRunBytes != 0) {
+            u8* const pPassed = spanMore(cFirstPageBytes);
+            sPagesFree[cSmallClasses].add() = pPassed;
+        }
+        return spanMore(cSmallRunBytes);
+    }
+
+    void spanCommit(u8* pData, u32 bytes) {
+        if (!host()->memory_commit(host()->user, pData, bytes)) {
+            NEBULA_PANIC("out of memory: %u bytes for a frame's memory", static_cast< unsigned >(bytes));
+        }
+    }
+
     // Addresses of the class that holds `bytes` (at most cSpanMostBytes), committed; their length in *pRoom.
     u8* spanTakeRoom(u32 bytes, u32* pRoom) {
         u32 room;
         const u32 k = pageClass(bytes, &room);
+        const bool small = k < cSmallClasses;
         u8* pPage;
+        *pRoom = room;
         {
             const PagesHeld held;
             if (sPagesFree[k].mCount != 0) {
                 pPage = sPagesFree[k].mData[--sPagesFree[k].mCount];
+                if (small) {
+                    return pPage;
+                }
+            } else if (!small) {
+                pPage = spanMore(room);
             } else {
-                if (sPageBase == nullptr) {
-                    u8* const pBase = static_cast< u8* >(host()->memory_reserve(host()->user, cPageSpan));
-                    if (pBase == nullptr) {
-                        NEBULA_PANIC("no addresses left for a frame's memory");
-                    }
-                    __atomic_store_n(&sPageBase, pBase, __ATOMIC_RELEASE);
-#ifdef NEBULA_FRAME_PAGES_LSAN
-                    __lsan_register_root_region(sPageBase, cPageSpan);
-#endif
-                }
-                if (sPageUsed + room > cPageSpan) {
-                    NEBULA_PANIC("a frame's memory used all of its %llu bytes of addresses", static_cast< unsigned long long >(cPageSpan));
-                }
-                pPage = sPageBase + sPageUsed;
-                sPageUsed += room;
+                pPage = runMore();
             }
         }
-        if (!host()->memory_commit(host()->user, pPage, room)) {
-            NEBULA_PANIC("out of memory: %u bytes for a frame's memory", static_cast< unsigned >(room));
+        if (!small) {
+            spanCommit(pPage, room);
+            return pPage;
         }
-        *pRoom = room;
+        spanCommit(pPage, cSmallRunBytes);
+        const PagesHeld held;
+        sSmallCommitted += cSmallRunBytes;
+        const u32 rest = cSmallRunBytes / room - 1;
+        u8** const ppRest = sPagesFree[k].addRun(rest);
+        for (u32 i = 0; i < rest; i++) {
+            ppRest[i] = pPage + static_cast< size_t >(rest - i) * room;  // the lowest is taken next
+        }
         return pPage;
     }
 
@@ -431,14 +493,52 @@ namespace {
         return pData;
     }
 
-    // Addresses spanTake gave, `bytes` (more than half of their class) long: decommitted and kept for the next block of
-    // their class.
+    // Addresses spanTake gave, `bytes` (more than half of their class) long: kept for the next block of their class,
+    // decommitted unless they are a piece of a small run.
     void spanGive(void* pData, size_t bytes) {
         u32 room;
         const u32 k = pageClass(static_cast< u32 >(bytes), &room);
-        host()->memory_decommit(host()->user, pData, room);
+        if (k >= cSmallClasses) {
+            host()->memory_decommit(host()->user, pData, room);
+        }
         const PagesHeld held;
         sPagesFree[k].add() = static_cast< u8* >(pData);
+    }
+
+    // The small runs none of whose pieces is used go back to the host, their addresses kept for the next run of any small
+    // class; what stays free is sorted, the lowest taken first, so the highest runs empty. One run of a class is left to it.
+    void giveSmallRuns() {
+        for (u32 k = 0; k < cSmallClasses; k++) {
+            const u32 pieces = cSmallRunBytes / (cSpanLeastBytes << k);
+            const PagesHeld held;
+            Grown< u8*, false >& rFree = sPagesFree[k];
+            if (rFree.mCount <= pieces) {
+                continue;
+            }
+            std::sort(rFree.mData, rFree.mData + rFree.mCount, [](const u8* pA, const u8* pB) { return pA > pB; });
+            const auto runOf = [](const u8* p) { return static_cast< u64 >(p - sPageBase) / cSmallRunBytes; };
+            u32 kept = 0;
+            u32 left = rFree.mCount;  // free pieces still held, so one whole run's worth stays
+            for (u32 i = 0; i < rFree.mCount;) {
+                u32 end = i + 1;
+                while (end < rFree.mCount && runOf(rFree.mData[end]) == runOf(rFree.mData[i])) {
+                    end++;
+                }
+                if (end - i == pieces && left > pieces) {
+                    u8* const pRun = rFree.mData[end - 1];
+                    host()->memory_decommit(host()->user, pRun, cSmallRunBytes);
+                    sSmallCommitted -= cSmallRunBytes;
+                    sRunsFree.add() = pRun;
+                    left -= pieces;
+                } else {
+                    for (u32 n = i; n < end; n++) {
+                        rFree.mData[kept++] = rFree.mData[n];
+                    }
+                }
+                i = end;
+            }
+            rFree.mCount = kept;
+        }
     }
 
     // A page of at least `bytes`, its length in *pRoom.
@@ -515,6 +615,9 @@ namespace {
         Grown< NebulaCall > mNativeCalls;
         Grown< NebulaFrameMove > mMoves;
         Grown< u32 > mPassKeys;  // every pass's keys (passKeys)
+        Grown< NebulaSurfaceDecal > mSurfaceDecals;  // the step's prints on the surfaces (addSurfaceDecal)
+        NebulaWaterContact mWaterContacts[NEBULA_WATER_CONTACTS_MOST];  // the bodies in the water (WaterContacts::take)
+        NebulaZoneLayers mZones[NEBULA_ZONES_MOST];  // the stage's zones (setZones), copied as the contacts are
         Grown< NebulaFrameSortEntry > mSortEntries;
         Grown< NebulaFrameSortRun > mSortRuns;
         // Step 3's new path (FRAME-MODEL 2.11): the instances' sources written, the values' rows, the ambient pairs.
@@ -551,6 +654,7 @@ namespace {
     std::atomic< u32 > sListIds{0};  // the last list id given (Frame::listId): one more at every store taken for writing
 
     bool sPixelLit;
+    bool sEffectLight;
     // The switch's setting of the list being written (FRAME-MODEL 2.7.3).
     RenderPath::Setting sPaths;
 
@@ -606,6 +710,7 @@ namespace {
         u32 mGeneration;
         u32 mPart;
         u32 mCuts;
+        u32 mWorldSteps = 0;
         u32 mSceneCamera = NEBULA_NONE32;
         u32 mSceneView = NEBULA_NONE32;
         u32 mSceneBegin = NEBULA_NONE32;  // the list's SCENE_BEGIN pass
@@ -794,6 +899,7 @@ namespace {
         pStore->mNativeCalls.clear();
         pStore->mMoves.clear();
         pStore->mPassKeys.clear();
+        pStore->mSurfaceDecals.clear();
         pStore->mSortEntries.clear();
         pStore->mSortRuns.clear();
         pStore->mSources.clear();
@@ -835,6 +941,7 @@ namespace {
             pStore->mNativeCalls.trim();
             pStore->mMoves.trim();
             pStore->mPassKeys.trim();
+            pStore->mSurfaceDecals.trim();
             pStore->mSortEntries.trim();
             pStore->mSortRuns.trim();
             pStore->mSources.trim();
@@ -912,6 +1019,7 @@ namespace {
         pStore->mNativeCalls.release();
         pStore->mMoves.release();
         pStore->mPassKeys.release();
+        pStore->mSurfaceDecals.release();
         pStore->mSortEntries.release();
         pStore->mSortRuns.release();
         pStore->mSources.release();
@@ -936,6 +1044,9 @@ namespace {
     // P-343: the stores the renderer let go of and no list took for cIdleFrames go back to the host. A main store's chunk
     // stores are let go of with it and follow once they too have been idle that long. At each list begun.
     void freeIdleStores() {
+        if (sFrame % cIdleFrames == 0) {
+            giveSmallRuns();
+        }
         for (Store** ppLink = &sStores; *ppLink != nullptr;) {
             Store* const p = *ppLink;
             if (nebula_frame_list_released(&p->mList) != 0 && sFrame - p->mFrame > cIdleFrames) {
@@ -982,6 +1093,7 @@ namespace {
         "mJoinCategories",
         "mJoinCameras",
         "mJoinRuns",
+        "mSurfaceDecals",
     };
     const u32 cStoreListCount = sizeof(cStoreLists) / sizeof(cStoreLists[0]);
 
@@ -1043,23 +1155,28 @@ namespace {
                 sum[27] += roomBytes(p->mJoinCategories);
                 sum[28] += roomBytes(p->mJoinCameras);
                 sum[29] += roomBytes(p->mJoinRuns);
+                sum[30] += roomBytes(p->mSurfaceDecals);
         }
-        u64 freeBytes = 0;
+        u64 freeBytes = 0, smallFree = 0, small = 0;  // free addresses, and what of the small runs' pieces is free
         u32 freeCount = 0;
         {
             const PagesHeld held;
             for (u32 k = 0; k < cPageClasses; k++) {
+                const u64 bytes = static_cast< u64 >(sPagesFree[k].mCount) * (static_cast< u64 >(cSpanLeastBytes) << k);
                 freeCount += sPagesFree[k].mCount;
-                freeBytes += static_cast< u64 >(sPagesFree[k].mCount) * (static_cast< u64 >(cFirstPageBytes) << k);
+                (k < cSmallClasses ? smallFree : freeBytes) += bytes;
             }
+            freeBytes += static_cast< u64 >(sRunsFree.mCount) * cSmallRunBytes;
+            small = sSmallCommitted;
         }
         const MR::FormattedName line(
                    "[frame-pages] frame %u: stores %u (released %u, chunks held %u, the longest untaken %u frames); pages %llu, "
-                   "%llu KB; rings %llu KB; span had %llu KB, free %llu KB in %u, committed %llu KB",
+                   "%llu KB; rings %llu KB; span had %llu KB, free %llu KB in %u, committed %llu KB; small %llu KB, free %llu KB",
                    sFrame, stores, released, chunks, oldest, static_cast< unsigned long long >(pages),
                    static_cast< unsigned long long >(pageBytes >> 10), static_cast< unsigned long long >(ringBytes >> 10),
                    static_cast< unsigned long long >(sPageUsed >> 10), static_cast< unsigned long long >(freeBytes >> 10), freeCount,
-                   static_cast< unsigned long long >((sPageUsed - freeBytes) >> 10));
+                   static_cast< unsigned long long >((sPageUsed - freeBytes) >> 10), static_cast< unsigned long long >(small >> 10),
+                   static_cast< unsigned long long >(smallFree >> 10));
         host()->log(host()->user, line.c_str());
         for (u32 i = 0; i < cStoreListCount; i++) {
             if (sum[i] >= (64u << 10)) {
@@ -1263,6 +1380,7 @@ namespace Frame {
         rTo.mGeneration = rFrom.mGeneration;
         rTo.mPart = rFrom.mPart;
         rTo.mCuts = rFrom.mCuts;
+        rTo.mWorldSteps = rFrom.mWorldSteps;
         rTo.mOpenDraw = -1;
         rTo.mSeam = true;
     }
@@ -1476,6 +1594,10 @@ namespace Frame {
                 pMain->mViewRecords.add() = pChunk->mViewRecords.mData[i];
             }
             copyAppend(pMain->mMoves, pChunk->mMoves);
+            // A chunk's prints after the main writer's, as many as the list holds.
+            for (u32 i = 0; i < pChunk->mSurfaceDecals.mCount && pMain->mSurfaceDecals.mCount < NEBULA_SURFACE_DECALS_MOST; i++) {
+                pMain->mSurfaceDecals.add() = pChunk->mSurfaceDecals.mData[i];
+            }
             for (u32 i = 0; i < pChunk->mBlocks.mCount; i++) {
                 NebulaFrameBlock& rBlock = pMain->mBlocks.add();
                 rBlock = pChunk->mBlocks.mData[i];
@@ -1721,6 +1843,7 @@ namespace Frame {
         store();
         sChunkCount = 0;
         sPixelLit = host()->option(host()->user, NEBULA_OPTION_PIXEL_LIT) != 0;
+        sEffectLight = host()->option(host()->user, NEBULA_OPTION_EFFECT_LIGHT) != 0;
         sPaths.mNew = RenderPath::defaultNew();
         // Draws before the first object's take no object's identity (not the last frame's last object, with its count).
         setObject(0, 0);
@@ -1791,6 +1914,29 @@ namespace Frame {
         rList.ring_vertex_bytes = pStore->mRingBytes;
         rList.ring_index_count = pStore->mRingIndices.mCount;
         rList.camera_epoch = R.mCuts;
+        rList.world_steps = R.mWorldSteps;
+        // The step's screen effects go with its list; the next step's draw code writes its own.
+        rList.screen_lens = ScreenLens::record();
+        ScreenLens::clear(ScreenLens::record());
+        rList.surface_decals = pStore->mSurfaceDecals.mData;
+        rList.surface_decal_count = pStore->mSurfaceDecals.mCount;
+        // The bodies in the water at the last world step, in the first list made after it (setWaterContacts): copied, as
+        // the renderer reads the list after the game's next step.
+        rList.water_contact_count = 0;
+        for (; rList.water_contact_count < sWaterContactCount; rList.water_contact_count++) {
+            pStore->mWaterContacts[rList.water_contact_count] = sWaterContacts[rList.water_contact_count];
+        }
+        sWaterContactCount = 0;
+        rList.water_contacts = pStore->mWaterContacts;
+        rList.reserved_contacts = 0;
+        for (u32 i = 0; i < sZoneCount; i++) {
+            pStore->mZones[i] = sZones[i];
+        }
+        rList.zones = pStore->mZones;
+        rList.zone_count = sZoneCount;
+        rList.scenario = sScenario;
+        rList.zones_stamp = sZonesStamp;
+        rList.reserved_zones = 0;
         rList.released = 0;
         host()->submit_frame(host()->user, &rList);
         R.mCurrent = nullptr;
@@ -1978,6 +2124,7 @@ namespace Frame {
         mFar = farZ;
         mFovY = fovYDegrees * (3.14159265f / 180.0f);
         mOrthographic = false;
+        memset(mClipPlane, 0, sizeof(mClipPlane));
     }
 
     void View::orthographic(const f32 (*pMtx)[4]) {
@@ -1986,6 +2133,7 @@ namespace Frame {
         mFar = 0.0f;
         mFovY = 0.0f;
         mOrthographic = true;
+        memset(mClipPlane, 0, sizeof(mClipPlane));
     }
 
     void View::viewport(f32 left, f32 top, f32 width, f32 height, f32 nearZ, f32 farZ) {
@@ -2050,6 +2198,7 @@ namespace Frame {
             rView.viewport[5] = R.mView.mViewport[5];
             rView.orthographic = R.mView.mOrthographic ? 1 : 0;
             rView.move = R.mMove;
+            memcpy(rView.clip_plane, R.mView.mClipPlane, sizeof(rView.clip_plane));
             pStore->mViewRecords.add() = R.mView;
             R.mViewIndex = static_cast< u32 >(pStore->mViews.mCount - 1);
             R.mViewListed = true;
@@ -2063,6 +2212,33 @@ namespace Frame {
         pStore->mMoves.add() = rMove;
         R.mMove = pStore->mMoves.mCount;
         R.mViewListed = false;
+    }
+
+    void setWaterContacts(const NebulaWaterContact* pContacts, u32 count) {
+        sWaterContactCount = count < NEBULA_WATER_CONTACTS_MOST ? count : NEBULA_WATER_CONTACTS_MOST;
+        for (u32 i = 0; i < sWaterContactCount; i++) {
+            sWaterContacts[i] = pContacts[i];
+        }
+    }
+
+    void setZones(const NebulaZoneLayers* pZones, u32 count, u32 scenario) {
+        sZoneCount = count < NEBULA_ZONES_MOST ? count : NEBULA_ZONES_MOST;
+        for (u32 i = 0; i < sZoneCount; i++) {
+            sZones[i] = pZones[i];
+        }
+        sScenario = scenario;
+        sZonesStamp++;
+    }
+
+    void addSurfaceDecal(const NebulaSurfaceDecal& rDecal) {
+        Store* pStore = store();
+        if (pStore->mSurfaceDecals.mCount < NEBULA_SURFACE_DECALS_MOST) {
+            pStore->mSurfaceDecals.add() = rDecal;
+        }
+    }
+
+    u32 surfaceDecalCount() {
+        return store()->mSurfaceDecals.mCount;
     }
 
     void moveEnd() {
@@ -2212,6 +2388,35 @@ namespace Frame {
             takeLight(cMorePointLights + i - 1, *ppRecords[i]);
         }
         trimLights(cMorePointLights + count - 1);
+    }
+
+    u32 tintLights(const f32* pColor, NebulaFrameLight* pSaved, u32* pStamps) {
+        Recorder& R = rec();
+        u32 count = R.mLights.mCount;
+        count = count < cTintedLights ? count : cTintedLights;
+        for (u32 i = 0; i < count; i++) {
+            NebulaFrameLight& rLight = R.mLights.mData[i];
+            pSaved[i] = rLight;
+            pStamps[i] = R.mLightStamps.mData[i];
+            for (u32 c = 0; c < 3; c++) {
+                rLight.color[c] *= pColor[c];
+            }
+            // A stamp of its own: the list finds a set it holds already by its lights' stamps.
+            if (pStamps[i] != 0) {
+                R.mLightStamps.mData[i] = sLightRecordStamp.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            }
+        }
+        R.mLightsDirty = true;
+        return count;
+    }
+
+    void untintLights(const NebulaFrameLight* pSaved, const u32* pStamps, u32 count) {
+        Recorder& R = rec();
+        for (u32 i = 0; i < count && i < R.mLights.mCount; i++) {
+            R.mLights.mData[i] = pSaved[i];
+            R.mLightStamps.mData[i] = pStamps[i];
+        }
+        R.mLightsDirty = true;
     }
 
     void useAmbient(u32 channel, const f32* pColor) {
@@ -2434,6 +2639,10 @@ namespace Frame {
 
     bool pixelLit() {
         return sPixelLit;
+    }
+
+    bool effectLight() {
+        return sEffectLight;
     }
 
     void notDrawn(const ModelData* pData, u32 material, u32 replace, u32 pass) {
@@ -2683,6 +2892,15 @@ namespace Frame {
                     pStore->mList.sky_up_known = 1;
                 }
             }
+        }
+    }
+
+    void sceneByWater(const f32* pPoint, const f32* pUp, bool inWater) {
+        NebulaFrameList& rList = store()->mList;
+        rList.flags |= inWater ? NEBULA_FRAME_CAMERA_IN_WATER : 0u;
+        for (u32 k = 0; k < 3; k++) {
+            rList.water_point[k] = pPoint[k];
+            rList.water_up[k] = pUp[k];
         }
     }
 
@@ -2945,6 +3163,8 @@ namespace Frame {
         // which the list is handed over with (G3.6). A cut comes from the game thread (the camera's step, a mod's view).
         sMainRecorder.mCuts = cuts;
     }
+
+    void worldSteps(u32 steps) { sMainRecorder.mWorldSteps = steps; }
 
 }  // namespace Frame
 

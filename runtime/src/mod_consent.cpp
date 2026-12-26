@@ -1,5 +1,8 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/mod_consent.h"
+
+#include "galaxy/sha256.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -7,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <mutex>
 
 namespace galaxy::mods {
 namespace {
@@ -18,6 +22,10 @@ constexpr bool kModCodeRuns = false;
 #else
 constexpr bool kModCodeRuns = true;
 #endif
+
+// set_absent_permissions: the names this build cannot serve.
+std::mutex g_absent_mutex;
+std::vector<std::string> g_absent;
 
 constexpr std::uint64_t kFnvBasis = 14695981039346656037ull;
 constexpr std::uint64_t kFnvPrime = 1099511628211ull;
@@ -39,6 +47,14 @@ std::string lower_ascii(std::string_view text) {
     return out;
 }
 
+std::vector<std::string> sorted_hosts(const galaxy::luma::Permission& permission) {
+    std::vector<std::string> hosts;
+    hosts.reserve(permission.hosts.size());
+    for (const std::string& host : permission.hosts) hosts.push_back(lower_ascii(host));
+    std::sort(hosts.begin(), hosts.end());
+    return hosts;
+}
+
 // The stored answer for the declaration as it is now: NotAsked when none, or when it was given for another digest.
 Answer answer_of(const ModInfo& mod, const galaxy::luma::Permission& permission, bool* changed) {
     const auto found = mod.permission_answers.find(permission.name);
@@ -46,7 +62,7 @@ Answer answer_of(const ModInfo& mod, const galaxy::luma::Permission& permission,
         if (changed != nullptr) *changed = false;
         return Answer::NotAsked;
     }
-    const bool same = found->second.digest == permission_digest(permission);
+    const bool same = found->second.digest == permission_digest(permission, mod.root_hashes);
     if (changed != nullptr) *changed = !same;
     if (!same) return Answer::NotAsked;
     return found->second.granted ? Answer::Granted : Answer::Declined;
@@ -68,16 +84,41 @@ PermissionFacts facts_of(const ModInfo& mod, const galaxy::luma::Permission& per
     out.required = permission.name == "native" ||
                    std::find(mod.required_permissions.begin(), mod.required_permissions.end(), permission.name) !=
                        mod.required_permissions.end();
+    out.absent = permission_absent(permission.name);
     return out;
 }
 
 }  // namespace
 
-std::string permission_digest(const galaxy::luma::Permission& permission) {
-    std::vector<std::string> hosts;
-    hosts.reserve(permission.hosts.size());
-    for (const std::string& host : permission.hosts) hosts.push_back(lower_ascii(host));
-    std::sort(hosts.begin(), hosts.end());
+void set_absent_permissions(std::vector<std::string> names) {
+    const std::lock_guard<std::mutex> lock(g_absent_mutex);
+    g_absent = std::move(names);
+}
+
+bool permission_absent(std::string_view name) {
+    const std::lock_guard<std::mutex> lock(g_absent_mutex);
+    return std::find(g_absent.begin(), g_absent.end(), name) != g_absent.end();
+}
+
+std::string permission_digest(const galaxy::luma::Permission& permission, const std::map<std::string, std::string>& roots) {
+    const std::vector<std::string> hosts = sorted_hosts(permission);
+    std::vector<std::string> files = permission.roots;
+    std::sort(files.begin(), files.end());
+    Sha256 hash;
+    hash.part(permission.name);
+    hash.number(hosts.size());
+    for (const std::string& host : hosts) hash.part(host);
+    hash.number(files.size());
+    for (const std::string& file : files) {
+        const auto content = roots.find(file);
+        hash.part(file);
+        hash.part(content != roots.end() ? std::string_view(content->second) : std::string_view());
+    }
+    return hash.hex();
+}
+
+std::string old_permission_digest(const galaxy::luma::Permission& permission) {
+    const std::vector<std::string> hosts = sorted_hosts(permission);
     std::uint64_t hash = kFnvBasis;
     fnv(hash, permission.name);
     for (const std::string& host : hosts) fnv(hash, host);
@@ -117,7 +158,8 @@ bool consent_needed(const ModInfo& mod) {
     if (!mod.code_allowed) return true;
     if (mod.luma == nullptr) return false;
     for (const galaxy::luma::Permission& permission : mod.luma->permissions) {
-        if (answer_of(mod, permission, nullptr) == Answer::NotAsked) return true;
+        // An absent one is never asked: no answer would make it work here.
+        if (answer_of(mod, permission, nullptr) == Answer::NotAsked && !permission_absent(permission.name)) return true;
     }
     return false;
 }
@@ -132,7 +174,7 @@ bool record_answer(ModInfo& mod, std::string_view permission, bool granted) {
     if (mod.luma != nullptr) {
         for (const galaxy::luma::Permission& declared : mod.luma->permissions) {
             if (declared.name == permission) {
-                mod.permission_answers[declared.name] = {granted, permission_digest(declared)};
+                mod.permission_answers[declared.name] = {granted, permission_digest(declared, mod.root_hashes)};
                 return true;
             }
         }
@@ -147,8 +189,14 @@ std::vector<std::string> granted_permissions(const ModInfo& mod) {
     if (mod.luma == nullptr) return out;
     const bool dev = dev_mod(mod.id);  // every permission it declares, unasked
     for (const galaxy::luma::Permission& permission : mod.luma->permissions) {
-        if (dev || answer_of(mod, permission, nullptr) == Answer::Granted) out.push_back(permission.name);
+        const Answer answer = answer_of(mod, permission, nullptr);
+        // An absent one the player has not declined: given without a question (set_absent_permissions); its calls
+        // answer LUMA_E_ABSENT, so a mod that needs it starts and meets no device, as on a computer without one.
+        if (dev || answer == Answer::Granted || (answer == Answer::NotAsked && permission_absent(permission.name))) {
+            out.push_back(permission.name);
+        }
     }
+    if (mod.luma->trace) out.emplace_back(galaxy::luma::kTraceGrant);
     return out;
 }
 

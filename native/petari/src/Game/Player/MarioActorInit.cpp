@@ -254,6 +254,7 @@ void MarioActor::initMember() {
     mMaskTextures[0] = 0;
     mMaskTextures[1] = 0;
     mWallShadeTexture = 0;
+    mDarkMaskTexture = 0;
     mMaskIndex = 0;
     mNullAnimation = nullptr;
     mAnimationFrozen = 0;
@@ -262,8 +263,9 @@ void MarioActor::initMember() {
     mBombTeresaTimer = 0;
     mMudWalkTimer = 0;
     mCommonEffectCount = 0;
-    mSmokeEntryCount = 0;
-    mSmokeEntries = nullptr;
+    mSmokeStates = nullptr;
+    mMaterialStates = nullptr;
+    mCameraSeen = GameCameraSeen();
     mWaterColumn = 0;
     mWaterSurfacePos.zero();
     mWaterSurfaceRot.zero();

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // SPIR-V to the Metal Shading Language, through SPIRV-Cross. The Metal renderer's shaders
 // are the Vulkan renderer's: one HLSL source, compiled to SPIR-V by shader_compile_vk.cpp, then to MSL here, with
@@ -37,6 +38,10 @@ struct MslOptions {
     // buffer, texture or sampler index `set_stride * s + n`.
     bool utility = false;
     std::uint32_t set_stride = 8u;
+    // A shader of the tracer's (rt/rt_shaders.h, compute): set 0's registers at the indices of rt_mtl_indices.h (which
+    // rt_mtl_backend.mm binds them at), set 1 an argument buffer of a runtime array, MSL 3.1 (macOS 14, iOS 17: the
+    // tracer's instances need them).
+    bool tracer = false;
 };
 
 // MSL for a SPIR-V module with one entry point (renamed `main0`); empty with `error` set when it cannot be made.

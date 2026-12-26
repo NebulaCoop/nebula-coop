@@ -101,13 +101,24 @@ std::size_t connected_controllers(std::span<input::ControllerInfo> out) noexcept
 [[nodiscard]] input::ButtonIconSpec button_icons(bool menu) noexcept;
 // The style the Auto setting shows now (the controller in use; the game's before it first asks).
 [[nodiscard]] input::ButtonIconStyle button_icons_auto_style() noexcept;
+// A3.4: the controller in use makes the Wii Remote's gestures (a shake to spin; in a tilt section, a tilt to steer) by
+// its own motion (controls/live_controls_engine.h LiveControlsResult::gestures_by_motion), so the game's pictures of
+// those gestures teach what this player does (NebulaButtonIcons::wii_remote). Written by the host's input poll with each
+// sample, read by the game's icons.
+inline std::atomic<bool> g_gestures_by_motion{false};
 // A person typed or clicked (overlay keys included).
 void note_keyboard_input() noexcept;
 // The key (virtual-key code) is one the keyboard's bindings give the game's HOME (its letter places read on the
 // keyboard in use): the HOME Menu closes with the key that opened it.
 [[nodiscard]] bool key_opens_home(std::uintptr_t virtual_key) noexcept;
+// What the keyboard in use prints on the key a Key or KeyPosition binding names (input::printed_key_name writes it for a
+// menu): the layout's character for a letter or punctuation key, 0 for a key with a name of its own or where the host
+// cannot ask the layout (iOS).
+[[nodiscard]] char16_t key_character(input::InputSource source) noexcept;
 // The system lists a keyboard or a mouse.
 [[nodiscard]] bool keyboard_or_mouse_attached() noexcept;
+// The system lists a mouse (a keyboard alone is none).
+[[nodiscard]] bool mouse_attached() noexcept;
 // The phone's on-screen controls: the editor where they are arranged (the settings menu shows its words and answers
 // while touch_arranging() is true: from arrange_touch_controls until it is saved, cancelled or the phone's Back cancels
 // it), and what the input mode says of them.
@@ -183,8 +194,12 @@ struct WiiRemoteState {
     std::uint64_t current_frame,
     std::int32_t star_pointer_mode,
     std::uint8_t tilt_section);
-// Player 2 (co-star mode), as of the last native_game_input: false while nobody plays it.
-[[nodiscard]] bool native_game_co_star(galaxy::input::PlayerInput* input) noexcept;
+// Player 2 (co-star mode, input/co_star.h), as of the last native_game_input: who plays it, and its input while somebody
+// does (`input` is left alone with Nobody).
+enum class PlayerTwo : std::uint8_t { Nobody, Controller, Mouse };
+[[nodiscard]] PlayerTwo native_game_co_star(galaxy::input::PlayerInput* input) noexcept;
+// Nobody plays player 2 from now: player 1 is a real Wii Remote, whose samples read no controls.
+void rest_native_game_co_star() noexcept;
 // The game's rumble strength (0-255) to the controller in use, held off in menus (the HOME Menu, pause, error). Renew it with every
 // input sample: a motor whose state goes stale stops.
 void native_game_rumble(std::uint8_t strength, std::int32_t star_pointer_mode) noexcept;

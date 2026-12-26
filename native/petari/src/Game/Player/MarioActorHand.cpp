@@ -4,6 +4,7 @@
 #include "Game/Player/MarioAnimator.hpp"
 #include "Game/Player/MarioState.hpp"
 #include "Game/Player/ModelHolder.hpp"
+#include "Game/System/LumaDrawInst.hpp"
 #include "Game/Util/JointUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
 #include "Game/Util/MathUtil.hpp"
@@ -172,9 +173,17 @@ void MarioActor::drawHand() const {
         return;
     }
 
+    // A mod hid the joint a hand hangs from (draw.inst).
+    const bool left = !luma::draw::inst::playerPartHidden(this, "HandL");
+    const bool right = !luma::draw::inst::playerPartHidden(this, "HandR");
+
     if (mPlayerMode == 1) {
-        static_cast< PlayerModel* >(MR::getModel(mInvincibleHandL))->directDraw();
-        static_cast< PlayerModel* >(MR::getModel(mInvincibleHandR))->directDraw();
+        if (left) {
+            static_cast< PlayerModel* >(MR::getModel(mInvincibleHandL))->directDraw();
+        }
+        if (right) {
+            static_cast< PlayerModel* >(MR::getModel(mInvincibleHandR))->directDraw();
+        }
 
         return;
     }
@@ -185,11 +194,15 @@ void MarioActor::drawHand() const {
 
     PlayerModel* model = static_cast< PlayerModel* >(MR::getModel(mHandL));
     model->setDynamicList(&mLightTint);
-    model->directDraw();
+    if (left) {
+        model->directDraw();
+    }
 
     model = static_cast< PlayerModel* >(MR::getModel(mHandR));
     model->setDynamicList(&mLightTint);
-    model->directDraw();
+    if (right) {
+        model->directDraw();
+    }
 }
 
 void MarioActor::drawIndirectHand() const {
@@ -208,9 +221,13 @@ void MarioActor::drawIndirectHand() const {
     }
 
     model->setDynamicList(&mLightTint);
-    model->directDraw();
+    if (!luma::draw::inst::playerPartHidden(this, "HandL")) {
+        model->directDraw();
+    }
 
     model = static_cast< PlayerModel* >(MR::getModel(mIceHandR));
     model->setDynamicList(&mLightTint);
-    model->directDraw();
+    if (!luma::draw::inst::playerPartHidden(this, "HandR")) {
+        model->directDraw();
+    }
 }

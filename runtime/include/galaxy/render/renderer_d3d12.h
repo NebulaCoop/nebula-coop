@@ -38,15 +38,18 @@
 #include "galaxy/render/scene_camera.h"
 #include "galaxy/render/game_bloom.h"
 #include "galaxy/render/scene_view.h"
+#include "galaxy/render/rt/rt_backend.h"
 #include "galaxy/render/gpu_placed_textures.h"
 #include "galaxy/render/gpu_pass_times.h"
 #include "galaxy/render/texture_sampler.h"
 #include "galaxy/render/gpu_types.h"
 #include "galaxy/render/renderer_common.h"
 #include "render/core/gpu_encoder.h"
+#include "render/core/ao_misses.h"
 #include "render/core/draw_record.h"
 #include "render/core/retire_ring.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/upscaler_status.h"
 #include "galaxy/render/frame_schedule.h"
 #include "galaxy/render/present_slots.h"
 #include "galaxy/render/window_owner.h"
@@ -111,6 +114,10 @@ inline constexpr DXGI_FORMAT kTargetColorFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 inline constexpr DXGI_FORMAT kSceneHdrColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 // Motion vectors for temporal upscaling: render pixels, current -> previous.
 inline constexpr DXGI_FORMAT kMotionVectorFormat = DXGI_FORMAT_R16G16_FLOAT;
+// The visibility buffer's word, the draw's item from 1 and its triangle (galaxy/render/rt/vis_buffer.h kVisFormat).
+inline constexpr DXGI_FORMAT kVisFormatD3D12 = DXGI_FORMAT_R32G32_UINT;
+// The clear layer's first interface's own depth (vis_buffer.h): 32-bit, reversed, no stencil.
+inline constexpr DXGI_FORMAT kWaterDepthFormatD3D12 = DXGI_FORMAT_D32_FLOAT;
 // Reactive mask for temporal upscaling: blended draws' alpha, max-blended.
 inline constexpr DXGI_FORMAT kReactiveMaskFormat = DXGI_FORMAT_R8_UNORM;
 // The effects layer (kRenderStateLayerTarget): its colour (what the effects added, as they blended into the scene target) and
@@ -133,6 +140,10 @@ inline constexpr DXGI_FORMAT kBackbufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 [[nodiscard]] D3D12_SAMPLER_DESC build_sampler_desc_from_key(
     const SamplerKey& key,
     const RenderConfig& cfg) noexcept;
+
+// The sampler heap's last slots, which no draw is given: the samplers of the tracer's passes and programs, linear and wrapping,
+// nearest and clamping, linear and clamping, in this order. They have no static ones (utility_pipeline_d3d12.h make_root_signature).
+inline constexpr unsigned kWrapSamplerSlot = kSamplerHeapSlots - 3u;
 
 // The one shader-visible CBV/SRV/UAV heap, bound once per command list:
 //   [texture region][persistent descriptors][one segment per frame in flight]
@@ -235,6 +246,9 @@ public:
     // Sets the heap (and the sampler heap given to set_sampler_heap) on `list` unless this list already has them. A new
     // frame or a new heap asks again; forget_bound() after code that sets heaps of its own (a library's dispatch).
     void bind(ID3D12GraphicsCommandList* list);
+    // The sampler heap's slot kWrapSamplerSlot + `past` (0 linear and wrapping, 1 nearest and clamping, 2 linear and clamping),
+    // once bind() has set it.
+    [[nodiscard]] D3D12_GPU_DESCRIPTOR_HANDLE wrap_sampler(unsigned past = 0u) const noexcept;
     void forget_bound() noexcept { bound_list_ = nullptr; }
 
 private:
@@ -265,6 +279,7 @@ private:
     unsigned descriptors_per_frame_ = 0;
     unsigned frame_base_ = 0;  // ring index of this frame's segment
     unsigned cursor_ = 0;
+    unsigned flushed_ = 0;  // this frame's tables below it are in the heap (flush)
     unsigned increment_ = 0;
     unsigned frames_in_flight_ = 0;
 };
@@ -299,6 +314,8 @@ public:
     void finish_pictures();
     // A persistently mapped upload buffer; empty when it cannot be created.
     [[nodiscard]] UploadBuffer create_upload_buffer(std::size_t bytes, const char* name);
+    // The draws' textures: every one in one array at its slot, on every Direct3D 12 device.
+    [[nodiscard]] static constexpr bool bindless() noexcept { return true; }
     // A texture's place in the draws' texture array: its view's index; the null view's place for an empty handle.
     [[nodiscard]] std::uint32_t texture_slot(const TextureHandle& handle) const noexcept;
     // A sampler's place in the sampler heap, made the first time it is asked for (until the heap starts again:
@@ -406,11 +423,87 @@ public:
     void end_wide_scene();
     // Ambient occlusion (ambient_occlusion.h) of the scene drawn so far, from the view `set_scene_ao_view` gave:
     // after the opaque phases, before the translucent ones.
-    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ambient_occlusion_.ready(); }
+    // Not while it holds its occlusion off after misses (core/ao_misses.h): the game draws its own shade then.
+    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ambient_occlusion_.ready() && !ao_misses_.holds(frame_index_); }
     void set_scene_ao_view(const SceneView& view) noexcept { scene_ao_view_ = view; }
     // The scene's models (ambient_occlusion_objects.h).
     void set_scene_ao_objects(std::vector<ao::ObjectOccluder>& objects) noexcept { scene_ao_objects_.swap(objects); }
     void record_scene_ao();
+    // Ray tracing's hooks (core/rt_walk.h): the frame's commands (and, on Direct3D 12, its descriptor ring) for the tracer's passes,
+    // and the scene's depth as a pass reads it, between rt_depth_begin and rt_depth_end, with its size in pixels. False without
+    // a single-sampled scene. The passes leave their own pipeline bound: rt_commands_end puts the scene's back.
+    struct RtCommands {
+        void* commands = nullptr;
+        void* descriptors = nullptr;
+        void* queue = nullptr;  // the graphics queue (ID3D12CommandQueue*) the frame's commands go to: the async wait's
+    };
+    [[nodiscard]] RtCommands rt_commands_begin();
+    void rt_commands_end();
+    // The frame's commands so far sent to the queue now (the textures the copy queue wrote acquired first, as at the
+    // frame's end), and the frame going on in a new list on the frame's allocator with the state the closed one had:
+    // the tracer's water calls it at the graphics queue's wait for its async work, so what came before runs beside
+    // that work. The new list (ID3D12GraphicsCommandList*), null when the frame cannot be cut here (a pipeline
+    // statistics query is open across the frame, or the device is gone): the frame is then sent whole at its end.
+    [[nodiscard]] void* rt_commands_submit();
+    // The reactive mask as the tracer writes it, at the scene's end (RenderCore::rt_reactive): false without one this
+    // scene (no temporal upscaler) or where it was made without unordered access. Until rt_reactive_end.
+    [[nodiscard]] bool rt_reactive_begin(rt::TextureView& reactive);
+    void rt_reactive_end();
+    // The scene's target as a pass reads it, at the scene's end before the upscaler (RenderCore::rt_light_to_denoiser): false
+    // without a temporal upscaler this scene or a single-sampled target. Until rt_scene_color_end. The pass that shows the
+    // denoised light in the output target then runs right after the upscaler (record_temporal_upscale).
+    [[nodiscard]] bool rt_scene_color_begin(rt::ScenePicture& scene);
+    void rt_scene_color_end();
+    void set_rt_light_back(rt::LightBack back) { rt_light_back_ = std::move(back); }
+    [[nodiscard]] bool rt_depth_begin(rt::TextureView& depth, unsigned& width, unsigned& height);
+    void rt_depth_end();
+    // The visibility buffer (galaxy/render/rt/vis_buffer.h). vis_scene: this scene's motion pass binds the visibility
+    // target beside the motion's (aux 5 and 6: core/pipelines.h), cleared to (0, kVisNoPrimitive) as it began; the walk
+    // then draws its opaque draws in the visibility form. rt_water_vis_begin clears the clear layer's first interface and
+    // its own 32-bit depth and has aux 7's draws write them (the walk's clear draws, RenderCore::rt_water_vis), until
+    // rt_water_vis_end; false without the targets. rt_vis_begin hands the tracer both words as its passes read them (the
+    // first interface's texture null where none was drawn this frame), until rt_vis_end; false without a visibility scene.
+    [[nodiscard]] bool vis_scene() const noexcept { return vis_scene_; }
+    // Whether a traced scene draws it here: its forms are made as soon as ray tracing is wanted (follow_vis_forms).
+    [[nodiscard]] bool draws_vis() const noexcept { return true; }
+    // HDR output keeps the scene in the wide format, in every look (prepared_scene_variants).
+    [[nodiscard]] bool float_scene() const noexcept { return float_scene_; }
+    // Whether the 3D scene's target alone is RGBA16F, the rest of the frame in ten bits: for a denoiser that takes light,
+    // on a standard display (rt_tone.hlsli kRtToneOpen: light past the display's box is kept until it).
+    [[nodiscard]] bool light_scene() const noexcept { return light_scene_; }
+    [[nodiscard]] bool rt_water_vis_begin();
+    void rt_water_vis_end();
+    [[nodiscard]] bool rt_vis_begin(rt::TextureView& vis, rt::TextureView& water_vis);
+    void rt_vis_end();
+    // The colour of the target `key` drew (the tracer's sky picture) as a pass reads it, until rt_target_read_end. False
+    // without that target.
+    [[nodiscard]] bool rt_target_read_begin(std::uint64_t key, rt::TextureView& view);
+    void rt_target_read_end(std::uint64_t key) noexcept;
+    // The tracer's factor (core/rt_walk.h RtRes::Factor, a word a pixel, `factor` its ID3D12Resource in shader-read use, `width` by
+    // `height` from the scene's corner) multiplied into the scene's colour: a draw over the scene target that blends the
+    // colour by it. After rt_depth_end, before rt_commands_end; the scene's targets are bound again after it.
+    void rt_apply(void* factor, unsigned width, unsigned height) { rt_blit(factor, width, height, RtBlit::Multiply); }
+    // The traced light (RtRes::Added, a word a pixel too) added to the scene's colour, after rt_apply.
+    void rt_add(void* added, unsigned width, unsigned height) { rt_blit(added, width, height, RtBlit::Add); }
+    // The clear layer's colour (RtRes::Clear) over the scene's by its alpha, in the walk (RenderCore::rt_clear_over); whether
+    // the scene's target takes such a picture (rt_over_ready: a single-sampled one, as rt_apply's).
+    void rt_over(void* picture, unsigned width, unsigned height) { rt_blit(picture, width, height, RtBlit::Over); }
+    [[nodiscard]] bool rt_over_ready() const noexcept;
+    void rt_wait_idle() { wait_for_gpu(); }
+    // The tracer's outside denoiser this frame (rt_denoiser.h: DLSS Ray Reconstruction), null for the built-in filters.
+    [[nodiscard]] rt::Denoiser* rt_denoiser() noexcept { return temporal_ ? temporal_->denoiser() : nullptr; }
+    // Whether a denoiser outside the tracer will take its light once the tracer draws, by the settings and the device: the warming
+    // makes that denoiser's guides ahead (core/rt_warming.h).
+    [[nodiscard]] bool rt_denoiser_ahead() const;
+    [[nodiscard]] void* rt_texture_layout() const noexcept { return nullptr; }  // Vulkan's image array layout; none here
+    // The tracer's async compute queue (rt_backend.h use_async_queue) and its family, null where the back end makes its
+    // own (Direct3D 12) or the device has none; the next frame submission's wait for the async queue's timeline
+    // (Backend::async_semaphore at its value: Vulkan alone orders a wait only inside the submission that names it).
+    [[nodiscard]] void* rt_async_queue(std::uint32_t& family) const noexcept {
+        family = 0u;
+        return nullptr;
+    }
+    void rt_wait_async(void*, std::uint64_t) noexcept {}  // the back end's wait_async waits on the queue itself
     // The game's bloom (game_bloom.h): `kind` a NEBULA_PASS_BLOOM_*, `a` and `b` its values.
     [[nodiscard]] bool game_bloom_ready() const noexcept { return game_bloom_.ready(); }
     void game_bloom(std::uint32_t kind, const bloom::Values& v);
@@ -424,7 +517,9 @@ public:
     [[nodiscard]] bool output_scene_active() const noexcept { return output_scene_active_; }
     // Whether the targets for `scale` fit the adapter's video-memory budget
     // next to everything already resident.
-    [[nodiscard]] bool scene_fits_memory(const FrameMap& map) const;
+    // Whether the device's memory takes the picture's sizes (resolution_fit.h picture_fits): the scene, the internal
+    // resolution an upscaler makes and the output together.
+    [[nodiscard]] bool scene_fits_memory(const FrameMap& scene, const FrameMap& target, unsigned samples) const;
 
     // A temporal upscaler (FSR 3 or DLSS) is selected and available.
     [[nodiscard]] bool temporal_mode() const;
@@ -437,6 +532,10 @@ public:
     // perspective projections).
     [[nodiscard]] bool scene_temporal_begin(float& jitter_x, float& jitter_y);
     [[nodiscard]] unsigned temporal_output_width() const noexcept { return temporal_output_w_; }
+    [[nodiscard]] unsigned temporal_output_height() const noexcept { return temporal_output_h_; }
+    // Why DLSS Ray Reconstruction does not take the traced light though the settings ask for it (the log's
+    // "[rt] denoiser:" line names it); nullptr when they do not ask, or when it runs.
+    [[nodiscard]] const char* rt_denoiser_refusal() const;
     // After scene_temporal_begin, in a temporal scene: clears the motion target for the scene. False
     // otherwise or when it could not be created (no motion writers).
     [[nodiscard]] bool begin_motion_scene();
@@ -610,9 +709,10 @@ public:
     [[nodiscard]] double display_refresh_hz() const noexcept { return display_refresh_hz_; }
     // The display's vblanks (host_window::vblank_grid): the latest and the interval, on galaxy::qpc_now()'s clock.
     [[nodiscard]] bool vblank_grid(std::int64_t& vblank, std::int64_t& period) const noexcept;
-    // What the swap chain keeps of the pictures presented (present_slots.h): every one with VSync; VSync off tears here.
+    // What the swap chain keeps of the pictures presented (present_slots.h dxgi_swap_queue): every one with VSync; VSync
+    // off tears where the chain allows it, else keeps the newest.
     [[nodiscard]] SwapQueue swap_queue() const noexcept {
-        return get_render_config().vsync_interval != 0u ? SwapQueue::EveryPicture : SwapQueue::Tearing;
+        return dxgi_swap_queue(get_render_config().vsync_interval != 0u, tearing_allowed_);
     }
     // The refresh the next present is drawn for (RenderCore's interpolation slot); 0 when it has none. This API asks no
     // time: the display model (display_time) tells when a present shows, and the frame latency object holds a present
@@ -700,7 +800,13 @@ private:
     void resolve_scene_on(ID3D12GraphicsCommandList* list, bool color, bool depth);
     [[nodiscard]] FrameMap output_frame_for_window() const;
     [[nodiscard]] bool ensure_motion_target();
-    [[nodiscard]] bool record_temporal_upscale(const FrameMap& output);
+    // The upscaler's picture of the live scene into `picture`, `output` large.
+    [[nodiscard]] bool record_temporal_upscale(ID3D12Resource* picture, const FrameMap& output);
+    // The upscaler's own picture (upscaled_), where the internal resolution is not the output's.
+    [[nodiscard]] bool ensure_upscaled(const FrameMap& map);
+    // `source` (`size` large, a colour target) through the box filter into the output scene target (alt_scene_), by way of the
+    // spatial upscaler's internal resolution where one is chosen.
+    [[nodiscard]] bool record_scene_finish(ID3D12Resource* source, const FrameMap& size);
     [[nodiscard]] bool ensure_output_scene(const FrameMap& map);
     void swap_scene_sets();
     // The open pass's attachments: the slot's set, or the scene's again.
@@ -713,13 +819,18 @@ private:
     // Creates, replaces or releases the temporal upscaler for the live render
     // and output scales, from begin_frame before its command list records.
     void prepare_temporal_upscaler();
+    void report_upscaler();  // upscaler_status.h, once a frame
     // A creation still running (temporal_pending_) is handed to the release worker to finish and be dropped.
     void drop_pending_upscaler();
     // The upscaler replaced (temporal_kind_ its kind): to the retire ring with the frame slot last recorded.
     void retire_upscaler();
-    // The INTERNAL RESOLUTION row's scale, taken by apply_window_size: the
-    // temporal upscaler's output (its quality mode renders below it).
+    // The internal resolution, taken by apply_window_size with the scene's size, once the device has both: what an upscaler
+    // makes (the scene is the render scale's part of it).
     FrameMap upscale_output_{};
+    // The output the pictures are made for: the window's content, as apply_window_size last saw it (an edge drag settles first).
+    FrameMap content_output_{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> upscaled_;  // a colour target and unordered access, ColorWrite between uses
+    std::uint64_t upscaled_used_step_ = 0u;            // idle_clock() when it was last asked for
     // Hands changed presentation settings (overlay or config) to the
     // post-processor at the frame boundary.
     void sync_post_process_settings();
@@ -799,6 +910,10 @@ private:
     std::int64_t present_moment_ = 0;
     DisplayModel display_model_{galaxy::qpc_frequency()};
     unsigned latency_timeouts_ = 0u;
+    // The last frame's Present not made: out of play its creations in flight ran past kOutOfPlayPresentWait
+    // (core/present_gate.h begin_present_within).
+    bool present_skipped_ = false;
+    static constexpr std::chrono::milliseconds kOutOfPlayPresentWait{33};
     void release_latency_wait() noexcept;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<IDXGISwapChain4> swap_chain_;
@@ -817,6 +932,8 @@ private:
     // The sizes (render, display) a context was last refused for: not tried again until they change or the swap chain is
     // made again.
     unsigned fsr_generation_refused_[4]{};
+    DXGI_FORMAT fsr_generation_refused_format_ = DXGI_FORMAT_UNKNOWN;  // with the sizes: the swap chain's format and encoding refused
+    bool fsr_generation_refused_hdr_ = false;
     bool create_swap_chain(bool fsr);
     void recreate_swap_chain(bool fsr);
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list_;
@@ -999,8 +1116,11 @@ private:
     // An FSR 3 context being created off the render thread (its pipelines take seconds on an
     // integrated GPU), for the sizes and mode recorded below.
     std::future<std::unique_ptr<TemporalUpscaler>> temporal_pending_;
+    UpscalerReport upscaler_report_{UpscalerApi::D3D12};
+    bool scene_denoised_ = false;  // the last scene's light went through the upscaler's denoiser
     unsigned temporal_kind_ = 0;       // upscaler setting it was made for (2 FSR 3, 3 DLSS)
     bool temporal_wide_ = false;       // made for the float scene (HDR output): colour past white
+    bool temporal_rr_ = false;         // DLSS made as Ray Reconstruction (the tracer running)
     unsigned temporal_quality_ = 0;
     std::int64_t temporal_last_upscale_us_ = 0;
     // A presented frame's Streamline markers have begun (begin_frame) and not yet ended (present).
@@ -1014,6 +1134,7 @@ private:
     DisplayTexture fg_hudless_display_{};
     Microsoft::WRL::ComPtr<ID3D12Resource> fg_hudless_target_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> fg_hudless_target_rtv_heap_;
+    bool fg_hudless_common_ = false;             // fg_hudless_target_ is in the common layout (handed to the SDKs)
     bool fg_hudless_scene_ = false;              // this frame's scene was taken
     bool fg_hudless_taken_ = false;              // a picture's HUD-less copy is waiting
     std::uint32_t fg_hudless_slot_ = 0u;         // the picture it went with
@@ -1064,6 +1185,21 @@ private:
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> motion_rtv_heap_;
     D3D12_CPU_DESCRIPTOR_HANDLE motion_rtv_{};
     FrameMap motion_target_map_{};
+    // The visibility buffer's targets (vis_scene): the opaque word, the clear layer's first interface and its depth, at
+    // the scene's size, made while the tracer runs (ensure_vis_targets) and retired with the motion target.
+    Microsoft::WRL::ComPtr<ID3D12Resource> vis_target_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> water_vis_target_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> water_depth_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> vis_rtv_heap_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> water_dsv_heap_;
+    D3D12_CPU_DESCRIPTOR_HANDLE vis_rtv_{};
+    D3D12_CPU_DESCRIPTOR_HANDLE water_vis_rtv_{};
+    D3D12_CPU_DESCRIPTOR_HANDLE water_dsv_{};
+    FrameMap vis_target_map_{};
+    bool vis_scene_ = false;        // this scene's motion pass binds the visibility target (begin_motion_scene)
+    bool water_vis_drawn_ = false;  // the first interface was drawn this scene (rt_water_vis_begin)
+    [[nodiscard]] bool ensure_vis_targets();
+    void retire_vis_targets();
     void present_to_swap_chain();
     // An upload ring could not grow (out of upload memory): no further attempts.
     bool ring_growth_failed_ = false;
@@ -1091,6 +1227,9 @@ private:
     // the display's range once (FinalWriteHdr). apply_window_size makes the targets again when it changes. The wide set
     // and its camera are not used then: the scene is already wide, and HDR wants no shoulder before the last write.
     bool float_scene_ = false;
+    bool light_scene_ = false;  // light_scene(); live_->hdr is either
+    rt::LightBack rt_light_back_;
+    [[nodiscard]] bool denoiser_takes_light() const;  // DLSS Ray Reconstruction, by the settings and the device
     [[nodiscard]] DXGI_FORMAT scene_color_format() const noexcept {
         return float_scene_ ? kSceneHdrColorFormat : kSceneColorFormat;
     }
@@ -1168,10 +1307,16 @@ private:
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,
         kSwapChainBuffers> backbuffers_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> blit_pipeline_;
+    // rt_apply's multiply blend, rt_add's add and rt_over's alpha over, two scene colour formats each (made at the first use).
+    enum class RtBlit : unsigned { Multiply, Add, Over, Count };
+    void rt_blit(void* texture, unsigned width, unsigned height, RtBlit mode);
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> rt_apply_pipelines_[static_cast<unsigned>(RtBlit::Count)][2];
+    DXGI_FORMAT rt_apply_formats_[static_cast<unsigned>(RtBlit::Count)][2]{};
     // Presentation image quality; present() keeps the plain blit while it is
     // not ready.
     PostProcessor post_process_;
     AmbientOcclusion ambient_occlusion_;
+    core::AoMisses ao_misses_;
     GameBloom game_bloom_;
     unsigned scene_jitter_index_ = 0u, scene_jitter_phases_ = 0u;
     // A scene colour that could not take the scene's place, kept until the GPU is done with it.
@@ -1227,6 +1372,7 @@ private:
 
 
     std::string next_backbuffer_capture_path_;
+    std::string generated_capture_path_;  // of the frame AMD makes at the coming present, where a test asked a picture
     // The pictures copied out (the presented picture and the display picture), each its own readback buffer; a display
     // picture's texture is held until its copy is done.
     struct CaptureReadback {
@@ -1285,7 +1431,6 @@ private:
     bool os_hdr_asked_ = false;
     bool os_hdr_wanted_ = false;
     HMONITOR os_hdr_monitor_ = nullptr;
-    bool held_sdr_ = false;
     void read_display_output();
     // HDR10 output: the swap chain is R10G10B10A2 in the ST 2084 colour space while hdr_active_, and the post chain's last
     // write encodes for it with hdr_output_'s levels. reconcile_hdr_output follows the setting, the display and frame
@@ -1304,6 +1449,11 @@ private:
     bool set_swap_chain_ten_bit(bool ten_bit);
     // The swap chain's buffers in `format` at their size, the render target views made again (the GPU waited for first).
     bool resize_swap_chain_format(DXGI_FORMAT format, const DXGI_SWAP_CHAIN_DESC1& current, const char* what);
+    // The swap chain's format as it is: R10G10B10A2 for HDR10 and 10-bit SDR, else the 8-bit one. Frame generation's
+    // context and HUD-less picture follow it.
+    [[nodiscard]] DXGI_FORMAT swap_chain_format() const noexcept {
+        return hdr_active_ || ten_bit_active_ ? DXGI_FORMAT_R10G10B10A2_UNORM : kBackbufferFormat;
+    }
     void apply_hdr_metadata(const PostOutput& levels);
     // The SDR picture of the frame for a capture while the swap chain is HDR: the post chain's last write again, into an
     // R8G8B8A8 target of the swap chain's size (kept). Null when the target cannot be made.

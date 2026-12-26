@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 // G2.8 (I-003, FRAME-MODEL 2.16 target 8): a draw pass recorded once per list, at the list's first picture, and replayed by
@@ -38,6 +39,8 @@ enum class ReplayFixKind : std::uint8_t {
     Arrays,       // the texture arrays of table record slot `index` (bindless)
     Tables,       // the bound tables of table record slot `index`
     Root,         // its DrawRoot's table and maps from table record slot `index`
+    ShapePositions,  // a[0]: the kept shape item `index` is drawn from at this picture
+    ShapeBefore,     // a[0]: where item `index`'s kept shape was on the picture before
 };
 
 struct ReplayFix {
@@ -63,6 +66,10 @@ struct ReplayKey {
     std::uint32_t settings = 0u;           // the pipelines' settings
     std::uint32_t flags = 0u;              // the walk's switches (RenderCore::replay_flags)
     float detail = 0.0f;                   // the eased detail level the far scenery's fades were chosen at (G10.15)
+    // The tracer's say over the walk (RenderCore::rt_replay_state): the draws it leaves out, holds or redraws, and whether
+    // its clear layer is still to be drawn. A record made as the tracer hid a beam, a sheet of water or the player's
+    // stencil marks replayed the same once it stopped (tracing turned off, Clear off, the reference) or hid others (C5).
+    std::uint64_t rt = 0u;
     [[nodiscard]] bool operator==(const ReplayKey&) const noexcept = default;
 };
 
@@ -110,6 +117,12 @@ void patch_replay(PassReplay& replay, gpu::Address rows, gpu::Address instances,
             break;
         case ReplayFixKind::RingIndices:
             op.a[0] = resolve.ring_indices();
+            break;
+        case ReplayFixKind::ShapePositions:
+            op.a[0] = resolve.shape_positions(fix.index);
+            break;
+        case ReplayFixKind::ShapeBefore:
+            op.a[0] = resolve.shape_before(fix.index);
             break;
         case ReplayFixKind::Zero:
             op.a[0] = resolve.zero(fix.index);

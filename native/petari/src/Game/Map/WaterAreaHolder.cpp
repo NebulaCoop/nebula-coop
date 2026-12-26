@@ -2,6 +2,7 @@
 #include "Game/Map/OceanBowl.hpp"
 #include "Game/Map/OceanRing.hpp"
 #include "Game/Map/OceanSphere.hpp"
+#include "Game/Map/WaterContacts.hpp"
 #include "Game/Map/WaterInfo.hpp"
 #include "Game/Map/WhirlPoolAccelerator.hpp"
 #include "Game/MapObj/WhirlPool.hpp"
@@ -9,6 +10,7 @@
 #include "Game/Screen/WaterCameraFilter.hpp"
 #include "Game/Util/AreaObjUtil.hpp"
 #include "Game/Util/CameraUtil.hpp"
+#include "Game/Util/GravityUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/SceneUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
@@ -27,6 +29,8 @@ WaterAreaHolder::WaterAreaHolder()
       mCamInWater(false), mCameraFilter(nullptr), mUseBloom(false) {
     lumacore::setClass(this, lumacore::kClassId< WaterAreaHolder >);
     mWaterInfo.clear();
+    // A stage with water begins: no body of the last one is kept.
+    WaterContacts::clear();
 
     if (MR::isEqualStageName("HeavenlyBeachGalaxy") || MR::isEqualStageName("OceanRingGalaxy")) {
         MR::createNormalBloom();
@@ -64,6 +68,7 @@ void WaterAreaHolder::entryWhirlPoolAccelerator(WhirlPoolAccelerator* pWhirlPool
 }
 
 void WaterAreaHolder::movement() {
+    WaterContacts::gather();
     if (MR::getWaterAreaObj(&mWaterInfo, MR::getCamPos())) {
         if (!mCamInWater) {
             if (mUseBloom) {
@@ -165,6 +170,32 @@ bool WaterAreaFunction::tryInWhirlPoolAccelerator(const Vec3f& rPos, Vec3f* pVel
 
 bool WaterAreaFunction::isCameraInWaterForCameraUtil() {
     return MR::isExistSceneObj(SceneObj_WaterAreaHolder) && ::getWaterAreaHolder()->mCamInWater;
+}
+
+bool WaterAreaFunction::findSurfaceOver(const Vec3f& rPos, Vec3f* pPoint, Vec3f* pUp) {
+    if (!MR::isExistSceneObj(SceneObj_WaterAreaHolder)) {
+        return false;
+    }
+
+    WaterInfo info;
+    if (!MR::getWaterAreaObj(&info, rPos)) {
+        return false;
+    }
+
+    MR::getWaterAreaInfo(&info, rPos, Vec3f(0.0f, -1.0f, 0.0f), false);
+    pPoint->set(info.mSurfacePos);
+    pUp->set(info.mSurfaceNormal);
+    return true;
+}
+
+bool WaterAreaFunction::findSurfaceBy(const Vec3f& rPos, f32 reach, Vec3f* pPoint, Vec3f* pUp, bool* pInWater) {
+    *pInWater = findSurfaceOver(rPos, pPoint, pUp);
+    if (*pInWater || !MR::isExistSceneObj(SceneObj_WaterAreaHolder)) {
+        return *pInWater;
+    }
+
+    Vec3f down;
+    return MR::calcGravityVector(::getWaterAreaHolder(), rPos, &down, nullptr, nullptr) && findSurfaceOver(rPos + down * reach, pPoint, pUp);
 }
 
 f32 WaterAreaFunction::getCameraWaterDepth() {

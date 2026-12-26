@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -5,6 +6,7 @@
 // handled: the one place for the rules and their numbers.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 
 namespace galaxy::render::core {
@@ -36,5 +38,21 @@ inline constexpr unsigned kPipelineMemoryShare = 4u;  // a quarter
 // that needs it once the wait is over, up to kPipelineMemoryTries builds in all. Then it is refused like any other.
 inline constexpr unsigned kPipelineMemoryWaitMs = 500u;
 inline constexpr unsigned kPipelineMemoryTries = 4u;
+
+// The driver's cache goes to its file while the run goes on: a phone's system, a crash or a cut run ends a game without an exit, and all
+// it had compiled was lost. A write is the whole cache (58 MB with ray tracing) and `took` as long as that: a tenth of the time at most.
+inline constexpr std::chrono::seconds kPipelineSaveEvery{2};
+[[nodiscard]] constexpr bool pipeline_save_due(bool unsaved, std::chrono::steady_clock::duration since,
+                                               std::chrono::steady_clock::duration took) noexcept {
+    return unsaved && since >= std::max<std::chrono::steady_clock::duration>(kPipelineSaveEvery, took * 10);
+}
+
+// Whether play begins at this picture: the first with a scene in it, and on a device made after a loss (`restored`) not before
+// its set is made (`set_made`). No load waits for that set, and from play on a draw that misses its pipeline is left out: a
+// draw that came into the view 0.3 s after a restore was missing from the picture while its pipeline stood in the queue.
+// Until then it waits for its own pipeline, put at the queue's front.
+[[nodiscard]] constexpr bool play_begins(bool scene_drawn, bool restored, bool set_made) noexcept {
+    return scene_drawn && (!restored || set_made);
+}
 
 }  // namespace galaxy::render::core

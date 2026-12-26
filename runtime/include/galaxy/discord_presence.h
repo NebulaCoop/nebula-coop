@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -50,6 +51,16 @@ void set_launch_command(std::filesystem::path::string_type command);
 std::optional<std::string> take_join_secret();
 // A Join waits to be taken (the title is skipped for it).
 bool join_pending();
+// RC9: from the shutdown, before static destructors run. The worker clears the status and closes the pipe, then ends;
+// it is joined if it ends within `limit` (each pipe write is bounded at 2 s: pass at least that). False when it had not
+// ended by then: it is left to end by itself, and its state is never destroyed. start may run again after a true.
+bool stop(std::chrono::milliseconds limit);
+
+namespace detail {
+// Tests: the worker connects to `name` + 0..9 (Windows: a pipe name such as \\.\pipe\x-; elsewhere a folder holding
+// discord-ipc-0..9) in place of Discord's own. Empty: Discord's.
+void set_pipe_for_tests(std::string name);
+}  // namespace detail
 
 // A NebulaNet room as a Join button carries it ("nebulanet:<code>:<password>", as sm64coopdx's
 // "coopnet:<lobby>:<password>"), and back; nullopt for anything else.

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // LumaCore's input services (docs/modding/reference/services/input.md, luma_input.h): `input` (a mod's own actions, its luma.json
 // `key` options, read each game frame as the controls sampled them (input/mod_actions.h); the game's controller state;
@@ -12,6 +13,8 @@
 
 #include "galaxy/input/mod_actions.h"
 #include "galaxy/input/mouse_look_hold.h"
+#include "galaxy/guarded_steps.h"
+#include "galaxy/input/mod_raw_reports.h"
 #include "galaxy/input_bindings.h"
 #include "galaxy/pointer_control.h"
 #include "galaxy/mod_log.h"
@@ -71,7 +74,6 @@ static_assert(bit(LUMA_INPUT_BUTTON_A) == bit(NEBULA_BUTTON_A) && bit(LUMA_INPUT
 
 constexpr float kRumbleMostSeconds = 10.0f;
 std::atomic<std::uint64_t> g_frames{0u};  // game frames begun (frame_begun): the rumbles' clock
-constexpr std::size_t kReportsKept = 64u;
 
 std::atomic<const LumaServiceKernel*> g_kernel{nullptr};
 
@@ -81,7 +83,7 @@ const LumaServiceKernel* mod_kernel() noexcept {
 }
 void (*g_log)(const char*) = nullptr;  // set by providers() before the first mod
 bool g_declared = false;              // game thread: the session's actions are declared (at the mods' start)
-// Game thread, from declare: (mod, a mod it needs) for each started mod, so a library reads the actions of the mods that
+// Game thread, from declare: (mod, the id of a mod it needs, as its luma.json says it) for each started mod, so a library reads the actions of the mods that
 // need it (a kit's move started by its user's action).
 std::vector<std::pair<std::string, std::string>> g_needs;
 
@@ -313,6 +315,9 @@ void deliver_device(LumaEventNode* node) {
         if ((changed & (1u << player)) == 0u) {
             continue;
         }
+        if (record->watch == nullptr) {
+            return;  // the event before this one ended the watch
+        }
         LumaEvent event{};
         event.size = sizeof(LumaEvent);
         event.kind = LUMA_INPUT_EVENT_DEVICE;
@@ -426,6 +431,9 @@ bool text_takes(const TextRequest& request, char32_t point) {
         return false;  // control characters: Enter, Escape and Backspace are keys, not text
     }
     if (request.kind == LUMA_INPUT_TEXT_NUMBER) {
+        if (request.caret == 0u && !request.text.empty() && request.text.front() == U'-') {
+            return false;  // nothing before the minus: one leading minus is the contract
+        }
         if (point >= U'0' && point <= U'9') {
             return true;
         }
@@ -445,19 +453,8 @@ bool text_takes(const TextRequest& request, char32_t point) {
 
 // ---- input.dev (raw HID) ----------------------------------------------------------------------------------------------
 
-struct OpenDevice {
-    LumaEventNode node{};  // report deliveries
-    const LumaMod* mod = nullptr;
-    LumaHandle handle = 0;
-    LumaEventFn fn = nullptr;
-    void* user = nullptr;
-    std::mutex mutex;                       // the reports (the reader thread and the game thread)
-    std::deque<std::vector<std::uint8_t>> reports;
-    std::deque<std::uint8_t> cut;           // 1 for a report cut to LUMA_INPUT_REPORT_MOST, beside reports
-    std::uint64_t dropped = 0;              // reports dropped since the last delivered
-    bool gone = false;                      // the device went away: one LUMA_E_CLOSED event
-    bool gone_told = false;
-    bool closing = false;                   // closed while queued: freed by deliver or drop (game thread)
+// One device a mod opened: its reports and its end are RawReports' (galaxy/input/mod_raw_reports.h).
+struct OpenDevice : galaxy::input::RawReports {
 #if defined(_WIN32)
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE stop = nullptr;
@@ -490,71 +487,29 @@ void stop_device(OpenDevice* device) {
 #endif
 }
 
-// Game thread: closed by the mod or with it. Its node may be queued: then deliver or drop frees it.
+OpenDevice* device_of_node(LumaEventNode* node) {
+    return static_cast<OpenDevice*>(reinterpret_cast<galaxy::input::RawReports*>(node));
+}
+
+// Game thread: closed by the mod, also from inside its own event, or with it.
 void close_device(OpenDevice* device) {
     stop_device(device);
     g_devices.erase(std::remove(g_devices.begin(), g_devices.end(), device), g_devices.end());
-    if (device->node.state != 0u) {
-        device->closing = true;
-        return;
+    if (device->close()) {
+        delete device;
     }
-    delete device;
 }
 
 void deliver_reports(LumaEventNode* node) {
-    auto* device = reinterpret_cast<OpenDevice*>(node);
-    if (device->closing) {
+    auto* device = device_of_node(node);
+    if (device->deliver(kernel())) {
         delete device;
-        return;
-    }
-    // At most kReportsKept a frame: what came after waits for the next (the reader posts again).
-    for (std::size_t n = 0; n < kReportsKept; ++n) {
-        std::vector<std::uint8_t> report;
-        std::uint8_t was_cut = 0;
-        std::uint64_t dropped = 0;
-        bool closed = false;
-        {
-            const std::lock_guard<std::mutex> lock(device->mutex);
-            if (!device->reports.empty()) {
-                report = std::move(device->reports.front());
-                device->reports.pop_front();
-                was_cut = device->cut.front();
-                device->cut.pop_front();
-                dropped = device->dropped;
-                device->dropped = 0;
-            } else if (device->gone && !device->gone_told) {
-                device->gone_told = true;
-                closed = true;
-            } else {
-                break;
-            }
-        }
-        LumaEvent event{};
-        event.size = sizeof(LumaEvent);
-        event.kind = LUMA_INPUT_EVENT_REPORT;
-        event.handle = device->handle;
-        if (closed) {
-            event.status = LUMA_E_CLOSED;
-        } else {
-            event.status = LUMA_OK;
-            event.flags = was_cut;
-            event.data = report.data();
-            event.data_size = report.size();
-            event.value = dropped;
-        }
-        if (kernel()->call(device->mod, LUMA_INPUT_DEV_NAME, device->fn, device->user, &event) != LUMA_OK) {
-            return;
-        }
-    }
-    const std::lock_guard<std::mutex> lock(device->mutex);
-    if (!device->reports.empty() || (device->gone && !device->gone_told)) {
-        (void)kernel()->post(&device->node);
     }
 }
 
 void drop_reports(LumaEventNode* node) {
-    auto* device = reinterpret_cast<OpenDevice*>(node);
-    if (device->closing) {
+    auto* device = device_of_node(node);
+    if (device->drop()) {
         delete device;
     }
 }
@@ -669,8 +624,7 @@ void read_reports(OpenDevice* device, std::size_t report_bytes) {
     OVERLAPPED overlapped{};
     overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (overlapped.hEvent == nullptr) {
-        const std::lock_guard<std::mutex> lock(device->mutex);
-        device->gone = true;
+        device->push_gone();
         (void)kernel()->post(&device->node);
         return;
     }
@@ -693,23 +647,14 @@ void read_reports(OpenDevice* device, std::size_t report_bytes) {
                 break;
             }
             // Unplugged (ERROR_DEVICE_NOT_CONNECTED) or failed: one CLOSED event.
-            const std::lock_guard<std::mutex> lock(device->mutex);
-            device->gone = true;
+            device->push_gone();
             (void)kernel()->post(&device->node);
             break;
         }
         if (got == 0) {
             continue;
         }
-        const std::size_t keep = std::min<std::size_t>(got, LUMA_INPUT_REPORT_MOST);
-        const std::lock_guard<std::mutex> lock(device->mutex);
-        if (device->reports.size() == kReportsKept) {
-            device->reports.pop_front();
-            device->cut.pop_front();
-            device->dropped++;
-        }
-        device->reports.emplace_back(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(keep));
-        device->cut.push_back(keep < got ? 1u : 0u);
+        device->push(buffer.data(), got);
         (void)kernel()->post(&device->node);  // already queued: LUMA_OK, nothing more
     }
     CloseHandle(overlapped.hEvent);
@@ -778,7 +723,7 @@ std::int32_t index_of(const LumaMod* mod, LumaInputAction handle) {
         return index;
     }
     for (const std::pair<std::string, std::string>& need : g_needs) {
-        if (need.first == owner && need.second == id) {
+        if (need.first == owner && galaxy::mods::key_names_mod(id, need.second)) {
             return index;
         }
     }
@@ -843,7 +788,7 @@ std::int32_t input_user_action(const LumaMod* mod, std::uint64_t of, const char*
     if (other_id != nullptr && k->mod_live(other) != 0) {
         allowed = other == mod;
         for (const std::pair<std::string, std::string>& need : g_needs) {
-            if (!allowed && need.first == other_id && need.second == own_id) {
+            if (!allowed && need.first == other_id && galaxy::mods::key_names_mod(own_id, need.second)) {
                 allowed = true;
             }
         }
@@ -1630,7 +1575,12 @@ std::int32_t dev_open(const LumaMod* mod, const char* path_given, LumaEventFn fn
         delete device;
         return LUMA_E_MEMORY;
     }
-    device->reader = std::thread(read_reports, device, report_bytes);
+    if (!galaxy::guarded_step("input.dev's reader", [&] { device->reader = std::thread(read_reports, device, report_bytes); })) {
+        CloseHandle(device->stop);
+        CloseHandle(file);
+        delete device;
+        return LUMA_E_MEMORY;
+    }
     g_devices.push_back(device);
     (void)luma_value_out(mod_kernel(), mod, out, device->handle);
     return LUMA_OK;

@@ -458,6 +458,13 @@ namespace MR {
         return false;
     }
 
+    bool isStageBgmGone() {
+        AudBgm* pStageBgm = AudWrap::getStageBgm();
+        SoundHandle* pHandle = pStageBgm != nullptr ? pStageBgm->getHandle() : nullptr;
+
+        return pHandle == nullptr || !pHandle->isSoundAttached();
+    }
+
     void setStageBGMState(s32 state, u32 time) {
         AudBgm* pStageBgm = AudWrap::getStageBgm();
 
@@ -598,7 +605,8 @@ namespace MR {
     }
 
     void startCSSound(const char* pCSName, const char* pSEName, s32 padChannel) {
-        if (AudSpeakerWrap::isPlayable(-1)) {
+        // Asked of the speaker the sound is for: another player's is never heard.
+        if (AudSpeakerWrap::isPlayable(padChannel)) {
             s32 id = AudSingletonHolder< CSSoundNameConverter >::get()->getSoundID(pCSName);
 
             if (id != -1) {

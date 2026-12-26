@@ -1,7 +1,9 @@
 // plan_post_process, the AA status texts, the start-up self-test and the scene
 // anti-aliasing on the WARP software device (no GPU or window needed).
+#include "galaxy/render/colour_assist.h"
 #include "galaxy/render/post_process.h"
 #include "galaxy/render/renderer_d3d12.h"
+#include "galaxy/render/utility_shaders.h"
 #include "render/core/utility_pipeline_d3d12.h"
 
 #include <dxgi1_4.h>
@@ -15,7 +17,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -173,7 +177,9 @@ void hdr_output() {
     ten_bit.ten_bit = true;
     set_post_output(constants, ten_bit, 1920u, 1080u);
     expect(constants.origin[2] == 3 && constants.origin[3] == 0, "a 10-bit SDR window's last write");
-    expect(capture_output(ten_bit) == PostOutput{}, "a 10-bit window's capture: the 8-bit SDR write");
+    PostOutput kept{};  // a picture kept: the plain SDR write, marked so that the colour filter stays off it
+    kept.capture = true;
+    expect(capture_output(ten_bit) == kept, "a 10-bit window's capture: the 8-bit SDR write");
     PostOutput both = levels;
     both.ten_bit = true;
     set_post_output(constants, both, 1920u, 1080u);
@@ -186,13 +192,32 @@ void hdr_output() {
     expect(constants.origin[2] == 1 && constants.origin[3] == post_output_word(capture), "the capture's SDR write draws the box");
     PostOutput no_box = levels;
     no_box.pattern = HdrPattern::None;
-    expect(capture_output(no_box) == PostOutput{} && capture_output(PostOutput{}) == PostOutput{}, "other captures: plain SDR");
-    // The black level lift: true black to the display's black, the black's rise smooth, white kept.
+    expect(capture_output(no_box) == kept && capture_output(PostOutput{}) == kept, "other captures: plain SDR");
+    // The black level lift: what is lit rises to the display's black and above, smoothly, white kept; true black (letterbox
+    // and pillar bars, a fade's end) stays at code 0 like the bars outside the picture, on the GPU too (post_process.hlsl).
     const float zero[3] = {0.0f, 0.0f, 0.0f};
     const float near_black[3] = {0.01f, 0.01f, 0.01f};
+    const float faint[3] = {1e-4f, 0.0f, 0.0f};
     float lifted[3]{};
     hdr10_encode(zero, 200u, 1000u, lifted, 0.05f);
-    expect(close_to(pq_decode(lifted[0]), 0.05f, 2e-3f), "true black lifts to the display's black");
+    // PQ's own zero (ST 2084 at 0 nits) is 7e-7: the 10-bit code is 0, as the bars outside the picture.
+    expect(std::lround(lifted[0] * 1023.0f) == 0 && std::lround(lifted[1] * 1023.0f) == 0 &&
+               std::lround(lifted[2] * 1023.0f) == 0 && pq_decode(lifted[0]) < 1e-6f,
+           "true black (a bar) is not lifted");
+    hdr10_encode(faint, 200u, 1000u, lifted, 0.05f);
+    expect(pq_decode(lifted[0]) >= 0.05f * 0.99f, "the faintest light lifts to the display's black");
+    {
+        std::ifstream file(GALAXY_POST_PROCESS_HLSL, std::ios::binary);
+        std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        // A checkout under core.autocrlf writes CRLF: the anchors below are LF, so the text is read as LF.
+        text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+        const std::size_t at = text.find("float3 HdrRolloff(");
+        const std::size_t end = at == std::string::npos ? std::string::npos : text.find("float shown", at);
+        const std::string head = end == std::string::npos ? std::string() : text.substr(at, end - at);
+        expect(head.find("if (brightest <= 0.0) {\n        return float3(0.0, 0.0, 0.0);") != std::string::npos &&
+                   head.find("display_black, display_black") == std::string::npos,
+               "the shader keeps true black at code 0 as the CPU does");
+    }
     float plain[3]{};
     hdr10_encode(near_black, 200u, 1000u, plain);
     hdr10_encode(near_black, 200u, 1000u, lifted, 0.05f);
@@ -295,6 +320,16 @@ void hdr_output() {
     still_shown.still = true;
     set_post_output(constants, still_shown, 1920u, 1080u);
     expect(constants.turn[3] == 1 && constants.origin[2] == 2, "the HDR write draws the still");
+    // The player's colour filter is on what is shown, beside the still, and never in a picture kept.
+    g_colour_assist.store(colour_assist_word(2u, 80u));
+    set_post_output(constants, still_shown, 1920u, 1080u);
+    expect(constants.turn[3] == (1 | 2 << 1 | 80 << 3), "the colour filter reaches the last write");
+    set_post_output(constants, PostOutput{}, 1920u, 1080u);
+    expect(constants.turn[3] == (2 << 1 | 80 << 3), "an SDR write too");
+    set_post_output(constants, capture_output(still_shown), 1920u, 1080u);
+    expect(constants.turn[3] == 1, "a capture is without it");
+    g_colour_assist.store(0u);
+    set_post_output(constants, still_shown, 1920u, 1080u);
     const PostOutput still_capture = capture_output(still_shown);
     expect(!still_capture.hdr && still_capture.still, "a capture keeps the still");
     set_post_output(constants, levels, 1920u, 1080u);
@@ -392,6 +427,17 @@ PostProcessStatus live(Aa aa, unsigned quality, AaRun ran, bool wanted = true) {
     s.last_wanted = wanted;
     s.frames = 10;
     return s;
+}
+
+void auto_follows_the_look() {
+    galaxy::render::RenderConfig config{};
+    config.aa_mode = 2u;
+    config.ray_tracing_enabled = true;
+    expect(galaxy::render::post_process_settings_from(config).aa == Aa::kAuto, "auto smooths the traced picture");
+    config.ray_tracing_enabled = false;
+    expect(galaxy::render::post_process_settings_from(config).aa == Aa::kOff, "auto leaves the original look's edges");
+    config.aa_mode = 1u;
+    expect(galaxy::render::post_process_settings_from(config).aa == Aa::kSmaa, "SMAA chosen smooths every look");
 }
 
 void texts() {
@@ -781,6 +827,31 @@ void utility_pipelines_on_warp() {
     expect(loaded.made == made.made, "the second makes none");
     expect(loaded.loaded > made.loaded, "the second loads them from the cache");
     expect(second.status().smaa_ok && second.status().fxaa_ok, "loaded pipelines pass the self-test");
+
+    // What is handed over as a blob holds no sampler's number, and one program under another root signature has its own name.
+    const auto vs = galaxy::render::utility_shader(galaxy::render::UtilityShader::BlitVs);
+    const auto pipeline = [&](const D3D12_ROOT_SIGNATURE_DESC& root) {
+        ComPtr<ID3D12RootSignature> signature;
+        ComPtr<ID3D12PipelineState> out;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+        pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        pd.RasterizerState = {.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE};
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.SampleMask = UINT_MAX;
+        pd.SampleDesc.Count = 1u;
+        if (FAILED(galaxy::render::core::make_root_signature(device.Get(), root, &signature))) {
+            return false;
+        }
+        pd.pRootSignature = signature.Get();
+        return SUCCEEDED(galaxy::render::core::utility_pipeline(device.Get(), pd, &out));
+    };
+    const D3D12_ROOT_PARAMETER constants{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV};
+    constexpr auto wrap = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    const D3D12_STATIC_SAMPLER_DESC sampler{.AddressU = wrap, .AddressV = wrap, .AddressW = wrap, .MaxLOD = D3D12_FLOAT32_MAX};
+    const D3D12_ROOT_SIGNATURE_DESC plain{}, other{.NumParameters = 1u, .pParameters = &constants};
+    expect(!pipeline({.NumStaticSamplers = 1u, .pStaticSamplers = &sampler}), "a root signature with a static sampler is refused");
+    expect(pipeline(plain) && pipeline(other) && pipeline(other) && utility_pipeline_counts().made == loaded.made + 2u,
+           "a pipeline is named by its root signature too");
 }
 
 // P-052: the multisampled scene passes are made by prepare_pipelines, before any frame: two (FXAA's, SMAA's) for each
@@ -848,6 +919,7 @@ int main() {
     hdr_output();
     plans();
     texts();
+    auto_follows_the_look();
     fallbacks();
     self_test_on_warp();
     scene_aa_on_warp();

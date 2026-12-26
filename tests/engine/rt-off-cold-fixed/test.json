@@ -1,0 +1,46 @@
+{
+  "harness": 1,
+  "name": "rt-off-cold-fixed",
+  "about": "The same start in fixed steps, as the tests play it: the render thread makes every form left for a load before its next picture, and nothing of the tracer. A card that cannot trace says so.",
+  "renderers": [
+    "d3d12",
+    "vulkan"
+  ],
+  "save": {
+    "spin": true
+  },
+  "stage": {
+    "name": "AstroGalaxy",
+    "scenario": 1
+  },
+  "limit_seconds": 300,
+  "settings": [
+    "GALAXY_LOOK=enhanced"
+  ],
+  "steps": [
+    {
+      "at": 120,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "no_log": "its pipelines are made too"
+    },
+    {
+      "no_log": "compiled, not loaded from a cache"
+    },
+    {
+      "no_log": "\\[rt\\] ray tracing started"
+    },
+    {
+      "no_log": "stopped responding"
+    },
+    {
+      "no_log": "NEB-N0"
+    },
+    {
+      "log": "\\[pipelines\\] [0-9]+ prepared by [0-9]+ workers at [0-9]+ ms \\([0-9]+ missed by draws first, 0 refused"
+    }
+  ]
+}

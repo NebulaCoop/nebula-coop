@@ -1,28 +1,401 @@
 // Native sampler precision, descriptors, table identity and heap-page growth.
+#include "galaxy/render/dxgi_blocks.h"
 #include "galaxy/render/render_core.h"
 #include <nebula_clip.h>
+#include <nebula_model.h>
 #include <cmath>
+#include <cstring>
+#include <map>
 #include "render/core/pipelines.h"
 #include "render/core/present_gate.h"
+#include "render/core/rt_draw_maps.h"
 #include "render/core/sampler_renewal.h"
 #include "galaxy/render/release_worker.h"
 #include "galaxy/render/idle_clock.h"
 #include "galaxy/windows_power.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#include <tlhelp32.h>
+#endif
+
+namespace galaxy::render::core {
+struct PipelinesTests {
+    // The form made, as a worker's publish leaves it. Never drawn with, and the cells own nothing.
+    static void made(Pipelines& of, std::uint32_t id, unsigned variant, unsigned aux) {
+        static int pipeline = 0;
+        of.cell(id, variant, aux)->store(reinterpret_cast<gpu::Pipeline*>(&pipeline), std::memory_order_release);
+    }
+    // Whether the queue's last `count` jobs are the traced forms, and no other is.
+    static bool ends_with_vis(const Pipelines& of, std::size_t count) {
+        std::size_t at = of.jobs_.size();
+        return std::all_of(of.jobs_.begin(), of.jobs_.end(), [&](const auto& job) { return job.vis == (at-- <= count); });
+    }
+    // The start's set lies in the driver's cache (decide_warm), and the id a job names at a place in the queue.
+    static void warm(Pipelines& of) { of.warm_.store(true, std::memory_order_release); }
+    static std::uint32_t queued_id(const Pipelines& of, std::size_t at) { return of.jobs_.at(at).id; }
+    // The queue's `count` first jobs done, as the workers leave it: the last one says what is whole.
+    static void done(Pipelines& of, std::uint32_t count) {
+        if (of.pending_.fetch_sub(count) == count) {
+            of.note_whole();
+        }
+    }
+    static std::size_t whole(const Pipelines& of) { return of.whole_settings_.size(); }
+    // The id's texture target form left in the driver's cache, as the start leaves one no run has drawn.
+    static void left(Pipelines& of, std::uint32_t id) { of.defer({id, std::make_shared<const PipelineEntry>(), kSceneVariantTarget, 0u}); }
+    // The urgent job of that form done, as its worker ends it.
+    static void loaded(Pipelines& of, std::uint32_t id) {
+        made(of, id, kSceneVariantTarget, 0u);
+        {
+            const std::lock_guard guard(of.lock_);
+            of.urgent_.erase(std::uint64_t{id} << 9u | Pipelines::key_of(kSceneVariantTarget, 0u));
+        }
+        of.made_.notify_all();
+    }
+};
+struct RegistriesTests {
+    // The byte the GPU reads at `address`, in the page that holds it.
+    static unsigned byte_at(Registries& of, gpu::Address address) {
+        const std::lock_guard guard(of.lock_);
+        for (const auto& arena : of.arenas_) {
+            if (arena.memory && address >= arena.memory.gpu && address < arena.memory.gpu + arena.bytes) {
+                return std::to_integer<unsigned>(arena.memory.cpu[address - arena.memory.gpu]);
+            }
+        }
+        return 256u;
+    }
+};
+}  // namespace galaxy::render::core
 
 namespace {
 bool expect(bool value, const char* reason) {
     if (!value) { std::cerr << "FAILED: " << reason << '\n'; }
     return value;
+}
+
+// A model file of `meshes` meshes and `geometry` bytes, each `fill`; every mesh's positions are the geometry's first byte
+// plus its number times 16. With `forms`, one material has them, their map numbers in `maps`, and every mesh is of it.
+std::vector<std::uint32_t> model_file(std::uint32_t meshes, std::uint32_t geometry, unsigned char fill,
+                                      const std::vector<NebulaModelFormEntry>& forms = {}, const std::vector<std::uint8_t>& maps = {}) {
+    const std::uint32_t materials = forms.empty() ? 0u : 1u;
+    std::vector<unsigned char> bytes(sizeof(NebulaModelHeader));
+    std::vector<NebulaModelSection> table;
+    for (std::uint32_t k = 0; k < NEBULA_MODEL_SECTION_COUNT; ++k) {
+        const NebulaModelSectionUse& use = kNebulaModelSections[k];
+        const std::uint32_t count = use.name == NEBULA_MODEL_SECTION('M', 'E', 'S', 'H')   ? meshes
+                                    : use.name == NEBULA_MODEL_SECTION('G', 'E', 'O', 'M') ? geometry
+                                    : use.name == NEBULA_MODEL_SECTION('M', 'O', 'D', 'L') ? 1u
+                                    : use.name == NEBULA_MODEL_SECTION('M', 'A', 'T', 'L') ? materials
+                                    : use.name == NEBULA_MODEL_SECTION('M', 'S', 'R', 'C') ? materials
+                                    : use.name == NEBULA_MODEL_SECTION('F', 'O', 'R', 'M') ? static_cast<std::uint32_t>(forms.size())
+                                    : use.name == NEBULA_MODEL_SECTION('F', 'T', 'E', 'X') ? static_cast<std::uint32_t>(maps.size())
+                                                                                           : 0u;
+        const std::uint32_t stride = use.name == NEBULA_MODEL_SECTION('M', 'E', 'S', 'H')   ? sizeof(NebulaModelMesh)
+                                     : use.name == NEBULA_MODEL_SECTION('M', 'A', 'T', 'L') ? sizeof(NebulaModelMatl)
+                                     : use.name == NEBULA_MODEL_SECTION('M', 'S', 'R', 'C') ? sizeof(NebulaModelSources)
+                                     : use.name == NEBULA_MODEL_SECTION('F', 'O', 'R', 'M') ? sizeof(NebulaModelFormEntry)
+                                                                                            : use.stride;
+        bytes.resize((bytes.size() + 15u) & ~std::size_t{15u});
+        table.push_back({use.name, NEBULA_MODEL_SECTION_REQUIRED, static_cast<std::uint32_t>(bytes.size()), count * stride, count, stride});
+        bytes.resize(bytes.size() + std::size_t{count} * stride);
+    }
+    const auto section = [&](std::uint32_t name) {
+        return *std::find_if(table.begin(), table.end(), [&](const NebulaModelSection& s) { return s.name == name; });
+    };
+    const NebulaModelSection geom = section(NEBULA_MODEL_SECTION('G', 'E', 'O', 'M'));
+    const NebulaModelSection mesh = section(NEBULA_MODEL_SECTION('M', 'E', 'S', 'H'));
+    std::memset(bytes.data() + geom.at, fill, geom.size);
+    for (std::uint32_t m = 0; m < meshes; ++m) {
+        NebulaModelMesh one{};
+        one.positions_at = geom.at + m * 16u;
+        one.single_matrix = 0u;
+        one.material = materials != 0u ? 0u : NEBULA_MODEL_NONE;
+        one.index_bytes = 4u;
+        std::memcpy(bytes.data() + mesh.at + std::size_t{m} * mesh.stride, &one, sizeof(one));
+    }
+    if (materials != 0u) {
+        NebulaModelMatl matl{};
+        matl.form_count = static_cast<std::uint32_t>(forms.size());
+        std::memcpy(bytes.data() + section(NEBULA_MODEL_SECTION('M', 'A', 'T', 'L')).at, &matl, sizeof(matl));
+        std::memcpy(bytes.data() + section(NEBULA_MODEL_SECTION('F', 'O', 'R', 'M')).at, forms.data(), forms.size() * sizeof(forms[0]));
+        std::copy(maps.begin(), maps.end(), bytes.begin() + section(NEBULA_MODEL_SECTION('F', 'T', 'E', 'X')).at);
+    }
+    bytes.resize((bytes.size() + 15u) & ~std::size_t{15u});
+    NebulaModelHeader header{};
+    header.magic = NEBULA_MODEL_MAGIC;
+    header.version = NEBULA_MODEL_VERSION;
+    header.sections_at = static_cast<std::uint32_t>(bytes.size());
+    header.section_count = static_cast<std::uint32_t>(table.size());
+    bytes.resize(bytes.size() + table.size() * sizeof(NebulaModelSection));
+    header.size = static_cast<std::uint32_t>(bytes.size());
+    std::memcpy(bytes.data() + header.sections_at, table.data(), table.size() * sizeof(NebulaModelSection));
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    std::vector<std::uint32_t> words((bytes.size() + 3u) / 4u);
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    return words;
+}
+
+// The look-ups of a walk (texture_lists.h walk_list) without a renderer: texture t's slot is t + 100.
+struct MapWalk {
+    using Handle = std::uint32_t;
+    galaxy::render::core::TextureLists lists;
+    galaxy::render::core::TargetSlots targets;
+    std::vector<std::unique_ptr<std::uint32_t[]>> chunks;
+    std::vector<Handle> handles;
+    std::vector<std::uint32_t> pairs;
+    std::uint64_t serial = 1u;  // the walk
+    unsigned lookups = 0u;
+
+    [[nodiscard]] std::uint64_t walk() const { return serial; }
+    [[nodiscard]] std::uint64_t state() const { return serial; }
+    [[nodiscard]] std::uint32_t generation() const { return 0u; }
+    [[nodiscard]] std::uint64_t revision() const { return 0u; }
+    [[nodiscard]] static bool is_target(std::uint32_t texture) { return (texture & 0x80000000u) != 0u; }
+    Handle handle(std::uint32_t texture) {
+        ++lookups;
+        return texture + 100u;
+    }
+    [[nodiscard]] static std::uint32_t texture_slot(Handle handle) { return handle; }
+    [[nodiscard]] static std::uint32_t sampler_slot(const NebulaFrameTexture&, Handle) { return 0u; }
+    [[nodiscard]] static std::uint32_t target_slot(std::uint32_t) { return 7u; }
+    [[nodiscard]] static std::uint64_t completed() { return 0u; }
+    [[nodiscard]] static std::uint64_t submitted() { return 0u; }
+    galaxy::render::core::TextureLists::Chunk make(std::uint32_t room) {
+        chunks.push_back(std::make_unique<std::uint32_t[]>(std::size_t{room} * 2u));
+        galaxy::render::core::TextureLists::Chunk chunk;
+        chunk.mapped = chunks.back().get();
+        chunk.address = std::uint64_t{chunks.size()} << 32u;
+        chunk.pairs = room;
+        return chunk;
+    }
+    // RenderCore::walk_tables, at game frame `frame`.
+    bool operator()(galaxy::render::core::TextureTable& table, std::uint64_t frame) {
+        table.last_frame = frame;
+        table.retired = false;
+        std::uint32_t first = 0u;
+        return galaxy::render::core::walk_list(table, *this, lists, targets, handles, pairs, first);
+    }
+};
+
+// The maps ray tracing reads of a draw (rt_draw_maps.h), from the registries' own tables: of a solid or a cutout the raster
+// never walked or stopped walking, and of a particle whose pass comes after the tracer's point. Without them a reflection
+// had no texture, a cutout's shadow was a solid sheet and a mirrored particle a plain white square.
+bool traced_maps(ID3D12Device* device) {
+    using namespace galaxy::render;
+    constexpr std::uint32_t kMost = 0x000FFFFFu, kNoMap = ~0u, kTarget = 0x80000005u;
+    bool passed = true;
+    DeviceGate gate;
+    gate.set_device(device);
+    core::Registries registry;
+    registry.initialize(device, gate);
+    NebulaFrameTexture cutout[2]{}, particle[2]{}, unseen[2]{};
+    cutout[0].texture = 5u; cutout[1].texture = 6u;
+    particle[0].texture = 7u; particle[1].texture = 8u;
+    unseen[0].texture = 9u; unseen[1].texture = kTarget;
+    const std::uint32_t cut = registry.texture_table(cutout, 2u), spark = registry.texture_table(particle, 2u), hidden = registry.texture_table(unseen, 2u);
+    core::RegistryOps ops = registry.take_ops();
+    registry.apply(ops, 1u);
+    MapWalk walker;
+    std::uint64_t frame = 1u;
+    bool walked = true;
+    const auto walk = [&](std::uint32_t id) { walked &= walker(registry.table(id), frame); };
+    // The map at `entry` of `table` as a ray reads it.
+    const auto read = [&](std::uint32_t table, std::uint32_t entry) {
+        return core::rt_table_map(core::rt_walked_table(registry, table, walk), entry, kMost, kNoMap);
+    };
+
+    // A table registered and never walked: a solid beyond the camera's sight, a new effect's particles.
+    passed &= expect(registry.table(hidden).list_pairs.empty() && registry.table(spark).list_pairs.empty(), "a table no walk has named has no pairs");
+    passed &= expect(read(hidden, 0u) == 109u, "a solid draw the raster never walked has its map in the traced scene");
+    passed &= expect(read(hidden, 1u) == kNoMap, "a target's picture is no map of a ray");
+    passed &= expect(read(spark, 0u) == 107u && read(spark, 1u) == 108u, "a new particle's maps are found before its own pass is walked");
+    passed &= expect(read(hidden, 2u) == kNoMap && read(0u, 0u) == kNoMap, "an entry past the list and a draw with no table have no map");
+
+    // A cutout the raster walked, then out of sight for the registries' idle frames: the table retires, and the tracer walks it.
+    walk(cut);
+    frame += core::Registries::kTableIdleFrames + 1u;
+    ++walker.serial;
+    std::vector<gpu::Table> retired;
+    registry.retire_idle_tables(frame, retired);
+    for (const std::uint32_t id : {cut, spark}) {
+        passed &= expect(registry.table(id).retired && registry.table(id).list_pairs.empty(), "a table idle past its frames gives its pairs up");
+    }
+    passed &= expect(read(cut, 0u) == 105u && read(cut, 1u) == 106u, "an idle-retired cutout has its maps again in the traced scene");
+    passed &= expect(read(spark, 0u) == 107u, "an idle-retired particle has its map again");
+    passed &= expect(!registry.table(cut).retired && registry.table(cut).last_frame == frame, "a table the tracer reads is in use");
+    registry.retire_idle_tables(frame + core::Registries::kTableIdleFrames, retired);
+    passed &= expect(!registry.table(cut).list_pairs.empty() && !registry.table(spark).list_pairs.empty(), "and stays for its idle frames");
+
+    // Read again in the same walk, by the tracer or by the raster after it: nothing is looked up or written again.
+    const unsigned lookups = walker.lookups;
+    const std::uint64_t writes = walker.lists.writes();
+    for (int i = 0; i < 8; ++i) {
+        passed &= expect(read(cut, 1u) == 106u, "the same map");
+    }
+    passed &= expect(walker.lookups == lookups && walker.lists.writes() == writes, "a table walked in this walk costs no second look-up");
+    passed &= expect(walked, "every walk made its list");
+
+    registry.shutdown();
+    return passed;
+}
+
+// The forms a model keeps for ray tracing (registries.cpp form_maps_of): one whose stages take only a map's alpha names no
+// colour map and no painted reflection, but its surface record still reads its maps by its entries.
+bool alpha_only_forms(ID3D12Device* device) {
+    using namespace galaxy::render;
+    bool passed = true;
+    DeviceGate gate;
+    gate.set_device(device);
+    core::Registries registry;
+    registry.initialize(device, gate);
+    registry.restart(device);
+    std::vector<NebulaModelFormEntry> forms(3u);
+    for (std::uint32_t f = 0; f < 3u; ++f) {
+        forms[f].vertex = 10u + f;
+        forms[f].pixel = 20u + f;
+        forms[f].base_slot = forms[f].glow_row = 0xFFu;  // none
+    }
+    forms[0].first_texture = 0u; forms[0].texture_count = 2u;  // its maps 2 and 0, for their alpha
+    forms[1].first_texture = 2u; forms[1].texture_count = 1u; forms[1].base_slot = 1u;
+    // forms[2] reads no map at all.
+    const std::vector<std::uint32_t> file = model_file(1u, 4096u, 0x11u, forms, {2u, 0u, 1u});
+    std::uint32_t first = 0u;
+    const std::uint32_t model = registry.model_register(file.data(), &first);
+    core::RegistryOps ops = registry.take_ops();
+    passed &= expect(model != 0u && ops.models.size() == 1u && ops.meshes.size() == 1u, "a model with three forms registers");
+    if (ops.models.size() == 1u && ops.meshes.size() == 1u) {
+        const std::vector<core::FormMap>& kept = ops.models.front().second.form_maps;
+        const core::GpuMesh& mesh = ops.meshes.front().second;
+        passed &= expect(mesh.form_maps_first == 0u && mesh.form_maps_count == 2u && kept.size() == 2u, "the two forms that read a map are kept, the one that reads none is not");
+        if (kept.size() == 2u) {
+            passed &= expect(kept[0].vertex == 10u && kept[0].pixel == 20u && kept[0].map == 0xFFu && kept[0].environment == 0xFFu,
+                             "a form that takes only a map's alpha has no colour map and no painted reflection");
+            passed &= expect(kept[0].entries[2] == 0u && kept[0].entries[0] == 1u && kept[0].entries[1] == 0xFFu, "and its maps by their entries");
+            passed &= expect(kept[0].cutoff == 0.0f && kept[0].alpha == NEBULA_FORM_ALPHA_NONE, "and it cuts nothing out of a ray");
+            passed &= expect(kept[1].vertex == 11u && kept[1].map == 0u && kept[1].entries[1] == 0u, "a form with a colour map is as before");
+        }
+    }
+    registry.apply(ops, 1u);
+    registry.shutdown();
+    return passed;
+}
+
+// Every level's copy as Direct3D itself counts it: whole blocks for a block format, also where the level is smaller than
+// one. A footprint of 2 by 2 texels breaks the rule, and a driver may then copy nothing.
+bool level_copies(ID3D12Device* device) {
+    using galaxy::render::dxgi_copy_rows, galaxy::render::dxgi_copy_texels;
+    bool passed = true;
+    for (const DXGI_FORMAT format : {DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UNORM}) {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = 64;
+        desc.Height = 24;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 7;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT asked[7]{};
+        UINT rows[7]{};
+        UINT64 total = 0;
+        device->GetCopyableFootprints(&desc, 0, 7, 0, asked, rows, nullptr, &total);
+        for (unsigned level = 0; level < 7u; ++level) {
+            const std::uint32_t w = std::max(1u, 64u >> level), h = std::max(1u, 24u >> level);
+            passed &= expect(dxgi_copy_texels(format, w) == asked[level].Footprint.Width &&
+                                 dxgi_copy_texels(format, h) == asked[level].Footprint.Height && dxgi_copy_rows(format, h) == rows[level],
+                             "a level is copied in the blocks Direct3D counts");
+        }
+    }
+    return passed;
+}
+
+// What ray tracing holds of the registries' meshes past a frame (Registries::follow_meshes): no address of memory given
+// back, nor one whose bytes are not written yet. The first hung the graphics card in a structure's build (0x887a0006).
+bool followed_meshes(ID3D12Device* device) {
+    using namespace galaxy::render;
+    bool passed = true;
+    DeviceGate gate;
+    gate.set_device(device);
+    core::Registries registry;
+    registry.initialize(device, gate);
+    registry.restart(device);
+    std::map<std::uint32_t, gpu::Address> held;  // the follower's, as the tracer's queue and structures
+    std::uint64_t fence = 0u;                    // the work submitted so far
+    const auto hand_over = [&] {
+        core::RegistryOps ops = registry.take_ops();
+        registry.follow_meshes(
+            ops, [&](std::uint32_t id) { held.erase(id); },
+            [&](std::uint32_t id, const core::GpuMesh& mesh) { held[id] = mesh.positions; });
+        registry.apply(ops, ++fence);
+    };
+    const std::vector<std::uint32_t> stage = model_file(3u, 4096u, 0x11u), next = model_file(3u, 4096u, 0x22u);
+    const std::uint32_t own_indices[3] = {0u, 1u, 2u};
+    const float own_vertices[9]{};
+    NebulaFrameMesh own{};
+    own.vertices = own_vertices;
+    own.vertex_bytes = sizeof(own_vertices);
+    own.stride = 12u;
+    own.indices = own_indices;
+    own.index_count = 3u;
+    std::uint32_t first = 0u, second = 0u;
+    const std::uint32_t model = registry.model_register(stage.data(), &first);
+    const std::uint32_t single = registry.mesh_register(own);
+    hand_over();
+    passed &= expect(model != 0u && first != 0u && held.size() == 4u && held.contains(first + 2u) && held.contains(single),
+                     "each mesh a list brings is wanted");
+    const gpu::Address place = held[first];
+    registry.model_free(model);
+    registry.mesh_free(single);
+    hand_over();  // the list that came with the frees: it may draw them still
+    passed &= expect(held.size() == 4u, "a list's own frees are kept while it walks");
+    std::uint32_t placed = 0u;
+    registry.for_each_placed_mesh([&](std::uint32_t, const core::GpuMesh&) { ++placed; });
+    passed &= expect(placed == 4u, "and are placed still");
+    hand_over();  // the next list: the one before has walked for good
+    passed &= expect(held.empty(), "a freed model's meshes are forgotten with it, as a mesh of its own is");
+    placed = 0u;
+    registry.for_each_placed_mesh([&](std::uint32_t, const core::GpuMesh&) { ++placed; });
+    passed &= expect(placed == 0u, "a tracer started before their memory is given back is not told of them");
+    registry.reclaim(fence);
+    const std::uint32_t after = registry.model_register(next.data(), &second);
+    hand_over();
+    passed &= expect(after == model && second == first && held.size() == 3u && held[second] == place &&
+                         core::RegistriesTests::byte_at(registry, held[second]) == 0x22u,
+                     "another model in the same place, under the same ids, is wanted anew");
+    registry.model_free(after);
+    hand_over();
+    hand_over();
+    registry.reclaim(fence);
+    // Registered beside the hand-over (a load's thread): told only once its bytes are written.
+    constexpr std::uint32_t kBig = 96u << 20u;
+    const std::vector<std::uint32_t> big = model_file(1u, kBig, 0x33u);
+    for (unsigned round = 0; round < 4u && passed; ++round) {
+        std::uint32_t id = 0u;
+        std::thread load([&] { id = registry.model_register(big.data(), nullptr); });
+        core::RegistryOps ops;
+        while ((ops = registry.take_ops()).meshes.empty()) {
+            std::this_thread::yield();
+        }
+        const gpu::Address at = ops.meshes.front().second.positions;
+        passed &= expect(core::RegistriesTests::byte_at(registry, at + kBig - 1u) == 0x33u, "a model is told once its bytes are written");
+        load.join();
+        registry.apply(ops, ++fence);
+        registry.model_free(id);
+        hand_over();
+        hand_over();
+        registry.reclaim(fence);
+    }
+    registry.shutdown();
+    return passed;
 }
 }
 int main() {
@@ -306,6 +679,76 @@ int main() {
             passed &= expect(waited && returned.load() && starting.failures() == 0u,
                              "before play a draw waits for its missing pipeline's worker, and is let go when the workers stop");
         }
+#if defined(_WIN32)
+        {
+            // DUO1/F-003: the workers start at the lowest priority, and a draw that waits for its pipeline raises every one to
+            // the normal priority: beside a busy machine's threads none was free, or run at all, to take the draw's job.
+            const auto threads = [] {
+                std::vector<DWORD> ids;
+                const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0u);
+                THREADENTRY32 entry{};
+                entry.dwSize = sizeof(entry);
+                for (BOOL more = Thread32First(all, &entry); more != FALSE; more = Thread32Next(all, &entry)) {
+                    if (entry.th32OwnerProcessID == GetCurrentProcessId()) ids.push_back(entry.th32ThreadID);
+                }
+                (void)CloseHandle(all);
+                return ids;
+            };
+            // True when every worker stands at the lowest priority until `wait` waits for them, and at the normal one then.
+            const auto raised_by = [&threads](const auto& wait) {
+                const std::vector<DWORD> before = threads();
+                core::Pipelines pipelines;
+                pipelines.initialize(nullptr, {}, nullptr);
+                std::vector<DWORD> workers;
+                for (const DWORD id : threads()) {
+                    if (std::find(before.begin(), before.end(), id) == before.end()) workers.push_back(id);
+                }
+                const auto all_at = [&workers](int priority) {
+                    return std::all_of(workers.begin(), workers.end(), [priority](DWORD id) {
+                        const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
+                        const int now = thread != nullptr ? GetThreadPriority(thread) : THREAD_PRIORITY_ERROR_RETURN;
+                        if (thread != nullptr) (void)CloseHandle(thread);
+                        return now == priority;
+                    });
+                };
+                bool lowest = false;
+                for (int i = 0; i < 2000 && !lowest; ++i) {
+                    lowest = all_at(THREAD_PRIORITY_LOWEST);
+                    if (!lowest) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                const bool waited = wait(pipelines);
+                const bool raised = all_at(THREAD_PRIORITY_NORMAL);
+                pipelines.shutdown();
+                return !workers.empty() && lowest && waited && raised;
+            };
+            passed &= expect(raised_by([&](core::Pipelines& of) { return of.get(narrow, missing, 0, 0) == nullptr && of.misses() == 1u; }),
+                             "a draw that waits for its pipeline raises every worker from the lowest priority to the normal one");
+            passed &= expect(raised_by([](core::Pipelines& of) {
+                                 of.set_hurried(true);
+                                 return true;
+                             }),
+                             "a load or a start that waits for the pipelines raises every worker at once, not at its next job");
+            // Raised before the workers have begun to run: none may lower itself after that and stay there.
+            bool kept = true;
+            for (int round = 0; round < 12 && kept; ++round) {
+                const std::vector<DWORD> before = threads();
+                core::Pipelines starting;
+                starting.initialize(nullptr, {}, nullptr);
+                starting.set_hurried(true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));  // each has begun by then
+                for (const DWORD id : threads()) {
+                    const HANDLE thread = std::find(before.begin(), before.end(), id) == before.end()
+                                              ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id) : nullptr;
+                    if (thread != nullptr) {
+                        kept = kept && GetThreadPriority(thread) == THREAD_PRIORITY_NORMAL;
+                        (void)CloseHandle(thread);
+                    }
+                }
+                starting.shutdown();
+            }
+            passed &= expect(kept, "a worker raised before it has begun to run does not lower itself after");
+        }
+#endif
         core::Pipelines pipelines;
         pipelines.scene_drawn();
         pipelines.picture_shown();
@@ -323,6 +766,123 @@ int main() {
         passed &= expect(stopped && pipelines.failures() == 0u, "a draw that waits for its pipeline is let go when the workers stop");
         passed &= expect(pipelines.later() == 0u, "no form is left for a load where none was prepared");
         pipelines.shutdown();
+    }
+    {
+        // A texture target's form the start left in the driver's cache is a short load: in play its first draw waits for it, so
+        // no picture lacks it (a stage's first pictures did, up to some hundred draws an hour). Every other form is left out.
+        core::Pipelines pipelines;
+        pipelines.scene_drawn();
+        pipelines.picture_shown();
+        const core::PipelineEntry entry{};
+        (void)pipelines.get(7u, entry, 0u, 0u);
+        (void)pipelines.get(8u, entry, 0u, 0u);
+        core::PipelinesTests::left(pipelines, 7u);
+        const bool others = pipelines.get(7u, entry, 0u, 1u) == nullptr && pipelines.get(8u, entry, kSceneVariantTarget, 0u) == nullptr &&
+                            pipelines.misses() == 4u;
+        std::atomic<bool> returned{false};
+        gpu::Pipeline* drawn_with = nullptr;
+        std::thread draw([&] {
+            drawn_with = pipelines.get(7u, entry, kSceneVariantTarget, 0u);
+            returned.store(true);
+        });
+        for (int i = 0; i < 2000 && pipelines.misses() == 4u && !returned.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool waited = !returned.load();
+        core::PipelinesTests::loaded(pipelines, 7u);
+        draw.join();
+        passed &= expect(waited && drawn_with != nullptr, "in play the first draw of a form left in the driver's cache waits for its load");
+        passed &= expect(others, "in play a draw of any other form that is not made is left out, and waits for nothing");
+        pipelines.shutdown();
+    }
+    {
+        // prepare() queues no form that is made, at each of its three places: the listed form, the visibility forms, and the
+        // narrow variant's motion forms beside the wide one's. The others are queued and counted
+        // as before, and a draw's miss of a form not made still is. No worker runs here.
+        auto entry = std::make_shared<core::PipelineEntry>();
+        entry->desc.state = NEBULA_STATE_COLOR_WRITE | NEBULA_BLEND_REPLACE | (1u << 10u);  // motion form 1
+        const auto queued = [&entry](std::initializer_list<std::pair<unsigned, unsigned>> made, const std::vector<unsigned>& variants,
+                                     bool motion, bool traced) {
+            core::Pipelines pipelines;
+            pipelines.set_vis_forms(traced);
+            for (const auto& [variant, aux] : made) core::PipelinesTests::made(pipelines, 7u, variant, aux);
+            pipelines.prepare({{7u, entry}, {8u, entry}}, variants, motion, false, false, true);  // 8: none of its forms made
+            const std::pair<std::uint32_t, std::uint32_t> counted{pipelines.pending(), pipelines.later()};
+            pipelines.shutdown();
+            return counted;
+        };
+        using Counted = std::pair<std::uint32_t, std::uint32_t>;
+        constexpr unsigned wide = kSceneVariantHdr;
+        const unsigned vis = aux_with_vis(1u);
+        passed &= expect(queued({}, {0u}, false, false) == Counted{2u, 0u} && queued({{0u, 0u}}, {0u}, false, false) == Counted{1u, 0u},
+                         "a listed form that is made is not queued again");
+        passed &= expect(queued({}, {0u}, false, true) == Counted{4u, 0u} && queued({{0u, vis}}, {0u}, false, true) == Counted{3u, 0u},
+                         "nor is a visibility form");
+        passed &= expect(queued({}, {0u, wide}, true, true) == Counted{8u, 2u},
+                         "the visibility forms come beside the raster's own motion forms, the wide variant's alone");
+        passed &= expect(queued({}, {0u, wide}, true, false) == Counted{6u, 2u} &&
+                             queued({{0u, 1u}}, {0u, wide}, true, false) == Counted{6u, 1u} &&
+                             queued({{wide, 1u}}, {0u, wide}, true, false) == Counted{5u, 2u},
+                         "nor a motion form, the wide variant's or the narrow one's left for a load");
+        {
+            core::Pipelines pipelines;
+            pipelines.set_vis_forms(true);
+            pipelines.prepare({{7u, entry}}, {0u}, true, false, false, true);
+            pipelines.prepare({{8u, entry}}, {0u}, true, false, false, false);
+            passed &= expect(pipelines.vis_left() == 2u && core::PipelinesTests::ends_with_vis(pipelines, 2u),
+                             "a later list's raster forms go before the traced ones still queued");
+            pipelines.shutdown();
+        }
+        {
+            // Every settings whose whole list was made is told to the targets file, the start's and those changed to in play;
+            // none whose list is not whole.
+            core::Pipelines pipelines;
+            const std::vector<core::Pipelines::Prepared> list{{7u, entry}, {8u, entry}};
+            pipelines.prepare(list, {0u}, false, false, false, true);
+            core::PipelinesTests::done(pipelines, 1u);
+            const bool not_yet = core::PipelinesTests::whole(pipelines) == 0u;
+            core::PipelinesTests::done(pipelines, 1u);
+            passed &= expect(not_yet && core::PipelinesTests::whole(pipelines) == 1u, "a settings is whole with its list's last pipeline");
+            pipelines.prepare({{9u, entry}}, {wide}, false, false, false, false);
+            core::PipelinesTests::done(pipelines, pipelines.pending());
+            passed &= expect(core::PipelinesTests::whole(pipelines) == 1u, "a few pipelines registered since make no settings whole");
+            pipelines.prepare(list, {wide}, false, false, false, true);
+            pipelines.prepare(list, {0u}, false, false, false, true);
+            core::PipelinesTests::done(pipelines, pipelines.pending());
+            passed &= expect(core::PipelinesTests::whole(pipelines) == 2u, "settings changed in play are whole too, and named once");
+            for (const std::uint32_t id : {7u, 8u}) core::PipelinesTests::made(pipelines, id, kSceneVariantTarget, 0u);
+            pipelines.prepare(list, {kSceneVariantTarget}, false, false, false, true);
+            passed &= expect(pipelines.pending() == 0u && core::PipelinesTests::whole(pipelines) == 3u, "and settings whose every form is made already");
+            pipelines.shutdown();
+        }
+        for (const bool warm : {false, true}) {
+            // Ray tracing turned on in play: 9 has been drawn, 7 and 8 have not.
+            core::Pipelines pipelines;
+            pipelines.scene_drawn();
+            pipelines.picture_shown();
+            for (const std::uint32_t id : {7u, 8u, 9u}) core::PipelinesTests::made(pipelines, id, 0u, 0u);
+            (void)pipelines.get(9u, *entry, 0u, 0u);
+            if (warm) core::PipelinesTests::warm(pipelines);
+            pipelines.set_vis_forms(true);
+            pipelines.prepare({{7u, entry}, {8u, entry}, {9u, entry}}, {0u}, false, false, false, true);
+            const std::uint32_t each = pipelines.vis_left() / 3u;
+            passed &= expect(each != 0u && pipelines.vis_left() == 3u * each && pipelines.vis_needed() == (warm ? each : 3u * each) &&
+                                 core::PipelinesTests::queued_id(pipelines, 0u) == (warm ? 9u : 7u),
+                             "turned on in play with a warm cache, the tracer waits for the drawn forms alone, and they come first");
+            pipelines.shutdown();
+        }
+        core::Pipelines full;
+        full.scene_drawn();
+        full.picture_shown();
+        core::PipelinesTests::made(full, 7u, 0u, 0u);
+        full.prepare({{7u, entry}}, {0u}, false, false, false, true);
+        const bool none = full.pending() == 0u && full.later() == 0u;
+        const bool stood_in = full.get(7u, *entry, 0u, 2u, true) == nullptr && full.misses() == 0u && full.pending() == 1u;
+        const bool missed = full.get(7u, *entry, 0u, 1u) == nullptr && full.misses() == 1u && full.pending() == 2u;
+        passed &= expect(none && missed, "with every form made nothing is queued, and a draw's miss of another still is");
+        passed &= expect(stood_in, "a form another draw stands in for is asked for and not counted as missed");
+        full.shutdown();
     }
     {
         // The present gate (Direct3D 12): a Present waits for a creation in flight and runs alone; in play (no load waiting
@@ -352,6 +912,72 @@ int main() {
         gate.begin_present();
         gate.end_present();
         passed &= expect(gate.play_waits() == 1u, "a Present with no creation in flight does not wait");
+        {
+            // gold6 playtest: in play no more than kInPlayBackground creations nothing waits for are in flight, so a Present
+            // finds a few, not the whole crew (30 held one 150 ms); one a draw or a load waits for is never held back, and
+            // out of play none is.
+            core::PresentGate limited;
+            limited.set_in_play(true);
+            for (unsigned i = 0; i < 2u; ++i) limited.begin_creation();  // the limit: two
+            std::atomic<bool> third{false};
+            std::thread background([&] {
+                limited.begin_creation();
+                third.store(true);
+                limited.end_creation();
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            const bool held_back = !third.load();
+            std::atomic<bool> waited_done{false};
+            std::thread waited([&] {
+                const core::CreationWaitedFor waiting(true);
+                limited.begin_creation();
+                waited_done.store(true);
+                limited.end_creation();
+            });
+            waited.join();
+            passed &= expect(held_back && waited_done.load() && !third.load(),
+                             "in play a third background creation waits; one something waits for does not");
+            limited.end_creation();
+            background.join();
+            passed &= expect(third.load(), "the held one starts once one ends");
+            limited.end_creation();
+            passed &= expect(limited.background_in_flight() == 0u, "and none is left counted");
+            limited.set_in_play(false);
+            for (unsigned i = 0; i < 6u; ++i) limited.begin_creation();
+            passed &= expect(limited.background_in_flight() == 6u, "out of play there is no limit");
+            for (unsigned i = 0; i < 6u; ++i) limited.end_creation();
+        }
+        {
+            // TO-PEER 33: out of play a Present waits for a long creation only so long, then is not made, and a creation
+            // asked meanwhile is not held by it; one made within the bound presents; none in flight presents at once.
+            core::PresentGate bounded;
+            bounded.set_in_play(false);
+            passed &= expect(bounded.begin_present_within(std::chrono::milliseconds(20)), "a Present with no creation in flight runs");
+            bounded.end_present();
+            bounded.begin_creation();  // the long one: a tracer's pass on a cold driver cache
+            const auto began = std::chrono::steady_clock::now();
+            const bool made = bounded.begin_present_within(std::chrono::milliseconds(20));
+            const auto waited = std::chrono::steady_clock::now() - began;
+            passed &= expect(!made && waited >= std::chrono::milliseconds(15) && waited < std::chrono::seconds(2) &&
+                                 bounded.presents_skipped() == 1u,
+                             "out of play, a Present held past its bound by a creation is not made");
+            std::atomic<bool> second{false};
+            std::thread other([&] {
+                bounded.begin_creation();  // a Present not made leaves no Present due: this starts at once
+                second.store(true);
+                bounded.end_creation();
+            });
+            other.join();
+            passed &= expect(second.load() && !bounded.present_held(), "a creation asked after a Present not made is not held");
+            std::thread ending([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                bounded.end_creation();
+            });
+            const bool within = bounded.begin_present_within(std::chrono::seconds(5));
+            ending.join();
+            passed &= expect(within && bounded.presents_skipped() == 1u, "a creation that ends within the bound lets the Present run");
+            bounded.end_present();
+        }
 #if defined(_WIN32)
         // P-333: a Present held by a creation on a lowered worker raises it to the normal priority for the wait, and the
         // worker is told when its creation ends; a worker already at the normal priority is left as it is and not told.
@@ -443,6 +1069,10 @@ int main() {
                 "oversized vertex and pixel constant ranges do not overlap");
         }
         registry.shutdown();
+        passed &= level_copies(device.Get());
+        passed &= followed_meshes(device.Get());
+        passed &= traced_maps(device.Get());
+        passed &= alpha_only_forms(device.Get());
         UploadRing ring;
         constexpr std::size_t initial = 1u << 20u, requested = 2u << 20u;
         passed &= expect(ring.initialize(device.Get(), "preflight-test", UploadRing::budget(initial, 2u), 2u, initial), "upload ring setup");
@@ -497,10 +1127,68 @@ int main() {
                              "the worker's buffer is taken at a later boundary, the old one retired");
             const std::size_t grown_budget = room.bytes_per_frame();
             room.require_frame_bytes(room.capacity() - grown_budget * 2u + grown_budget + 1u);
-            passed &= expect(room.must_grow_now() && remake_upload_rings(device.Get(), slots, false, failed, old) &&
-                                 !room.making() && old.size() == 2u,
-                             "a frame that would fit neither its segment nor the spill: the ring grows at once");
+            const std::size_t big = room.requested();
+            passed &= expect(room.must_grow_now() && !remake_upload_rings(device.Get(), slots, false, failed, old) &&
+                                 room.making() && old.size() == 1u,
+                             "a frame that would fit neither its segment nor the spill, in a ring with chunks: the larger buffer "
+                             "made by a worker, none on this thread (RC8b: 4 to 32 MB made at once in play)");
+            room.begin_frame(0u);
+            const UploadRing::Allocation spilled = room.allocate(big, 256u);
+            passed &= expect(spilled.cpu != nullptr && spilled.resource != nullptr, "meanwhile the frame's bytes go to a chunk");
+            room.drop_made();
             room.reset();
+        }
+        {
+            // TO-PEER 27/32 (the 'matrix' ring, no chunks): a frame's one request past its segment goes to the spill; the
+            // spill rewinds only with a new buffer, so the next frame's same request fits neither the segment nor the
+            // spill left, and the ring must grow before that frame. By the segment and the spill left added it did not.
+            UploadRing line;
+            constexpr std::size_t line_cap = 1u << 20u;  // four segments of 192 KB, 256 KB of spill: the crash's ring
+            passed &= expect(line.initialize(device.Get(), "contiguous", UploadRing::budget(line_cap, 4u), 4u, line_cap),
+                             "upload ring setup for contiguous fit");
+            const std::size_t seg = line.bytes_per_frame();
+            const std::size_t big = seg + 1680u;  // 198288 B, the crash's request
+            line.require_frame_bytes(big);
+            passed &= expect(!line.must_grow_now(), "a request past the segment that the whole spill holds: no growth at once");
+            line.begin_frame(0u);
+            passed &= expect(line.try_allocate(big, 16u).cpu != nullptr && line.spilled(), "the request past the segment is spilled");
+            line.begin_frame(1u);
+            passed &= expect(line.spill_left() < big && line.must_grow_now(),
+                             "the next frame's same request fits neither block: the ring grows before the frame");
+            passed &= expect(line.try_allocate(big, 16u).cpu == nullptr, "ungrown, the request would miss (refused, nothing taken)");
+            // Exact fit, and one byte of alignment over.
+            line.begin_frame(2u);
+            passed &= expect(line.try_allocate(seg, 16u).cpu != nullptr && line.cursor() == 3u * seg, "a request of the whole segment fits it");
+            line.begin_frame(3u);
+            passed &= expect(line.try_allocate(1u, 16u).cpu != nullptr && line.try_allocate(seg - 256u, 256u).cpu != nullptr &&
+                                 line.cursor() == 4u * seg,
+                             "a request whose alignment pads it to the segment's last byte fits it");
+            line.begin_frame(3u);
+            passed &= expect(line.try_allocate(1u, 16u).cpu != nullptr && line.try_allocate(seg - 255u, 256u).cpu == nullptr,
+                             "one byte more, padded past the segment, goes to the spill, whose rest is too short: refused");
+            // Fragmented: many small requests that each fit, then one that fits no block.
+            line.begin_frame(0u);
+            bool each_fit = true;
+            for (int i = 0; i < 12; ++i) {
+                each_fit &= line.try_allocate(16000u, 256u).cpu != nullptr;
+            }
+            passed &= expect(each_fit && line.try_allocate(seg / 2u, 256u).cpu == nullptr,
+                             "small requests fill the segment; a larger one fits neither the rest nor the spill left");
+            // An undersized worker: a buffer begun for a smaller frame is dropped when the frame asks past its budget, and the
+            // ring is made at once at a size that holds it (taken, the frame would not fit it either).
+            const UploadRingSlot line_slot[] = {{&line, "contiguous", 4u, false}};
+            std::vector<gpu::BufferRef> line_old;
+            bool line_failed = false;
+            line.make_in_background(device.Get(), line_cap * 2u, gpu::UploadUse::Any);
+            line.require_frame_bytes(4u * seg);
+            passed &= expect(line.making() && line.must_grow_now() &&
+                                 UploadRing::budget(line.making_capacity(), 4u) < line.needed_bytes(),
+                             "a frame asks past the budget of the buffer on its worker");
+            passed &= expect(remake_upload_rings(device.Get(), line_slot, false, line_failed, line_old) && !line.making() &&
+                                 line.bytes_per_frame() >= 4u * seg && !line_failed && line.requested() >= 4u * seg,
+                             "the worker's buffer dropped, the ring made at once at a size that holds the frame, its ask kept");
+            line_old.clear();
+            line.reset();
         }
         {
             // A span limit (Vulkan's largest storage binding, which phones' GPUs hold to 128 MB): growth and the kept region

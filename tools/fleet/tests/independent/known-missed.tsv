@@ -1,0 +1,2 @@
+id	owner	class	finding
+pictures.failed-run	agent-1	policy	the picture check does not ask how its run ended: the run's own check is red for that, so this is a second lock only

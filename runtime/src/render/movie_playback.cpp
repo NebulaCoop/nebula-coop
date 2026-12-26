@@ -1,9 +1,11 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The game's movies (movie_playback.h). The cooked movie decodes with galaxy/movie_video.h on its own thread. An HD
 // replacement decodes with Media Foundation's source reader on Windows, on the GPU's video decoder where it has one for
 // the format (through a D3D11 device), else in software; its planes are JPEG's YCbCr of that picture.
 
 #include "galaxy/render/movie_playback.h"
+#include "galaxy/windows_power.h"
 #include "galaxy/cpu_count.h"
 #include "galaxy/movie_video.h"
 #include "galaxy/path_text.h"
@@ -14,11 +16,15 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <optional>
+#include <unordered_map>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 #if defined(NEBULA_AV1)
 #include <dav1d/dav1d.h>
@@ -56,7 +62,7 @@ std::string ascii_lower(std::string text) {
 }  // namespace
 
 std::uint64_t movie_plane_layout(std::uint32_t width, std::uint32_t height, std::array<std::uint64_t, 3>& offsets,
-                                 std::array<std::uint32_t, 3>& pitches) noexcept {
+                                 std::array<std::uint32_t, 3>& pitches, std::uint32_t texel) noexcept {
     std::uint64_t size = 0;
     for (unsigned p = 0; p < 3u; ++p) {
         const std::uint32_t w = p == 0u ? width : (width + 1u) / 2u;
@@ -64,7 +70,7 @@ std::uint64_t movie_plane_layout(std::uint32_t width, std::uint32_t height, std:
         size = (size + TextureBackend::kPlacementAlignment - 1u) &
                ~static_cast<std::uint64_t>(TextureBackend::kPlacementAlignment - 1u);
         offsets[p] = size;
-        pitches[p] = (w + TextureBackend::kPitchAlignment - 1u) & ~(TextureBackend::kPitchAlignment - 1u);
+        pitches[p] = (w * texel + TextureBackend::kPitchAlignment - 1u) & ~(TextureBackend::kPitchAlignment - 1u);
         size += static_cast<std::uint64_t>(pitches[p]) * h;
     }
     return size;
@@ -308,6 +314,65 @@ void convert_i420_to_movie_planes(const std::uint8_t* y, std::int32_t y_pitch, c
     convert_420_to_movie_planes(y, y_pitch, u, v, uv_pitch, 1u, width, height, t, out, offsets, pitches);
 }
 
+void convert_i420_10_to_movie_planes(const std::uint8_t* y, std::ptrdiff_t y_pitch, const std::uint8_t* u,
+                                     const std::uint8_t* v, std::ptrdiff_t uv_pitch, std::uint32_t width,
+                                     std::uint32_t height, const MovieYuvTransform& t, std::uint32_t frame,
+                                     std::uint8_t* out, const std::array<std::uint64_t, 3>& offsets,
+                                     const std::array<std::uint32_t, 3>& pitches) noexcept {
+    const auto& ranks = blue_noise_ranks();
+    // The noise's place moves by the frame, so a still picture's grain never stands.
+    const std::uint32_t sx = frame * 37u, sy = frame * 23u;
+    const std::uint32_t cw = (width + 1u) / 2u, ch = (height + 1u) / 2u;
+    // Sums at 16.16 of ten-bit codes: an eight-bit code is four of them, 18 bits up, and the noise fills those bits.
+    const auto noise = [&ranks](std::uint32_t x, std::uint32_t row) {
+        return static_cast<std::int64_t>(ranks[(row % kBlueNoiseSize) * kBlueNoiseSize + x % kBlueNoiseSize]) * 64 + 32;
+    };
+    const auto byte_of = [](std::int64_t sum) { return static_cast<std::uint8_t>(std::clamp<std::int64_t>(sum >> 18, 0, 255)); };
+    constexpr std::int64_t kMiddle = std::int64_t{128} << 18;
+    row_bands().run(ch, [&](std::uint32_t first, std::uint32_t last) {
+        for (std::uint32_t j = first; j < last; ++j) {
+            const auto* cb_row = reinterpret_cast<const std::uint16_t*>(u + static_cast<std::ptrdiff_t>(j) * uv_pitch);
+            const auto* cr_row = reinterpret_cast<const std::uint16_t*>(v + static_cast<std::ptrdiff_t>(j) * uv_pitch);
+            for (std::uint32_t r = j * 2u; r < std::min(j * 2u + 2u, height); ++r) {
+                const auto* luma = reinterpret_cast<const std::uint16_t*>(y + static_cast<std::ptrdiff_t>(r) * y_pitch);
+                std::uint8_t* luma_out = out + offsets[0] + static_cast<std::uint64_t>(r) * pitches[0];
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    luma_out[x] = byte_of(std::int64_t{t.ky} * (luma[x] - t.y0 * 4) + std::int64_t{t.kyb} * (cb_row[x / 2u] - 512) +
+                                          std::int64_t{t.kyr} * (cr_row[x / 2u] - 512) + noise(x + sx, r + sy));
+                }
+            }
+            std::uint8_t* cb_out = out + offsets[1] + static_cast<std::uint64_t>(j) * pitches[1];
+            std::uint8_t* cr_out = out + offsets[2] + static_cast<std::uint64_t>(j) * pitches[2];
+            for (std::uint32_t x = 0; x < cw; ++x) {
+                const std::int64_t cb = cb_row[x] - 512, cr = cr_row[x] - 512;
+                cb_out[x] = byte_of(kMiddle + t.kbb * cb + t.kbr * cr + noise(x + sx + 21u, j + sy + 43u));
+                cr_out[x] = byte_of(kMiddle + t.krb * cb + t.krr * cr + noise(x + sx + 42u, j + sy + 21u));
+            }
+        }
+    });
+}
+
+void copy_hdr10_to_movie_planes(const std::uint8_t* y, std::ptrdiff_t y_pitch, const std::uint8_t* u, const std::uint8_t* v,
+                                std::ptrdiff_t uv_pitch, std::uint32_t width, std::uint32_t height, std::uint8_t* out,
+                                const std::array<std::uint64_t, 3>& offsets,
+                                const std::array<std::uint32_t, 3>& pitches) noexcept {
+    const std::uint32_t cw = (width + 1u) / 2u, ch = (height + 1u) / 2u;
+    const auto rows = [](const std::uint8_t* in, std::ptrdiff_t in_pitch, std::uint8_t* to, std::uint32_t to_pitch,
+                         std::uint32_t columns, std::uint32_t first, std::uint32_t last) {
+        for (std::uint32_t row = first; row < last; ++row) {
+            const auto* from = reinterpret_cast<const std::uint16_t*>(in + static_cast<std::ptrdiff_t>(row) * in_pitch);
+            auto* target = reinterpret_cast<std::uint16_t*>(to + static_cast<std::uint64_t>(row) * to_pitch);
+            // c * 65535 / 1023, rounded: 64 c and the code's own top bits.
+            for (std::uint32_t x = 0; x < columns; ++x) target[x] = static_cast<std::uint16_t>(from[x] << 6u | from[x] >> 4u);
+        }
+    };
+    row_bands().run(ch, [&](std::uint32_t first, std::uint32_t last) {
+        rows(y, y_pitch, out + offsets[0], pitches[0], width, first * 2u, std::min(last * 2u, height));
+        rows(u, uv_pitch, out + offsets[1], pitches[1], cw, first, last);
+        rows(v, uv_pitch, out + offsets[2], pitches[2], cw, first, last);
+    });
+}
+
 #if defined(_WIN32)
 namespace {
 
@@ -468,6 +533,9 @@ private:
 
 #if defined(_WIN32)
     void run() {
+#if defined(_WIN32)
+        (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
+#endif
         using Microsoft::WRL::ComPtr;
         // A crash while this movie plays names it (NEB-V01).
         const galaxy::crash::ScopedActivity activity(galaxy::crash::Activity::Movie, file_);
@@ -766,7 +834,7 @@ CookedMovieIndex index_cooked_movie(const std::uint8_t* data, std::uint64_t size
         return index;
     }
     // A codec this build has no decoder for: no frames (the caller names it).
-    if (codec > 1u || (codec == 1u && (!movie_av1_supported() || colour > 1u))) {
+    if (codec > 1u || (codec == 1u && (!movie_av1_supported() || colour > 2u))) {
         return index;
     }
     // Every entry inside the file and naming a frame inside it (the table's own bounds are checked first, so a count the
@@ -781,6 +849,7 @@ CookedMovieIndex index_cooked_movie(const std::uint8_t* data, std::uint64_t size
     index.height = height;
     index.codec = static_cast<CookedMovieCodec>(codec);
     index.bt709_limited = codec == 1u && colour == 1u;
+    index.hdr10 = codec == 1u && colour == 2u;
     std::memcpy(&index.frame_rate, data + 8, sizeof(index.frame_rate));
     index.data = data;
     index.table_at = table_at;
@@ -896,11 +965,18 @@ private:
 // to start; an AV1 frame needs the ones before it from frame 0 (Av1Frames), so a jump back starts again there.
 class MoviePlayback::CookedDecoder {
 public:
-    CookedDecoder(std::string name, CookedMovieIndex index, const std::uint8_t* data,
-                  std::function<TextureBackend::UploadChunk(std::uint64_t)> stager)
-        : name_(std::move(name)), index_(std::move(index)), data_(data), stager_(std::move(stager)) {
+    // `data`: the disc's movie (the game's store, kept by the game); `owned`: a replacement's bytes, kept by the decoder
+    // (in place of `data`), so a closed one ending on the movie thread never reads freed memory. `replacement`: a crash
+    // while it decodes names its file (NEB-V01); the disc's own never does (ST10: it told the player to remove a
+    // replacement movie they did not have).
+    CookedDecoder(std::string name, CookedMovieIndex index, const std::uint8_t* data, std::vector<std::uint8_t> owned,
+                  bool replacement, std::function<TextureBackend::UploadChunk(std::uint64_t)> stager)
+        : name_(std::move(name)), index_(std::move(index)), owned_(std::move(owned)),
+          data_(owned_.empty() ? data : owned_.data()), replacement_(replacement), stager_(std::move(stager)) {
         thread_ = std::thread([this] { run(); });
     }
+    // The bytes it plays (the mark's data, or its own).
+    [[nodiscard]] const std::uint8_t* data() const noexcept { return data_; }
     ~CookedDecoder() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -917,11 +993,16 @@ public:
 
     // Render thread, never waiting (the movie's place is its sound's, which goes on): frame `frame` (wrapped) when it is
     // decoded, else the newest decoded frame before it; false when neither is (the last frame taken shows on). A frame
-    // the decoder has not reached, or one far from its place, starts it there.
+    // the decoder has not reached, or one far from its place, starts it there; what it decoded before that jump still shows
+    // when nothing newer does, so a decoder slower than the movie shows late pictures and not none.
     bool take(std::int32_t frame, MovieFrame& out) {
         std::lock_guard<std::mutex> lock(mutex_);
         // Frames before this one are passed over; the newest of them that decoded shows if this one has not.
         Entry earlier;
+        Entry overtaken = std::exchange(overtaken_, Entry{});
+        if (!before(overtaken.frame, frame)) {
+            overtaken = Entry{};
+        }
         while (!ready_.empty() && ready_.front().frame != frame && distance(ready_.front().frame, frame) <= kCookedReach) {
             if (ready_.front().picture.staging) {
                 earlier = std::move(ready_.front());
@@ -937,6 +1018,11 @@ public:
         } else {
             // Queued frames after this one, or this one far from the decoder's place: start again at it.
             if (!stop_ && !broken_ && (!ready_.empty() || distance(place(), frame) > kCookedReach)) {
+                for (Entry& passed : ready_) {
+                    if (passed.picture.staging && before(passed.frame, frame)) {
+                        overtaken = std::move(passed);
+                    }
+                }
                 ready_.clear();
                 next_ = frame;
                 ++generation_;
@@ -944,7 +1030,7 @@ public:
                 wake_.notify_all();
             }
             ++late_;
-            entry = std::move(earlier);
+            entry = std::move(earlier.picture.staging ? earlier : overtaken);
         }
         if (!entry.picture.staging) {
             return false;  // nothing decoded yet, or its data did not decode
@@ -975,6 +1061,10 @@ private:
         const auto count = static_cast<std::int32_t>(index_.frames);
         return (to - from + count) % count;
     }
+    // Whether `from` comes before `to`, or is it: the shorter way round the movie is forward.
+    [[nodiscard]] bool before(std::int32_t from, std::int32_t to) const noexcept {
+        return from >= 0 && distance(from, to) <= static_cast<std::int32_t>(index_.frames) / 2;
+    }
     // The first frame the decoder will hand over next (mutex_ held, ready_ empty).
     [[nodiscard]] std::int32_t place() const noexcept {
         return decoding_ >= 0 && decoding_generation_ == generation_ ? decoding_ : next_;
@@ -997,15 +1087,22 @@ private:
     }
 
     void run() {
-        // A crash while this movie decodes names it.
-        const galaxy::crash::ScopedActivity activity(galaxy::crash::Activity::Movie, std::filesystem::path(name_));
+#if defined(_WIN32)
+        (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
+#endif
+        // A crash while a replacement decodes names it; the disc's own movie is the game's (ST10).
+        std::optional<galaxy::crash::ScopedActivity> activity;
+        if (replacement_) activity.emplace(galaxy::crash::Activity::Movie, std::filesystem::path(name_));
         const auto count = static_cast<std::int32_t>(index_.frames);
         const std::uint32_t width = index_.width;
         const std::uint32_t height = index_.height;
         std::array<std::uint64_t, 3> offsets{};
         std::array<std::uint32_t, 3> pitches{};
-        const std::uint64_t bytes = movie_plane_layout(width, height, offsets, pitches);
+        const std::uint64_t bytes = movie_plane_layout(width, height, offsets, pitches, index_.hdr10 ? 2u : 1u);
         const std::uint32_t chroma_rows = (height + 1u) / 2u;
+        // A JPEG frame decodes here and is copied over whole: its last pass (smooth_blocks) reads the planes back, and upload
+        // memory is write-combined on most devices, where 640x368 took 18 ms to read and the movie fell behind for good.
+        std::vector<std::uint8_t> planes;
 #if defined(NEBULA_AV1)
         std::unique_ptr<Av1Frames> av1;
         if (index_.codec == CookedMovieCodec::Av1) {
@@ -1055,13 +1152,16 @@ private:
 #endif
             {
                 const NebulaMovieFrame entry = index_.frame(static_cast<std::uint32_t>(frame));
+                planes.resize(static_cast<std::size_t>(bytes));
+                std::uint8_t* const own = planes.data();
                 result = galaxy::movie::decode_video(
                     {data_ + entry.at, entry.video},
                     static_cast<std::uint16_t>(width), static_cast<std::uint16_t>(height),
-                    {base + offsets[0], static_cast<std::size_t>(pitches[0]) * height},
-                    {base + offsets[1], static_cast<std::size_t>(pitches[1]) * chroma_rows},
-                    {base + offsets[2], static_cast<std::size_t>(pitches[2]) * chroma_rows},
+                    {own + offsets[0], static_cast<std::size_t>(pitches[0]) * height},
+                    {own + offsets[1], static_cast<std::size_t>(pitches[1]) * chroma_rows},
+                    {own + offsets[2], static_cast<std::size_t>(pitches[2]) * chroma_rows},
                     galaxy::movie::VideoKernel::Automatic, pitches);
+                if (result == 0) std::memcpy(base, own, planes.size());
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             Entry entry{};
@@ -1073,11 +1173,11 @@ private:
                 entry.picture.staging = std::move(chunk);
                 entry.picture.offsets = offsets;
                 entry.picture.pitches = pitches;
+                entry.picture.hdr10 = index_.hdr10;
             }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 decoding_ = -1;
-                if (generation != generation_) continue;  // a jump came meanwhile: this frame is from before it
                 if (result == 0) {
                     ++decoded_;
                     decode_ms_ += ms;
@@ -1086,6 +1186,11 @@ private:
                         std::cerr << "[movie] " << name_ << " frame " << frame << ": the decoder refused it (" << result << ")\n";
                     }
                     ++failed_;
+                }
+                if (generation != generation_) {
+                    // A jump came meanwhile: this frame is from before it, and shows only until a newer one is there (take).
+                    if (result == 0 && before(frame, next_)) overtaken_ = std::move(entry);
+                    continue;
                 }
                 ready_.push_back(std::move(entry));
             }
@@ -1117,12 +1222,23 @@ private:
                 }
                 std::int32_t written = -2;
                 if (picture.p.w == static_cast<int>(index_.width) && picture.p.h == static_cast<int>(index_.height) &&
-                    picture.p.layout == DAV1D_PIXEL_LAYOUT_I420 && picture.p.bpc == 8) {
-                    convert_i420_to_movie_planes(
-                        static_cast<const std::uint8_t*>(picture.data[0]), static_cast<std::int32_t>(picture.stride[0]),
-                        static_cast<const std::uint8_t*>(picture.data[1]), static_cast<const std::uint8_t*>(picture.data[2]),
-                        static_cast<std::int32_t>(picture.stride[1]), index_.width, index_.height,
-                        movie_yuv_transform(index_.bt709_limited, !index_.bt709_limited), base, offsets, pitches);
+                    picture.p.layout == DAV1D_PIXEL_LAYOUT_I420 && (picture.p.bpc == 10 || (picture.p.bpc == 8 && !index_.hdr10))) {
+                    const auto* y = static_cast<const std::uint8_t*>(picture.data[0]);
+                    const auto* u = static_cast<const std::uint8_t*>(picture.data[1]);
+                    const auto* v = static_cast<const std::uint8_t*>(picture.data[2]);
+                    const MovieYuvTransform transform = movie_yuv_transform(index_.bt709_limited, !index_.bt709_limited);
+                    if (index_.hdr10) {
+                        copy_hdr10_to_movie_planes(y, picture.stride[0], u, v, picture.stride[1], index_.width, index_.height,
+                                                   base, offsets, pitches);
+                    } else if (picture.p.bpc == 10) {
+                        convert_i420_10_to_movie_planes(y, picture.stride[0], u, v, picture.stride[1], index_.width,
+                                                        index_.height, transform, static_cast<std::uint32_t>(frame), base,
+                                                        offsets, pitches);
+                    } else {
+                        convert_i420_to_movie_planes(y, static_cast<std::int32_t>(picture.stride[0]), u, v,
+                                                     static_cast<std::int32_t>(picture.stride[1]), index_.width,
+                                                     index_.height, transform, base, offsets, pitches);
+                    }
                     written = 0;
                 }
                 dav1d_picture_unref(&picture);
@@ -1145,16 +1261,19 @@ private:
 
     std::string name_;
     CookedMovieIndex index_;
+    std::vector<std::uint8_t> owned_;  // a replacement's bytes (empty: the disc's, at data_)
     const std::uint8_t* data_;
+    bool replacement_ = false;
     std::function<TextureBackend::UploadChunk(std::uint64_t)> stager_;
     std::vector<std::shared_ptr<TextureBackend::UploadChunk>> pool_;  // decoder thread only
     mutable std::mutex mutex_;
     std::condition_variable wake_;          // the decoder: room in ready_, a jump, or stop
     std::deque<Entry> ready_;               // consecutive frames from the next one the render thread takes
+    Entry overtaken_;                       // the newest frame decoded that a jump forward had already passed
     std::int32_t next_ = 0;                 // the frame the decoder takes next
     std::int32_t decoding_ = -1;            // the frame being decoded, of decoding_generation_
     std::uint64_t decoding_generation_ = 0;
-    std::uint64_t generation_ = 0;          // counts jumps; a frame decoded before the last is dropped
+    std::uint64_t generation_ = 0;          // counts jumps; a frame decoded before the last is no longer queued
     bool stop_ = false;
     bool broken_ = false;  // the decoder thread has ended
     std::uint64_t decoded_ = 0;
@@ -1166,20 +1285,155 @@ private:
     std::thread thread_;
 };
 
-MoviePlayback::MoviePlayback() = default;
+class MoviePlayback::Worker {
+public:
+    Worker() : thread_([this] { run(); }) {}
+    ~Worker() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        thread_.join();  // the jobs posted run first
+    }
+    Worker(const Worker&) = delete;
+    Worker& operator=(const Worker&) = delete;
+
+    void post(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            jobs_.push_back(std::move(job));
+        }
+        wake_.notify_all();
+    }
+    // Until every job posted so far has run.
+    void drain() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        idle_.wait(lock, [&] { return jobs_.empty() && !running_; });
+    }
+
+private:
+    void run() {
+#if defined(_WIN32)
+        (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
+#endif
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+            if (jobs_.empty()) break;  // stopped with nothing left
+            std::function<void()> job = std::move(jobs_.front());
+            jobs_.pop_front();
+            running_ = true;
+            lock.unlock();
+            try {
+                job();
+            } catch (const std::exception& error) {
+                std::cerr << "[movie] the movie thread's job failed: " << error.what() << '\n';
+            }
+            job = nullptr;  // what it held (a closed decoder) ends here, on this thread
+            lock.lock();
+            running_ = false;
+            if (jobs_.empty()) idle_.notify_all();
+        }
+        running_ = false;
+        idle_.notify_all();
+    }
+
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::condition_variable idle_;
+    std::deque<std::function<void()>> jobs_;
+    bool stop_ = false;
+    bool running_ = false;
+    std::thread thread_;  // last: it starts once the rest is made
+};
+
+struct MoviePlayback::Found {
+    std::mutex mutex;
+    // The folders' index (replacement_index) of configure() `index_serial` (0: none read yet).
+    std::uint64_t index_serial = 0;
+    std::unordered_map<std::string, std::filesystem::path> index;
+    // The .nmov read for opening `loose_serial` (0: none waiting): its bytes and their index (empty: not a movie).
+    std::uint64_t loose_serial = 0;
+    std::vector<std::uint8_t> loose;
+    CookedMovieIndex loose_index;
+    std::filesystem::path loose_file;
+};
+
+namespace {
+
+// The lower-case stem a disc movie's path is looked up by ("/MovieData/StaffRoll.thp": "staffroll"); empty: none.
+std::string replacement_stem(const char* disc_path) {
+    if (disc_path == nullptr) return {};
+    const std::string path(disc_path);
+    const std::size_t slash = path.find_last_of('/');
+    std::string stem = ascii_lower(path.substr(slash == std::string::npos ? 0 : slash + 1u));
+    if (const std::size_t dot = stem.find_last_of('.'); dot != std::string::npos) stem.resize(dot);
+    return stem;
+}
+
+// Every replacement in `folders` by its lower-case stem: a later folder wins; in a folder a .nmov comes before a video
+// of its name (Windows: kExtensions), and of videos the first the folder lists.
+std::unordered_map<std::string, std::filesystem::path> replacement_index(const std::vector<std::filesystem::path>& folders) {
+    std::unordered_map<std::string, std::filesystem::path> index;
+    for (const std::filesystem::path& folder : folders) {
+        std::unordered_map<std::string, std::filesystem::path> own;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+            if (!it->is_regular_file(error)) continue;
+            const std::string name = ascii_lower(galaxy::path_text(it->path().stem()));
+            const std::string extension = ascii_lower(galaxy::path_text(it->path().extension()));
+            if (extension == ".nmov") {
+                own[name] = it->path();  // before any video of its name
+                continue;
+            }
+#if defined(_WIN32)
+            for (const char* known : kExtensions) {
+                if (extension == known && own.find(name) == own.end()) own[name] = it->path();
+            }
+#endif
+        }
+        for (auto& [name, path] : own) index[name] = std::move(path);
+    }
+    return index;
+}
+
+// A whole file in one read (a replacement can be hundreds of megabytes: never byte by byte). False when it cannot be.
+bool read_whole(const std::filesystem::path& file, std::vector<std::uint8_t>& bytes) {
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    const std::streamoff size = in.tellg();
+    if (size <= 0) return false;
+    bytes.resize(static_cast<std::size_t>(size));
+    in.seekg(0);
+    return static_cast<bool>(in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)));
+}
+
+}  // namespace
+
+MoviePlayback::MoviePlayback() : found_(std::make_shared<Found>()), worker_(std::make_unique<Worker>()) {}
 
 MoviePlayback::~MoviePlayback() {
     shutdown();
+    worker_.reset();
 }
 
 void MoviePlayback::configure(std::vector<std::filesystem::path> folders,
                               std::function<TextureBackend::UploadChunk(std::uint64_t)> stager) {
-    if (folders != folders_) {
+    if (folders != folders_ || index_serial_ == 0u) {
         close();
         folders_ = std::move(folders);
+        // The folders read on the movie thread; an opening looks its name up once they are (resolve).
+        const std::uint64_t serial = ++index_serial_;
+        worker_->post([found = found_, folders = folders_, serial] {
+            std::unordered_map<std::string, std::filesystem::path> index = replacement_index(folders);
+            std::lock_guard<std::mutex> lock(found->mutex);
+            found->index = std::move(index);
+            found->index_serial = serial;
+        });
 #if defined(_WIN32)
         // The video decoder's device, ready before the first movie opens.
-        if (!folders_.empty()) std::thread([] { (void)video_device_manager(); }).detach();
+        if (!folders_.empty()) worker_->post([] { (void)video_device_manager(); });
 #endif
     }
     stager_ = std::move(stager);
@@ -1187,85 +1441,134 @@ void MoviePlayback::configure(std::vector<std::filesystem::path> folders,
 
 void MoviePlayback::shutdown() noexcept {
     close();
+    if (worker_) worker_->drain();
+}
+
+template <class D>
+void MoviePlayback::retire(std::unique_ptr<D> decoder) noexcept {
+    if (!decoder) return;
+    try {
+        end_in_job(std::move(decoder), [&](std::function<void()> job) { worker_->post(std::move(job)); });
+    } catch (...) {
+        // no room for the job: it ended here, with the job
+    }
 }
 
 void MoviePlayback::close() noexcept {
     if (decoder_) decoder_->add_stats(retired_);
     if (cooked_) cooked_->add_stats(retired_);
-    decoder_.reset();
-    cooked_.reset();
+    retire(std::move(decoder_));
+    retire(std::move(cooked_));
     cooked_data_ = nullptr;
-    loose_ = {};
     loose_rate_ = 0.0f;
+    loose_active_ = false;
+    loose_pending_ = false;
+    resolving_ = false;
+    ++opening_;
+    {
+        std::lock_guard<std::mutex> lock(found_->mutex);
+        found_->loose_serial = 0u;
+        found_->loose = {};
+    }
     shown_ = {};
     cooked_shown_ = {};
+    clock_.close();
     current_name_.clear();
     current_missing_ = false;
 }
 
 std::filesystem::path MoviePlayback::find(const char* disc_path) const {
-    if (disc_path == nullptr) return {};
-    const std::string path(disc_path);
-    const std::size_t slash = path.find_last_of('/');
-    std::string stem = ascii_lower(path.substr(slash == std::string::npos ? 0 : slash + 1u));
-    if (const std::size_t dot = stem.find_last_of('.'); dot != std::string::npos) stem.resize(dot);
+    const std::string stem = replacement_stem(disc_path);
     if (stem.empty()) return {};
-    for (auto folder = folders_.rbegin(); folder != folders_.rend(); ++folder) {
-        std::error_code error;
-        std::filesystem::path video;
-        for (std::filesystem::directory_iterator it(*folder, error), end; !error && it != end; it.increment(error)) {
-            if (!it->is_regular_file(error)) continue;
-            const std::string name = ascii_lower(galaxy::path_text(it->path().stem()));
-            const std::string extension = ascii_lower(galaxy::path_text(it->path().extension()));
-            if (name != stem) continue;
-            if (extension == ".nmov") return it->path();
-#if defined(_WIN32)
-            for (const char* known : kExtensions) {
-                if (extension == known && video.empty()) video = it->path();
-            }
-#endif
-        }
-        if (!video.empty()) return video;
-    }
-    return {};
+    const std::unordered_map<std::string, std::filesystem::path> index = replacement_index(folders_);
+    const auto it = index.find(stem);
+    return it == index.end() ? std::filesystem::path{} : it->second;
 }
 
-const MovieFrame* MoviePlayback::frame(const MovieFrameMark& mark) {
+void MoviePlayback::resolve(const std::string& name, double frame_rate) {
+    std::filesystem::path file;
+    {
+        std::lock_guard<std::mutex> lock(found_->mutex);
+        if (found_->index_serial != index_serial_) {
+            current_missing_ = true;  // the folders are not read yet: the disc's own plays meanwhile
+            return;
+        }
+        const std::string stem = replacement_stem(name.c_str());
+        const auto it = found_->index.find(stem);
+        if (it != found_->index.end()) file = it->second;
+    }
+    resolving_ = false;
+    current_missing_ = file.empty() || !stager_;
+    if (current_missing_) return;
+    if (ascii_lower(galaxy::path_text(file.extension())) == ".nmov") {
+        // A cooked replacement: read on the movie thread, then the cooked decoder plays it, on every system, in the disc
+        // movie's place (take_loose); the disc's own plays until it is read.
+        current_missing_ = true;
+        loose_pending_ = true;
+        worker_->post([found = found_, file, serial = opening_] {
+            std::vector<std::uint8_t> bytes;
+            CookedMovieIndex index;
+            if (read_whole(file, bytes)) index = index_cooked_movie(bytes.data(), bytes.size());
+            std::lock_guard<std::mutex> lock(found->mutex);
+            found->loose_serial = serial;
+            found->loose = std::move(bytes);
+            found->loose_index = std::move(index);
+            found->loose_file = file;
+        });
+        return;
+    }
+    decoder_ = std::make_unique<Decoder>(file, frame_rate, stager_);
+    ++opened_;
+    std::cerr << "[movie] " << name << " -> " << galaxy::path_text(file) << "\n";
+}
+
+void MoviePlayback::take_loose(const std::string& name) {
+    std::vector<std::uint8_t> bytes;
+    CookedMovieIndex index;
+    std::filesystem::path file;
+    {
+        std::lock_guard<std::mutex> lock(found_->mutex);
+        if (found_->loose_serial != opening_) return;
+        found_->loose_serial = 0u;
+        bytes = std::move(found_->loose);
+        index = std::move(found_->loose_index);
+        file = std::move(found_->loose_file);
+    }
+    loose_pending_ = false;
+    if (index.empty()) {
+        std::cerr << "[movie] " << name << " -> " << galaxy::path_text(file) << ": not a movie this build plays\n";
+        return;
+    }
+    if (cooked_) {
+        cooked_->add_stats(retired_);
+        retire(std::move(cooked_));
+    }
+    cooked_shown_ = {};
+    loose_rate_ = index.frame_rate;
+    cooked_ = std::make_unique<CookedDecoder>(name, std::move(index), nullptr, std::move(bytes), true, stager_);
+    cooked_data_ = cooked_->data();
+    loose_active_ = true;
+    ++opened_;
+    std::cerr << "[movie] " << name << " -> " << galaxy::path_text(file) << "\n";
+}
+
+const MovieFrame* MoviePlayback::frame(const MovieFrameMark& mark, double present_seconds, double refresh_hz) {
     if (mark.frame == MovieFrameMark::kNone) {
         if (!current_name_.empty() || cooked_) close();
         return nullptr;
     }
     const std::string name(mark.name.data(), strnlen(mark.name.data(), mark.name.size()));
     if (name != current_name_) {
+        // No folder scan, file read or decoder's end here: the movie thread does each (ST9).
         close();
         current_name_ = name;
-        const std::filesystem::path file = find(name.c_str());
-        current_missing_ = file.empty() || !stager_;
-        if (!current_missing_ && ascii_lower(galaxy::path_text(file.extension())) == ".nmov") {
-            // A cooked replacement: the cooked decoder, on every system, in the disc movie's place.
-            current_missing_ = true;
-            std::ifstream in(file, std::ios::binary);
-            loose_.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-            CookedMovieIndex index = index_cooked_movie(loose_.data(), loose_.size());
-            if (index.empty()) {
-                std::cerr << "[movie] " << name << " -> " << galaxy::path_text(file) << ": not a movie this build plays\n";
-                loose_ = {};
-            } else {
-                loose_rate_ = index.frame_rate;
-                cooked_data_ = loose_.data();
-                cooked_ = std::make_unique<CookedDecoder>(name, std::move(index), loose_.data(), stager_);
-                ++opened_;
-                std::cerr << "[movie] " << name << " -> " << galaxy::path_text(file) << "\n";
-            }
-        } else if (!current_missing_) {
-            decoder_ = std::make_unique<Decoder>(file, mark.frame_rate, stager_);
-            ++opened_;
-            std::cerr << "[movie] " << name << " -> " << galaxy::path_text(file) << "\n";
-        }
+        resolving_ = true;
     }
-    if (mark.data != nullptr && mark.data != cooked_data_ && stager_ && loose_.empty()) {
+    if (resolving_) resolve(name, mark.frame_rate);
+    if (loose_pending_) take_loose(name);
+    if (mark.data != nullptr && mark.data != cooked_data_ && stager_ && !loose_active_) {
         if (cooked_) cooked_->add_stats(retired_);
-        cooked_.reset();
+        retire(std::move(cooked_));
         cooked_shown_ = {};
         cooked_data_ = mark.data;
         CookedMovieIndex index = index_cooked_movie(mark.data, mark.size);
@@ -1276,21 +1579,24 @@ const MovieFrame* MoviePlayback::frame(const MovieFrameMark& mark) {
                               ? ": an AV1 movie, and this build has no AV1 decoder\n"
                               : ": not a cooked movie\n");
         } else {
-            cooked_ = std::make_unique<CookedDecoder>(name, std::move(index), mark.data, stager_);
+            cooked_ = std::make_unique<CookedDecoder>(name, std::move(index), mark.data, std::vector<std::uint8_t>{}, false,
+                                                      stager_);
         }
     }
     if (mark.frame < 0) {
         return nullptr;
     }
+    // The frame of this picture's present moment, from the cadence locked to the sound (the mark's frame without one).
+    const std::int32_t wanted = clock_.frame(mark.frame, mark.frame_rate, mark.step_seconds, present_seconds, refresh_hz);
     // A replacement's frame once it has one.
     if (!current_missing_ && decoder_ != nullptr && !decoder_->failed()) {
         decoder_->set_rate(mark.frame_rate);
         MovieFrame next{};
-        if (decoder_->take(mark.frame, shown_.frame, next)) {
+        if (decoder_->take(wanted, shown_.frame, next)) {
             shown_ = std::move(next);
         }
         if (shown_.frame >= 0 && shown_.staging) {
-            if (shown_.frame + decoder_->frame_step() <= mark.frame) {
+            if (shown_.frame + decoder_->frame_step() <= wanted) {
                 ++late_;  // the game's frame is not decoded yet: an older one shows
             }
             ++shown_count_;
@@ -1301,9 +1607,9 @@ const MovieFrame* MoviePlayback::frame(const MovieFrameMark& mark) {
         return nullptr;
     }
     // A replacement's frame at the game movie's time.
-    const std::int32_t at = !loose_.empty() && mark.frame_rate > 0.0f && loose_rate_ > 0.0f
-                                ? static_cast<std::int32_t>(std::floor(static_cast<double>(mark.frame) * loose_rate_ / mark.frame_rate + 1e-6))
-                                : mark.frame;
+    const std::int32_t at = loose_active_ && mark.frame_rate > 0.0f && loose_rate_ > 0.0f
+                                ? static_cast<std::int32_t>(std::floor(static_cast<double>(wanted) * loose_rate_ / mark.frame_rate + 1e-6))
+                                : wanted;
     const std::int32_t frame = cooked_->wrap(at);
     if (!cooked_shown_.staging || cooked_shown_.frame != frame) {
         MovieFrame next{};
@@ -1319,6 +1625,7 @@ MoviePlayback::Stats MoviePlayback::stats() const {
     stats.opened += opened_;
     stats.shown += shown_count_;
     stats.late += late_;
+    stats.cadence_resyncs += clock_.resyncs();
     if (decoder_) decoder_->add_stats(stats);
     if (cooked_) cooked_->add_stats(stats);
     return stats;

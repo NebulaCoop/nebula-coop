@@ -61,8 +61,10 @@ void StarPieceMother::init(const TableIter& rIter) {
     mStarPieceArray = new StarPiece*[mNumPieces];
     mRailCoords = new f32[mNumPieces];
 
+    const u32 phasePlacement = StarPiece::makePhasePlacement(rIter);
     for (u32 idx = 0; idx < mNumPieces; idx++) {
         mStarPieceArray[idx] = new StarPiece("スターピースマザーピース");
+        mStarPieceArray[idx]->setPhaseKey(phasePlacement, idx);  // F4: each its own phase
         mStarPieceArray[idx]->initAndSetFloatingFromGroup(rIter);
         mStarPieceArray[idx]->makeActorDead();
 
@@ -143,7 +145,8 @@ void StarPieceMother::placementPieceOnRail(f32 distance) {
     mRailCoords[0] = distance;
 
     f32 step = 0.0f;
-    f32 difference = MR::getRailTotalLength(this) - distance;
+    const f32 railLength = MR::getRailTotalLength(this);
+    f32 difference = railLength - distance;
     if (1 < mNumPieces) {
         step = 1.0f / (mNumPieces - 1.0f);
         step *= difference;
@@ -151,7 +154,7 @@ void StarPieceMother::placementPieceOnRail(f32 distance) {
 
     for (int idx = 1; idx < mNumPieces; idx++) {
         distance += step;
-        f32 value = distance >= difference ? difference : distance;
+        f32 value = distance >= railLength ? railLength : distance;
         MR::calcRailPosAtCoord(&railPos, this, value);
         mStarPieceArray[idx]->mPosition.set(railPos);
         mRailCoords[idx] = value;

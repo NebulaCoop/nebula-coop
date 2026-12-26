@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -24,9 +25,11 @@ public:
     [[nodiscard]] static bool replace_swap_chain(ID3D12CommandQueue* queue, Microsoft::WRL::ComPtr<IDXGISwapChain4>& swap_chain) noexcept;
 
     // Its context for these sizes (made at the first frame; the GPU must be idle when they change, and at destroy).
-    [[nodiscard]] bool matches(unsigned render_width, unsigned render_height, unsigned display_width, unsigned display_height) const noexcept;
+    // For the swap chain's format and encoding too (`hdr`: HDR10): a change of either makes the context again.
+    [[nodiscard]] bool matches(unsigned render_width, unsigned render_height, unsigned display_width, unsigned display_height,
+                               DXGI_FORMAT backbuffer_format, bool hdr) const noexcept;
     bool create(ID3D12Device* device, unsigned render_width, unsigned render_height, unsigned display_width, unsigned display_height,
-                DXGI_FORMAT backbuffer_format) noexcept;
+                DXGI_FORMAT backbuffer_format, bool hdr) noexcept;
     void destroy(IDXGISwapChain4* swap_chain) noexcept;
 
     struct Prepare {
@@ -42,14 +45,20 @@ public:
         float camera_far = 0.0f;
         float fov_y = 0.0f;
         bool common = false;  // depth and motion in the common state (TemporalUpscaleInputs::common)
+        bool reset = false;   // the picture does not go on from the one before (TemporalUpscaleInputs::reset)
     };
     // This frame's scene, after its upscale.
     bool prepare(const Prepare& in) noexcept;
 
-    // At the present: on or off this frame (on only after a prepare), the frame without its 2D layer (render target; null: none)
-    // and the rectangle of the swap chain the game's picture covers.
-    void configure(IDXGISwapChain4* swap_chain, bool enabled, ID3D12Resource* hudless, unsigned left, unsigned top, unsigned width,
-                   unsigned height) noexcept;
+    // At the present: on or off this frame (on only after a prepare), the frame without its 2D layer (render target, or with
+    // `common` in the common state; null: none) and the rectangle of the swap chain the game's picture covers.
+    void configure(IDXGISwapChain4* swap_chain, bool enabled, ID3D12Resource* hudless, bool common, unsigned left, unsigned top,
+                   unsigned width, unsigned height) noexcept;
+
+    // A test's picture of the next frame generated: it is copied into `buffer` (rows of `pitch` bytes) on the queue the game
+    // presents on, so the copy is done at that queue's next signal. copied(): whether it was, since the last ask.
+    void copy_next(ID3D12Resource* buffer, unsigned pitch) noexcept;
+    [[nodiscard]] bool copied() noexcept;
 
 private:
     struct Impl;

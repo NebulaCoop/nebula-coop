@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -8,6 +9,8 @@
 // record's own first, then the instance's or the ambient pair, else the registered row. Between two steps a row moves
 // only when its source took another value: a coordinate's matrix as a matrix (tex_matrix_at), the others component by
 // component, as the walk moved whole blocks before. No GPU, no Windows: material_block_tests.cpp.
+
+#include "galaxy/render/texture_sampler.h"
 
 #include <nebula_frame_list.h>
 #include <nebula_model.h>
@@ -22,6 +25,7 @@
 
 namespace galaxy::render {
 void tex_matrix_at(const float* a, const float* b, bool spatial, float t, float* out) noexcept;
+[[nodiscard]] bool tex_matrix_spatial(const float* a, const float* b) noexcept;
 }
 
 namespace galaxy::render::core {
@@ -93,6 +97,25 @@ struct BlockValues {
         }
     }
     return nullptr;
+}
+
+// The colours of a draw on a part the game holds switched off (the Observatory's, before its light is back), over the traced picture: grey
+// steel for the game's dim hue, as the part's traced faces are (rt_material.hlsli kItemOffHue, here in the display's encoding), by `off` of 1.
+inline void slate_rows(const NebulaModelRowSource* sources, std::uint32_t count, float off, float (*rows)[4]) noexcept {
+    if (sources == nullptr || !(off > 0.0f)) {
+        return;
+    }
+    constexpr float kHue[3] = {0.94f, 1.0f, 1.15f};
+    for (std::uint32_t k = 0; k < count; ++k) {
+        const std::uint32_t source = sources[k].source;
+        if (source != NEBULA_SOURCE_REGISTER && source != NEBULA_SOURCE_CONSTANT && source != NEBULA_SOURCE_MATERIAL_COLOR) {
+            continue;
+        }
+        const float grey = 0.2126f * rows[k][0] + 0.7152f * rows[k][1] + 0.0722f * rows[k][2];
+        for (unsigned c = 0; c < 3u; ++c) {
+            rows[k][c] += (grey * kHue[c] - rows[k][c]) * std::min(off, 1.0f);
+        }
+    }
 }
 
 // `count` rows: the registered `base` (vertex rows, then pixel rows) with `v`'s values where `sources` names them.
@@ -196,11 +219,7 @@ inline void mix_block(const float (*before)[4], const float (*now)[4], std::uint
         }
         const float* ma = before[row];
         const float* mb = now[row];
-        bool spatial = false;
-        for (unsigned component = 0; component < 12u; ++component) {
-            spatial = spatial || ((component & 3u) != 3u && ma[component] != mb[component]);
-        }
-        tex_matrix_at(ma, mb, spatial, t, out[row]);
+        tex_matrix_at(ma, mb, tex_matrix_spatial(ma, mb), t, out[row]);
     }
 }
 
@@ -319,5 +338,48 @@ private:
     std::vector<std::uint32_t> several_;  // instances holding more than one version
     std::uint32_t sweep_at_ = 0u;
 };
+
+// What a draw of the look reads of a map whose levels the cook made (texture_store.h's generated_mips; most of the game's
+// textures have one level on the disc, so the game's own sampler for them reads the first only). Original keeps to the
+// first level, as the console's draws did. Enhanced and Ray Traced read a tiling picture (repeating or mirrored along
+// both axes, filtered linear: ground, walls, water) between its levels, anisotropic as the settings ask, so what is far
+// off does not shimmer. A picture held at an edge is placed by its coordinates (eyes, toon ramps, highlights, decals):
+// it and a point-sampled one stay as the game asks. Levels the game authored are sampled in every look.
+inline constexpr float kMadeLevelsMaxLod = 16.0f;  // past any texture's last level, which the view holds the read to
+constexpr void take_made_levels(TextureSampler& mode, bool generated_mips, bool native_look) noexcept {
+    if (!generated_mips) {
+        return;
+    }
+    if (!native_look) {
+        mode.min_lod = 0.0f;
+        mode.max_lod = 0.0f;
+    } else if (mode.wrap_s != TexWrap::Clamp && mode.wrap_t != TexWrap::Clamp && mode.min_linear && mode.mag_linear) {
+        mode.mip = 2u;
+        mode.min_lod = 0.0f;
+        mode.max_lod = kMadeLevelsMaxLod;
+    }
+}
+// A game map's own level bias as a look takes it. The console sharpened some maps with a negative bias (-1 to -2) for its
+// 480-line picture; at a modern resolution that samples finer than a pixel's footprint, and the map shimmers as the camera
+// moves. The original look keeps the game's bias; the enhanced and the traced looks take none below 0 (rt_glue.cpp
+// rt_map_bias and rt_common.hlsli rt_map_bias do the same for the tracer's reads). But a map whose levels are the
+// picture (`painted`: levels_are_the_picture) keeps it: it is read at the level the game showed, the frame's lines added
+// (SamplerFrameBias::lines), so there it sharpens nothing but says which picture shows.
+[[nodiscard]] constexpr float game_lod_bias(float bias, bool native_look, bool painted) noexcept {
+    return native_look && !painted && bias < 0.0f ? 0.0f : bias;
+}
+// Whether a map's levels, drawn by hand, are the picture its draw shows. On a sky (`sky_only`: TextureTable::sky_only) in
+// every look: Melty Molten's two suns (vrsandwichsun), read 2.2 levels coarser, lost their clouds. A picture of lava while the
+// game's own draws are the picture: at a bias of 0 the lava of Melty Molten and Freezeflame was its last levels' flat
+// yellow in the Enhanced look. Ray tracing (`traced`) shows lava by a picture of its own (rt_thick_lava.hlsli), and its
+// draws read the game's as they did. No other draw's: water's waves have such levels too, and their look stands as it is.
+template <class Handle>
+[[nodiscard]] constexpr bool levels_are_the_picture(const Handle& handle, bool sky_only, bool traced) noexcept {
+    return (handle.lod_arbitrary || handle.authored_levels) && (sky_only || (handle.lava && !traced));
+}
+// A renderer's sampler generation with the look in its lowest bits: samplers made for one look are stale in the others.
+[[nodiscard]] constexpr std::uint32_t sampler_generation_in(std::uint32_t generation, bool native_look, bool traced) noexcept {
+    return generation << 2u | (traced ? 2u : 0u) | (native_look ? 1u : 0u);
+}
 
 }  // namespace galaxy::render::core

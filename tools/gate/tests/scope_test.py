@@ -27,6 +27,7 @@ graphics card or a tablet.
   selection_follows_needs   a tour on one renderer brings its build, pictures and replays and no other renderer's; the
                             declared-pictures check does not pull every picture check in
   table_errors              a table with an unknown group, a mods value that is none, no header or no mods line is refused
+  script_ctest_starts       every script that an add_test names has the unit tests in its scope
   changed_files_from_git    the files of a branch from its merge base with main, in a temporary repository
 Exit 0 when every case holds.
 """
@@ -34,6 +35,7 @@ import contextlib
 import io
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,11 +74,11 @@ class Rows(unittest.TestCase):
             (("tests/replays/stage.txt",), ["repo", "build", "engine3", "tour3", "pictures", "tablet12"]),
             # The list of the unit-test programs: the unit tests and the build, no game group, not full (no Android build).
             (("cmake/unit_tests.cmake",), ["repo", "build", "unit", "github-first"]),
-            (("tests/mods/anim/test.json",), ["repo"]),
-            (("tools/test_driver/luma_test/luma_test.c",), ["repo", "tools", "build", "unit", "start", "engine3", "tour3", "pictures", "android", "tablet12", "github"]),
-            (("tools/lumacore/luma_test.py",), ["repo", "tools", "engine3", "tour3", "pictures", "tablet12"]),
+            (("tests/mods/anim/test.json",), ["repo", "mods", "modui"]),
+            (("tools/test_driver/luma_test/luma_test.c",), ["repo", "tools", "build", "unit", "start", "engine3", "tour3", "pictures", "mods", "android", "tablet12", "github"]),
+            (("tools/lumacore/luma_test.py",), ["repo", "tools", "engine3", "tour3", "pictures", "mods", "tablet12"]),
             # The tablet's own runner: the Android build and the tablet's part, no PC tour and no GitHub part (it is no game code).
-            (("tools/lumacore/luma_test_android.py",), ["repo", "tools", "android", "tablet12"]),
+            (("tools/lumacore/luma_test_android.py",), ["repo", "tools", "mods", "android", "tablet12"]),
         ]
         for paths, want in cases:
             p = plan(*paths)
@@ -253,9 +255,9 @@ class Mods(unittest.TestCase):
         self.assertEqual(TABLE.mods, "full", "the tree's table says full since 12-05")
         _, planned, _ = gate.read_lists()
         carried = {"quick": {"lumalink", "mods/d3d12"},
-                   "main": {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "two-mods", "mods/tablet-quick"},
+                   "main": {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "two-mods", "mods/tablet-quick", "mods/pages"},
                    "long": {"mods-asan/d3d12", "mods/tablet"},
-                   "final": {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "two-mods", "mods-asan/d3d12", "mods/tablet-quick"}}
+                   "final": {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "two-mods", "mods-asan/d3d12", "mods/tablet-quick", "mods/pages"}}
         for level, want in carried.items():
             got = {n for n in self.needs(level) if (self.is_mod(n) or n == "two-mods") and n not in planned}
             self.assertEqual(got, want, level)
@@ -301,7 +303,7 @@ class Mods(unittest.TestCase):
         """With mods = full a landing's checks hold the mods of every renderer and LumaLink's check, not the two-mod tests,
         the sanitizer's or the tablet's; with --mods off none."""
         got = {n for n in self.needs(gate.LAND_LEVEL) if self.is_mod(n) or n == "two-mods"}
-        self.assertEqual(got, {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11"})
+        self.assertEqual(got, {"lumalink", "mods/d3d12", "mods/vulkan", "mods/d3d11", "mods/pages"})
         self.assertFalse(any(self.is_mod(n) or n == "two-mods" for n in self.needs(gate.LAND_LEVEL, "--mods", "off")))
 
 
@@ -406,7 +408,7 @@ class Groups(unittest.TestCase):
 
     def test_the_tablets_runner_runs_the_tablets_part_with_what_it_needs(self):
         groups = plan("tools/lumacore/luma_test_android.py").groups
-        self.assertEqual(groups, ["repo", "tools", "android", "tablet12"])
+        self.assertEqual(groups, ["repo", "tools", "mods", "android", "tablet12"])
         chosen = scope.select(self.needs, groups)
         self.assertTrue({"build/android", "tablet/prepare", "tour/tablet", "tablet/remove", "tour/tablet-pc", "build/windows",
                          "data/RMGE01"} <= chosen, "the tablet's part with the builds and data it needs: %s" % sorted(chosen))
@@ -478,6 +480,16 @@ class TableErrors(unittest.TestCase):
         self.assertEqual(scope.groups_from_text("full")[1], True)
         with self.assertRaises(scope.ScopeError):
             scope.groups_from_text("repo,what")
+
+    def test_a_script_ctest_starts_brings_the_unit_tests(self):
+        """Every .py that an add_test of the tree names, and that is there: a change of it lands with the test it is (A4-73)."""
+        tree, found = HERE.parents[2], set()
+        for lists in [tree / "CMakeLists.txt", *(tree / "native").rglob("CMakeLists.txt"), *(tree / "cmake").glob("*.cmake")]:
+            for call in re.findall(r"add_test\((.*?)\)\s*$", lists.read_text(encoding="utf-8"), re.S | re.M):
+                for base, name in re.findall(r"CURRENT_(SOURCE|LIST)_DIR}/([\w./-]+\.py)", call):
+                    found.add((lists.parent / name).resolve().relative_to(tree.resolve()).as_posix())
+        self.assertGreater(len(found), 15)
+        self.assertEqual([f for f in sorted(found) if not plan(f).full and "unit" not in plan(f).groups], [])
 
 
 class FromGit(unittest.TestCase):
