@@ -183,10 +183,6 @@ namespace NebulaHost {
         return nebula_host()->coop_world_take(nebula_host()->user, pEvents, capacity);
     }
 
-    inline s32 coopStarCount() {
-        return nebula_host()->coop_star_count(nebula_host()->user);
-    }
-
     inline void coopRules(NebulaCoopRules* pRules) {
         nebula_host()->coop_rules(nebula_host()->user, pRules);
     }

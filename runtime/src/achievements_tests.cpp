@@ -252,11 +252,11 @@ int main() {
     ach::set_path_for_tests(path);
     expect(ach::unlocked("no_miss_120") && ach::unlocked("coins999"), "read back after the batch");
 
-    // Another player's unlock (online co-op): on the day it was unlocked in the room's save.
+    // Another player's unlock (online co-op): on the day it was unlocked in the room's save. A fresh file and no backup
+    // (an emptied file is read from its backup, which holds every unlock above).
     ach::set_path_for_tests(path);
-    {
-        std::ofstream out(path, std::ios::trunc);
-    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(backup_of(path));
     ach::set_path_for_tests(path);
     expect(ach::unlock_at("luigi_play", 1767225600), "an unlock at a given time is new");  // 2026-01-01 00:00 UTC
     expect(ach::unlocked_time("luigi_play") == 1767225600, "and keeps that time");

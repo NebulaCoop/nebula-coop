@@ -819,14 +819,6 @@ std::optional<std::string> take_join_secret() {
     return std::exchange(shared().join_secret, std::nullopt);
 }
 
-    Shared& s = shared();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (s.activity.details == activity.details && s.activity.state == activity.state) return;
-    s.activity = activity;
-    s.dirty = true;
-    s.wake.notify_one();
-}
-
 namespace detail {
 void set_pipe_for_tests(std::string name) {
     std::lock_guard<std::mutex> lock(shared().mutex);
