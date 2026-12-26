@@ -25,6 +25,49 @@ function(nebula_fidelityfx_sdk result)
     set(${result} "${fidelityfx_sdk_SOURCE_DIR}/sdk" PARENT_SCOPE)
 endfunction()
 
+# The Visual Studio the SDK's own projects are made with (they are Visual Studio ones: its shader permutations are custom build
+# steps), in `generator`, and the CMAKE_GENERATOR_INSTANCE argument naming its installation, in `instance`. With MSVC, the
+# Visual Studio this build's compiler comes from: 2026 for MSVC 19.50 and later (GitHub's windows-2025 runners), else 2022.
+# Without it (the Android build's NDK, the shader maker's LANGUAGES NONE), the newest Visual Studio with the C++ tools that
+# vswhere finds. 2022 when neither says.
+function(nebula_fidelityfx_vs generator instance)
+    set(name "Visual Studio 17 2022")
+    set(at)
+    if(MSVC_VERSION)
+        if(MSVC_VERSION GREATER_EQUAL 1950)
+            set(name "Visual Studio 18 2026")
+        endif()
+        if(CMAKE_CXX_COMPILER MATCHES "^(.*)/VC/Tools/MSVC/")
+            set(at "${CMAKE_MATCH_1}")
+        endif()
+    else()
+        set(program_files "ProgramFiles(x86)")
+        set(vswhere "$ENV{${program_files}}/Microsoft Visual Studio/Installer/vswhere.exe")
+        if(EXISTS "${vswhere}")
+            execute_process(
+                COMMAND "${vswhere}" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+                        -property installationVersion
+                OUTPUT_VARIABLE version OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            execute_process(
+                COMMAND "${vswhere}" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
+                        -property installationPath
+                OUTPUT_VARIABLE path OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            if(version MATCHES "^18\\.")
+                set(name "Visual Studio 18 2026")
+            endif()
+            if(version MATCHES "^1[78]\\." AND path)
+                string(REPLACE "\\" "/" at "${path}")
+            endif()
+        endif()
+    endif()
+    set(${generator} "${name}" PARENT_SCOPE)
+    if(at)
+        set(${instance} "-DCMAKE_GENERATOR_INSTANCE=${at}" PARENT_SCOPE)
+    else()
+        set(${instance} "" PARENT_SCOPE)
+    endif()
+endfunction()
+
 # Makes the headers where the SDK's compiler runs (Windows). `shaders` is the folder they land in.
 function(nebula_fidelityfx_vk_shaders sdk headers names shaders)
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/fidelityfx_vulkan_fixes.cmake")
@@ -36,8 +79,9 @@ function(nebula_fidelityfx_vk_shaders sdk headers names shaders)
         set(no_library "${CMAKE_BINARY_DIR}/fidelityfx-vk-no-library.lib")
         file(TOUCH "${no_library}")
         # The same configuration as the desktop's (cmake/fidelityfx.cmake): the SDK's libraries land in one shared folder.
+        nebula_fidelityfx_vs(generator instance)
         execute_process(
-            COMMAND "${CMAKE_COMMAND}" -S "${fixed_sdk}" -B "${build}" -G "Visual Studio 17 2022" -A x64
+            COMMAND "${CMAKE_COMMAND}" -S "${fixed_sdk}" -B "${build}" -G "${generator}" -A x64 ${instance}
                     -DFFX_API_BACKEND=VK_X64 -DFFX_FSR3UPSCALER=ON -DFFX_AUTO_COMPILE_SHADERS=ON
                     "-DVulkan_INCLUDE_DIR=${headers}" "-DVulkan_LIBRARY=${no_library}" "-DCMAKE_CXX_FLAGS_INIT=/FI\"${names}\""
             RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE errors)

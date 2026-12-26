@@ -24,18 +24,8 @@ set(nebula_ffx_stamp "${CMAKE_BINARY_DIR}/fidelityfx-fg.built")
 if(NOT EXISTS "${nebula_ffx_stamp}")
     message(STATUS "Building the FidelityFX SDK's FSR 3 upscaler")
     set(build "${CMAKE_BINARY_DIR}/fidelityfx-build")
-    # The SDK's projects are Visual Studio ones (its shader permutations are custom build steps), made with the Visual
-    # Studio this build's compiler comes from: 2026 for MSVC 19.50 and later (GitHub's windows-2025 runners), else
-    # 2022. The instance is that installation when the compiler's path names it, so the SDK builds with the same tools.
-    if(MSVC_VERSION GREATER_EQUAL 1950)
-        set(generator "Visual Studio 18 2026")
-    else()
-        set(generator "Visual Studio 17 2022")
-    endif()
-    set(instance)
-    if(CMAKE_CXX_COMPILER MATCHES "^(.*)/VC/Tools/MSVC/")
-        set(instance "-DCMAKE_GENERATOR_INSTANCE=${CMAKE_MATCH_1}")
-    endif()
+    # The SDK's projects are Visual Studio ones, made with the Visual Studio this build's compiler comes from.
+    nebula_fidelityfx_vs(generator instance)
     execute_process(
         COMMAND "${CMAKE_COMMAND}" -S "${nebula_ffx_sdk}" -B "${build}" -G "${generator}" -A x64 ${instance}
                 -DFFX_API_BACKEND=DX12_X64 -DFFX_FSR3=ON -DFFX_FSR3UPSCALER=ON -DFFX_FI=ON -DFFX_OF=ON -DFFX_AUTO_COMPILE_SHADERS=ON
@@ -72,8 +62,9 @@ function(nebula_fidelityfx_vulkan headers)
         # Its project asks for a Vulkan library; a static library links none.
         set(no_library "${CMAKE_BINARY_DIR}/fidelityfx-vk-no-library.lib")
         file(TOUCH "${no_library}")
+        nebula_fidelityfx_vs(generator instance)
         execute_process(
-            COMMAND "${CMAKE_COMMAND}" -S "${fixed_sdk}" -B "${build}" -G "Visual Studio 17 2022" -A x64
+            COMMAND "${CMAKE_COMMAND}" -S "${fixed_sdk}" -B "${build}" -G "${generator}" -A x64 ${instance}
                     -DFFX_API_BACKEND=VK_X64 -DFFX_FSR3=ON -DFFX_FSR3UPSCALER=ON -DFFX_FI=ON -DFFX_OF=ON -DFFX_AUTO_COMPILE_SHADERS=ON
                     "-DVulkan_INCLUDE_DIR=${headers}" "-DVulkan_LIBRARY=${no_library}" "-DCMAKE_CXX_FLAGS_INIT=/FI\"${names}\""
             RESULT_VARIABLE result OUTPUT_QUIET ERROR_VARIABLE errors)
