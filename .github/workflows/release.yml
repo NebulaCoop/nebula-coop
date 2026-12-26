@@ -1239,7 +1239,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release.outputs.tag }}
           ANDROID_SIGNING: ${{ steps.keys.outputs.android }}
-        run: .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING -SkipDefender
+        run: .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING -SkipDefender -SkipEvidence
       - name: Remove the keys
         if: always()
         shell: pwsh

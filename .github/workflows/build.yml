@@ -373,13 +373,13 @@ jobs:
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
-      # tools/rt_colour_invariants_test.py reads its captures with numpy, so the tests run with the Python it went into
+      # tools/rt_colour_invariants_test.py reads its captures with numpy and Pillow, so the tests run with the Python it went into
       # (CMake would otherwise find another of the runner's).
       - name: Python packages for the tests
         id: python
         shell: bash
         run: |
-          python -m pip install --disable-pip-version-check numpy
+          python -m pip install --disable-pip-version-check numpy pillow
           echo "exe=$(python -c 'import sys; print(sys.executable.replace(chr(92), "/"))')" >> "$GITHUB_OUTPUT"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
