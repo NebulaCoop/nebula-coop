@@ -373,9 +373,14 @@ jobs:
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
-      # tools/rt_colour_invariants_test.py reads its captures with numpy.
+      # tools/rt_colour_invariants_test.py reads its captures with numpy, so the tests run with the Python it went into
+      # (CMake would otherwise find another of the runner's).
       - name: Python packages for the tests
-        run: python -m pip install --disable-pip-version-check numpy
+        id: python
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check numpy
+          echo "exe=$(python -c 'import sys; print(sys.executable.replace(chr(92), "/"))')" >> "$GITHUB_OUTPUT"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -413,6 +418,7 @@ jobs:
         run: >-
           cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DNEBULA_VULKAN=${{ matrix.vulkan }}
           -DNEBULA_HOST_IPO=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          "-DPython3_EXECUTABLE=${{ steps.python.outputs.exe }}"
       - name: Build
         run: cmake --build build/host
       - name: Test

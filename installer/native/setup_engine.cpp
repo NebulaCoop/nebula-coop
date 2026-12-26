@@ -1278,7 +1278,19 @@ bool LeadsInto(const wstring& path, const wstring& root) {
         file->Release();
     }
     link->Release();
-    return target[0] != L'\0' && StartsWith(FullPath(target), TrimEnd(FullPath(root), L"\\") + L"\\", true);
+    // Both by their long names: a shortcut keeps its target's long path, while a root can come in its 8.3 form (a
+    // %TEMP% of C:\Users\RUNNER~1\..., as GitHub's Windows runners give it).
+    const auto long_name = [](const wstring& path) {
+        const DWORD size = GetLongPathNameW(path.c_str(), nullptr, 0);
+        if (size == 0u) return path;
+        wstring out(size, L'\0');
+        const DWORD written = GetLongPathNameW(path.c_str(), out.data(), size);
+        if (written == 0u || written >= size) return path;
+        out.resize(written);
+        return out;
+    };
+    return target[0] != L'\0' &&
+           StartsWith(long_name(FullPath(target)), TrimEnd(long_name(FullPath(root)), L"\\") + L"\\", true);
 }
 }  // namespace
 
