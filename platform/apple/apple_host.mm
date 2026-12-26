@@ -118,7 +118,8 @@ fs::path default_data_folder() {
     if (folders.count == 0u) {
         return {};
     }
-    return path_of(folders.firstObject) / "Nebula";
+    // NebulaCoop's own folder, as platform_paths.h's kDataFolderName: never upstream Nebula's.
+    return path_of(folders.firstObject) / "NebulaCoop";
 }
 
 // The game module in the app: Contents/Frameworks on a Mac, Frameworks on an iPhone or iPad, else beside the program

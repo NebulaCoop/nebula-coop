@@ -148,7 +148,7 @@
         <activity
             android:name=".DirectLaunchActivity"
             android:exported="true"
-            android:taskAffinity="dev.nebula.galaxy.direct"
+            android:taskAffinity="${applicationId}.direct"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />

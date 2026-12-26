@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # Packs a Linux build of Nebula for players: Nebula-Linux-<arch>.tar.gz (Nebula-Beta-Linux-<arch>.tar.gz for a beta). Unpacked, its install.sh asks for
-# the player's disc image and installs for the user (~/.local/share/Nebula, a menu entry, .luma files and nebula://
+# the player's disc image and installs for the user (~/.local/share/NebulaCoop, a menu entry, .luma files and nebula://
 # links opening in Nebula) or as a portable folder, in the layout LumaLink reads (current.json, versions/<version>,
 # content/game.pak). The game ships no test parts (tools/release_check.ps1); LumaLink's Setup has the test kit.
 # The unpacked folder holds what a person starts, install.sh and README.txt, and two folders: files (the program) and
@@ -175,7 +175,7 @@ when it is started from the file manager, and then asks and answers in windows.
 Needs: a 64-bit Linux with a graphics driver that supports Vulkan, glibc 2.39 or newer (for example Ubuntu 24.04 or
 Fedora 40) and your own Super Mario Galaxy disc image.
 
-If the game does not start, its log is ~/.local/share/Nebula/logs/game.log (a portable folder: data/logs/game.log inside it).
+If the game does not start, its log is ~/.local/share/NebulaCoop/logs/game.log (a portable folder: data/logs/game.log inside it).
 Attach that file when you report the fault. ./install.sh --help lists the options. To remove Nebula later, run uninstall.sh in
 the folder it was installed to.
 EOF

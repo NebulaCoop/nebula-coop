@@ -202,20 +202,20 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     message = read(top / "nebula-message.txt")
     check(done.returncode == 1 and "was not installed" in message and "--disc" in message,
           "no terminal, no screen, no disc: the end is 1 and nebula-message.txt says why: %r %r" % (done.returncode, message))
-    check(not (xdg / "Nebula" / "current.json").exists(), "nothing is installed then")
+    check(not (xdg / "NebulaCoop" / "current.json").exists(), "nothing is installed then")
 
     # No terminal, no screen, the disc given: it installs and the file says so.
     top, xdg = fresh("b")
     done = run(top, "--disc", str(disc), xdg=xdg)
     message = read(top / "nebula-message.txt")
-    check(done.returncode == 0 and "is installed" in message and "nebula-launch" in message,
+    check(done.returncode == 0 and "is installed" in message and "nebulacoop-launch" in message,
           "no terminal, no screen, --disc: installed, and the file says it: %r %r" % (done.returncode, message))
-    root = xdg / "Nebula"
+    root = xdg / "NebulaCoop"
     check((root / "current.json").is_file() and (root / "content" / "game.pak").is_file() and (root / "nebula-launch").is_file() and
           (root / "uninstall.sh").is_file() and (root / "versions" / "2.0.0-beta.1" / "nebula").is_file() and
-          (xdg / "applications" / "dev.nebula.galaxy.desktop").is_file(),
+          (xdg / "applications" / "dev.nebulacoop.galaxy.desktop").is_file(),
           "the install folder holds the program, the game, nebula-launch, uninstall.sh and the menu entry")
-    check('Exec="' in read(xdg / "applications" / "dev.nebula.galaxy.desktop"), "the menu entry names the installed nebula-launch")
+    check('Exec="' in read(xdg / "applications" / "dev.nebulacoop.galaxy.desktop"), "the menu entry names the installed nebula-launch")
     # The installed layout starts: nebula-launch from support/ lies in the install folder.
     launched = subprocess.run([bash(), str(root / "nebula-launch")], capture_output=True, text=True, stdin=subprocess.DEVNULL,
                               env={**os.environ, "HOME": str(xdg.parent / "home")})
@@ -298,7 +298,7 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     release = Release()
     top, xdg = fresh("t")
     release.name_in(top)
-    root = xdg / "Nebula"
+    root = xdg / "NebulaCoop"
     done = run(top, "--disc", str(disc), terminal=True, xdg=xdg)
     check(done.returncode == 0 and release.holds(root) is True and release.asked == 1 and "NVIDIA RTX SDKs License" in done.stdout and
           "was not installed" not in done.stdout, "the denoiser is downloaded with its licence named: %r %r" % (done.stdout, done.stderr))
@@ -319,16 +319,16 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     top, xdg = fresh("v")
     release.name_in(top)
     done = run(top, "--disc", str(disc), "--no-denoiser", terminal=True, xdg=xdg)
-    check(done.returncode == 0 and release.holds(xdg / "Nebula") is None and release.asked == 3, "--no-denoiser downloads nothing")
+    check(done.returncode == 0 and release.holds(xdg / "NebulaCoop") is None and release.asked == 3, "--no-denoiser downloads nothing")
     done = run(top, terminal=True, xdg=xdg)
-    check(done.returncode == 0 and release.holds(xdg / "Nebula") is None and release.asked == 3, "and an update asks for none by itself")
+    check(done.returncode == 0 and release.holds(xdg / "NebulaCoop") is None and release.asked == 3, "and an update asks for none by itself")
 
     def without(name, reason, terminal=True):
         top, xdg = fresh(name)
         release.name_in(top)
         done = run(top, "--disc", str(disc), terminal=terminal, xdg=xdg)
         said = done.stdout if terminal else read(top / "nebula-message.txt")
-        root = xdg / "Nebula"
+        root = xdg / "NebulaCoop"
         check(done.returncode == 0 and (root / "current.json").is_file() and (root / "content" / "game.pak").is_file() and "is installed" in said and
               "Skipped the ray tracing denoiser download (%s)." % reason in said and release.holds(root) is None,
               "%s: Nebula is whole, nothing of the denoiser stays, and it is said: %r %r" % (reason, done.returncode, said))
@@ -346,7 +346,7 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     top, xdg = fresh("r")
     (top / "support" / "VERSION").write_text("2.0.1\n", encoding="utf-8")
     run(top, "--disc", str(disc), xdg=xdg)
-    root = xdg / "Nebula"
+    root = xdg / "NebulaCoop"
     plant(root, "saves/GameData.bin")
     (top / "support" / "VERSION").write_text("2.0.0-beta.1\n", encoding="utf-8")
     before = tree(root)
@@ -363,7 +363,7 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     # A copy of the saves before every update, the newest three kept.
     top, xdg = fresh("s")
     run(top, "--disc", str(disc), xdg=xdg)
-    root = xdg / "Nebula"
+    root = xdg / "NebulaCoop"
     plant(root, "saves/GameData.bin")
     seen = []
     for text in ("one", "two", "three", "four"):
@@ -383,7 +383,7 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     shown = read(calls)
     check(done.returncode == 0 and "--file-selection" in shown, "no terminal, zenity: the disc image is asked for in a window: %r %r" % (done.returncode, shown))
     check("--info" in shown and "is installed" in shown, "and the end is a window: %r" % shown)
-    check((xdg / "Nebula" / "current.json").is_file() and not (top / "nebula-message.txt").exists(), "it is installed and no file is left")
+    check((xdg / "NebulaCoop" / "current.json").is_file() and not (top / "nebula-message.txt").exists(), "it is installed and no file is left")
 
     # The chooser is cancelled: a window says so, the end is 1.
     top, xdg = fresh("f")
@@ -421,15 +421,15 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     other.write_bytes(b"disc")
     first = run(top, "--disc", str(disc), terminal=True, xdg=xdg)
     again = run(top, "--disc", str(other), terminal=True, xdg=xdg)
-    pak = xdg / "Nebula" / "content" / "game.pak"
-    check(first.returncode == 0 and again.returncode == 0 and read(pak) == "other.iso" and not (xdg / "Nebula" / "content.new").exists(),
+    pak = xdg / "NebulaCoop" / "content" / "game.pak"
+    check(first.returncode == 0 and again.returncode == 0 and read(pak) == "other.iso" and not (xdg / "NebulaCoop" / "content.new").exists(),
           "a second import over an installed game replaces it: %r %r %r" % (again.returncode, again.stderr, read(pak)))
     # An import that fails half way: the game before stays whole, and nothing half written is left.
     bad = tmp / "bad.iso"
     bad.write_bytes(b"disc")
     failed = run(top, "--disc", str(bad), terminal=True, xdg=xdg)
     check(failed.returncode == 1 and "could not be read" in failed.stderr and read(pak) == "other.iso" and
-          not (xdg / "Nebula" / "content.new").exists() and not (xdg / "Nebula" / "content.old").exists(),
+          not (xdg / "NebulaCoop" / "content.new").exists() and not (xdg / "NebulaCoop" / "content.old").exists(),
           "a failed import leaves the game before: %r %r %r" % (failed.returncode, failed.stderr, read(pak)))
 
     # A package for the other processor family: said, nothing installed.
@@ -437,7 +437,7 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     plant_arch(top, "arm64" if MACHINE == "x64" else "x64")
     done = run(top, "--disc", str(disc), xdg=xdg)
     message = read(top / "nebula-message.txt")
-    check(done.returncode == 1 and "this computer is %s" % MACHINE in message and not (xdg / "Nebula" / "current.json").exists(),
+    check(done.returncode == 1 and "this computer is %s" % MACHINE in message and not (xdg / "NebulaCoop" / "current.json").exists(),
           "a package for another processor is refused and says so: %r %r" % (done.returncode, message))
 
     # uninstall.sh with no terminal and no screen: its answer is in the home folder's nebula-message.txt; the game stays.
@@ -446,10 +446,10 @@ with tempfile.TemporaryDirectory(prefix="linux-install-") as folder:
     home = xdg.parent / "home"
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "NEBULA_TERMINAL")}
     env.update(HOME=home.as_posix(), XDG_DATA_HOME=xdg.as_posix())
-    gone = subprocess.run([bash(), str(xdg / "Nebula" / "uninstall.sh")], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+    gone = subprocess.run([bash(), str(xdg / "NebulaCoop" / "uninstall.sh")], capture_output=True, text=True, stdin=subprocess.DEVNULL,
                           env=env)
     check(gone.returncode == 0 and "Nebula was removed" in read(home / "nebula-message.txt") and
-          (xdg / "Nebula" / "content" / "game.pak").is_file() and not (xdg / "Nebula" / "versions").exists(),
+          (xdg / "NebulaCoop" / "content" / "game.pak").is_file() and not (xdg / "NebulaCoop" / "versions").exists(),
           "uninstall.sh with no terminal: removed, the game kept, and the words in the home folder: %r %r" % (
               gone.returncode, read(home / "nebula-message.txt")))
 

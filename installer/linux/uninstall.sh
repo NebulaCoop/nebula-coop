@@ -45,8 +45,8 @@ fi
 # An install for the account: its folder is Nebula's data folder (logs, crash reports, the shader cache, the settings files
 # the game writes), so --all takes it whole, as Setup does on Windows; only that folder, never one this script was copied to.
 account=0
-if [ ! -f "$root/portable.txt" ] && [ -d "${XDG_DATA_HOME:-$HOME/.local/share}/Nebula" ] &&
-    [ "$root" = "$(cd "${XDG_DATA_HOME:-$HOME/.local/share}/Nebula" && pwd)" ]; then
+if [ ! -f "$root/portable.txt" ] && [ -d "${XDG_DATA_HOME:-$HOME/.local/share}/NebulaCoop" ] &&
+    [ "$root" = "$(cd "${XDG_DATA_HOME:-$HOME/.local/share}/NebulaCoop" && pwd)" ]; then
     account=1
 fi
 # The version folders, each by its list; one installed before there were lists by the list of a version that has one.
@@ -71,9 +71,9 @@ rm -f "${saved:?}/plugins/nrd/libnebula_nrd.so" "${saved:?}/plugins/nrd/NRD-LICE
 rmdir "${saved:?}/plugins/nrd" "${saved:?}/plugins" 2>/dev/null || true
 if [ ! -f "$root/portable.txt" ]; then
     share=${XDG_DATA_HOME:-$HOME/.local/share}
-    rm -f "$share/applications/dev.nebula.galaxy.desktop" "$share/mime/packages/dev.nebula.galaxy.xml" \
-        "$share/icons/hicolor/256x256/apps/dev.nebula.galaxy.png"
-    [ -L "$HOME/.local/bin/nebula-launch" ] && rm -f "$HOME/.local/bin/nebula-launch"
+    rm -f "$share/applications/dev.nebulacoop.galaxy.desktop" "$share/mime/packages/dev.nebulacoop.galaxy.xml" \
+        "$share/icons/hicolor/256x256/apps/dev.nebulacoop.galaxy.png"
+    [ -L "$HOME/.local/bin/nebulacoop-launch" ] && rm -f "$HOME/.local/bin/nebulacoop-launch"
     command -v update-mime-database >/dev/null 2>&1 && update-mime-database "$share/mime" >/dev/null 2>&1 || true
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$share/applications" >/dev/null 2>&1 || true
 fi

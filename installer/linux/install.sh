@@ -8,7 +8,8 @@
 # --disc      Your Super Mario Galaxy disc image (.iso, .rvz, .wbfs and others) or extracted game folder. Not
 #             needed when updating an install that already has the game.
 # --portable  Install into this folder. Saves and settings are kept in the folder.
-#             Without --portable, Nebula installs to ~/.local/share/Nebula and adds a menu entry.
+#             Without --portable, Nebula installs to ~/.local/share/NebulaCoop and adds a menu entry (NebulaCoop: its own
+#             folder, menu entry, icon and nebulacoop-launch, so it installs beside upstream Nebula, never over it).
 # --yes       Do not ask questions.
 # --allow-older  Install over a newer Nebula without asking: the older one may not read what the newer one saved.
 # --no-denoiser  Do not download the ray tracing denoiser, NVIDIA NRD. A first install downloads it otherwise, and by
@@ -331,7 +332,7 @@ if [ -n "$portable" ]; then
         fail "$root is not empty and holds no portable Nebula: choose an empty folder, or a new one"
     fi
 else
-    root=${XDG_DATA_HOME:-$HOME/.local/share}/Nebula
+    root=${XDG_DATA_HOME:-$HOME/.local/share}/NebulaCoop
     [ -f "$root/portable.txt" ] && fail "$root is a portable Nebula: give --portable $root to update it"
     mkdir -p "$root" || fail "the folder $root cannot be made"
 fi
@@ -486,23 +487,26 @@ if [ -z "$portable" ]; then
     # A % in the path is a field code to KDE's and GLib's launchers, %% too (they look for the program before they read it):
     # the entry names the link on PATH instead, which leads to the install, and has no Uninstall action.
     launch=$(desktop_quoted "$root/nebula-launch")
-    case $root in *%*) launch=$(desktop_quoted "$HOME/.local/bin/nebula-launch") ;; esac
+    case $root in *%*) launch=$(desktop_quoted "$HOME/.local/bin/nebulacoop-launch") ;; esac
     while IFS= read -r line || [ -n "$line" ]; do
         case $line in
             Exec=nebula-launch*) printf 'Exec=%s%s\n' "$launch" "${line#Exec=nebula-launch}" ;;
+            # NebulaCoop: its own name and icon in the menu, beside upstream Nebula's.
+            Name=Nebula) printf 'Name=NebulaCoop\n' ;;
+            Icon=dev.nebula.galaxy) printf 'Icon=dev.nebulacoop.galaxy\n' ;;
             *) printf '%s\n' "$line" ;;
         esac
-    done < "$support/dev.nebula.galaxy.desktop" > "$share/applications/dev.nebula.galaxy.desktop"
+    done < "$support/dev.nebula.galaxy.desktop" > "$share/applications/dev.nebulacoop.galaxy.desktop"
     # "Uninstall Nebula" among the menu entry's actions (uninstall.sh asks what to remove in a window).
     case $root in
         *%*) say "The menu entry has no Uninstall action: the folder's name holds a %, which app menus cannot start. To uninstall, run $root/uninstall.sh." ;;
-        *) printf 'Actions=uninstall;\n\n[Desktop Action uninstall]\nName=Uninstall Nebula\nExec=%s\n' "$(desktop_quoted "$root/uninstall.sh")" \
-            >> "$share/applications/dev.nebula.galaxy.desktop" ;;
+        *) printf 'Actions=uninstall;\n\n[Desktop Action uninstall]\nName=Uninstall NebulaCoop\nExec=%s\n' "$(desktop_quoted "$root/uninstall.sh")" \
+            >> "$share/applications/dev.nebulacoop.galaxy.desktop" ;;
     esac
     # The .luma type: a package with no mod support has no type file.
-    [ ! -f "$support/dev.nebula.galaxy.xml" ] || cp "$support/dev.nebula.galaxy.xml" "$share/mime/packages/dev.nebula.galaxy.xml"
-    cp "$support/dev.nebula.galaxy.png" "$share/icons/hicolor/256x256/apps/dev.nebula.galaxy.png"
-    ln -sf "$root/nebula-launch" "$HOME/.local/bin/nebula-launch"
+    [ ! -f "$support/dev.nebula.galaxy.xml" ] || cp "$support/dev.nebula.galaxy.xml" "$share/mime/packages/dev.nebulacoop.galaxy.xml"
+    cp "$support/dev.nebula.galaxy.png" "$share/icons/hicolor/256x256/apps/dev.nebulacoop.galaxy.png"
+    ln -sf "$root/nebula-launch" "$HOME/.local/bin/nebulacoop-launch"
     command -v update-mime-database >/dev/null 2>&1 && update-mime-database "$share/mime" >/dev/null 2>&1 || true
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$share/applications" >/dev/null 2>&1 || true
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$share/icons/hicolor" >/dev/null 2>&1 || true
@@ -535,5 +539,5 @@ copy=
 if [ -n "$portable" ]; then
     tell info "Portable Nebula $version is ready. To play, run: $root/nebula-launch$without$copy"
 else
-    tell info "Nebula $version is installed. Start it from your app menu (Nebula), or run: nebula-launch$without$copy"
+    tell info "NebulaCoop $version is installed. Start it from your app menu (NebulaCoop), or run: nebulacoop-launch$without$copy"
 fi

@@ -30,6 +30,7 @@ import importlib.util
 import os
 import pathlib
 import plistlib
+import re
 import struct
 import sys
 import zipfile
@@ -173,12 +174,14 @@ def app_files(path):
     if path.suffix.lower() == ".zip":
         archive = zipfile.ZipFile(path)
         names = [n for n in archive.namelist()]
-        apps = sorted({n.split("Nebula.app/")[0] + "Nebula.app/" for n in names if "Nebula.app/" in n})
+        # NebulaCoop's download holds NebulaCoop.app (platform/apple/build_macos.sh); the build folder's is Nebula.app.
+        found = [re.match(r"(.*?(?:^|/)(?:NebulaCoop|Nebula)\.app/)", n) for n in names]
+        apps = sorted({m.group(1) for m in found if m})
         if len(apps) != 1:
             raise Unreadable("the zip holds %d Nebula.app (it should hold one)" % len(apps))
         prefix = apps[0]
         files = {n[len(prefix):]: (lambda n=n: archive.read(n)) for n in names if n.startswith(prefix) and not n.endswith("/")}
-        return files, names, prefix[:-len("Nebula.app/")]
+        return files, names, prefix[:-len(prefix.rstrip("/").split("/")[-1]) - 1]
     raise Unreadable("a Nebula.app folder or a .zip: " + path.name)
 
 
@@ -233,7 +236,8 @@ def check(path, mods, minos, rt_msl=None):
     for name in zip_names:
         if name.startswith("__MACOSX/") or "/._" in name or name.startswith("._"):
             fault("the zip holds %s: an unpacking tool's own file, which breaks the app's signature" % name)
-    if zip_names and not any(n.endswith("How to open Nebula.txt") for n in zip_names):
+    # NebulaCoop's download names it "How to open NebulaCoop.txt" (platform/apple/build_macos.sh).
+    if zip_names and not any(n.endswith(("How to open Nebula.txt", "How to open NebulaCoop.txt")) for n in zip_names):
         fault("the zip has no \"How to open Nebula.txt\"")
     for needed in ("Contents/Info.plist", "Contents/MacOS/Nebula", "Contents/Frameworks/libsmg_game_plain.dylib",
                    "Contents/Resources/LICENSE", NOTICES):

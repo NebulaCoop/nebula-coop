@@ -56,7 +56,7 @@ class Place:
 
     def __init__(self, root, kind, shared=TEXT["nebula-game.sh"], slow=False, form=61):
         self.kind, self.home, self.seen = kind, root / "share", root / "seen.log"
-        self.data = self.home / "Nebula"
+        self.data = self.home / "NebulaCoop"
         self.data.mkdir(parents=True)
         (root / "galaxy.iso").write_bytes(b"disc")
         self.disc = root / "galaxy.iso"

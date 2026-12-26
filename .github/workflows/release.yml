@@ -838,8 +838,8 @@ jobs:
           d="$RUNNER_TEMP/start"
           mkdir -p "$d/data" "$d/settings" "$d/unpacked"
           ditto -x -k "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" "$d/unpacked"
-          app=$(find "$d/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
-          [ -n "$app" ] || { echo "the zip has no Nebula.app"; exit 1; }
+          app=$(find "$d/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
+          [ -n "$app" ] || { echo "the zip has no NebulaCoop.app"; exit 1; }
           "$app/Contents/MacOS/Nebula" --start-check 300 --data "$d/data" --settings "$d/settings" --crash-dumps "$d"
       # The program finds its game module and the system loads it, as at a start (the start check above does not load it): the
       # beta's app looked for its plain module in Contents/MacOS and passed every check but a player's start. The same script
@@ -847,7 +847,7 @@ jobs:
       - name: Module check (the app as unpacked)
         timeout-minutes: 5
         run: |
-          app=$(find "$RUNNER_TEMP/start/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
+          app=$(find "$RUNNER_TEMP/start/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
           sh platform/apple/check_module.sh "$app" "$RUNNER_TEMP/module-check"
       # The app's Intel half, as far as this Apple silicon machine can start it (Rosetta). Told, not judged: no Intel Mac is
       # among the runners, and Metal under Rosetta in a virtual machine may not start at all.
@@ -862,7 +862,7 @@ jobs:
           d="$RUNNER_TEMP/start-intel"
           mkdir -p "$d/data" "$d/settings" "$d/unpacked"
           ditto -x -k "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" "$d/unpacked"
-          app=$(find "$d/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
+          app=$(find "$d/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
           lipo -archs "$app/Contents/MacOS/Nebula"
           arch -x86_64 "$app/Contents/MacOS/Nebula" --start-check 300 --data "$d/data" --settings "$d/settings" --crash-dumps "$d"
           sh platform/apple/check_module.sh "$app" "$d/module-check" "arch -x86_64"
@@ -910,8 +910,8 @@ jobs:
           d="$RUNNER_TEMP/start"
           mkdir -p "$d/data" "$d/settings" "$d/unpacked"
           ditto -x -k "$RUNNER_TEMP/dist/$PREFIX-macOS.zip" "$d/unpacked"
-          app=$(find "$d/unpacked" -maxdepth 3 -name Nebula.app -type d | head -n 1)
-          [ -n "$app" ] || { echo "the zip has no Nebula.app"; exit 1; }
+          app=$(find "$d/unpacked" -maxdepth 3 -name NebulaCoop.app -type d | head -n 1)
+          [ -n "$app" ] || { echo "the zip has no NebulaCoop.app"; exit 1; }
           lipo -archs "$app/Contents/MacOS/Nebula"
           "$app/Contents/MacOS/Nebula" --start-check 300 --data "$d/data" --settings "$d/settings" --crash-dumps "$d"
           # Its game module loads on this Intel processor (the first start of a player is this).

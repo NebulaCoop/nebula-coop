@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Starts Nebula from its AppImage (installer/package-linux.sh --appimage builds it; the AppImage runtime runs this
 # script from the mounted image, $APPDIR). The data folder is the one install.sh installs to,
-# ${XDG_DATA_HOME:-~/.local/share}/Nebula, so the AppImage and an installed copy share the prepared game, the saves and
+# ${XDG_DATA_HOME:-~/.local/share}/NebulaCoop (NebulaCoop's own, beside upstream Nebula's), so the AppImage and an installed copy share the prepared game, the saves and
 # the log. On the first start, with no prepared game there, it asks for the player's disc image (a window of the desktop
 # when zenity or kdialog is there, else the terminal) and prepares the game from it with the image's nebula-import, as
 # install.sh does. Arguments go to the game (the menu entry's --import <file or link>); a start that names another pak or
@@ -17,7 +17,7 @@ set -eu
 self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
 appdir=${APPDIR:-$(cd "$(dirname "$self")" && pwd)}
 program=$appdir/nebula
-data=${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}/Nebula
+data=${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}/NebulaCoop
 
 # Says `$2` where the person will see it: `$1` is "error" or "info". NEBULA_TERMINAL=1 says there is a terminal (the tests).
 terminal() { [ -t 0 ] || [ -t 1 ] || [ -t 2 ] || [ -n "${NEBULA_TERMINAL:-}" ]; }
