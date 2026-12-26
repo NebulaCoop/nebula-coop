@@ -15,10 +15,11 @@ first, with this PC's private terms and Defender (the workflow's own run of it h
 Nothing is signed that was not tested as it is: -Evidence holds a folder for each package, named as the package is, with the cases
 tools/release_verdict.py froze for it and their results, and its `check` has to be green for the tag's commit and the programs in the
 package. A package that is red, or that has no folder there, is named and left unsigned, and the script ends with an error.
-NebulaCoop: -Evidence is optional. NebulaCoop's release workflow signs in CI (its sign job) with no fleet tests to give, so without
--Evidence the packages are not judged by release_verdict.py (a warning says so); everything else here is checked as it is.
-In the workflow, -SkipDefender leaves Defender out of the release check (the runner's Defender is not this PC's), and with no
--AndroidSigning the app is left unsigned for the release PC instead of stopping the signing.
+NebulaCoop: the release workflow signs in CI (its sign job) with no fleet tests to give, so it passes -SkipEvidence. There,
+-SkipDefender leaves Defender out of the release check (the runner's Defender is not this PC's), and with no -AndroidSigning
+the app is left unsigned for the release PC instead of stopping the signing.
+-SkipEvidence, in place of -Evidence, leaves this one question out, for a release its owner decided to sign without it, and says so.
+Everything else stays: the release check, each manifest against its file, the app's signing and verifying, the signatures.
 
 1. The Android app (Nebula-Android-unsigned.apk) is signed with the key signing.properties names (the file
    platform/android/app/build.gradle.kts reads: storeFile, storePassword, keyAlias, keyPassword), checked with
@@ -49,8 +50,10 @@ from ANDROID_HOME or the default SDK folder).
 param(
     [Parameter(Mandatory)][string]$Tag,
     [string]$Repository = 'NebulaCoop/nebula-coop',
-    # The folder of the packages' tests (tools/release_verdict.py). NebulaCoop: optional, see above.
+    # The folder of the packages' tests (tools/release_verdict.py).
     [string]$Evidence = '',
+    # Sign without those tests: only tools/release_verdict.py's question is left out. One of the two has to be given.
+    [switch]$SkipEvidence,
     # NebulaCoop: the release check without Defender (the release workflow's sign job).
     [switch]$SkipDefender,
     # The app signing key: a properties file as platform/android/app/build.gradle.kts's nebula.signing reads it.
@@ -62,6 +65,7 @@ param(
     [string]$TimestampServer = ''
 )
 $ErrorActionPreference = 'Stop'
+if ([bool]$Evidence -eq [bool]$SkipEvidence) { throw 'Pass -Evidence <the folder of the packages'' tests>, or -SkipEvidence to sign without them.' }
 $installer = Split-Path -Parent $PSCommandPath
 . (Join-Path $installer 'authenticode.ps1')
 if ($AuthenticodeCert) { [void](Get-AuthenticodeCertificate $AuthenticodeCert); [void](Find-SignTool) }
@@ -148,7 +152,6 @@ function Test-Release([string]$Folder, [string]$Notes) {
 
 # Whether a package was tested as it is, from the commit the tag names; what is open is told.
 function Test-Package([string]$Path, [string]$Name, [string]$Commit) {
-    if (-not $Evidence) { Write-Warning "$Name is not judged by tools/release_verdict.py: no -Evidence was given (NebulaCoop)"; return $true }
     & python -X utf8 -I (Join-Path (Split-Path -Parent $installer) 'tools\release_verdict.py') check --package $Path --commit $Commit `
         --evidence (Join-Path $Evidence $Name) | Out-Host
     return $LASTEXITCODE -eq 0
@@ -189,7 +192,8 @@ try {
             Copy-Item -LiteralPath (Join-Path $folder $name) -Destination $file
         }
         $known = $name -replace '-unsigned', ''
-        if (-not (Test-Package $file $known $commit)) { $untested += $known }
+        if ($SkipEvidence) { Write-Host "$known is signed without the evidence of its tests (-SkipEvidence)." }
+        elseif (-not (Test-Package $file $known $commit)) { $untested += $known }
         if ($assets -contains "$name.manifest") {
             # The manifest is what an update takes the package by: it has to be this file's.
             Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', "$name.manifest", '--dir', $folder) | Out-Null
