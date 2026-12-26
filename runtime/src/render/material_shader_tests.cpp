@@ -65,7 +65,7 @@ void test_movie() {
                                     std::round(512.0f + 896.0f * (pr - y) / 1.4746f) / 1023.0f};
     };
     const MovieUpscaleConstants pass = make_movie_constants(hdr10_movie_source(1, 1), 1, 1, MovieOutput::Sdr10, 203.0f, 0);
-    float last = -1.0f;
+    float last = -1.0f, last_want = -1.0f;
     for (const std::array<float, 3> nits : {std::array<float, 3>{0, 0, 0}, {2, 2, 2}, {20, 20, 20}, {100, 100, 100}, {203, 203, 203},
                                             {600, 600, 600}, {1000, 1000, 1000}, {4000, 4000, 4000}, {203, 20, 20}, {20, 900, 60}, {30, 40, 500}}) {
         const std::array<float, 3> code = codes(nits[0], nits[1], nits[2]);
@@ -76,8 +76,10 @@ void test_movie() {
                                                               std::to_string(made[c]) + " for " + std::to_string(want[c]));
         }
         if (nits[0] == nits[1] && nits[1] == nits[2]) {
-            expect(made[1] > last && made[1] <= 1.0f, "brighter greys stay apart under white");
+            // Apart where the reference keeps them apart: from 600 nits on, its ten-bit SDR output is white for all.
+            expect(made[1] <= 1.0f && (want[1] <= last_want || made[1] > last), "brighter greys stay apart under white");
             last = made[1];
+            last_want = want[1];
         }
     }
     // The middle of the picture as its maker had it: 20 nits of 203 is 0.0985 of white.

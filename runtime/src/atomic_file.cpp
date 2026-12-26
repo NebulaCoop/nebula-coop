@@ -118,8 +118,9 @@ bool writer_is_gone(unsigned long long pid, std::uint64_t written) noexcept {
         gone = true;
     }
     FILETIME created{}, exited{}, kernel{}, user{};
+    // A second of room, as for this process's own (remove_stale_temporaries): a file's times move with the clock's tick.
     if (!gone && GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE &&
-        file_time_value(created) > written) {
+        file_time_value(created) > written + 10'000'000u) {
         // The id was given to a process that started after the sibling was written.
         gone = true;
     }
@@ -373,8 +374,11 @@ std::size_t remove_stale_temporaries(const std::filesystem::path& folder) noexce
             const std::uint64_t written = file_time_value(data.ftLastWriteTime);
             bool stale = now > written && now - written > stale_ticks;
             if (!stale && pid == self) {
-                // This process's id, written before it started: a process gone before it had the id.
-                stale = self_times && written < file_time_value(self_created);
+                // This process's id, written before it started: a process gone before it had the id. A file's times
+                // move with the system clock's tick (15.6 ms by default) and a process's start does not, so a
+                // sibling written in this process's first moments can read as before it: only one written a second
+                // or more before counts.
+                stale = self_times && written + kTicksPerSecond < file_time_value(self_created);
             } else if (!stale) {
                 stale = writer_is_gone(pid, written);
             }
