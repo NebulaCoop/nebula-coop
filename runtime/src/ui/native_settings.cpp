@@ -2404,32 +2404,6 @@ bool opens_on_desktop(const char* what) {
     return false;
 }
 
-// The file picker (the game keeps running): the files chosen are imported into the Mii database and the running game's.
-void start_mii_import_dialog() {
-    if (!opens_on_desktop("the Mii picker")) {
-        return;
-    }
-    if (s_mii_dialog_open.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    host_window::pick_files(host_window::FilePick::Miis, [](galaxy::PickedFiles picked) {
-        // A file chosen that the picker could not hand over is said with what the others gave (P-342).
-        const std::string problem = galaxy::picked_files_problem(picked);
-        if (!picked.files.empty() || !problem.empty()) {
-            std::string message;
-            if (!picked.files.empty()) (void)galaxy::host::import_mii_files(picked.files, &message);
-            if (!problem.empty()) message = message.empty() ? problem : message + ". " + problem;
-            std::cerr << "[settings] mii import: " << message << '\n';
-            {
-                const std::lock_guard<std::mutex> lock(s_mii_mutex);
-                s_mii_status = message;
-            }
-            s_mii_count.store(-1, std::memory_order_release);
-        }
-        s_mii_dialog_open.store(false, std::memory_order_release);
-    });
-}
-
 // A folder shown on the desktop (made if missing).
 void open_folder_in_explorer(const std::filesystem::path& folder) {
     if (folder.empty()) {
@@ -6274,13 +6248,6 @@ public:
             state.story_auto = galaxy::modlog::row_words(
                 "Settings.Language.Auto", {}, {{"language", std::string(language_shown(story_language_resolved(settings.language, {})))}});
         }
-        {
-            const std::lock_guard<std::mutex> lock(s_mii_mutex);
-            state.mii_status = s_mii_status;
-        }
-        state.choosing_miis = s_mii_dialog_open.load(std::memory_order_acquire);
-    case kOnlineTab: rows = online_page(runtime); break;
-    case kPlayerTab: rows = player_page(runtime); break;
         state.folders_open = host_window::folders_open();
         state.saves_offered = !galaxy::save_transfer::game_save_root().empty() && !galaxy::save_transfer::game_code().empty();
         state.saves_of_mod = galaxy::save_transfer::game_saves_of_mod();
@@ -6326,6 +6293,12 @@ public:
 std::vector<SettingsRow> game_page(const RuntimeSettings& runtime) {
     static const WindowGeneralPageHost host;
     return ui::general_page(runtime, s_runtime_draft, host);
+}
+
+// ADVANCED (test builds and dev mode only): any galaxy and star, entered with the game's own stage change (names in its
+// own words), and the Grand Stars that power the Observatory.
+std::vector<SettingsRow> advanced_page() {
+    return s_advanced_page.rows([] { set_native_settings_visible(false); });
 }
 
 // The room's cheats as they apply now: the host's for a player who joined, else this player's room's.
@@ -6882,6 +6855,8 @@ std::vector<SettingsRow> settings_page(unsigned tab, const RenderConfig& draft, 
     case 7:
         if (advanced_shown()) rows = advanced_page();
         break;
+    case kOnlineTab: rows = online_page(runtime); break;
+    case kPlayerTab: rows = player_page(runtime); break;
     case ui::kSettingsTabAccessibility: rows = ui::access_page(runtime, s_runtime_draft); break;
     default: break;
     }
