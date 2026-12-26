@@ -781,13 +781,16 @@ file. Fixed at R1.2 (`runtime/src/render/core/pipelines.cpp`, `missing`): no dra
 one first finds its cell empty, is left out of that picture, and its form goes to the front of the queue as an urgent job
 at the normal priority; the deferred job later finds the cell filled. A scene's load (`GameSystemSceneController::exeInitializeScene`)
 asks the host `NEBULA_OPTION_SCENE_PIPELINES` each step: 1 while the queue and the registered-but-not-queued pipelines
-are not empty (`pipeline_progress`), at most 60 s. With fixed steps the game never waits (the frames waited would be the
+are not empty (`pipeline_progress`), for as long as they keep being made: it goes on without them only once none has been
+made for 60 s (`galaxy/load_wait.h`). With fixed steps the game never waits (the frames waited would be the
 machine's): the render thread makes the queue before its next picture (`drain_pipelines`), and a draw that still misses
 waits for its worker, so two runs draw alike. Before play (no picture with a scene yet: the start's set is being made, on a
 new driver cache for a third of a second and more) a draw that misses waits for its worker in the same way: the start
 waits for that set anyway, and no picture of the start leaves a draw out (R1.2's first landing: on a new driver cache the
 first draw of the system setup was left out; `engine/save-slow-exit` counted one lost draw, the tablet's `android/walk`
-three and its speed route thirteen). A form the game registers only at its first draw (a site, a per-object state) is
+three and its speed route thirteen). A texture target's form that the start left in the driver's cache (`defer`) is a
+short load, and its first draw waits for that too, in play as well: a stage's first pictures lacked such a draw. A form
+the game registers only at its first draw (a site, a per-object state) is
 made before play only when the cook's list names it (`crates/nebula-import/data/site_pipelines.txt`): the line
 "registered after the first picture, not in the cook's list" (`Pipelines::note_registered`) and the line "missed by a draw
 in play" end with the record to add there (P-371).
@@ -839,8 +842,8 @@ centre, scale, rotation, translation and the effect matrix. The game's `CoordMat
 fields, and `BtkPlayer` sets the order. A form's `first_vertex_row` and `first_pixel_row` index `CBLK` and `CROW`
 directly (they numbered the same entries as `FROW`); a warp matrix's rows and the alpha references are `CBLK`'s alone.
 The cook's row numbers (`programs.rs`) end in `constant_rows.rs`: the model file holds none. The layout material still
-names its rows by them (`Game/Render/LayoutRows.hpp`, read by `Game/Ui/Material.cpp`) until the layouts (step 6) give it
-a record of its own.
+names its rows by them (`native/petari/include/Game/Render/LayoutRows.hpp`, read by
+`native/petari/src/Game/Ui/Material.cpp`) until the layouts (step 6) give it a record of its own.
 
 ### 2.10 Step 2: samplers decided at the cook, a texture list made once
 
@@ -1030,13 +1033,13 @@ writes.
   compared with what was sent); `NEBULA_FRAME_SOURCE_FIRST` starts an instance over, sent at its first write and
   after `NEBULA_INSTANCE_RESEND_LISTS` lists unnamed; the render thread forgets an instance after
   `NEBULA_INSTANCE_FORGET_LISTS`. The render thread keeps each instance's values by list serial
-  (`core/material_block.h`): a block is the slot's rows with the instance's values, the ambient pair and the record's
-  own sources over them, in that order. A record with nothing paired before and nothing moving draws the slot itself;
-  an instance whose values are the same at both ends of a walk's mix draws a block written once into persistent
-  upload memory (`core/instance_blocks.h`, freed by fence); a block that changes is built and mixed into the ring for
-  the walk, only its differing rows mixed, a coordinate's rows through `tex_matrix_at`. The player opacity pass's
-  form stays on the old path until R3.8. `--diagnostics gpu-passes` adds `material-list-bytes` (per list),
-  `material-ring-blocks` (per walk), `material-instance-writes` and `material-instances` to `[draw-counts]`.
+  (`runtime/src/render/core/material_block.h`): a block is the slot's rows with the instance's values, the ambient pair
+  and the record's own sources over them, in that order. A record with nothing paired before and nothing moving draws
+  the slot itself; an instance whose values are the same at both ends of a walk's mix draws a block written once into
+  persistent upload memory (`runtime/src/render/core/instance_blocks.h`, freed by fence); a block that changes is built
+  and mixed into the ring for the walk, only its differing rows mixed, a coordinate's rows through `tex_matrix_at`. The
+  player opacity pass's form stays on the old path until R3.8. `--diagnostics gpu-passes` adds `material-list-bytes`
+  (per list), `material-ring-blocks` (per walk), `material-instance-writes` and `material-instances` to `[draw-counts]`.
 - As built (R3.7): a billboard's coordinate that reads the eye is sent as its matrix is (`Material::fillRow` without
   the step's view); the record names the camera the game drew it under (`NebulaFrameConstants.camera`) and the render
   thread turns the rows CROW marks `NEBULA_SOURCE_EYE_ON_BILLBOARD` by that camera as the picture has it
@@ -1281,6 +1284,9 @@ and `WarpPod.cpp:61-78` (site 42, R4.1).
   `SiteStateMesh`), written whole at each draw through `BandStrips` and handed only when they differ from the last;
   a shape that changed names the mesh it replaces as its motion (`NEBULA_ITEM_BEFORE_MESH`, the previous positions
   where the vertex count is the same: the corner's offset from the point a list before), one that stayed has none.
+  The walker draws a changed shape between the two lists' positions at its t (`core/shape_walk.h`: the same vertex
+  count, and the list before the one just walked), as it moves a ring's vertices; without that the ropes, vines, webs,
+  flags and ribbons stood still between two steps while what holds them moved.
   The ropes and vines (`Creeper`, `PlantStalk`, `SwingRope`, `Trapeze`, `SpaceCocoon`) and the spider web
   (`SpiderThread`'s parts, one mesh for the web) are on it; `Creeper` and `SpaceCocoon` make their material once with
   their texture (P-194). A strip site's own vertices are kept the same way (`KeptStrips`): the flag's cloth and stick

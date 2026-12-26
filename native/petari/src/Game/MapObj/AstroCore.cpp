@@ -1,4 +1,5 @@
 #include "Game/MapObj/AstroCore.hpp"
+#include "Game/Util/GameLightSignal.hpp"
 #include "Game/Util/StringUtil.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/LiveActor/Nerve.hpp"
@@ -39,6 +40,22 @@ void AstroCore::init(const TableIter& rIter) {
     info.setupNoAppearRiddleSE();
     initialize(rIter, info);
     AstroDemoFunction::tryRegisterGrandStarReturnWithFunctionAndSimpleCast(this, rIter, MR::Functor(this, &AstroCore::startDemo));
+    GameLightSignal::registerStarCore(this);
+    GameLightSignal::registerPart(this, &AstroCore::calcDark);
+}
+
+// How much of the core is off: all of it until the first dome opens, then what is left of its first revival clip.
+f32 AstroCore::calcDark(const LiveActor* pActor) {
+    if (AstroDemoFunction::getOpenedAstroDomeNum() > 0) {
+        return 0.0f;
+    }
+
+    if (!pActor->isNerve(GET_NERVE(AstroCore, AstroCoreNrvGrow)) || MR::isLessStep(pActor, ::sGrowTimeLag)) {
+        return 1.0f;
+    }
+
+    const f32 done = MR::getBrkFrame(pActor) / MR::getBrkFrameMax(pActor);
+    return done < 1.0f ? 1.0f - done : 0.0f;
 }
 
 void AstroCore::exeWait() {

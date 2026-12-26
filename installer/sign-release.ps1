@@ -7,7 +7,18 @@ update signature with the release key.
 The release workflow (.github/workflows/release.yml) builds every package into a draft release without a signature.
 The keys stay on this PC, so this script finishes the draft:
 
-  installer/sign-release.ps1 -Tag v2.1.0 -AndroidSigning <signing.properties>
+  installer/sign-release.ps1 -Tag v2.1.0 -Evidence <folder> -AndroidSigning <signing.properties>
+
+Nothing is signed that the release check (tools/release_check.ps1) refuses: it runs on every package of the release
+first, with this PC's private terms and Defender (the workflow's own run of it has neither).
+
+Nothing is signed that was not tested as it is: -Evidence holds a folder for each package, named as the package is, with the cases
+tools/release_verdict.py froze for it and their results, and its `check` has to be green for the tag's commit and the programs in the
+package. A package that is red, or that has no folder there, is named and left unsigned, and the script ends with an error.
+NebulaCoop: -Evidence is optional. NebulaCoop's release workflow signs in CI (its sign job) with no fleet tests to give, so without
+-Evidence the packages are not judged by release_verdict.py (a warning says so); everything else here is checked as it is.
+In the workflow, -SkipDefender leaves Defender out of the release check (the runner's Defender is not this PC's), and with no
+-AndroidSigning the app is left unsigned for the release PC instead of stopping the signing.
 
 1. The Android app (Nebula-Android-unsigned.apk) is signed with the key signing.properties names (the file
    platform/android/app/build.gradle.kts reads: storeFile, storePassword, keyAlias, keyPassword), checked with
@@ -26,9 +37,10 @@ as it is: signing it now would break that signature. The programs inside Setup a
    the game's update check, runtime/src/update, takes a package only with its signed manifest).
 3. SHA256SUMS lists the SHA-256 of every package.
 
-What the release already has signed is left as it is, and the script names what the release does not have yet: run it
-again once the workflow adds it. The release stays a draft: publish it on GitHub, or with
-gh release edit <tag> --repo NebulaCoop/nebula-coop --draft=false. A beta's files are named Nebula-Beta-...
+What the release already has signed is checked: a signature that is not its file's as it is now (the workflow put a package
+there again after an earlier signing) is made again, and an unsigned app beside a signed one replaces it. A release that
+lacks a package or manifest is named and the script ends with an error: run it again once the workflow adds it. The
+release stays a draft: publish it on GitHub, or with gh release edit <tag> --repo NebulaCoop/nebula-coop --draft=false. A beta's files are named Nebula-Beta-...
 
 Requires PowerShell 5.1 or later, the GitHub CLI (gh, signed in to GitHub) and the Android SDK's build-tools (apksigner,
 from ANDROID_HOME or the default SDK folder).
@@ -37,6 +49,10 @@ from ANDROID_HOME or the default SDK folder).
 param(
     [Parameter(Mandatory)][string]$Tag,
     [string]$Repository = 'NebulaCoop/nebula-coop',
+    # The folder of the packages' tests (tools/release_verdict.py). NebulaCoop: optional, see above.
+    [string]$Evidence = '',
+    # NebulaCoop: the release check without Defender (the release workflow's sign job).
+    [switch]$SkipDefender,
     # The app signing key: a properties file as platform/android/app/build.gradle.kts's nebula.signing reads it.
     [string]$AndroidSigning = '',
     # The release key's private half (RSA XML).
@@ -108,12 +124,43 @@ function Write-Signature([string]$Path, [Security.Cryptography.RSACryptoServiceP
     Write-Host "Signed $(Split-Path -Leaf $Path) with the release key."
 }
 
+# Whether <file>.sig is the release key's signature over the file as it is now (a draft the workflow put a package in again
+# keeps no signature made for the old one: tools/release_upload.sh; this is the check that holds when it did not).
+function Test-Signature([string]$Path, [Security.Cryptography.RSACryptoServiceProvider]$Rsa) {
+    try {
+        $signature = [Convert]::FromBase64String([IO.File]::ReadAllText("$Path.sig").Trim())
+    } catch {
+        return $false
+    }
+    return $Rsa.VerifyData([IO.File]::ReadAllBytes($Path), [Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256'), $signature)
+}
+
+# The release check on the packages as downloaded: private paths and secrets, this PC's private terms, test switches and
+# parts, Nintendo file names, the ray tracer in the programs, Defender; and on the notes: no figure left to fill in, no
+# empty table. -NotSignedYet: the packages' signatures are made below.
+function Test-Release([string]$Folder, [string]$Notes) {
+    $more = @()
+    if ($SkipDefender) { $more += '-SkipDefender' }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path (Split-Path -Parent $installer) 'tools\release_check.ps1') `
+        -Path $Folder -ReleaseNotes $Notes -NotSignedYet @more | Out-Host
+    return $LASTEXITCODE -eq 0
+}
+
+# Whether a package was tested as it is, from the commit the tag names; what is open is told.
+function Test-Package([string]$Path, [string]$Name, [string]$Commit) {
+    if (-not $Evidence) { Write-Warning "$Name is not judged by tools/release_verdict.py: no -Evidence was given (NebulaCoop)"; return $true }
+    & python -X utf8 -I (Join-Path (Split-Path -Parent $installer) 'tools\release_verdict.py') check --package $Path --commit $Commit `
+        --evidence (Join-Path $Evidence $Name) | Out-Host
+    return $LASTEXITCODE -eq 0
+}
+
 if (-not (Test-Path -LiteralPath $SigningKey)) { throw "No release key at $SigningKey" }
 $publicKey = (Get-Content -LiteralPath (Join-Path $installer 'release-public-key.xml') -Raw).Trim()
 $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider
 $rsa.PersistKeyInCsp = $false
 $folder = Join-Path ([IO.Path]::GetTempPath()) ('nebula-sign-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $folder | Out-Null
+$notesFile = "$folder.notes.md"
 try {
     $rsa.FromXmlString((Get-Content -LiteralPath $SigningKey -Raw))
     if ($rsa.ToXmlString($false) -ne $publicKey) { throw 'The signing key does not match installer/release-public-key.xml.' }
@@ -129,21 +176,51 @@ try {
     $packages = @($setup, $apk, "$prefix-Linux-x64.tar.gz", $appImage, "$prefix-macOS.zip")
     $assets = @(Invoke-Checked gh @('release', 'view', $Tag, '--repo', $Repository, '--json', 'assets', '--jq', '.assets[].name'))
     $upload = @()
+    $commit = "$(Invoke-Checked gh @('api', "repos/$Repository/commits/$Tag", '--jq', '.sha'))".Trim()
+    # Every package on the release, tested as it is, before anything is signed. The app is tested by the programs in it: its unsigned file
+    # and its signed one hold the same. An unsigned app beside a signed one is the newer (the workflow ran again): it is the one taken.
+    $untested = @()
+    foreach ($name in @($packages | ForEach-Object { if ($_ -eq $apk -and $assets -contains $unsignedApk) { $unsignedApk } else { $_ } } | Where-Object { $assets -contains $_ })) {
+        Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', $name, '--dir', $folder) | Out-Null
+        $file = Join-Path $folder $name
+        if ($name -eq $unsignedApk) {
+            $file = Join-Path $folder "tested\$apk"
+            New-Item -ItemType Directory -Force (Split-Path -Parent $file) | Out-Null
+            Copy-Item -LiteralPath (Join-Path $folder $name) -Destination $file
+        }
+        $known = $name -replace '-unsigned', ''
+        if (-not (Test-Package $file $known $commit)) { $untested += $known }
+        if ($assets -contains "$name.manifest") {
+            # The manifest is what an update takes the package by: it has to be this file's.
+            Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', "$name.manifest", '--dir', $folder) | Out-Null
+            $lines = @(Get-Content -LiteralPath (Join-Path $folder "$name.manifest"))
+            $said = ($lines | Where-Object { $_ -like 'sha256=*' }) -replace '^sha256=', ''
+            $size = ($lines | Where-Object { $_ -like 'size=*' }) -replace '^size=', ''
+            $asset = ($lines | Where-Object { $_ -like 'asset=*' }) -replace '^asset=', ''
+            if ($said -ne (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -or $size -ne "$((Get-Item -LiteralPath $file).Length)" -or
+                $asset -ne $name) { throw "$name.manifest names another file than $name (asset $asset, size $size, sha256 $said)" }
+        }
+    }
+    if ($untested.Count) { throw "Nothing was signed. Not tested as they are: $($untested -join ', ') (tools/release_verdict.py)" }
+    # The text the release is published with is the draft's own, which a later change of the notes file does not reach.
+    Set-Content -LiteralPath $notesFile -Encoding UTF8 -Value @(Invoke-Checked gh @('release', 'view', $Tag, '--repo', $Repository, '--json', 'body', '--jq', '.body'))
+    if (-not (Test-Release $folder $notesFile)) { throw 'Nothing was signed: the release check refused the packages or the notes (tools/release_check.ps1).' }
 
-    # 1. The Android app.
-    if ($assets -contains $apk) {
-        Write-Host "$apk is signed already."
-    } elseif ($assets -contains $unsignedApk) {
-        # The release workflow runs this without the app signing key when the repository has none: the app is left for
-        # the release PC, where it runs again with -AndroidSigning.
+    # 1. The Android app. An unsigned one is signed, and replaces a signed app made from an older build.
+    if ($assets -contains $unsignedApk) {
+        # NebulaCoop: the release workflow runs this without the app signing key when the repository has none: the app is
+        # left for the release PC, where this runs again with -AndroidSigning.
         if (-not $AndroidSigning) { Write-Host "$unsignedApk is left unsigned: run this again with -AndroidSigning <signing.properties>" }
         else {
-        Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', $unsignedApk, '--dir', $folder)
+        if ($assets -contains $apk) { Write-Host "$unsignedApk is newer than $apk (the workflow ran again): it replaces it." }
         Sign-Apk (Join-Path $folder $unsignedApk) (Join-Path $folder $apk) (Read-Properties $AndroidSigning)
         Invoke-Checked gh @('release', 'upload', $Tag, '--repo', $Repository, '--clobber', (Join-Path $folder $apk))
         Invoke-Checked gh @('release', 'delete-asset', $Tag, $unsignedApk, '--repo', $Repository, '--yes')
-        $assets = @($assets | Where-Object { $_ -ne $unsignedApk }) + $apk
+        $assets = @($assets | Where-Object { $_ -ne $unsignedApk -and $_ -ne $apk }) + $apk
         }
+    } elseif ($assets -contains $apk) {
+        Invoke-Checked (Find-ApkSigner) @('verify', (Join-Path $folder $apk))
+        Write-Host "$apk is signed already (apksigner verifies it)."
     }
 
     # 1b. Setup's Authenticode signature, before the release-key signatures over Setup and its manifest.
@@ -151,7 +228,6 @@ try {
         if (($assets -contains "$setup.sig") -or ($assets -contains "$setup.manifest.sig")) {
             Write-Host "$setup has its release-key signature already: its Authenticode signature is left as it is."
         } else {
-            Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', $setup, '--dir', $folder) | Out-Null
             $local = Join-Path $folder $setup
             if ((Get-AuthenticodeSignature -LiteralPath $local).Status -eq 'Valid') {
                 Write-Host "$setup is signed with Authenticode already."
@@ -166,13 +242,23 @@ try {
         }
     }
 
-    # 2. The release-key signatures.
+    # 2. The release-key signatures. One there already is checked against the file as it is now, and made again if it is
+    # another file's (a package the workflow put there again after an earlier signing).
+    $missing = @()
     foreach ($name in @($setup, $apk) + $manifests) {
-        if ($assets -notcontains $name) { Write-Host "Not on $Tag yet (run this again once the release workflow adds it): $name"; continue }
-        if ($assets -contains "$name.sig") { Write-Host "$name.sig is there already."; continue }
+        if ($name -eq $apk -and $assets -notcontains $apk -and $assets -contains $unsignedApk) {
+            # NebulaCoop: left unsigned above (no -AndroidSigning); the release PC signs it.
+            Write-Warning "$apk is not signed yet: run this again with -AndroidSigning before publishing"; continue
+        }
+        if ($assets -notcontains $name) { Write-Host "Not on $Tag yet (run this again once the release workflow adds it): $name"; $missing += $name; continue }
         $local = Join-Path $folder $name
         if (-not (Test-Path -LiteralPath $local)) {
             Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', $name, '--dir', $folder) | Out-Null
+        }
+        if ($assets -contains "$name.sig") {
+            Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', "$name.sig", '--dir', $folder, '--clobber') | Out-Null
+            if (Test-Signature $local $rsa) { Write-Host "$name.sig is there already and is this file's."; continue }
+            Write-Host "$name.sig there is not this file's (it was made for an older $name): signed again."
         }
         if ($name.EndsWith('.manifest')) {
             # A manifest names this release's version: one for another release would be refused by every update.
@@ -202,9 +288,12 @@ try {
         Invoke-Checked gh @('release', 'upload', $Tag, '--repo', $Repository, '--clobber', $sumsFile)
         Write-Host "SHA256SUMS lists $($present.Count) packages."
     }
+    # Not ready while a package or its manifest is not there: the draft is not to be published yet.
+    if ($missing.Count) { throw "Not ready to publish: $Tag has no $($missing -join ', ') yet. Run this again once the release workflow adds them." }
     Write-Host "The release is still a draft: gh release edit $Tag --repo $Repository --draft=false publishes it."
 }
 finally {
     $rsa.Dispose()
     Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $notesFile -Force -ErrorAction SilentlyContinue
 }

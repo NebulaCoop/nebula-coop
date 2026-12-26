@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The Metal renderer (mtl/renderer_mtl.h): device, the window's layer, frames and present. The scene target, draws,
 // and copies are renderer_mtl_scene.mm and renderer_mtl_draw.mm.
@@ -8,6 +9,8 @@
 #include "galaxy/frame_timeline.h"
 #include "galaxy/content_viewport.h"
 #include "galaxy/display_aspect.h"
+#include "galaxy/render/gpu_wait.h"
+#include "galaxy/render/display_wait.h"
 #include "galaxy/render/present_clock.h"
 #include "galaxy/render/device_memory.h"
 #include "galaxy/first_start_note.h"
@@ -17,6 +20,7 @@
 #include "galaxy/render/program_table.h"
 #include "galaxy/render/texture_store.h"
 #include "galaxy/render/idle_clock.h"
+#include "render/gpu_pass_times_spans.h"
 
 #include <TargetConditionals.h>
 #import <QuartzCore/CAEDRMetadata.h>
@@ -32,6 +36,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace galaxy::render {
 
@@ -64,10 +69,6 @@ bool RendererMtl::initialize(int window_width, int window_height, const FrameMap
         *live_extent_ = scene_extent_ = scene_rectangle_ = frame;
         frame_slot_ = 0;
         frame_index_ = 0;
-        if (const char* const delay = std::getenv("NEBULA_TEST_RENDER_DELAY_MS"); delay != nullptr) {
-            test_delay_ms_ = static_cast<unsigned>(std::strtoul(delay, nullptr, 10));
-            std::fprintf(stderr, "[metal] test: the render thread sleeps %u ms before every 30th drawable\n", test_delay_ms_);
-        }
         if (window_ != nullptr) {
             window_shown_ = true;
         } else {
@@ -93,6 +94,7 @@ bool RendererMtl::initialize(int window_width, int window_height, const FrameMap
             set_curved_surfaces_offered(true);
             // The scene in a part of its targets, every pass reading that part (dynamic_resolution.h).
             set_dynamic_resolution_offered(true);
+            rt_record_caps();  // what the tracer needs of the device (renderer_mtl_rt.mm)
             // The scene's depth as a picture (publish_scene_depth_copy): R32 float where the device filters it.
             depth_copy_format_ = mtl::Format::R16f;
             if (@available(macOS 11.0, iOS 14.0, *)) {
@@ -297,7 +299,8 @@ bool RendererMtl::wants_vsync() const {
 }
 
 bool RendererMtl::wants_hdr() const {
-    return hdr_output_wanted(get_render_config(), get_display_hdr()) && post_.ready() && !frame_generation_running();
+    // Frame generation takes the picture as the layer has it: HDR10 stays on with it (W4).
+    return hdr_output_wanted(get_render_config(), get_display_hdr()) && post_.ready();
 }
 
 // What the display offers, read at the first frame, when the window's display or its range changes and when the post
@@ -312,7 +315,6 @@ void RendererMtl::read_display_hdr() {
     hdr.available = hdr_headroom_ > 1.0f && post_.ready();
     hdr.active = layer_.hdr;
     hdr.ten_bit = !layer_.hdr && layer_.format == mtl::Format::Bgr10a2;
-    hdr.held_sdr = get_display_hdr().held_sdr;
     set_display_hdr(hdr);
 }
 
@@ -375,8 +377,8 @@ bool RendererMtl::configure_layer() {
         std::cerr << "[Renderer] the window has no Metal layer\n";
         return false;
     }
-    const std::uint32_t width = std::max(host_window::backbuffer_width, 1u);
-    const std::uint32_t height = std::max(host_window::backbuffer_height, 1u);
+    const std::uint32_t width = std::max<std::uint32_t>(host_window::backbuffer_width, 1u);
+    const std::uint32_t height = std::max<std::uint32_t>(host_window::backbuffer_height, 1u);
     const bool vsync = wants_vsync();
     const bool hdr_asked = wants_hdr();
     // HDR10 as on Direct3D 12 and Vulkan: the last write gives PQ values of BT.2020 light (post_process.hlsl
@@ -495,6 +497,9 @@ void RendererMtl::shutdown() {
             mirrored_store_->backend().set_upload_list(nullptr);
         }
         mirrored_store_ = nullptr;
+        upscaler_report_.cleared();
+        temporal_pending_ = {};  // waits for a scaler being made: its device goes next
+        temporal_dropped_.clear();
         temporal_.reset();
         post_.shutdown();
         bloom_.shutdown();
@@ -503,6 +508,7 @@ void RendererMtl::shutdown() {
         compose_.shutdown();
         motion_ = MotionTargets{};
         scene_set_ = wide_scene_ = alt_scene_ = SceneSet{};
+        upscaled_.reset();
         target_slots_.clear();
         live_ = &scene_set_;  // no slot is left to name
         live_map_ = &scene_set_map_;
@@ -650,14 +656,15 @@ std::uint64_t RendererMtl::completed_fence_value() const {
 }
 
 void RendererMtl::wait_for_fence_value(std::uint64_t fence_value) {
+    const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::FrameWait);
     if (fence_value == 0u) {
         throw std::runtime_error("invalid frame-specific GPU fence wait");
     }
     // A GPU that is only slow (another program on it, a long shader compile) is waited for, in slices that say so, and
-    // the game's quit ends the wait; only a failed command buffer or a minute without an end is a lost device, which
+    // the game's quit ends the wait; only a failed command buffer or kGpuLostAfterMs without an end is a lost device, which
     // the render core recovers from (its text has to say so: crash_report.cpp gpu_lost reads it).
     mtl::Context& context = mtl::Context::get();
-    constexpr int kSlices = 6;
+    constexpr int kSlices = static_cast<int>(kGpuLostAfterMs / 10'000u);
     for (int slice = 1; !context.wait(fence_value, 10'000'000'000ull); ++slice) {
         std::string failure;
         if (context.take_failure(failure)) {
@@ -689,9 +696,15 @@ void RendererMtl::release_timed(Frame& frame) noexcept {
 // GPUEndTime, the host's seconds; Apple's documentation gives them for a completed buffer only). The fence's event is
 // signalled by the frame's last buffer, so every one of them has run; Metal may not have marked one Completed yet, and
 // waitUntilCompleted then returns as soon as it does. A buffer that failed gives nothing. `start` and `end` stay 0 when
-// none says.
+// none says. The buffers' spans overlap (a buffer starts while the one before still runs, waiting on its results), so
+// each pass is billed its buffers' time with no instant counted twice (gpu_pass_times_spans.h): the passes add up to at
+// most end - start.
 void RendererMtl::read_timed(Frame& frame, double& start, double& end, GpuPassMs& pass_ms) {
     start = end = 0.0;
+    std::vector<TimedSpan> spans;
+    std::vector<GpuPass> passes;
+    spans.reserve(frame.timed.size());
+    passes.reserve(frame.timed.size());
     for (Frame::Timed& timed : frame.timed) {
         id<MTLCommandBuffer> const commands = (__bridge id<MTLCommandBuffer>)timed.commands;
         if (commands.status == MTLCommandBufferStatusCommitted || commands.status == MTLCommandBufferStatusScheduled) {
@@ -706,9 +719,14 @@ void RendererMtl::read_timed(Frame& frame, double& start, double& end, GpuPassMs
         }
         start = start == 0.0 ? began : std::min(start, began);
         end = std::max(end, ended);
-        const auto at = static_cast<std::size_t>(timed.pass);
+        spans.push_back(TimedSpan{began, ended});
+        passes.push_back(timed.pass);
+    }
+    const std::vector<double> billed = exclusive_spans(spans);
+    for (std::size_t i = 0; i < billed.size(); ++i) {
+        const auto at = static_cast<std::size_t>(passes[i]);
         if (at < kGpuPassCount) {
-            pass_ms[at] += (ended - began) * 1000.0;
+            pass_ms[at] += billed[i] * 1000.0;
         }
     }
     release_timed(frame);
@@ -743,6 +761,7 @@ void RendererMtl::begin_frame_in_pool() {
     apply_window_size();
     grow_rings();
     prepare_temporal_upscaler();
+    report_upscaler();
     apply_dynamic_resolution();
     // A hold of the temporal upscaler on generated frames: decided again when its settings changed, tried again
     // when its wait passed (the governor then measures generated frames again, not by the cost that held it).
@@ -760,7 +779,7 @@ void RendererMtl::begin_frame_in_pool() {
     mtl::Context& context = mtl::Context::get();
     if (frame.fence != 0u) {
         // --diagnostics timeline: a wait for the slot's last frame, as Direct3D 12 records it (a = its fence value).
-        const bool timeline_slot_wait = galaxy::timeline::enabled() && completed_fence_value() < frame.fence;
+        const bool timeline_slot_wait = galaxy::timeline::recording() && completed_fence_value() < frame.fence;
         if (timeline_slot_wait) {
             galaxy::timeline::record(galaxy::timeline::Event::SlotWaitBegin, frame.fence);
         }
@@ -793,7 +812,10 @@ void RendererMtl::begin_frame_in_pool() {
             throw std::runtime_error("a command buffer failed: " + what);
         }
     }
-    context.collect();
+    {
+        const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::ResourceFree);
+        context.collect();
+    }
     // What this slot gave up goes first: its fence has passed, and what follows (the idle targets, the swept slots, the
     // sampler reset) retires to it again.
     retire_ring_.release(frame_slot_);
@@ -945,7 +967,10 @@ std::uint64_t RendererMtl::end_frame(bool present_swap_chain, SubmissionCallback
             // itself (I-012, Apple's half: a present at a requested time); a timed present of it is refused (Core
             // Animation raises CAMetalDrawableInvalidOperation, "-presentAtTime should not be called when using
             // CAMetalDisplayLink"). The layer's own goes up as soon as the frame's commands are scheduled.
-            [commands_of(frame.lists.back()) presentDrawable:(__bridge id<CAMetalDrawable>)drawable_];
+            {
+                const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Present);
+                [commands_of(frame.lists.back()) presentDrawable:(__bridge id<CAMetalDrawable>)drawable_];
+            }
             galaxy::pacing::presented(pacing_id);
             // The rate the display links ask (P-034): the display's fastest only while in-between pictures fill it.
             if (const int fills = interpolation_mode() ? 1 : 0; fills != display_fills_) {
@@ -953,10 +978,13 @@ std::uint64_t RendererMtl::end_frame(bool present_swap_chain, SubmissionCallback
                 host_window::set_display_fills(fills != 0);
             }
         }
-        for (std::size_t i = 0; i + 1u < frame.lists.size(); ++i) {
-            (void)context.commit(frame.lists[i]);
+        {
+            const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Submit);
+            for (std::size_t i = 0; i + 1u < frame.lists.size(); ++i) {
+                (void)context.commit(frame.lists[i]);
+            }
+            fence = context.commit_frame(frame.lists.back());
         }
-        fence = context.commit_frame(frame.lists.back());
         for (std::size_t i = 0; i < frame.lists.size(); ++i) {
             frame.timed.push_back(Frame::Timed{frame.lists[i], i < frame.list_passes.size() ? frame.list_passes[i] : GpuPass::Scene});
         }
@@ -1359,9 +1387,6 @@ bool RendererMtl::present(const DisplayTexture* source, bool capture_backbuffer,
         content = galaxy::ContentViewport{0, 0, bb_w, bb_h};
     }
     (void)galaxy::g_presentation_content.publish(bb_w, bb_h, content);
-    if (test_delay_ms_ != 0u && ++test_delay_count_ % 30u == 0u) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(test_delay_ms_));
-    }
     @autoreleasepool {
         // The drawable is taken as late as the frame allows: it is one of a few, and held until it is shown. Where
         // the Metal display link runs it gives the drawable, with the time it will be shown; else the layer's own. A
@@ -1373,7 +1398,12 @@ bool RendererMtl::present(const DisplayTexture* source, bool capture_backbuffer,
         galaxy::timeline::record_at(galaxy::timeline::Event::AcquireBegin, static_cast<std::uint64_t>(asked));
         void* linked = nullptr;
         double shown_at = 0.0;
-        const bool from_link = host_window::metal_link_drawable(linked, shown_at, 50'000'000);
+        bool from_link = false;
+        {
+            const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Acquire);
+            const DisplayWait waits;
+            from_link = host_window::metal_link_drawable(linked, shown_at, 50'000'000);
+        }
         const double waited = static_cast<double>(galaxy::qpc_now() - asked) * 1000.0 / static_cast<double>(galaxy::qpc_frequency());
         // A picture that waited over half a refresh for the link's drawable is a whole update late: the update before
         // it went to the picture before, itself late by one. Each picture then takes the update meant for the next and
@@ -1393,8 +1423,14 @@ bool RendererMtl::present(const DisplayTexture* source, bool capture_backbuffer,
             surface_lock_ = {};
             return false;
         }
-        id<CAMetalDrawable> const drawable =
-            from_link ? (__bridge_transfer id<CAMetalDrawable>)linked : [(__bridge CAMetalLayer*)layer_.layer nextDrawable];
+        id<CAMetalDrawable> drawable = nil;
+        if (from_link) {
+            drawable = (__bridge_transfer id<CAMetalDrawable>)linked;
+        } else {
+            const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Acquire);
+            const DisplayWait waits;
+            drawable = [(__bridge CAMetalLayer*)layer_.layer nextDrawable];
+        }
         galaxy::timeline::record(galaxy::timeline::Event::AcquireEnd, 0u, drawable == nil ? 1u : 0u);
         stats_.drawable_wait_ms += waited;
         stats_.drawable_wait_max_ms = std::max(stats_.drawable_wait_max_ms, waited);

@@ -11,6 +11,7 @@
 #include "Game/Render/GameTexture.hpp"
 #include "Game/Util/Array.hpp"
 #include "Game/System/LumaCore.hpp"
+#include "Game/System/NebulaHost.hpp"
 
 namespace {
     const u16 sTextureSize = 32;
@@ -74,11 +75,13 @@ void SnowFloorTile::init(const TableIter& rIter) {
     }
 
     initLocalPoint(rIter);
-    mTextures[0] = new GameTexture(mTextureSize, mTextureSize);
-    mTextures[1] = new GameTexture(mTextureSize, mTextureSize);
+    MR::initLightCtrlNoDrawMapObj(this);  // drawField's lights, as SnowFloor's
+    mTextures[0] = new GameTexture(mTextureSize, mTextureSize, NEBULA_TEXTURE_LINEAR_LA8);
+    mTextures[1] = new GameTexture(mTextureSize, mTextureSize, NEBULA_TEXTURE_LINEAR_LA8);
     mTexture = mTextures[0];
     mTextureIndex = 0;
     mImage = mTexture->image();
+    mField.init();
     mLastPointerPoint.zero();
     mLastPlayerPoint.zero();
 
@@ -270,6 +273,8 @@ namespace {
 }  // namespace
 
 f32 SnowFloorTile::doMove(Vec2f from, Vec2f to, f32 radius, f32 amount) {
+    // The same walk on the GPU's field: its coordinates are the sheet's, its radius a share of it.
+    mField.walk(from.x, from.y, to.x, to.y, radius / static_cast< f32 >(mTextureSize), amount);
     f32 outerRadius;
     f32 removed = 0.0f;
     f32 weightTotal = 0.0f;
@@ -290,7 +295,11 @@ f32 SnowFloorTile::doMove(Vec2f from, Vec2f to, f32 radius, f32 amount) {
     u32 maxX = MR::clamp(right, 0, static_cast< s32 >(mTextureSize));
     u32 maxY = MR::clamp(bottom, 0, static_cast< s32 >(mTextureSize));
     // One entry per cell of the box at most.
-    const u32 cells = maxX > minX && maxY > minY ? (maxX - minX) * (maxY - minY) : 0;
+    // Beside the tile: nothing to dig, and no word on how much snow is left.
+    if (maxX <= minX || maxY <= minY) {
+        return 0.0f;
+    }
+    const u32 cells = (maxX - minX) * (maxY - minY);
     u16* const xs = sXs.room(cells + 1);
     u16* const ys = sYs.room(cells + 1);
     f32* const weights = sWeights.room(cells + 1);
@@ -357,6 +366,7 @@ f32 SnowFloorTile::doMove(Vec2f from, Vec2f to, f32 radius, f32 amount) {
 }
 
 void SnowFloorTile::doErase(Vec2f point, f32 radius, f32 amount) {
+    mField.dig(point.x, point.y, radius / static_cast< f32 >(mTextureSize), amount);
     point.x *= mTextureSize;
     point.y *= mTextureSize;
     u32 minX;
@@ -404,13 +414,13 @@ void SnowFloorTile::createTexture() {
 
         for (u32 y = 0; y < mTextureSize; y++) {
             for (u32 x = 0; x < mTextureSize; x++) {
-                mImage[index] = MR::clamp(static_cast< s32 >(mSnowDepth[index]), 0, 255);
+                SnowFields::writeHeight(mImage, index, mSnowDepth[index]);
                 index++;
             }
         }
 
         // The depths as rows of texels (nebula_cooked_texture.h): the renderer reads them as they are.
-        RenderTexture::linear(mImage, NEBULA_TEXTURE_LINEAR_L8, mTextureSize, mTextureSize, 1);
+        RenderTexture::linear(mImage, NEBULA_TEXTURE_LINEAR_LA8, mTextureSize, mTextureSize, 1);
     }
 }
 
@@ -433,6 +443,10 @@ void SnowFloorTile::attackSensor(HitSensor* /*pSender*/, HitSensor* pReceiver) {
 
 void SnowFloorTile::draw() const {
     MR::resetDrawState();
+    if (SnowFields::drawsField(NebulaHost::option(NEBULA_OPTION_LOOK))) {
+        drawField();
+        return;
+    }
     // runtime/src/render/materials/color_tex_alpha.hlsl: each layer its colour at the snow texture's alpha, drawn
     // where that is above the layer's threshold; blended by alpha, back faces culled, depth tested and written. A layer
     // was sStripCount quads in one place, each blended over the one before; the new path (P-196, R4.1) draws one quad
@@ -455,6 +469,54 @@ void SnowFloorTile::draw() const {
         // Every layer's channels stay within 0..255.
         Color8 color(r, g, b, a);
         material.setColor(0, color.r, color.g, color.b, color.a);
+        TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
+        drawLayer(site, i, 1u);
+    }
+}
+
+// The enhanced and traced looks (Game/Render/SnowField.hpp): the GPU's field pressed, then each layer where the field
+// stands above its threshold, lit as snow (runtime/src/render/materials/snow_surface.hlsl). A layer's alpha is what its
+// sStripCount blends came to in the original look.
+void SnowFloorTile::drawField() const {
+    mField.press(mTexture);
+    // snow_surface.hlsl is lit by lights 0 and 1: without this, by whatever the last draw left in them.
+    MR::loadActorLight(this);
+    SiteMaterial material;
+    TDDraw::setupNative(&material, 1, 1, false);
+    material.setShader(NEBULA_SHADER_SNOW_SURFACE);
+    material.mState.cull = NEBULA_CULL_BACK;
+    material.setDepth(true, NEBULA_COMPARE_LEQUAL, true);
+    material.setTexture(0, mField.field());
+    material.setTexture(1, mTexture);  // the tracer's: it reads no target (rt_walk.h rt_snow_layer)
+    SnowFields::Layer layer;
+    const f32 extent = 2.0f * static_cast< f32 >(mTextureSize) * mCellSize;
+    layer.unitsADepth = static_cast< f32 >(::sLayerHeight) / static_cast< f32 >(240 / ::sLayerCount);
+    layer.extent[0] = extent;
+    layer.extent[1] = extent;
+    layer.drum = false;
+    const Vec3f* const axes[3] = {&mRight, &mForward, &mUp};
+    f32* const rows[3] = {layer.axisA, layer.axisB, layer.axisC};
+    for (u32 a = 0; a < 3; a++) {
+        rows[a][0] = axes[a]->x;
+        rows[a][1] = axes[a]->y;
+        rows[a][2] = axes[a]->z;
+    }
+    f32 constants[32];
+    for (u32 i = 0; i < static_cast< u32 >(::sLayerCount); i++) {
+        layer.threshold = static_cast< f32 >(i * (240 / ::sLayerCount) + 1);
+        layer.color[0] = static_cast< f32 >(::sColorR + static_cast< s32 >(i) * ::sColorStepR) / 255.0f;
+        layer.color[1] = static_cast< f32 >(::sColorG + static_cast< s32 >(i) * ::sColorStepG) / 255.0f;
+        layer.color[2] = static_cast< f32 >(::sColorB + static_cast< s32 >(i) * ::sColorStepB) / 255.0f;
+        const f32 alpha = static_cast< f32 >(::sColorA + static_cast< s32 >(i) * ::sColorStepA) / 255.0f;
+        f32 left = 1.0f;
+        for (u32 strip = 0; strip < ::sStripCount; strip++) {
+            left *= 1.0f - alpha;
+        }
+        layer.color[3] = 1.0f - left;
+        SnowFields::layerConstants(constants, layer);
+        for (u32 k = 0; k < 32; k++) {
+            material.constants[k] = constants[k];
+        }
         TypedDraw site(material, nullptr, TypedDraw::cGameCamera);
         drawLayer(site, i, 1u);
     }

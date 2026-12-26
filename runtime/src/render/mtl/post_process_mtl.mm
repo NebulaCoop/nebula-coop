@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Presentation post-processing on Metal (mtl/post_process_mtl.h), pass for pass vk/post_process_vk.cpp's.
 #import <Metal/Metal.h>
@@ -6,6 +7,7 @@
 
 #include "galaxy/platform_time.h"
 #include "galaxy/render/idle_clock.h"
+#include "galaxy/render/upscaler_status.h"
 #include "galaxy/render/mtl/utility_msl.h"
 
 #include "AreaTex.h"
@@ -173,7 +175,7 @@ void PostProcessor::shutdown() noexcept {
     }
     area_texture_.reset();
     search_texture_.reset();
-    edges_ = weights_ = stencil_ = antialiased_ = scaled_ = spatial_output_ = {};
+    edges_ = weights_ = stencil_ = antialiased_ = scaled_ = internal_ = spatial_output_ = {};
     spatial_.reset();
     ready_ = false;
     built_ = false;
@@ -350,7 +352,7 @@ void PostProcessor::trim_idle_targets() {
     if (stencil_.texture && idle_since(smaa_used_)) {
         edges_ = weights_ = stencil_ = {};
     }
-    for (Target* target : {&antialiased_, &scaled_, &spatial_output_}) {
+    for (Target* target : {&antialiased_, &scaled_, &internal_, &spatial_output_}) {
         if (target->texture && idle_since(target->used)) {
             *target = {};
         }
@@ -525,6 +527,49 @@ void PostProcessor::finish_scene_aa(Object encoder, AaRun pass, unsigned width, 
     }
 }
 
+PostProcessor::FinishStep PostProcessor::prepare_finish(Object commands, const Texture& source, Extent scene, Extent target,
+                                                        Extent output) {
+    FinishStep step{};
+    if (!ready()) {
+        return step;
+    }
+    step.input = source.texture;
+    step.output = output;
+    Extent size = scene;
+    const bool enlarges = target != output && plan_post_process(scene.first, scene.second, target.first, target.second, settings_,
+                                                                status_.smaa_ok, status_.fxaa_ok).easu;
+    if (enlarges && settings_.upscaler == PostProcessSettings::Upscaler::kMetalFx &&
+        record_spatial(commands, source, scene.first, scene.second, target.first, target.second)) {
+        note_spatial_upscale(6u, scene.second, target.second);
+        step.input = spatial_output_.texture->texture;
+        size = target;
+    } else if (enlarges && ensure_target(internal_, target.first, target.second, scene_format_)) {
+        note_spatial_upscale(1u, scene.second, target.second);
+        PostConstants e{};
+        set_post_input_size(e, scene.first, scene.second);
+        set_fsr_easu_constants(e, static_cast<float>(scene.first), static_cast<float>(scene.second),
+                               static_cast<float>(target.first), static_cast<float>(target.second));
+        const gpu::Rect whole = gpu::rect(0, 0, static_cast<std::int32_t>(target.first), static_cast<std::int32_t>(target.second));
+        @autoreleasepool {
+            id<MTLRenderCommandEncoder> const pass = begin_pass(commands, internal_.texture, nullptr, false, false, @"FSR 1 EASU");
+            draw((__bridge void*)pass, pipeline(kFullscreenVs, kEasuPs, scene_format_, Format::None, kRgba), Stencil::None, &step.input,
+                 1u, whole, e);
+            [pass endEncoding];
+        }
+        step.input = internal_.texture->texture;
+        size = target;
+    }
+    set_post_input_size(step.constants, size.first, size.second);
+    set_post_resample_sizes(step.constants, size, output);
+    step.pipeline = pipeline(kFullscreenVs, kResamplePs, scene_format_, depth_format_, kRgba);
+    return step;
+}
+
+void PostProcessor::finish_scene(Object encoder, const FinishStep& step) {
+    draw(encoder, step.pipeline, Stencil::None, &step.input, 1u,
+         gpu::rect(0, 0, static_cast<std::int32_t>(step.output.first), static_cast<std::int32_t>(step.output.second)), step.constants);
+}
+
 PostProcessor::PresentStep PostProcessor::prepare_present(Object commands, const Texture& source, unsigned source_width,
                                                           unsigned source_height, unsigned target_width,
                                                           unsigned target_height, Format target_format, bool hdr) {
@@ -560,6 +605,7 @@ PostProcessor::PresentStep PostProcessor::prepare_present(Object commands, const
     // MetalFX's spatial scaler in EASU's place: the enlarged picture, then RCAS of it or its plain copy into the target.
     if (plan.easu && settings_.upscaler == PostProcessSettings::Upscaler::kMetalFx &&
         record_spatial(commands, source, source_width, source_height, target_width, target_height)) {
+        note_spatial_upscale(6u, source_height, target_height);
         step.input = spatial_output_.texture->texture;
         step.constants = {};
         set_post_input_size(step.constants, target_width, target_height);
@@ -583,6 +629,7 @@ PostProcessor::PresentStep PostProcessor::prepare_present(Object commands, const
     }
     const gpu::Rect window = gpu::rect(0, 0, static_cast<std::int32_t>(target_width), static_cast<std::int32_t>(target_height));
     if (plan.easu) {
+        note_spatial_upscale(1u, source_height, target_height);
         set_fsr_easu_constants(step.constants, static_cast<float>(source_width), static_cast<float>(source_height),
                                static_cast<float>(target_width), static_cast<float>(target_height));
         if (!plan.rcas) {

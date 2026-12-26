@@ -6,7 +6,9 @@
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/Player/DarkMask.hpp"
 #include "Game/Player/PlayerModel.hpp"
+#include "Game/System/LumaDrawInst.hpp"
 #include "Game/Player/MarioActor.hpp"
 #include "Game/Player/MarioConst.hpp"
 #include "Game/Player/MarioParts.hpp"
@@ -16,6 +18,8 @@
 #include "Game/Util.hpp"
 #include "Game/Util/DirectDraw.hpp"
 #include "Game/Util/FurMulti.hpp"
+#include "Game/Render/LookChoices.hpp"
+#include "Game/System/NebulaHost.hpp"
 #include <nebula_geometry.hpp>
 #include "Game/Render/GameTexture.hpp"
 #include <new>
@@ -99,7 +103,8 @@ void MarioActor::calcScreenBoxRange() {
 }
 
 void MarioActor::captureScreenBox() const {
-    if (!isUseScreenBox()) {
+    // The traced picture reads no copy of the frame for the ice's reflection (LookChoices.hpp).
+    if (!isUseScreenBox() || !LookChoices::reflectScreenBox(NebulaHost::option(NEBULA_OPTION_LOOK))) {
         return;
     }
 
@@ -113,7 +118,7 @@ void MarioActor::captureScreenBox() const {
 }
 
 void MarioActor::writeBackScreenBox() const {
-    if (!isUseScreenBox()) {
+    if (!isUseScreenBox() || !LookChoices::reflectScreenBox(NebulaHost::option(NEBULA_OPTION_LOOK))) {
         return;
     }
 
@@ -148,8 +153,11 @@ void MarioActor::writeBackScreenBox() const {
     TDDraw::close();
 }
 
+// First person's fade: whole from 1000 units between the camera's eye and his head (the cap's joint, mHeadPos, this step's
+// pose), gone inside 300 (F1). The console measured to his feet, about 160 below the cap, so a camera coming down on his
+// head still saw a cap half or more opaque with 300 to 450 units to go.
 void MarioActor::calc1stPersonView() {
-    f32 length = (mCamPos - mPosition).length();
+    f32 length = (mCamPos - mHeadPos).length();
     f32 minVal = 300.0f;
     f32 maxVal = 1000.0f;
     f32 val;
@@ -170,6 +178,7 @@ void MarioActor::calc1stPersonView() {
     } else {
         mFpViewHidden = false;
         updateAlphaList(compareVal);
+        mLightTint.fade = LookChoices::fadeSteps(compareVal);
     }
 }
 
@@ -280,6 +289,7 @@ void MarioActor::updateLightList(const Color8& rAmbient, const Color8& rMaterial
     mLightTint.kind = MarioModelTint::Kind_Light;
     mLightTint.color0 = rAmbient.mRGBA;
     mLightTint.color1 = rMaterial.mRGBA;
+    luma::draw::inst::playerColour(this, mLightTint.color0);  // a mod's colour of him (draw.inst): the ambient
     mLightTint.hasFog = !MR::isNearZero(strength);
     if (mLightTint.hasFog) {
         mLightTint.fogNear = MR::getRenderNearZ();
@@ -661,36 +671,34 @@ void MarioActor::drawSphereMask() const {
     Frame::useViewId(plain);
 }
 
-void MarioActor::initDarkMask() {
-    for (u32 texture = 0; texture < 2; texture++) {
-        u8* image = mMaskTextures[texture]->image();
-
-        for (u32 i = 0; i < 8 * 8 * 2; i++) {
-            image[i] = 0;
-        }
-        RenderTexture::linear(image, NEBULA_TEXTURE_LINEAR_LA8, 8, 8, 1);
+// The dark mask's tile (DarkMask): each texel's blue-noise rank as its alpha. Made once with the player's textures; the
+// mask's growth is the reference it is drawn with, so no step writes it again.
+void MarioActor::makeDarkMaskTexture() {
+    const u32 count = DarkMask::cSize * DarkMask::cSize;
+    f32* pWork = new f32[BlueNoise::workFloats(DarkMask::cSize)];
+    u16* pRanks = new u16[count];
+    BlueNoise::ranks(pRanks, DarkMask::cSize, DarkMask::cSeed, pWork);
+    u8* image = mDarkMaskTexture->image();
+    for (u32 i = 0; i < count; i++) {
+        image[2 * i] = 0;
+        image[2 * i + 1] = BlueNoise::alphaOfRank(pRanks[i], count);
     }
+    delete[] pRanks;
+    delete[] pWork;
+    RenderTexture::linear(image, NEBULA_TEXTURE_LINEAR_LA8, DarkMask::cSize, DarkMask::cSize, 1);
+}
 
+void MarioActor::initDarkMask() {
     mDarkMaskOn = true;
     mDarkMaskTimer = 0;
 }
 
+// A step of the mask (two a frame): its share of the tile grows as the console's random cells did (DarkMask::share).
 void MarioActor::updateDarkMask(u16 unused) {
     if (!mDarkMaskOn) {
         return;
     }
 
-    u8* previous = mMaskTextures[mMaskIndex]->image();
-    mMaskIndex = 1 - mMaskIndex;
-    u8* image = mMaskTextures[mMaskIndex]->image();
-    u8 x = MR::getDrawRandom(0, 8);
-    u8 y = MR::getDrawRandom(0, 8);
-    s32 index = 2 * (x + y * 8);
-    image[index] = 0;
-    image[index + 1] = 255;
-    previous[index] = 0;
-    previous[index + 1] = 255;
-    RenderTexture::linear(image, NEBULA_TEXTURE_LINEAR_LA8, 8, 8, 1);
     mDarkMaskTimer++;
 }
 
@@ -703,8 +711,9 @@ bool MarioActor::drawDarkMask() const {
     TDDraw::setupNative(&material, 1, 0, 2);
     material.mState.color_write = 0;
     material.mState.alpha_write = 0;
-    material.constants[0] = 1.0f;
-    material.setTexture(0, mMaskTextures[mMaskIndex]);
+    // The texels whose rank is under the mask's share (dd_texture.hlsl draws above the reference).
+    material.constants[0] = DarkMask::reference(mDarkMaskTimer);
+    material.setTexture(0, mDarkMaskTexture);
     material.setStencil(NEBULA_STENCIL_ALWAYS, NEBULA_STENCIL_ADD);
     Vec3f spine;
     Vec2f center;

@@ -7,6 +7,8 @@
 //!   nebula-import import <disc image or folder> --output <content folder>
 //!       Writes the content folder. Prints `STEP <n>/<count> <text>` before each step and `PROGRESS <done> <total>`
 //!       (bytes) while it copies. The game's files are cooked (nebula_import::cook) as they are packed.
+//!   nebula-import room
+//!       The free room an import needs on the drive of its output, in bytes (ROOM_NEEDED).
 //!   nebula-import cook <content folder> --output <content folder>
 //!       Cooks a content folder packed before cooking (an update's migration, D-07), with the same output lines.
 //!   nebula-import movie <AV1 WebM or IVF> [<WAV, FLAC or Ogg Vorbis>] <name>.nmov
@@ -23,8 +25,13 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Bytes between PROGRESS lines.
-const PROGRESS_STEP: u64 = 64 << 20;
+/// A PROGRESS line every quarter percent, and at the start and the end.
+fn print_progress(reported: &mut u64, done: u64, total: u64) {
+    if done == 0 || done == total || done.saturating_sub(*reported) >= (total / 400).max(1) {
+        println!("PROGRESS {done} {total}");
+        *reported = done;
+    }
+}
 
 fn main() -> ExitCode {
     // The delay-load hook that lets the program run on Windows 7 (windows7.rs): named so the link keeps it.
@@ -45,6 +52,7 @@ const USAGE: &str = "\
 Usage: nebula-import COMMAND
   identify IMAGE                          names the disc image and whether Nebula plays it (JSON)
   import IMAGE --output FOLDER            packs the disc image's files as game.pak in FOLDER
+  room                                    prints the free room an import needs, in bytes
   cook FOLDER --output FOLDER             cooks a game.pak's files for Nebula
   overlay PLAN --output FILE              cooks the mods a start's plan lists
   movie VIDEO [SOUND] NAME.nmov           an AV1 WebM or IVF video (and its sound) as a Nebula movie
@@ -74,6 +82,24 @@ fn run(arguments: &[OsString]) -> Result<ExitCode> {
             cook::model_census::run_curves(Path::new(input), Path::new(output))?;
             Ok(ExitCode::SUCCESS)
         }
+        // The ray tracing census (cook/rt_census.rs): the ordinary cook, with each material record written a row at a time
+        // to `census` (rt_measure::CENSUS_HEAD's columns, no header) and, if named, the classifier's audit to `audit`.
+        // Not in the usage text: a tool for the people who keep data/rt_*.tsv.
+        [command, input, output, census, rest @ ..] if command == "rt-census" && rest.len() <= 1 => {
+            let reports = cook::rt_measure::Reports { census: Some(census.into()), class_audit: rest.first().map(Into::into) };
+            for path in reports.census.iter().chain(&reports.class_audit) {
+                if path.exists() {
+                    bail!("{} exists: a report is written a row at a time, from empty", path.display());
+                }
+            }
+            cook::rt_measure::set_reports(Some(reports));
+            let mut partition = Partition::open(Path::new(input))?;
+            let (size, stats) = partition.write_content(Path::new(output), &mut |_, _| true)?;
+            cook::rt_measure::set_reports(None);
+            say_left_out(&stats);
+            println!("rt-census: game.pak {size} bytes; census in {}", Path::new(census).display());
+            Ok(ExitCode::SUCCESS)
+        }
         [command, input] if command == "identify" => {
             let identity = identify_input(Path::new(input))?;
             println!("{}", identity.to_json());
@@ -84,14 +110,16 @@ fn run(arguments: &[OsString]) -> Result<ExitCode> {
             let mut partition = Partition::open(Path::new(input))?;
             println!("STEP 2/2 Packing the game files");
             let mut reported = 0u64;
-            let size = partition.write_content(Path::new(output), &mut |done, total| {
-                if done == 0 || done == total || done - reported >= PROGRESS_STEP {
-                    println!("PROGRESS {done} {total}");
-                    reported = done;
-                }
+            let (size, stats) = partition.write_content(Path::new(output), &mut |done, total| {
+                print_progress(&mut reported, done, total);
                 true
             })?;
+            say_left_out(&stats);
             println!("game.pak: {size} bytes");
+            Ok(ExitCode::SUCCESS)
+        }
+        [command] if command == "room" => {
+            println!("{}", nebula_import::ROOM_NEEDED);
             Ok(ExitCode::SUCCESS)
         }
         [command, plan, option, output] if command == "overlay" && option == "--output" => {
@@ -119,10 +147,7 @@ fn run(arguments: &[OsString]) -> Result<ExitCode> {
             println!("STEP 1/1 Cooking the game files");
             let mut reported = 0u64;
             let stats = cook::cook_content(Path::new(input), Path::new(output), &mut |done, total| {
-                if done == 0 || done == total || done - reported >= PROGRESS_STEP {
-                    println!("PROGRESS {done} {total}");
-                    reported = done;
-                }
+                print_progress(&mut reported, done, total);
                 true
             })?;
             // Each file the store leaves out, named with why, so each can be checked against what the game opens.
@@ -131,10 +156,28 @@ fn run(arguments: &[OsString]) -> Result<ExitCode> {
             for item in &left_out {
                 println!("LEFT OUT {}: {}", item.path, luma_validate::phrase(item.why, "UsEnglish"));
             }
+            say_left_out(&stats);
             println!("{}", stats.summary());
             Ok(ExitCode::SUCCESS)
         }
         _ => bail!("these are not a command it knows: nebula-import --help lists each"),
+    }
+}
+
+/// Says when a store has no surfaces' section (cook::Stats::surfaces): the enhanced and the traced picture then go without
+/// its skies and its records. A disc of another region has none; the American one always does.
+fn say_left_out(stats: &cook::Stats) {
+    if let Some(why) = &stats.surfaces {
+        println!("LEFT OUT the surfaces' section: {why}");
+    }
+    if !stats.lacking.is_empty() {
+        let files: Vec<&str> = stats.lacking.iter().map(String::as_str).collect();
+        println!(
+            "LEFT OUT {} stage files this disc does not have: {}. Those places have no water or sky and cannot be played. \
+             Make the game file again from a complete copy of your disc.",
+            files.len(),
+            files.join(", ")
+        );
     }
 }
 

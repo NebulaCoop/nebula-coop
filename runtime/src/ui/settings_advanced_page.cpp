@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/ui/settings_advanced_page.h"
 #include "galaxy/render/galaxy_select.h"
@@ -46,7 +47,7 @@ std::vector<SettingsRow> AdvancedPageModel::rows(Close close) {
                                   << star_ << '\n';
                         if (close) close();
                     },
-                    "LOADS IT WITH THE GAME OWN STAGE CHANGE, FROM ANY GALAXY"));
+                    "TRAVELS THERE THE WAY THE GAME DOES, FROM ANY GALAXY"));
     rows.push_back(button_row("GRAND STARS", {"GET"},
                     [this, close](RenderConfig&, unsigned) {
                         request_grand_stars();

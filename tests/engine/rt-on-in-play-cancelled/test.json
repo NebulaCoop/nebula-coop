@@ -1,0 +1,89 @@
+{
+  "harness": 1,
+  "name": "rt-on-in-play-cancelled",
+  "about": "Ray Traced chosen in Nebula Settings during play after a first start that began with an empty pipeline cache, then the Original look about two seconds later, whether the tracer has started by then or not: ray tracing is off again, and no picture waits for it. A card that cannot trace says so. Direct3D 12 alone makes its passes ahead, so the log's line on that is asked of it alone.",
+  "renderers": [
+    "d3d12",
+    "vulkan",
+    "metal"
+  ],
+  "save": {
+    "spin": true
+  },
+  "stage": {
+    "name": "EggStarGalaxy",
+    "scenario": 1
+  },
+  "limit_seconds": 300,
+  "time": "real",
+  "settings": [
+    "GALAXY_LOOK=original",
+    "GALAXY_MAX_FPS=unlimited",
+    "GALAXY_VSYNC_INTERVAL=0"
+  ],
+  "steps": [
+    {
+      "at": 800,
+      "settings": "graphics"
+    },
+    {
+      "at": 830,
+      "row": "LOOK"
+    },
+    {
+      "at": 860,
+      "key": "right"
+    },
+    {
+      "at": 875,
+      "key": "right"
+    },
+    {
+      "at": 890,
+      "key": "enter"
+    },
+    {
+      "at": 1000,
+      "key": "left"
+    },
+    {
+      "at": 1015,
+      "key": "left"
+    },
+    {
+      "at": 1030,
+      "key": "enter"
+    },
+    {
+      "at": 1150,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "log": "\\[rt\\] a first start with ray tracing off: its pipelines are made too|\\[rt\\] caps .*: ray-queries=0 |\\[rt\\] caps (vulkan|metal): "
+    },
+    {
+      "log": "\\[settings\\] LOOK: ",
+      "times": 4
+    },
+    {
+      "log": "ray tracing asked for; the raster is shown until|\\[rt\\] caps .*: ray-queries=0 "
+    },
+    {
+      "log": "\\[rt\\] ray tracing is off|\\[rt\\] caps .*: ray-queries=0 |\\[rt\\] caps (vulkan|metal): "
+    },
+    {
+      "no_log": "stopped responding"
+    },
+    {
+      "no_log": "made no frame for"
+    },
+    {
+      "no_log": "a Present in play waited [0-9]{5,} us"
+    },
+    {
+      "no_log": "NEB-N0"
+    }
+  ]
+}

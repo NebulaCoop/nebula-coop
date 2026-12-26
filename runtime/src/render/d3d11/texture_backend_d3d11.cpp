@@ -1,4 +1,6 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
+#include "galaxy/render/dxgi_blocks.h"
 #include "galaxy/render/gpu_texture_backend.h"
 #include "galaxy/render/gpu_memory_error.h"
 
@@ -90,8 +92,10 @@ TextureBackend::MadeTexture TextureBackend::make_texture(std::uint32_t width, st
                                                          TexelFormat format, bool, const Levels* fill) const {
     // One and two channels as they are staged, read as rrrr and rrrg through the view's form (write_view).
     const DXGI_FORMAT dxgi = format == TexelFormat::Bc1   ? DXGI_FORMAT_BC1_UNORM
+                             : format == TexelFormat::Bc7 ? DXGI_FORMAT_BC7_UNORM
                              : format == TexelFormat::R8  ? DXGI_FORMAT_R8_UNORM
                              : format == TexelFormat::Rg8 ? DXGI_FORMAT_R8G8_UNORM
+                             : format == TexelFormat::R16 ? DXGI_FORMAT_R16_UNORM
                                                           : DXGI_FORMAT_R8G8B8A8_UNORM;
     MadeTexture made;
     const bool fills = fill != nullptr && fill->staging != nullptr && fill->staging->cpu_base != nullptr && levels != 0u;
@@ -137,12 +141,10 @@ void TextureBackend::record_upload(d3d11::Texture* texture, bool, const UploadCh
     if (texture == nullptr || upload_list_ == nullptr || staging.cpu_base == nullptr) {
         return;
     }
-    const bool blocks = texture->format == DXGI_FORMAT_BC1_UNORM;
     for (unsigned level = 0; level < levels; ++level) {
-        const std::uint32_t h = std::max(1u, height >> level);
         const std::uint8_t* source = staging.cpu_base + offset + offsets[level];
         const std::uint32_t pitch = pitches[level];
-        const std::uint32_t rows = blocks ? (h + 3u) / 4u : h;
+        const std::uint32_t rows = dxgi_copy_rows(texture->format, std::max(1u, height >> level));
         upload_list_->UpdateSubresource(texture->texture.Get(), level, nullptr, source, pitch, pitch * rows);
     }
 }

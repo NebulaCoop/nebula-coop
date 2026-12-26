@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # Starts the installed Nebula (install.sh put this script in the install folder): the version current.json names,
 # with the game and the saves folder. Arguments go to the game (the menu entry's --import <file or link>).
@@ -8,6 +9,9 @@
 # It never ends without a word: when Nebula is not installed, or the game ends with an error, the person is told, in the
 # terminal if there is one, else in a window of the desktop (zenity, kdialog, notify-send, xmessage), else in
 # nebula-message.txt beside this file.
+#
+#   nebula-launch --rollback    go back to the version before the last update; before an older one it asks (--yes: it does not)
+#
 # A prepared game of another form than the version's importer writes (versions/<version>/STORE_VERSION: an update) is
 # prepared again before the game starts, from the disc image it was last prepared from (game-source.txt, which
 # install.sh writes) when that is where it was, else from one the person chooses in a window or the terminal.
@@ -17,7 +21,9 @@ root=$(cd "$(dirname "$self")" && pwd)
 
 # Says `$1` where the person will see it. NEBULA_TERMINAL=1 says there is a terminal (the package's own test).
 terminal() { [ -t 0 ] || [ -t 1 ] || [ -t 2 ] || [ -n "${NEBULA_TERMINAL:-}" ]; }
+# $2 is info where it is no error.
 tell() {
+    kind=${2:-error}
     if terminal; then
         printf '%s\n' "$1" >&2
         return 0
@@ -25,15 +31,16 @@ tell() {
     if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
         if command -v zenity >/dev/null 2>&1; then
             status=0
-            zenity --error --no-markup --title=Nebula --text="$1" >/dev/null 2>&1 || status=$?
+            zenity "--$kind" --no-markup --title=Nebula --text="$1" >/dev/null 2>&1 || status=$?
             if [ "$status" -gt 1 ]; then
                 status=0
-                zenity --error --title=Nebula --text="$1" >/dev/null 2>&1 || status=$?
+                zenity "--$kind" --title=Nebula --text="$1" >/dev/null 2>&1 || status=$?
             fi
             [ "$status" -le 1 ] && return 0
         fi
         if command -v kdialog >/dev/null 2>&1; then
-            kdialog --title Nebula --error "$1" >/dev/null 2>&1 && return 0
+            if [ "$kind" = info ]; then box=--msgbox; else box=--error; fi
+            kdialog --title Nebula "$box" "$1" >/dev/null 2>&1 && return 0
         fi
         if command -v notify-send >/dev/null 2>&1; then
             notify-send -u critical Nebula "$1" >/dev/null 2>&1 && return 0
@@ -49,6 +56,36 @@ tell() {
 stop() {
     tell "$1"
     exit 1
+}
+# A yes or no, in the terminal or a window: $1 says why it is asked, $2 is the question. Anything but yes is no; 2: nobody to ask.
+confirm() {
+    if terminal; then
+        printf '%s\n%s [y/N]: ' "$1" "$2" >&2
+        read -r answer || return 1
+        case $answer in [Yy] | [Yy][Ee][Ss]) return 0 ;; *) return 1 ;; esac
+    fi
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 2
+    if command -v zenity >/dev/null 2>&1; then
+        status=0
+        zenity --question --no-markup --default-cancel --title=Nebula --text="$1 $2" >/dev/null 2>&1 || status=$?
+        if [ "$status" -gt 1 ]; then
+            status=0
+            zenity --question --title=Nebula --text="$1 $2" >/dev/null 2>&1 || status=$?
+        fi
+        [ "$status" -le 1 ] && return "$status"
+    fi
+    command -v kdialog >/dev/null 2>&1 || return 2
+    kdialog --title Nebula --warningyesno "$1 $2" >/dev/null 2>&1
+}
+# A note while something takes long, where a person without a terminal can see it (it does not wait for an answer).
+announce() {
+    if terminal; then printf '%s\n' "$1" >&2; return 0; fi
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 0
+    if command -v notify-send >/dev/null 2>&1; then notify-send Nebula "$1" >/dev/null 2>&1 || true
+    elif command -v kdialog >/dev/null 2>&1; then kdialog --title Nebula --passivepopup "$1" 15 >/dev/null 2>&1 &
+    elif command -v zenity >/dev/null 2>&1; then zenity --info --no-wrap --title=Nebula --text="$1" --timeout=15 >/dev/null 2>&1 &
+    fi
+    return 0
 }
 
 # Where install.sh is: in this folder or the one above (this script lies in support/ of an unpacked download).
@@ -67,22 +104,77 @@ program=$root/versions/$version/nebula
 # A portable folder keeps its data beside it (the game finds portable.txt itself); otherwise the data folder is this one.
 data=$root
 [ -f "$root/portable.txt" ] && data=$root/data
+# The prepared game's lock, form and places (installer/linux/nebula-game.sh), in each version's folder since 2.0.0. A version that was
+# gone back to may hold an older one of the file, or none: a version's that compares versions is taken first.
+helper=
+for folder in "$root/versions/$version" "$root"/versions/*; do
+    [ -f "$folder/nebula-game.sh" ] || continue
+    [ -n "$helper" ] || helper=$folder/nebula-game.sh
+    if grep -q '^game_newer()' "$folder/nebula-game.sh"; then
+        helper=$folder/nebula-game.sh
+        break
+    fi
+done
+[ -n "$helper" ] || stop "Nebula is not installed completely: the file $root/versions/$version/nebula-game.sh is missing. Run install.sh again (in the folder you unpacked the download to, in a terminal: ./install.sh)."
+. "$helper"
+
+# --rollback: the version before the last update is the one that starts again. The update kept it, and copied the saves and settings it
+# had to update-backup; they are copied again now, before the other version starts.
+if [ "${1:-}" = --rollback ]; then
+    previous=$(sed -n 's/.*"previous": *"\([^"]*\)".*/\1/p' "$root/current.json")
+    [ -n "$previous" ] && [ -x "$root/versions/$previous/nebula" ] || stop "There is no earlier version of Nebula here to go back to."
+    # To an older one only with a yes: it may not read what the newer one saved.
+    if [ "${2:-}" != --yes ] && game_newer "$version" "$previous"; then
+        words="Nebula $previous is older than Nebula $version and may not be able to read saves and settings made by it. Nothing is deleted, and a copy of the saves and settings is kept in $data/update-backup."
+        ! game_stale "$root" "$root/versions/$previous" || words="$words The game files would be prepared again from your disc image."
+        answered=0
+        confirm "$words" "Go back to Nebula $previous?" || answered=$?
+        [ "$answered" != 2 ] || stop "$words To go back all the same, run: nebula-launch --rollback --yes"
+        [ "$answered" = 0 ] || { tell "Nebula $version was kept." info; exit 0; }
+    fi
+    game_lock "$root" || stop "Nebula is being installed, or its game files are being prepared. Try again when that is done."
+    game_keep_player_data "$data" "$version"
+    printf '{\n  "version": "%s",\n  "previous": "%s"\n}\n' "$previous" "$version" > "$root/current.json.new" &&
+        { sync "$root/current.json.new" 2>/dev/null || sync; } && mv -f "$root/current.json.new" "$root/current.json" ||
+        { rm -f "$root/current.json.new"; stop "The version could not be changed: $root/current.json cannot be written. Nebula $version stays."; }
+    game_unlock
+    words="Nebula $previous starts from now on. Nebula $version is kept; nebula-launch --rollback changes back to it."
+    before=
+    for folder in "$data/update-backup/$previous" "$data/update-backup/$previous"_*; do
+        [ -d "$folder" ] || continue
+        case $folder in *.partial) continue ;; esac
+        [ -n "$before" ] && [ "$before" -nt "$folder" ] || before=$folder
+    done
+    [ -z "$before" ] || words="$words The saves and settings from before the update are in $before."
+    [ -z "${game_kept:-}" ] || words="$words Those of now are in $game_kept."
+    tell "$words" info
+    exit 0
+fi
+# The game starting itself again (--started-again; after an update, through this script) hands back the --pak and --saves this
+# script gave it: they are given again below.
+again=0
+left=$#
+while [ "$left" -gt 0 ]; do
+    argument=$1
+    shift
+    left=$((left - 1))
+    if [ "$left" -gt 0 ] && { { [ "$argument" = --pak ] && [ "$1" = "$root/content/game.pak" ]; } || { [ "$argument" = --saves ] && [ "$1" = "$data/saves" ]; }; }; then
+        shift
+        left=$((left - 1))
+        continue
+    fi
+    [ "$argument" != --started-again ] || again=1
+    set -- "$@" "$argument"
+done
 # The menu entry started with no file or link: no --import.
 [ "$#" = 1 ] && [ "$1" = "--import" ] && shift
 export LD_LIBRARY_PATH="$root/versions/$version${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# The prepared game's form: bytes 8 to 11 of game.pak, a little-endian number (galaxy/asset_store.h kStoreVersion).
-store_of() { od -An -tu4 -j8 -N4 "$1" 2>/dev/null | tr -d ' \n'; }
-form=$root/versions/$version/STORE_VERSION
-if [ -f "$root/content/game.pak" ] && [ -f "$form" ] && [ "$(store_of "$root/content/game.pak")" != "$(tr -d ' \r\n' < "$form")" ]; then
-    disc=
-    if [ -f "$root/game-source.txt" ]; then
-        remembered=$(sed -n 1p "$root/game-source.txt")
-        size=$(sed -n 2p "$root/game-source.txt")
-        if [ -d "$remembered" ] && [ "$size" = folder ]; then disc=$remembered
-        elif [ -f "$remembered" ] && [ "$(wc -c < "$remembered" | tr -d ' ')" = "$size" ]; then disc=$remembered
-        fi
-    fi
+# One program at a time prepares, replaces or updates the game here; a half-done replacement is mended first.
+game_lock "$root" || { tell "Nebula is being installed, or its game files are being prepared. Nebula can be started when that is done." info; exit 0; }
+game_put_back "$root" || stop "The prepared game in $root/content.old could not be put back in $root/content."
+if game_stale "$root" "$root/versions/$version"; then
+    disc=$(game_source "$root")
     if [ -z "$disc" ]; then
         words="This version of Nebula reads the game files in a newer form. Choose your Super Mario Galaxy disc image to prepare them again (a few minutes, once)."
         if terminal && [ -t 0 ]; then
@@ -98,19 +190,12 @@ if [ -f "$root/content/game.pak" ] && [ -f "$form" ] && [ "$(store_of "$root/con
     fi
     [ -n "$disc" ] || stop "This version of Nebula reads the game files in a newer form, and needs your Super Mario Galaxy disc image to prepare them again: start Nebula again and choose it, or run install.sh with --disc <image>."
     [ -f "$disc" ] || [ -d "$disc" ] || stop "$disc is not a disc image or folder. Start Nebula again and choose your Super Mario Galaxy disc image."
-    rm -rf "$root/content.new"
-    if ! "$root/versions/$version/nebula-import" import "$disc" --output "$root/content.new" > "$root/import.log" 2>&1 ||
-        [ ! -f "$root/content.new/game.pak" ]; then
-        rm -rf "$root/content.new"
-        stop "The disc image could not be read (is it Super Mario Galaxy?). What the import wrote is in $root/import.log."
-    fi
-    rm -rf "$root/content.old"
-    mv "$root/content" "$root/content.old" && mv "$root/content.new" "$root/content" || stop "The prepared game could not be put in $root/content."
-    rm -rf "$root/content.old" "$root/import.log"
-    disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
-    if [ -d "$disc" ]; then size=folder; else size=$(wc -c < "$disc" | tr -d ' '); fi
-    printf '%s\n%s\n' "$disc" "$size" > "$root/game-source.txt" 2>/dev/null || true
+    announce "Preparing the game files for this version of Nebula. This takes a few minutes. Nebula starts when it is done."
+    game_prepare "$root" "$disc" "$LD_LIBRARY_PATH" "$root/versions/$version/nebula-import" || stop "$game_why"
 fi
+game_unlock
+# Started again by the game: what it writes goes where the start before it sent it, and that start's script tells an error.
+[ "$again" = 0 ] || exec "$program" --pak "$root/content/game.pak" --saves "$data/saves" "$@"
 log=
 if [ ! -t 2 ] && mkdir -p "$data/logs" 2>/dev/null; then
     [ ! -f "$data/logs/game.log" ] || mv -f "$data/logs/game.log" "$data/logs/game.previous.log" 2>/dev/null || true

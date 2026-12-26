@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The renderer on Direct3D 11 (feature level 11_0 and up), with the interface RenderCore uses on RendererD3D12,
 // RendererVk and RendererMtl. The executable NebulaD11 is built with it (NEBULA_GPU_D3D11); the Direct3D 12
@@ -36,6 +37,7 @@
 #include "galaxy/render/mod_post.h"
 #include "galaxy/render/post_process_settings.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/upscaler_status.h"
 #include "galaxy/render/frame_schedule.h"
 #include "galaxy/render/present_slots.h"
 #include "galaxy/render/renderer_common.h"
@@ -43,6 +45,7 @@
 #include "galaxy/render/window_owner.h"
 #include "galaxy/render_api.h"
 #include "galaxy/render/idle_clock.h"
+#include "render/core/ao_misses.h"
 #include "render/core/draw_record.h"
 #include "render/core/retire_ring.h"
 #include "render/core/gpu_encoder.h"
@@ -91,7 +94,8 @@ public:
     // SMAA or FXAA of the 3D scene in the scene target before the 2D layer draws (d3d11::PostProcessor).
     void record_scene_aa();
     // Ambient occlusion of the opaque scene (d3d11::AmbientOcclusion).
-    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ao_.ready(); }
+    // Not while it holds its occlusion off after misses (core/ao_misses.h): the game draws its own shade then.
+    [[nodiscard]] bool ambient_occlusion_ready() const noexcept { return ao_.ready() && !ao_misses_.holds(frame_index_); }
     void set_scene_ao_view(const SceneView& view) noexcept { scene_ao_view_ = view; }
     void set_scene_ao_objects(std::vector<ao::ObjectOccluder>& objects) noexcept { scene_ao_objects_.swap(objects); }
     void record_scene_ao();
@@ -106,6 +110,8 @@ public:
     void suspend_temporal_interpolation(double) {}
     [[nodiscard]] bool temporal_interpolation() const noexcept { return false; }
     [[nodiscard]] unsigned temporal_output_width() const noexcept { return 0u; }
+    [[nodiscard]] unsigned temporal_output_height() const noexcept { return 0u; }
+    [[nodiscard]] const char* rt_denoiser_refusal() const noexcept { return nullptr; }
     void set_scene_view(const std::array<float, 12>* view) noexcept {
         scene_view_known_ = view != nullptr;
         if (view != nullptr) {
@@ -249,6 +255,12 @@ public:
         return false;
     }
     [[nodiscard]] bool begin_motion_scene() { return false; }
+    // The visibility buffer (renderer_d3d12.h): Direct3D 11 does not trace, so no scene draws one.
+    [[nodiscard]] bool vis_scene() const noexcept { return false; }
+    [[nodiscard]] bool draws_vis() const noexcept { return false; }
+    // HDR output keeps the scene in the wide format, in every look (prepared_scene_variants): not here.
+    [[nodiscard]] bool float_scene() const noexcept { return false; }
+    [[nodiscard]] bool light_scene() const noexcept { return false; }  // no outside denoiser takes its scene as light
     [[nodiscard]] bool begin_cleared_motion_scene(std::uint32_t) { return false; }
     // The depth needs (frame_plan.h plan_depth_needs): an immediate-mode GPU writes no tile out as a pass ends, so
     // nothing is dropped here.
@@ -304,9 +316,12 @@ public:
     [[nodiscard]] void* pipeline_backend() noexcept { return this; }
     [[nodiscard]] double display_refresh_hz() const noexcept { return display_refresh_hz_; }
     [[nodiscard]] bool vblank_grid(std::int64_t& vblank, std::int64_t& period) const noexcept;
-    // What the swap chain keeps of the pictures presented (present_slots.h): every one with VSync; VSync off tears here.
+    // What the swap chain keeps of the pictures presented (present_slots.h): every one with VSync. VSync off tears only
+    // where the system allows tearing (tearing_: ALLOW_TEARING is then set on the present); elsewhere a flip chain's
+    // interval-0 present replaces the picture waiting, the newest shown whole from a refresh on (PW2).
     [[nodiscard]] SwapQueue swap_queue() const noexcept {
-        return get_render_config().vsync_interval != 0u ? SwapQueue::EveryPicture : SwapQueue::Tearing;
+        if (get_render_config().vsync_interval != 0u) return SwapQueue::EveryPicture;
+        return tearing_ ? SwapQueue::Tearing : SwapQueue::NewestPicture;
     }
     // The refresh the next present is drawn for (RenderCore's interpolation slot); 0 when it has none. This API asks no
     // time: the display model (display_time) tells when a present shows, and the frame latency object holds a present
@@ -450,7 +465,11 @@ private:
     void resolve_scene_color();
     void resolve_scene_depth();
     void apply_window_size();
+    UpscalerReport upscaler_report_{UpscalerApi::D3D11};  // the spatial upscaler alone
     [[nodiscard]] FrameMap output_frame_for_window() const;
+    // The internal resolution, taken with the scene's size, and the output the pictures are made for (RendererD3D12).
+    FrameMap target_map_{};
+    FrameMap content_output_{};
     void swap_scene_sets();
     // The open pass's attachments: the slot's set, or the scene's again.
     void name_target_attachments(TargetSlot& slot);
@@ -636,6 +655,7 @@ private:
     d3d11::PostProcessor post_;
     d3d11::GameBloom bloom_;
     d3d11::AmbientOcclusion ao_;
+    core::AoMisses ao_misses_;
     d3d11::SceneCamera scene_camera_;
     d3d11::ComPtr<ID3D11ComputeShader> compose_cs_;  // compose_rows.hlsl
     SceneView scene_ao_view_{};

@@ -251,6 +251,7 @@ namespace Ui {
         UiProblem problem;
         if (!uiCheckLayout(lytResBuf, bytes, problem)) {
             nebula_log("UiData: a layout refused: %s\n", problem.mText);
+            buildMissingParts();
             return false;
         }
         const UiLayoutHeader* const pHead = static_cast< const UiLayoutHeader* >(lytResBuf);
@@ -285,8 +286,22 @@ namespace Ui {
         }
 
         FreeMemory(ppPanes);
+        buildMissingParts();
         TouchStructure();
         return true;
+    }
+
+    // Every user of a layout goes from its root pane and its groups: one without them (a mod's file that was refused, or made without)
+    // is an empty screen.
+    void Layout::buildMissingParts() {
+        if (mpRootPane == nullptr) {
+            mpRootPane = NewPane< Pane >();
+            mpRootPane->SetName("RootPane");
+            TouchStructure();
+        }
+        if (mpGroupContainer == nullptr) {
+            mpGroupContainer = NewInArena< GroupContainer >();
+        }
     }
 
     AnimTransform* Layout::CreateAnimTransform() {
@@ -392,11 +407,31 @@ namespace Ui {
         }
     }
 
+    void Layout::ScaleBranch(const Order& rOrder, u32 place, f32 scale, f32 x, f32 y) {
+        for (u32 i = place; i < rOrder.mEnd[place];) {
+            Pane* const pPane = rOrder.mPanes[i];
+            if (!pPane->IsVisible()) {
+                i = rOrder.mEnd[i];
+                continue;
+            }
+            Mtx34f& rScreen = pPane->mGlbMtx;
+            for (s32 col = 0; col < 4; col++) {
+                rScreen.mMtx[0][col] *= scale;
+                rScreen.mMtx[1][col] *= scale;
+            }
+            rScreen.mMtx[0][3] += x * (1.0f - scale);
+            rScreen.mMtx[1][3] += y * (1.0f - scale);
+            i++;
+        }
+    }
+
     // An anchor applies to a pane drawn this pass (it and every ancestor visible), the sizes of the backings and
     // cinema bars to one on a wide canvas whatever it shows.
     void Layout::ApplyAnchors(const Order& rOrder) {
         const Canvas& rCanvas = mCanvas;
-        const bool enlarged = rCanvas.mHorizontalDelta != 0.0f || rCanvas.mVerticalDelta != 0.0f;
+        const HudFrame::Edges& rEdges = rCanvas.mEdges;
+        const bool enlarged = rCanvas.mHorizontalDelta != 0.0f || rCanvas.mVerticalDelta != 0.0f || rEdges.mLeft != 0.0f || rEdges.mRight != 0.0f ||
+                              rEdges.mTop != 0.0f || rEdges.mBottom != 0.0f || rEdges.mScale != 1.0f;
         for (u32 n = 0; n < mAnchorNum; n++) {
             const Anchor& rAnchor = mpAnchors[n];
             Pane* const pPane = rAnchor.mpPane;
@@ -414,19 +449,10 @@ namespace Ui {
                     pPane->mDrawSize = Size(rCanvas.mWidth, rCanvas.mHeight);
                     continue;
                 }
-                // Wait, Appear and End author a 60-unit bar; Close and Open animate it to 250 to meet at the
-                // centre, so a closing bar also gains its share of the extra half height.
-                const f32 height = pPane->mSize.height;
-                pPane->mDrawSize = Size(rCanvas.mWidth, height);
-                if (rCanvas.mVerticalDelta == 0.0f || !(height > 0.0f)) {
-                    continue;
-                }
-                f32 closing = (height - 60.0f) / 190.0f;
-                closing = closing < 0.0f ? 0.0f : closing > 1.0f ? 1.0f : closing;
-                pPane->mDrawSize.height = height + closing * rCanvas.mVerticalDelta;
-                if (drawn) {
-                    const bool upper = (rAnchor.mFit & AnchorCinemaUpper) != 0;
-                    TranslateBranch(rOrder, place, 0.0f, upper ? rCanvas.mVerticalDelta : -rCanvas.mVerticalDelta);
+                const CinemaBar bar = cinemaBar(rCanvas, pPane->mSize.height, (rAnchor.mFit & AnchorCinemaUpper) != 0);
+                pPane->mDrawSize = Size(rCanvas.mWidth, bar.mDrawHeight);
+                if (drawn && bar.mShift != 0.0f) {
+                    TranslateBranch(rOrder, place, 0.0f, bar.mShift);
                 }
                 continue;
             }
@@ -495,14 +521,24 @@ namespace Ui {
                 pPane->mHasDrawSize = true;
             }
         }
-        f32 x = (rAnchor.mFit & AnchorLeft) ? -deltaX : (rAnchor.mFit & AnchorRight) ? deltaX : 0.0f;
+        const HudFrame::Edges& rEdges = rCanvas.mEdges;
+        f32 x = 0.0f;
+        f32 y = 0.0f;
+        edgeOffset(rAnchor.mFit, rCanvas, &x, &y);
         // A pane the game slides off the 16:9 canvas (local x reaching mWidth) must leave the wider one too.
         if (rAnchor.mFit & AnchorSlide) {
             x += pPane->mTranslate.x * deltaX / rAnchor.mWidth;
         }
-        const f32 y = (rAnchor.mFit & AnchorTop) ? rCanvas.mVerticalDelta : (rAnchor.mFit & AnchorBottom) ? -rCanvas.mVerticalDelta : 0.0f;
         if (x != 0.0f || y != 0.0f) {
             TranslateBranch(rOrder, place, x, y);
+        }
+        if ((rAnchor.mFit & AnchorHud) && rEdges.mScale != 1.0f) {
+            // About the corner it sits in, so it grows into the picture.
+            const f32 halfWidth = HudFrame::cAuthoredWidth * 0.5f;
+            const f32 halfHeight = HudFrame::cAuthoredHeight * 0.5f;
+            ScaleBranch(rOrder, place, rEdges.mScale,
+                        (rAnchor.mFit & AnchorLeft) ? -halfWidth - rEdges.mLeft : (rAnchor.mFit & AnchorRight) ? halfWidth + rEdges.mRight : 0.0f,
+                        (rAnchor.mFit & AnchorTop) ? halfHeight + rEdges.mTop : (rAnchor.mFit & AnchorBottom) ? -halfHeight - rEdges.mBottom : 0.0f);
         }
     }
 

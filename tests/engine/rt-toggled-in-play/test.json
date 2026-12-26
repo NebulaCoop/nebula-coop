@@ -1,0 +1,55 @@
+{
+  "harness": 1,
+  "name": "rt-toggled-in-play",
+  "about": "Ray Traced at the game's own speed, turned off and on every 90 frames in play (--diagnostics rt-toggle): with the cache rt-on-in-play-cold left, each start in play has its passes from it in under a second, where compiling them takes many, and each stop returns to the raster. A card that cannot trace says so.",
+  "renderers": [
+    "d3d12",
+    "vulkan",
+    "metal"
+  ],
+  "stage": {
+    "name": "EggStarGalaxy",
+    "scenario": 1
+  },
+  "limit_seconds": 400,
+  "time": "real",
+  "settings": [
+    "GALAXY_LOOK=ray_traced",
+    "GALAXY_MAX_FPS=unlimited",
+    "GALAXY_VSYNC_INTERVAL=0"
+  ],
+  "steps": [
+    {
+      "at": 1450,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "log": "\\[rt\\] ray tracing started|\\[rt\\] caps .*: ray-queries=0 "
+    },
+    {
+      "log": "\\[rt\\] passes: [0-9]+ pipelines made after the start in [0-9]{1,3}\\.[0-9] ms|\\[rt\\] caps .*: ray-queries=0 "
+    },
+    {
+      "log": "\\[rt\\] ray tracing is off|\\[rt\\] caps .*: ray-queries=0 "
+    },
+    {
+      "no_log": "stopped responding"
+    },
+    {
+      "no_log": "made no frame for"
+    },
+    {
+      "no_log": "a Present in play waited [0-9]{5,} us"
+    },
+    {
+      "no_log": "NEB-N0"
+    }
+  ],
+  "diagnostics": [
+    "rt-toggle"
+  ],
+  "continue_from": "rt-on-in-play-cold",
+  "keeps_cache": true
+}

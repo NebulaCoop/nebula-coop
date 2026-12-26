@@ -3,6 +3,7 @@
 #include <nebula_geometry.hpp>
 #include "Game/Particle/EmitterDynamics.hpp"
 #include "Game/Particle/EmitterCallBack.hpp"
+#include "Game/Particle/ParticleLighting.hpp"
 #include "Game/Particle/ParticleList.hpp"
 #include "Game/Particle/ParticleMath.hpp"
 #include "Game/Particle/ParticleRandom.hpp"
@@ -153,6 +154,9 @@ public:
     void setLifeTime(s16 lifetime) {
         mLifeTime = lifetime;
     }
+    void setEaseIn(f32 share) {
+        mEaseIn = share;
+    }
 
     void setGlobalScale(const Vec3f& scale) {
         mGlobalScl.set(scale);
@@ -252,6 +256,10 @@ public:
     Vec3f mGlobalScl;
     Vec3f mGlobalTrs;
     Vec2f mGlobalPScl;
+    // This emission's own scale (MR::emitEffectWithScale), on top of its host's and its effect's; 1 when none was asked.
+    f32 mEmitScale;
+    // The share of a particle's life in which it grows and brightens to its full size and alpha; 0: full at once.
+    f32 mEaseIn;
     NebulaColor8 mGlobalPrmClr;
     NebulaColor8 mGlobalEnvClr;
     SingleEmitter* mpUserWork;
@@ -288,6 +296,7 @@ public:
     u32 mDrawSlot;  // names its draws from frame to frame
     u32 mEffectName;  // its effect's name for its draws (MotionSignal::emitterName), set when it is made
     u32 mMotionEpoch;  // counts the pooled emitter's effects (MotionSignal)
+    ParticleLight mLight;  // what its particles are made of and the light where it is
     // The workers' pass (G3.5): the calc it was handed to (the manager's count), the next emitter of its resource's
     // bucket, and its calc's answer.
     u32 mWorkerStamp;

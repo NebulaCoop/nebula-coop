@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The crash report (platform/sdl/crash_log.cpp, P-017, P-280) on Linux and the Mac: a child process installs it and
 // faults. A null read on the main thread is reported with its address, the faulting pc, the frames and the modules; a
@@ -165,6 +166,10 @@ int main() {
     check(text.find("[crash] module 0x") != std::string::npos, "the modules, to read the addresses with");
 #else
     check(text.find("[crash] map ") != std::string::npos, "the modules, to read the addresses with");
+    for (std::size_t at = text.find("[crash] map "); at != std::string::npos; at = text.find("[crash] map ", at + 1u)) {
+        const std::string row = text.substr(at, text.find('\n', at) - at);
+        check(row.find('/') == std::string::npos && row.back() != ' ', "a module's file name, without its folder: " + row);
+    }
 #endif
 
     text = crash_child(log.c_str(), [] {

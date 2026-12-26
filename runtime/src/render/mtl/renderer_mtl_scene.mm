@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // RendererMtl: the scene target's sets, the scene pass, clears, target passes and pictures, the renderer's own
 // pipelines. As vk/renderer_vk_frame.cpp's first half; where Vulkan changes an image's layout Metal needs nothing.
@@ -7,8 +8,12 @@
 #include "galaxy/host_extension.h"
 #include "galaxy/display_aspect.h"
 #include "galaxy/platform_time.h"
+#include "galaxy/render/dynamic_resolution_live.h"
 #include "galaxy/render/texture_store.h"
 #include "galaxy/render/idle_clock.h"
+#include "galaxy/render/resolution_fit.h"
+#include "galaxy/render/rt/rt_active.h"
+#include "galaxy/render/rt/rt_shaders.h"
 #include "render/core/frame_core.h"
 
 #include <nebula_frame_list.h>
@@ -41,6 +46,7 @@ std::size_t RendererMtl::UtilityKeyHasher::operator()(const UtilityKey& key) con
     mix(key.write_mask);
     mix(key.samples);
     mix(key.depth ? 1u : 0u);
+    mix(static_cast<std::uint64_t>(key.blend));
     return static_cast<std::size_t>(hash);
 }
 
@@ -71,6 +77,22 @@ mtl::Object RendererMtl::utility_pipeline(const UtilityKey& key) {
         for (unsigned i = 0; i < key.color_count; ++i) {
             descriptor.colorAttachments[i].pixelFormat = static_cast<MTLPixelFormat>(key.colors[i]);
             descriptor.colorAttachments[i].writeMask = i == 0u ? key.write_mask : MTLColorWriteMaskNone;
+        }
+        if (key.blend != UtilityBlend::None) {
+            // As Vulkan's (renderer_vk.cpp create_utility_pipeline): the colour times the output, plus it, or the output
+            // over it by its alpha; the target's alpha kept in each.
+            MTLRenderPipelineColorAttachmentDescriptor* const target = descriptor.colorAttachments[0];
+            target.blendingEnabled = YES;
+            target.sourceRGBBlendFactor = key.blend == UtilityBlend::Multiply ? MTLBlendFactorZero
+                                        : key.blend == UtilityBlend::Add      ? MTLBlendFactorOne
+                                                                              : MTLBlendFactorSourceAlpha;
+            target.destinationRGBBlendFactor = key.blend == UtilityBlend::Multiply ? MTLBlendFactorSourceColor
+                                             : key.blend == UtilityBlend::Add      ? MTLBlendFactorOne
+                                                                                   : MTLBlendFactorOneMinusSourceAlpha;
+            target.rgbBlendOperation = MTLBlendOperationAdd;
+            target.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            target.destinationAlphaBlendFactor = MTLBlendFactorOne;
+            target.alphaBlendOperation = MTLBlendOperationAdd;
         }
         if (key.depth) {
             descriptor.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(draw_layout_.depth);
@@ -157,15 +179,18 @@ void RendererMtl::prepare_utility_pipelines() {
     }
 }
 
-mtl::Object RendererMtl::scene_pass_pipeline(mtl::UtilityShader fragment, std::uint8_t write_mask) {
+mtl::Object RendererMtl::scene_pass_pipeline(mtl::UtilityShader fragment, std::uint8_t write_mask, UtilityBlend blend) {
     UtilityKey key;
     key.vertex = mtl::UtilityShader::BlitVs;
     key.fragment = fragment;
-    key.colors[0] = target_pass_active_ ? draw_layout_.target_color : live_->wide ? draw_layout_.wide_color : draw_layout_.scene_color;
+    key.colors[0] = target_pass_active_ ? draw_layout_.target_color : live_->half ? draw_layout_.wide_color : draw_layout_.scene_color;
     key.color_count = 1u;
     const unsigned aux = scene_pass_aux_;
-    if (aux == 1u) {
+    if (aux == 1u || aux_vis(aux) || aux == kAuxFirstInterface) {
         key.colors[key.color_count++] = draw_layout_.motion;
+        if (aux != 1u) {
+            key.colors[key.color_count++] = draw_layout_.vis;
+        }
     } else if (aux == 2u || aux == 3u) {
         key.colors[key.color_count++] = draw_layout_.reactive;
     }
@@ -176,6 +201,7 @@ mtl::Object RendererMtl::scene_pass_pipeline(mtl::UtilityShader fragment, std::u
     key.write_mask = write_mask;
     key.samples = static_cast<std::uint8_t>(aux != 0u ? 1u : live_->samples);
     key.depth = true;
+    key.blend = blend;
     return utility_pipeline(key);
 }
 
@@ -261,8 +287,11 @@ bool RendererMtl::create_scene_set(SceneSet& set, const FrameMap& map, unsigned 
     mtl::Context& context = mtl::Context::get();
     const auto width = static_cast<std::uint32_t>(std::lround(static_cast<double>(set_width) * map.sx));
     const auto height = static_cast<std::uint32_t>(std::lround(static_cast<double>(set_height) * map.sy));
+    // The scene's own in half floats for a denoiser that takes light (light_scene), the output set's not.
+    const bool half = !target && light_scene_ && &set != &alt_scene_;
+    const mtl::Format scene_color = half ? draw_layout_.wide_color : draw_layout_.scene_color;
     gpu::TextureRef color = context.create_texture(
-        width, height, 1u, target ? draw_layout_.target_color : draw_layout_.scene_color,
+        width, height, 1u, target ? draw_layout_.target_color : scene_color,
         mtl::kUseTarget | mtl::kUseSample | (scene_set_storage_ ? mtl::kUseWrite : 0u), mtl::Storage::Private,
         "scene target color");
     gpu::TextureRef depth = context.create_texture(width, height, 1u, draw_layout_.depth, mtl::kUseTarget | mtl::kUseSample,
@@ -274,7 +303,7 @@ bool RendererMtl::create_scene_set(SceneSet& set, const FrameMap& map, unsigned 
     gpu::TextureRef ms_color;
     gpu::TextureRef ms_depth;
     if (samples > 1u) {
-        ms_color = context.create_texture(width, height, 1u, draw_layout_.scene_color, mtl::kUseTarget, mtl::Storage::Private,
+        ms_color = context.create_texture(width, height, 1u, scene_color, mtl::kUseTarget, mtl::Storage::Private,
                                           "scene target color MSAA", samples);
         ms_depth = context.create_texture(width, height, 1u, draw_layout_.depth, mtl::kUseTarget | mtl::kUseSample,
                                           mtl::Storage::Private, "scene target depth MSAA", samples);
@@ -293,6 +322,7 @@ bool RendererMtl::create_scene_set(SceneSet& set, const FrameMap& map, unsigned 
     set.depth_dirty = false;
     set.depth_serial = ++scene_depth_serial_;
     set.wide = false;
+    set.half = half;
     return true;
 }
 
@@ -323,8 +353,9 @@ bool RendererMtl::create_scene_targets(const FrameMap& map, unsigned samples) {
 }
 
 unsigned RendererMtl::wanted_msaa_samples() const {
-    // A temporal upscaler antialiases the scene itself.
-    if (temporal_mode()) {
+    // A temporal upscaler antialiases the scene itself; under ray tracing the tracer reads the scene's single-sample
+    // depth, and a multisampled scene gave no ray tracing at all.
+    if (temporal_mode() || rt::rt_will_trace()) {
         return 1u;
     }
     return std::min(std::bit_floor(std::clamp(get_render_config().msaa_samples, 1u, 8u)), draw_layout_.max_samples);
@@ -367,18 +398,32 @@ bool RendererMtl::video_memory(std::uint64_t& usage, std::uint64_t& budget) cons
     return mtl::Context::get().device_memory_budget(usage, budget);
 }
 
-// The scale-dependent memory a new internal resolution adds must fit 90% of the device's budget (the other
-// renderers' rule): scene colour (4 bytes a pixel), depth with stencil (8) and, at most, the display picture pair plus
-// one full-picture copy (12).
-bool RendererMtl::scene_fits_memory(const FrameMap& map) const {
+// What the picture's sizes add must fit the device's budget (resolution_fit.h picture_fits, the one rule of the renderers).
+bool RendererMtl::scene_fits_memory(const FrameMap& scene, const FrameMap& target, unsigned samples) const {
     std::uint64_t usage = 0u;
     std::uint64_t budget = 0u;
     if (!mtl::Context::get().device_memory_budget(usage, budget) || budget == 0u) {
         return true;
     }
-    const auto bytes = [](const FrameMap& m) { return (4.0 + 8.0 + 12.0) * m.width * m.height; };
-    const double needed = bytes(map) - bytes(scene_extent_);
-    return static_cast<double>(usage) + needed <= 0.9 * static_cast<double>(budget);
+    if (const std::uint64_t asked = galaxy::extensions::vram_budget_bytes(); asked != 0u) {
+        budget = asked;
+    }
+    const auto extent = [](const FrameMap& m) { return Extent{m.width, m.height}; };
+    PictureMemory now;
+    now.scene = extent(scene_extent_);
+    now.target = extent(upscale_output_.empty() ? scene_extent_ : upscale_output_);
+    now.output = extent(content_output_);
+    now.samples = live_->samples;
+    now.temporal = temporal_ != nullptr;
+    now.spatial = get_render_config().upscaler != 0u && !temporal_mode();
+    now.tracer_held = static_cast<double>(g_rt_scaled_bytes.load(std::memory_order_relaxed));
+    now.tracer_pixels = static_cast<double>(g_rt_scaled_pixels.load(std::memory_order_relaxed));
+    PictureMemory then = now;
+    then.scene = extent(scene);
+    then.target = extent(target);
+    then.samples = samples;
+    then.temporal = temporal_mode();
+    return picture_fits(now, then, usage, budget);
 }
 
 // A changed internal resolution, between frames: the GPU finishes with the old targets and every scaled copy.
@@ -393,24 +438,36 @@ void RendererMtl::apply_window_size() {
     if (output.empty()) {
         return;
     }
-    FrameMap wanted = output;
-    upscale_output_ = wanted;
+    content_output_ = output;
     const auto config = get_render_config();
-    const auto [render_width, render_height] = internal_extent(
-        wanted.width, wanted.height, render_internal_height(config), mtl::Context::get().caps().max_texture_size,
-        host_window::upscaler_render_fraction(config, wanted.width, wanted.height));
-    wanted = FrameMap(render_width, render_height);
+    const SceneExtents sizes =
+        host_window::scene_extents(config, {output.width, output.height}, mtl::Context::get().caps().max_texture_size);
+    const FrameMap target(sizes.target.first, sizes.target.second);
+    const FrameMap wanted(sizes.scene.first, sizes.scene.second);
     const unsigned samples = wanted_msaa_samples();
+    const bool light_wanted = denoiser_takes_light() && !scene_wide(config);  // RendererVk::apply_window_size
     // Not while the output scene target holds the scene target's place (its scale is the window's).
-    if ((wanted == scene_extent_ && samples == live_->samples) || !live_->color || output_scene_active_) {
+    const bool same_scene = wanted == scene_extent_ && samples == live_->samples && light_wanted == light_scene_;
+    if ((same_scene && target == upscale_output_) || !live_->color || output_scene_active_) {
         return;
     }
-    if (wanted.width * wanted.height > scene_extent_.width * scene_extent_.height && !scene_fits_memory(wanted)) {
+    // The internal resolution and the scene are taken together or not at all (RendererD3D12::apply_window_size).
+    if (!scene_fits_memory(wanted, target, samples)) {
         if (galaxy::steady_ms() >= window_size_refused_ms_) {
             window_size_refused_ms_ = galaxy::steady_ms() + 10'000u;
-            std::cerr << "[Renderer] " << wanted.width << "x" << wanted.height << " exceeds the video-memory budget; staying at "
-                      << scene_extent_.width << "x" << scene_extent_.height << '\n';
+            std::cerr << "[Renderer] " << wanted.width << "x" << wanted.height << " of " << target.width << "x" << target.height
+                      << " exceeds the video-memory budget; staying at " << scene_extent_.width << "x" << scene_extent_.height
+                      << " of " << upscale_output_.width << "x" << upscale_output_.height << '\n';
         }
+        return;
+    }
+    if (same_scene) {
+        // The scene keeps its size: the upscaler alone is made again (prepare_temporal_upscaler).
+        if (!upscale_output_.empty()) {  // else the first one taken, the scene's own
+            std::cout << "[Renderer] internal resolution of " << target.width << "x" << target.height << ", the scene still "
+                      << wanted.width << "x" << wanted.height << '\n';
+        }
+        upscale_output_ = target;
         return;
     }
     // Frames in flight keep reading the old targets (a command buffer keeps what it names until it completes): they go with the frame slot
@@ -420,12 +477,19 @@ void RendererMtl::apply_window_size() {
     }
     frame_pass_targets_.clear();
     const FrameMap previous = scene_extent_;
+    const bool light_before = std::exchange(light_scene_, light_wanted);
     if (!create_scene_targets(wanted, samples)) {
+        light_scene_ = light_before;
         return;
     }
+    upscale_output_ = target;
     reset_draw_bindings();
     std::cout << "[Renderer] internal resolution " << previous.width << "x" << previous.height << " -> " << wanted.width << "x"
-              << wanted.height << '\n';
+              << wanted.height;
+    if (target != wanted) {
+        std::cout << " of " << target.width << "x" << target.height;
+    }
+    std::cout << '\n';
 }
 
 // ---- the scene pass ----
@@ -461,12 +525,15 @@ mtl::Object RendererMtl::scene_pass_descriptor(unsigned aux, const SceneClearVal
     if (clear_all) {
         color.clearColor = MTLClearColorMake(clear->color[0], clear->color[1], clear->color[2], clear->color[3]);
     }
-    id<MTLTexture> const depth = texture_of(multisampled ? live_->ms_depth : live_->depth);
+    // The clear layer's first interface draws over its own depth (aux 7), the scene's depth and stencil not attached.
+    const bool first_interface = aux == kAuxFirstInterface;
+    id<MTLTexture> const depth = first_interface ? texture_of(motion_.water_depth)
+                                                 : texture_of(multisampled ? live_->ms_depth : live_->depth);
     descriptor.depthAttachment.texture = depth;
     descriptor.depthAttachment.loadAction = clear_all || depth_cleared ? MTLLoadActionClear : kept;
     descriptor.depthAttachment.clearDepth = clear != nullptr ? clear->reversed_depth : 0.0;  // reversed: the far plane is 0
     descriptor.depthAttachment.storeAction = stored;
-    descriptor.stencilAttachment.texture = depth;
+    descriptor.stencilAttachment.texture = first_interface ? nil : depth;
     descriptor.stencilAttachment.loadAction = clear_all || stencil_cleared ? MTLLoadActionClear : kept;
     descriptor.stencilAttachment.clearStencil = 0u;
     descriptor.stencilAttachment.storeAction = stored;
@@ -474,10 +541,17 @@ mtl::Object RendererMtl::scene_pass_descriptor(unsigned aux, const SceneClearVal
         // A temporal scene's second target clears to zero with the scene; the layer's two keep what
         // begin_layer_window cleared them to.
         MTLRenderPassColorAttachmentDescriptor* const second = descriptor.colorAttachments[1];
-        second.texture = texture_of(aux == 1u ? motion_.motion : motion_.reactive);
+        const bool vis = aux_vis(aux) || first_interface;
+        second.texture = texture_of(aux == 1u || vis ? motion_.motion : motion_.reactive);
         second.loadAction = clear_all ? MTLLoadActionClear : MTLLoadActionLoad;
         second.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
         second.storeAction = MTLStoreActionStore;
+        if (vis) {
+            // The visibility word keeps what begin_motion_scene (or rt_water_vis_begin) cleared it to.
+            descriptor.colorAttachments[2].texture = texture_of(first_interface ? motion_.water_vis : motion_.vis);
+            descriptor.colorAttachments[2].loadAction = MTLLoadActionLoad;
+            descriptor.colorAttachments[2].storeAction = MTLStoreActionStore;
+        }
         if (aux == 3u) {
             descriptor.colorAttachments[2].texture = texture_of(motion_.layer_color);
             descriptor.colorAttachments[2].loadAction = MTLLoadActionLoad;
@@ -570,7 +644,10 @@ void RendererMtl::attach_scene_encoder() {
                                        aux != 0u && motion_.motion ? motion_.motion->texture : nullptr,
                                        aux != 0u && motion_.reactive ? motion_.reactive->texture : nullptr,
                                        aux == 3u && motion_.layer_color ? motion_.layer_color->texture : nullptr,
-                                       aux == 3u && motion_.layer_trans ? motion_.layer_trans->texture : nullptr};
+                                       aux == 3u && motion_.layer_trans ? motion_.layer_trans->texture : nullptr,
+                                       aux_vis(aux) && motion_.vis ? motion_.vis->texture : nullptr,
+                                       aux == kAuxFirstInterface && motion_.water_vis ? motion_.water_vis->texture : nullptr,
+                                       aux == kAuxFirstInterface && motion_.water_depth ? motion_.water_depth->texture : nullptr};
         TextureBackend& backend = mirrored_store_->backend();
         backend.use_textures(pass_, targets, std::size(targets));
         backend.set_open_pass(pass_);
@@ -1040,24 +1117,9 @@ void RendererMtl::begin_scene_rectangle() {
     if (rectangle_frame_ != frame_index_) {
         // Once a scene picture: the governor takes the scene pictures' GPU time against the picture's budget.
         rectangle_frame_ = frame_index_;
-        const RenderConfig cfg = get_render_config();
-        const double rate = present_frame_rate(presented_max_fps(cfg), cfg.vsync_interval, display_refresh_hz_);
-        const unsigned before = dynamic_resolution_.sixteenths();
-        dynamic_resolution_.set_detail_walk(::galaxy::diagnosing(::galaxy::kDiagnoseDetailSteps),
-                                            (::galaxy::extensions::flags() & NEBULA_EXT_FIXED_STEPS) != 0u);
-        dynamic_resolution_.set_walk(dynamic_resolution_offered() &&
-                                     ::galaxy::diagnosing(::galaxy::kDiagnoseResolutionSteps));
-        scene_rectangle_ = dynamic_resolution_.update(cfg.dynamic_resolution && dynamic_resolution_offered(), scene_extent_,
-                                                      dynamic_resolution_floor(), frame_gpu_.scene_ema_ms(),
-                                                      resolution_budget_ms(rate, display_refresh_hz_));
-        if (::galaxy::diagnosing(::galaxy::kDiagnoseResolutionSteps | ::galaxy::kDiagnosePresentStats) &&
-            dynamic_resolution_.sixteenths() != before) {
-            // With the samplers made so far, so what a step adds shows.
-            std::fprintf(stderr, "[dynres] frame %llu: %u/16, %ux%u of %ux%u (floor %u/16), samplers %zu\n",
-                         static_cast<unsigned long long>(frame_index_), dynamic_resolution_.sixteenths(),
-                         scene_rectangle_.width, scene_rectangle_.height, scene_extent_.width, scene_extent_.height,
-                         dynamic_resolution_.lowest_sixteenths(), samplers_.size());
-        }
+        scene_rectangle_ = dynamic_resolution_.picture_step(get_render_config(), live_resolution_inputs(display_refresh_hz_),
+                                                            scene_extent_, dynamic_resolution_floor(), frame_gpu_.scene_ema_ms(),
+                                                            frame_index_, samplers_.size());
     }
     if (!(scene_rectangle_.width <= live_extent_->width && scene_rectangle_.height <= live_extent_->height) ||
         scene_rectangle_.empty() || *live_map_ == scene_rectangle_) {

@@ -3,7 +3,7 @@
 //! environment's), and which materials drawn blended by alpha stay opaque. A material's stages are run here on the CPU
 //! (the same combiner the generated programs run) with chosen inputs.
 
-use super::model_ir::{MaterialIr, ModelIr};
+use super::model_ir::{MaterialIr, ModelIr, ATTR_COLOR0};
 
 const FRACTION: [f32; 8] = [1.0, 223.0 / 255.0, 191.0 / 255.0, 159.0 / 255.0, 128.0 / 255.0, 96.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0];
 
@@ -162,6 +162,8 @@ pub struct MapShape {
     pub spread: f64,
     /// The brightest texel's luminance.
     pub peak: f64,
+    /// The share of the texels at half the brightest one's luminance or more (the spot).
+    pub spot: f64,
 }
 
 pub fn map_shape(width: u32, height: u32, texels: &[[u8; 4]]) -> Option<MapShape> {
@@ -222,6 +224,7 @@ pub fn map_shape(width: u32, height: u32, texels: &[[u8; 4]]) -> Option<MapShape
     let explained = |rest: f64| if total > 1e-9 { 1.0 - rest / total } else { 1.0 };
     let lum = |t: [u8; 4]| (0.2126 * f64::from(t[0]) + 0.7152 * f64::from(t[1]) + 0.0722 * f64::from(t[2])) / 255.0;
     let peak = texels[..w * h].iter().map(|&t| lum(t)).fold(0.0f64, f64::max);
+    let spot = if peak > 0.0 { texels[..w * h].iter().filter(|&&t| lum(t) >= 0.5 * peak).count() as f64 / n } else { 0.0 };
     let hue_span = if saturated < 1.0 {
         0.0
     } else {
@@ -246,6 +249,7 @@ pub fn map_shape(width: u32, height: u32, texels: &[[u8; 4]]) -> Option<MapShape
         dark: dark / n,
         spread: (total / (3.0 * n)).sqrt(),
         peak,
+        spot,
     })
 }
 
@@ -253,6 +257,16 @@ pub fn map_shape(width: u32, height: u32, texels: &[[u8; 4]]) -> Option<MapShape
 pub fn is_highlight(s: &MapShape) -> bool {
     const SPRITE_DARK: f64 = 0.6;
     s.dark >= SPRITE_DARK && !is_ramp(s) && s.peak > 0.05
+}
+
+/// The roughness of the highlight a sprite paints. The map stands for the normal's x and y over -1..1 (its
+/// square 4, the disc pi): a spot of share A of the texels is a disc of radius sqrt(4A / pi) in n.xy, the angle
+/// asin of that between the normal at its edge and the centre's: the GGX lobe's half width at half its peak, where
+/// tan = 0.6436 alpha; roughness = sqrt(alpha) (enh_highlight: a2 = rough^4). 0.08 to 0.8.
+pub fn sprite_roughness(s: &MapShape) -> f32 {
+    let radius = (4.0 * s.spot / std::f64::consts::PI).sqrt().min(0.999);
+    let alpha = radius.asin().tan() / 0.6436;
+    (alpha.sqrt() as f32).clamp(0.08, 0.8)
 }
 
 /// Whether a map is ADDED to the stages' colour (a highlight) and not multiplied in (a mask, which hiding would
@@ -268,9 +282,10 @@ fn sprite_adds(m: &MaterialIr, sprite: u8) -> bool {
     on <= 1e-3 || off >= 0.25 * on
 }
 
-/// Each material's normal-indexed maps that are painted highlight sprites (MaterialIr highlight_maps).
+/// Each material's normal-indexed maps that are painted highlight sprites (MaterialIr highlight_maps), and the
+/// first one's roughness (highlight_rough).
 pub fn mark_highlights(ir: &mut ModelIr) {
-    let found: Vec<Vec<u8>> = ir
+    let found: Vec<Vec<(u8, MapShape)>> = ir
         .materials
         .iter()
         .map(|m| {
@@ -278,12 +293,13 @@ pub fn mark_highlights(ir: &mut ModelIr) {
                 .into_iter()
                 .filter(|map| !m.ramp_maps.contains(map))
                 .filter(|&map| sprite_adds(m, map))
-                .filter(|&map| map_texels(ir, m, map).and_then(|(w, h, t)| map_shape(w, h, &t)).is_some_and(|s| is_highlight(&s)))
+                .filter_map(|map| map_texels(ir, m, map).and_then(|(w, h, t)| map_shape(w, h, &t)).filter(is_highlight).map(|s| (map, s)))
                 .collect()
         })
         .collect();
     for (m, sprites) in ir.materials.iter_mut().zip(found) {
-        m.highlight_maps = sprites;
+        m.highlight_rough = sprites.first().map_or(0.0, |(_, s)| sprite_roughness(s));
+        m.highlight_maps = sprites.into_iter().map(|(map, _)| map).collect();
     }
 }
 
@@ -320,7 +336,7 @@ pub fn mark_ramps(ir: &mut ModelIr) {
 }
 
 /// The maps a material reads through a coordinate made from the normal.
-fn normal_maps(m: &MaterialIr) -> Vec<u8> {
+pub(super) fn normal_maps(m: &MaterialIr) -> Vec<u8> {
     let mut maps = Vec::new();
     let count = (m.pixel_stage_count as usize).min(m.stages.len());
     for s in &m.stages[..count] {
@@ -336,11 +352,11 @@ fn normal_maps(m: &MaterialIr) -> Vec<u8> {
     maps
 }
 
-fn luminance(c: [f32; 3]) -> f32 {
+pub(super) fn luminance(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
-fn hue_saturation(c: [f32; 3]) -> (f32, f32) {
+pub(super) fn hue_saturation(c: [f32; 3]) -> (f32, f32) {
     let (high, low) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
     if high <= 1e-4 || high - low <= 1e-4 {
         return (0.0, 0.0);
@@ -356,10 +372,16 @@ fn hue_saturation(c: [f32; 3]) -> (f32, f32) {
     (if hue < 0.0 { hue + 360.0 } else { hue }, span / high)
 }
 
+/// MaterialIr fade_value of a material blended for a fade that no one of its values moves (nebula_model.h NEBULA_MATL_FADES_NONE).
+pub const FADES_BY_NONE: u8 = 15;
+
 /// Each material drawn blended by alpha whose alpha stays at 0.9 or more (MaterialIr fade_opaque): its stages run
 /// with every map's alpha at the low or high end of its texels' and the vertices' alpha at the low or high end of the
 /// model's colour arrays (four ways: maps low or high by vertices low or high); the least of them. A map whose texels
 /// cannot be read counts 0 to 1. A lit alpha channel is taken at full light (the game's lights carry alpha 255).
+/// Of each such material also which value the fade moves (fade_value; by the corners of the material's own shapes alone, where the
+/// class rules' mark takes the whole model's): the one that takes the most from that alpha when its own is 0. While the game leaves that value whole the draw is a solid's, and the tracer takes it as one
+/// (rt_paint.h rt_fade_solid): the six rooms of the Observatory's domes are drawn blended for their Appear and Disappear alone.
 pub fn mark_fades(ir: &mut ModelIr) {
     let range = |colours: &[u32]| {
         if colours.is_empty() {
@@ -371,10 +393,26 @@ pub fn mark_fades(ir: &mut ModelIr) {
         })
     };
     let vertex = [range(&ir.arrays.colors[0]), range(&ir.arrays.colors[1])];
-    let found: Vec<Option<f32>> = ir
+    // The corners of a material's own shapes: another's, a light cone's clear ones, say nothing of a telescope (AstroDomeObservatory).
+    // A material no shape is drawn with has the model's.
+    let own = |material: usize| -> [[f32; 2]; 2] {
+        let mut found = [[1.0f32, 0.0]; 2];
+        for group in ir.shapes.iter().filter(|s| s.material as usize == material).flat_map(|s| &s.groups) {
+            for (n, [lo, hi]) in found.iter_mut().enumerate() {
+                let coloured = group.attributes & (ATTR_COLOR0 << n) != 0;
+                for corner in &group.corners {
+                    let a = if coloured { ir.arrays.colors[n].get(corner.color[n] as usize).map_or(1.0, |c| (c & 0xFF) as f32 / 255.0) } else { 1.0 };
+                    (*lo, *hi) = (lo.min(a), hi.max(a));
+                }
+            }
+        }
+        if found[0][1] < found[0][0] { vertex } else { found }
+    };
+    let found: Vec<Option<(f32, f32, u8)>> = ir
         .materials
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(index, m)| {
             if (m.blend_type, m.blend_src, m.blend_dst) != (1, 4, 5) {
                 return None;
             }
@@ -389,8 +427,8 @@ pub fn mark_fades(ir: &mut ModelIr) {
                     })
                 })
                 .collect();
-            let at = |map_end: usize, vertex_end: usize| {
-                let raster = move |code: u8| -> [f32; 4] {
+            let at = |m: &MaterialIr, vertex: &[[f32; 2]; 2], map_end: usize, vertex_end: usize| {
+                let raster = |code: u8| -> [f32; 4] {
                     let n = match code {
                         0 | 4 => 0usize,
                         1 | 5 => 1usize,
@@ -409,19 +447,37 @@ pub fn mark_fades(ir: &mut ModelIr) {
                 let map = |n: u8| [0.5, 0.5, 0.5, maps.get(usize::from(n)).map_or(1.0, |r| r[map_end])];
                 evaluate(m, &map, &raster)[3]
             };
-            let ends: Vec<f32> = [(0, 0), (0, 1), (1, 0), (1, 1)].iter().map(|&(a, b)| at(a, b)).collect();
-            Some(ends.iter().copied().fold(f32::MAX, f32::min))
+            let least = |m: &MaterialIr, vertex: &[[f32; 2]; 2]| {
+                [(0, 0), (0, 1), (1, 0), (1, 1)].iter().map(|&(a, b)| at(m, vertex, a, b)).fold(f32::MAX, f32::min)
+            };
+            let mine = own(index);
+            let whole = least(m, &mine);
+            let mut most = (0.0f32, FADES_BY_NONE);
+            for value in 1..=9u8 {
+                let mut faded = m.clone();
+                match value {
+                    1..=3 => faded.registers[usize::from(value) - 1][3] = 0,
+                    4..=7 => faded.constants[usize::from(value) - 4][3] = 0,
+                    _ => faded.material_color[usize::from(value) - 8][3] = 0,
+                }
+                let taken = whole - least(&faded, &mine);
+                if taken > most.0 + 1e-3 {
+                    most = (taken, value);
+                }
+            }
+            Some((least(m, &vertex), whole, most.1))
         })
         .collect();
     for (m, fade) in ir.materials.iter_mut().zip(found) {
-        m.fade_opaque = fade.is_some_and(|low| low >= 0.9);
+        m.fade_opaque = fade.is_some_and(|(low, _, _)| low >= 0.9);
+        m.fade_value = fade.filter(|&(_, own, _)| own >= 0.9).map_or(0, |(_, _, value)| value);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cook::model_ir::StageIr;
+    use crate::cook::model_ir::{Corner, GroupIr, ShapeIr, StageIr};
 
     fn stage(colour: [u8; 4], alpha: [u8; 4]) -> StageIr {
         StageIr { coord: 0xFF, map: 0xFF, channel: 0xFF, color_in: colour, alpha_in: alpha, color_clamp: 1, alpha_clamp: 1, ..Default::default() }
@@ -437,6 +493,45 @@ mod tests {
         m.swaps = [[0, 1, 2, 3]; 4];
         let out = evaluate(&m, &|_| [0.0; 4], &|_| [0.25, 0.5, 0.75, 1.0]);
         assert_eq!(out, [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    /// A room's wall as the game fades it (AstroDomeWell: its alpha is register C1's), one whose alpha its corners give, one
+    /// that nothing moves, and an opaque one: only the first is a fade's by a value of its own.
+    #[test]
+    fn a_fade_names_the_value_that_moves_it() {
+        let blended = |alpha: [u8; 4], channel: u8| {
+            let mut m = MaterialIr { pixel_stage_count: 1, blend_type: 1, blend_src: 4, blend_dst: 5, ..Default::default() };
+            m.registers[1][3] = 250;
+            m.swaps = [[0, 1, 2, 3]; 4];
+            m.stages.push(StageIr { channel, ..stage([15, 15, 15, 12], alpha) });
+            m
+        };
+        let mut ir = ModelIr::default();
+        ir.arrays.colors[0] = vec![0xFFFF_FF00, 0xFFFF_FFFF];
+        let mut corners = blended([7, 7, 7, 5], 0);
+        corners.channel_count = 1;
+        corners.channels = Default::default();
+        corners.channels[1].material_source = 1;
+        let mut opaque = blended([7, 7, 7, 2], 0xFF);
+        opaque.blend_type = 0;
+        let mut constant = blended([7, 7, 7, 6], 0xFF);
+        constant.stages[0].alpha_constant = 0; // the fixed whole
+        ir.materials = vec![blended([7, 7, 7, 2], 0xFF), corners, constant, opaque];
+        mark_fades(&mut ir);
+        let said = |ir: &ModelIr| -> Vec<(bool, u8)> { ir.materials.iter().map(|m| (m.fade_opaque, m.fade_value)).collect() };
+        assert_eq!(said(&ir), [(true, 2), (false, 0), (true, FADES_BY_NONE), (false, 0)]);
+        // The second drawn on whole corners alone: the clear ones are another shape's, and the corners' alpha moves with no value.
+        let shape = |material: u32, colour: u32| ShapeIr {
+            material,
+            groups: vec![GroupIr { attributes: ATTR_COLOR0, corners: vec![Corner { color: [colour, 0], ..Default::default() }; 3], ..Default::default() }],
+            ..Default::default()
+        };
+        ir.shapes = vec![shape(1, 1), shape(0, 0)];
+        mark_fades(&mut ir);
+        assert_eq!(said(&ir), [(true, 2), (false, FADES_BY_NONE), (true, FADES_BY_NONE), (false, 0)]);
+        ir.shapes[0].groups[0].corners[2].color[0] = 0;
+        mark_fades(&mut ir);
+        assert_eq!(said(&ir)[1], (false, 0), "one clear corner of its own: it shows what is under it");
     }
 
     #[test]

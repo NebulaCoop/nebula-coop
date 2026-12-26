@@ -1,7 +1,8 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The settings menu's pages by their numbers (runtime/src/ui/native_settings.cpp keeps their rows): which of them a player
-// is shown. MODS is shown only where the program has mod support (galaxy/mod_support.h), ADVANCED only in a test build or
-// in dev mode.
+// is shown, in what order. MODS is shown only where the program has mod support (galaxy/mod_support.h), ADVANCED only in a test build or
+// in dev mode. NebulaCoop adds online co-op's ONLINE and PLAYER, always shown.
 #pragma once
 
 #include <cstddef>
@@ -10,7 +11,13 @@ namespace galaxy::ui {
 
 inline constexpr unsigned kSettingsTabMods = 5u;
 inline constexpr unsigned kSettingsTabAdvanced = 7u;
-inline constexpr unsigned kSettingsTabCount = 8u;
+inline constexpr unsigned kSettingsTabAccessibility = 8u;
+inline constexpr unsigned kSettingsTabOnline = 9u;
+inline constexpr unsigned kSettingsTabPlayer = 10u;
+inline constexpr unsigned kSettingsTabCount = 11u;
+// The order they are shown in: PLAYER and ACCESSIBILITY after GENERAL, ONLINE after SYSTEM.
+inline constexpr unsigned kSettingsTabOrder[kSettingsTabCount] = {0u, 1u, 2u, 3u, 4u, kSettingsTabPlayer, kSettingsTabAccessibility,
+                                                                  kSettingsTabMods, 6u, kSettingsTabOnline, kSettingsTabAdvanced};
 
 struct SettingsTabs {
     unsigned tabs[kSettingsTabCount]{};
@@ -19,7 +26,7 @@ struct SettingsTabs {
 
 [[nodiscard]] constexpr SettingsTabs settings_tabs(bool advanced, bool mods) noexcept {
     SettingsTabs shown;
-    for (unsigned tab = 0u; tab < kSettingsTabCount; ++tab) {
+    for (const unsigned tab : kSettingsTabOrder) {
         if (tab == kSettingsTabAdvanced && !advanced) continue;
         if (tab == kSettingsTabMods && !mods) continue;
         shown.tabs[shown.count++] = tab;

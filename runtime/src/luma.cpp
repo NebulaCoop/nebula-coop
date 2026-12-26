@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/luma.h"
 
@@ -13,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -1202,6 +1204,11 @@ std::optional<Manifest> parse_manifest(std::string_view text) {
             out.permissions.push_back(std::move(permission));
         }
     }
+    if (const Value* renderer = root->get("renderer"); renderer != nullptr) {
+        const Value* const trace = renderer->get("trace");
+        const bool* const asked = trace != nullptr ? std::get_if<bool>(&trace->data) : nullptr;
+        out.trace = asked != nullptr && *asked;
+    }
     return out;
 }
 
@@ -1635,9 +1642,23 @@ std::vector<std::string> setting_keys(const Layer& layer) {
     return keys;
 }
 
+namespace {
+std::atomic<TableReader> s_table_reader{nullptr};
+}
+
+void set_table_reader(TableReader reader) noexcept {
+    s_table_reader.store(reader, std::memory_order_release);
+}
+
 std::vector<std::string> merge_keys(std::string_view path, std::string_view json) {
     std::vector<std::string> keys;
     const std::string lower = lower_text(path.substr(path.starts_with('/') ? 1u : 0u));
+    if (lower.ends_with(".tsv")) {
+        if (const TableReader reader = s_table_reader.load(std::memory_order_acquire); reader != nullptr) {
+            for (const std::string& row : reader(lower, json)) keys.push_back(key_of({"row", row}));
+        }
+        return keys;
+    }
     if (!lower.ends_with(".json") || lower.ends_with(".jpc.json") || lower.ends_with("particlenames.bcsv.json")) return keys;
     const std::optional<Value> root = Parser(json).whole();
     if (!root || root->object() == nullptr) return keys;
@@ -1937,7 +1958,8 @@ std::optional<std::vector<std::string>> changed_keys(std::string_view before, st
 
 bool key_needs_restart(std::string_view key) {
     static constexpr std::string_view kLive[] = {"name", "version", "authors", "summary", "license", "links",
-                                                 "icon", "pictures", "options", "keys", "text"};
+                                                 "icon", "pictures", "options", "keys", "text", "description",
+                                                 "banner", "credits", "categories", "tags"};
     return std::find(std::begin(kLive), std::end(kLive), key) == std::end(kLive);
 }
 }  // namespace galaxy::luma

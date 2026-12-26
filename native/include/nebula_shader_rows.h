@@ -5,7 +5,7 @@
 static const unsigned char nebula_shader_rows[] = {
     0, /* NONE */
     8, /* WHIRLPOOL */
-    8, /* OCEAN_BOWL */
+    9, /* OCEAN_BOWL */
     1, /* SCREEN_BLUR */
     1, /* FLAT_COLOR */
     0, /* RETIRED_5 */
@@ -16,9 +16,9 @@ static const unsigned char nebula_shader_rows[] = {
     1, /* TEX_MODULATE */
     2, /* WATER_PLANT */
     9, /* OCEAN_RING_PIPE_INSIDE */
-    4, /* OCEAN_SPHERE */
+    5, /* OCEAN_SPHERE */
     5, /* OCEAN_SPHERE_ENV */
-    15, /* OCEAN_RING */
+    16, /* OCEAN_RING */
     8, /* OCEAN_RING_BLOOM */
     19, /* WATER_ROAD */
     9, /* OCEAN_RING_PIPE_OUTSIDE */
@@ -30,10 +30,10 @@ static const unsigned char nebula_shader_rows[] = {
     3, /* TEX_ALPHA_LERP */
     6, /* TRAMPLE_STAR */
     1, /* TEX_CONST_ALPHA */
-    3, /* FONT_TEXT */
+    4, /* FONT_TEXT */
     5, /* J2D_PICTURE */
     16, /* FUR */
-    23, /* PARTICLE */
+    27, /* PARTICLE */
     3, /* OCEAN_BOWL_BLOOM */
     5, /* MII_FACE */
     3, /* MII_TEXTURE */
@@ -55,4 +55,7 @@ static const unsigned char nebula_shader_rows[] = {
     0, /* PARTICLE_SHAPES */
     1, /* FIELD_MASK */
     0, /* FADE_PATTERN */
+    2, /* SILHOUETTE_RIM */
+    33, /* SNOW_FIELD */
+    8, /* SNOW_SURFACE */
 };

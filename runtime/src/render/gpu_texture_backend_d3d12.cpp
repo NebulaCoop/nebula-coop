@@ -1,6 +1,9 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // TextureStore's D3D12 side (gpu_texture_backend.h): the view heap, upload staging, placed textures and upload copies.
 
+#include "galaxy/render/dxgi_blocks.h"
+#include "galaxy/render/gpu_wait.h"
 #include "galaxy/render/gpu_texture_backend.h"
 #include "galaxy/render/gpu_memory_error.h"
 #include "barriers_d3d12.h"
@@ -278,10 +281,8 @@ namespace {
 void write_levels_direct(ID3D12Resource* texture, const TextureBackend::UploadChunk& staging, std::uint64_t offset,
                          std::uint32_t height, unsigned levels, const std::uint64_t* offsets, const std::uint32_t* pitches) {
     const DXGI_FORMAT format = texture->GetDesc().Format;
-    const bool blocks = format == DXGI_FORMAT_BC1_UNORM;
     for (unsigned l = 0; l < levels; ++l) {
-        const std::uint32_t lh = std::max<std::uint32_t>(1u, height >> l);
-        const std::uint32_t rows = blocks ? (lh + 3u) / 4u : lh;
+        const std::uint32_t rows = dxgi_copy_rows(format, std::max<std::uint32_t>(1u, height >> l));
         d3d_check(texture->WriteToSubresource(l, nullptr, staging.cpu_base + offset + offsets[l], pitches[l],
                                               pitches[l] * rows),
                   "write texture level");
@@ -310,7 +311,9 @@ TextureBackend::MadeTexture TextureBackend::make_texture(std::uint32_t width, st
     rd.MipLevels        = static_cast<UINT16>(levels);
     rd.Format           = format == TexelFormat::R8    ? DXGI_FORMAT_R8_UNORM
                           : format == TexelFormat::Rg8 ? DXGI_FORMAT_R8G8_UNORM
+                          : format == TexelFormat::R16 ? DXGI_FORMAT_R16_UNORM
                           : format == TexelFormat::Bc1 ? DXGI_FORMAT_BC1_UNORM
+                          : format == TexelFormat::Bc7 ? DXGI_FORMAT_BC7_UNORM
                                                        : DXGI_FORMAT_R8G8B8A8_UNORM;
     rd.SampleDesc.Count = 1;
     rd.Layout           = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -327,7 +330,7 @@ TextureBackend::MadeTexture TextureBackend::make_texture(std::uint32_t width, st
         // Born in the shader-resource state, where every uploaded texture rests (a texture is promoted from the common state
         // only with simultaneous access); the levels are written from the CPU by record_upload. A heap that refuses it falls
         // back to the copy path below.
-        if (SUCCEEDED(direct_heap_.create(rd, gpu::Use::PixelRead, nullptr, made.texture, made.allocation_bytes))) {
+        if (SUCCEEDED(direct_heap_.create(rd, gpu::Use::ShaderRead, nullptr, made.texture, made.allocation_bytes))) {
             if (fill != nullptr && fill->staging != nullptr) {
                 write_levels_direct(made.texture.Get(), *fill->staging, fill->offset, height, levels, fill->offsets,
                                     fill->pitches);
@@ -386,7 +389,7 @@ void TextureBackend::record_upload(ID3D12Resource* texture, bool reused, const U
     if (reused) {
         // A retired texture rests in the shader-resource state; the copies need copy-destination.
         BarriersD3D12 uses{upload_list_};
-        uses.texture(texture, gpu::Use::PixelRead, gpu::Use::CopyDest);
+        uses.texture(texture, gpu::Use::ShaderRead, gpu::Use::CopyDest);
         uses.issue();
     }
     for (unsigned l = 0; l < levels; ++l) {
@@ -404,16 +407,15 @@ void TextureBackend::record_upload(ID3D12Resource* texture, bool reused, const U
         copy_src.PlacedFootprint.Offset             = offset + offsets[l];
         copy_src.PlacedFootprint.Footprint.Format   = texture->GetDesc().Format;
         // A block format's footprint covers whole blocks, also at levels smaller than one.
-        const bool blocks = texture->GetDesc().Format == DXGI_FORMAT_BC1_UNORM;
-        copy_src.PlacedFootprint.Footprint.Width    = blocks ? (lw + 3u) & ~3u : lw;
-        copy_src.PlacedFootprint.Footprint.Height   = blocks ? (lh + 3u) & ~3u : lh;
+        copy_src.PlacedFootprint.Footprint.Width    = dxgi_copy_texels(copy_src.PlacedFootprint.Footprint.Format, lw);
+        copy_src.PlacedFootprint.Footprint.Height   = dxgi_copy_texels(copy_src.PlacedFootprint.Footprint.Format, lh);
         copy_src.PlacedFootprint.Footprint.Depth    = 1;
         copy_src.PlacedFootprint.Footprint.RowPitch = pitches[l];
 
         upload_list_->CopyTextureRegion(&copy_dst, 0, 0, 0, &copy_src, nullptr);
     }
     BarriersD3D12 uses{upload_list_};
-    uses.texture(texture, gpu::Use::CopyDest, gpu::Use::PixelRead);
+    uses.texture(texture, gpu::Use::CopyDest, gpu::Use::ShaderRead);  // the draws sample it, and the tracer's passes
     uses.issue();
 }
 
@@ -423,7 +425,6 @@ namespace {
 void copy_level(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, ID3D12Resource* staging, unsigned level,
                 std::uint32_t width, std::uint32_t height, std::uint64_t offset, std::uint32_t pitch) {
     const DXGI_FORMAT format = texture->GetDesc().Format;
-    const bool blocks = format == DXGI_FORMAT_BC1_UNORM;
     D3D12_TEXTURE_COPY_LOCATION copy_dst{};
     copy_dst.pResource = texture;
     copy_dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -434,8 +435,8 @@ void copy_level(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, ID3D12
     copy_src.PlacedFootprint.Offset = offset;
     copy_src.PlacedFootprint.Footprint.Format = format;
     // A block format's footprint covers whole blocks, also at levels smaller than one.
-    copy_src.PlacedFootprint.Footprint.Width = blocks ? (width + 3u) & ~3u : width;
-    copy_src.PlacedFootprint.Footprint.Height = blocks ? (height + 3u) & ~3u : height;
+    copy_src.PlacedFootprint.Footprint.Width = dxgi_copy_texels(format, width);
+    copy_src.PlacedFootprint.Footprint.Height = dxgi_copy_texels(format, height);
     copy_src.PlacedFootprint.Footprint.Depth = 1;
     copy_src.PlacedFootprint.Footprint.RowPitch = pitch;
     list->CopyTextureRegion(&copy_dst, 0, 0, 0, &copy_src, nullptr);
@@ -496,8 +497,7 @@ void TextureBackend::wait_copy(std::uint64_t value) {
         return;
     }
     d3d_check(copy_fence_->SetEventOnCompletion(value, copy_event_), "copy fence event");
-    // 10 s: past that the device is lost, as the frame fence's wait decides.
-    if (WaitForSingleObject(copy_event_, 10000u) != WAIT_OBJECT_0 && copy_fence_->GetCompletedValue() < value) {
+    if (WaitForSingleObject(copy_event_, kGpuLostAfterMs) != WAIT_OBJECT_0 && copy_fence_->GetCompletedValue() < value) {
         throw std::runtime_error("device lost: the copy queue never finished an upload");
     }
 }
@@ -605,7 +605,7 @@ ID3D12CommandList* TextureBackend::submit_uploads(ID3D12CommandQueue* graphics) 
             continue;
         }
         wait = std::max(wait, found->second.value);
-        acquire.texture(texture, gpu::Use::Common, gpu::Use::PixelRead);
+        acquire.texture(texture, gpu::Use::Common, gpu::Use::ShaderRead);
         async_.erase(found);
     }
     named_.clear();

@@ -161,7 +161,11 @@ try {
     foreach ($name in 'bin\x64\dxc.exe', 'bin\x64\dxcompiler.dll', 'bin\x64\dxil.dll', 'LICENSE-MS.txt', 'LICENCE-MIT.txt', 'LICENSE-LLVM.txt') {
         Copy-Item -LiteralPath (Join-Path $Dxc $name) -Destination (Join-Path $app "dxc\$(Split-Path -Leaf $name)")
     }
-    foreach ($name in 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'README.md') { Copy-Item -LiteralPath (Join-Path $repo $name) -Destination (Join-Path $app $name) }
+    Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination (Join-Path $app 'README.md')
+    # Nebula's license, the notices with the license texts they name, and the license lists they link to (docs\licenses):
+    # Setup holds none of the repository's other files, so they have to be in it. The check refuses a Setup without one.
+    Invoke-Checked python @('-X', 'utf8', '-I', (Join-Path $repo 'tools\package_notices.py'), $app)
+    Invoke-Checked python @('-X', 'utf8', '-I', (Join-Path $repo 'tools\package_notices.py'), '--check', $app)
 
     # The game's self-description, as LumaLink reads it from versions\<version>\luma: the rows, the type description,
     # the placement facts, and the services list this game module gives. A Setup with no mod support has none of it.
@@ -221,6 +225,12 @@ try {
     $publicKey = (Get-Content -LiteralPath (Join-Path $installer 'release-public-key.xml') -Raw).Trim()
     # The store version the importer writes and the game reads (one file for all of them).
     $storeVersion = [uint32](Get-Content -LiteralPath (Join-Path $repo 'runtime\include\galaxy\store_version.inc') -Raw).Trim()
+    # The free room an import needs: COOKED_GAME and its 256 MiB to spare (ROOM_NEEDED), as the importer asks it.
+    $importer = Get-Content -LiteralPath (Join-Path $repo 'crates\nebula-import\src\lib.rs') -Raw
+    if ($importer -notmatch 'pub const COOKED_GAME: u64 = ([0-9_]+);') { throw 'nebula-import names no COOKED_GAME' }
+    $roomNeeded = [long]$Matches[1].Replace('_', '')
+    if ($importer -notmatch 'pub const ROOM_NEEDED: u64 = COOKED_GAME \+ \(256 << 20\);') { throw 'ROOM_NEEDED is not COOKED_GAME and 256 MiB' }
+    $roomNeeded += 256MB
     [IO.File]::WriteAllText((Join-Path $gen 'build_info.h'), @"
 #pragma once
 namespace nebula::build {
@@ -230,6 +240,7 @@ inline constexpr const wchar_t kCommit[] = $(Wide $commit);
 inline constexpr const wchar_t kRepository[] = $(Wide $Repository);
 inline constexpr const wchar_t kReleasePublicKeyXml[] = $(Wide $publicKey);
 inline constexpr unsigned kStoreVersion = $storeVersion;
+inline constexpr long long kRoomNeeded = $roomNeeded;
 }
 "@, $utf8)
 
@@ -299,7 +310,7 @@ inline constexpr unsigned kStoreVersion = $storeVersion;
     $linkFlags = @('/nologo', '/SUBSYSTEM:WINDOWS', '/DYNAMICBASE', '/NXCOMPAT', '/HIGHENTROPYVA', '/guard:cf', '/OPT:REF', '/OPT:ICF',
         '/INCREMENTAL:NO', '/MANIFEST:NO', '/Brepro', '/RELEASE')
     $objects = @{}
-    foreach ($name in 'common', 'archive', 'ui', 'text', 'setup', 'setup_engine', 'start') {
+    foreach ($name in 'common', 'archive', 'ui', 'text', 'setup', 'setup_engine', 'ownership', 'start') {
         $objects[$name] = Join-Path $obj "$name.obj"
         Invoke-Checked cl.exe ($cxx + @("/Fo$($objects[$name])", (Join-Path $native "$name.cpp")))
     }
@@ -345,7 +356,7 @@ inline constexpr unsigned kStoreVersion = $storeVersion;
     $payloadLine = "PAYLOAD RCDATA `"$($payload.Replace('\', '\\'))`""
     $setupRes = Write-Resources 'Nebula-Setup' 'NebulaCoop Setup' $SetupName $true @($payloadLine, $textLine)
     $setup = Join-Path $OutputDirectory $SetupName
-    Invoke-Checked link.exe ($linkFlags + @("/OUT:$setup", $setupRes, $objects['setup'], $objects['setup_engine'], $objects['text'], $objects['common'], $objects['archive'], $objects['ui'], $objects['miniz']))
+    Invoke-Checked link.exe ($linkFlags + @("/OUT:$setup", $setupRes, $objects['setup'], $objects['setup_engine'], $objects['ownership'], $objects['text'], $objects['common'], $objects['archive'], $objects['ui'], $objects['miniz']))
     Invoke-Checked python @('-X', 'utf8', '-I', (Join-Path $repo 'tools\check_win7_imports.py'), $setup)
 
     # Setup's Authenticode signature comes before its hash and the release-key signature, which cover the signed file.

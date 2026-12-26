@@ -21,7 +21,7 @@ CLASSES = [
         "MapObj/AstroDomeOrbit", "MapObj/ClipAreaDropLaser", "MapObj/GCaptureRibbon", "MapObj/SnowFloor",
         "MapObj/SnowFloorTile", "MapObj/SpiderThread", "MapObj/SpinDriverPathDrawer", "MapObj/TrampleStar",
         "MapObj/WarpPod", "MapObj/WhirlPool", "Player/MarioShadow", "Ride/BigBubble", "Ride/Creeper", "Ride/PlantStalk",
-        "Ride/SpaceCocoon", "Ride/SwingRope", "Ride/Trapeze", "Screen/StarPointerBlur", "Util/FootPrint",
+        "Ride/SpaceCocoon", "Ride/SwingRope", "Ride/Trapeze", "Screen/StarPointerBlur", "Screen/WipeRing", "Util/FootPrint",
     ]),
     ("kept mesh", "a mesh written once and drawn by id (FRAME-MODEL 2.12)", ["P-195"], [
         "Map/OceanRingDrawer", "Map/OceanRingPipeInside", "Map/OceanRingPipeOutside", "Map/OceanSphere", "Map/WaterRoad",
@@ -39,14 +39,14 @@ CLASSES = [
     ("screen pass", "work on the whole frame: the frame's copies (a target pass, P-155), the depth of field and the "
                     "fall-out field (P-198), the bloom (P-185, P-213), the blurs (P-213), fills, fades, the movie",
      ["P-155", "P-198", "P-185", "P-213"], [
-        "Camera/CameraCover", "MapObj/AstroDomeSky", "MapObj/ClipFieldFillDraw", "MapObj/FallOutFieldDraw",
+        "MapObj/AstroDomeSky", "MapObj/ClipFieldFillDraw", "MapObj/FallOutFieldDraw",
         "Scene/IntermissionScene", "Screen/BloomEffectSimple", "Screen/CaptureScreenDirector",
         "Screen/CenterScreenBlur", "Screen/DepthOfFieldBlur", "Screen/MoviePlayerSimple", "Screen/ScreenBlurEffect",
         "Screen/ScreenPreserver", "Screen/SystemWipeHolder", "Screen/WaterCameraFilter", "Screen/WipeFade",
         "System/GameSystemRestartProcess",
     ]),
     ("layout", "a 2-D layout drawn through LayoutManager", ["P-197"], [
-        "Screen/CameraInfo", "Screen/CometRetryButton", "Screen/GalaxyMap", "Screen/GalaxyMapController",
+        "Screen/CameraInfo", "Screen/CometRetryButton", "Screen/GalaxyCometScreenFilter", "Screen/GalaxyMap", "Screen/GalaxyMapController",
         "Screen/GalaxyMapDomeIcon", "Screen/GalaxyMapGalaxyDetail", "Screen/GalaxyMapGalaxyPlain",
         "Screen/GalaxyNamePlateDrawer", "Screen/GalaxySelectInfo", "Screen/IconAButton", "Screen/LayoutActor",
         "Screen/LayoutManager", "Screen/PauseMenu", "Screen/ScenarioSelectLayout", "Screen/StaffRoll",

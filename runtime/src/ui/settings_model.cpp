@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/ui/settings_model.h"
 #include <algorithm>
@@ -18,13 +19,6 @@ SettingsRow button_row(std::string label, std::vector<std::string> buttons, std:
     row.press = std::move(press);
     return row;
 }
-float quality_render_fraction(unsigned quality) {
-    // Native, quality, balanced, performance, ultra performance, then ultra quality (5, added after the others so
-    // saved settings keep their meaning).
-    static constexpr float kRatio[] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f, 1.3f};
-    return 1.0f / kRatio[std::min(quality, 5u)];
-}
-
 std::string game_language_name(std::string_view language) {
     // The game's own languages by their own names; a language content adds by its folders' name.
     static constexpr std::pair<std::string_view, std::string_view> kNames[] = {
@@ -67,6 +61,11 @@ unsigned frame_rate_target(float max_fps) {
 
 float frame_rate_of_target(unsigned target) {
     return target == kUnlimitedTarget ? render::kUnlimitedFrameRate : static_cast<float>(target);
+}
+
+void set_frame_generation(RenderConfig& render, render::FrameGeneration mode) {
+    render.chosen.frame_generation = mode;
+    render::derive_engine_fields(render, render::auto_upscaler());
 }
 
 Interpolation interpolation_of(const RenderConfig& render) {
@@ -176,7 +175,7 @@ void normalize_interpolation(RenderConfig& render, const FrameRateCaps& caps) {
     }
     const auto targets = interpolation_targets(mode, caps);
     if (targets.empty()) {
-        render.frame_generation = 0u;
+        set_frame_generation(render, render::FrameGeneration::Off);
         render.max_fps = static_cast<float>(kStepRate);
         return;
     }

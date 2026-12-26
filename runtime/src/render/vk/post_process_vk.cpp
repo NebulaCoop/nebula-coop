@@ -1,9 +1,12 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Presentation post-processing on Vulkan (post_process_vk.h).
+#include "galaxy/render/gpu_wait.h"
 #include "galaxy/render/vk/post_process_vk.h"
 
 #include "galaxy/render/vk/utility_spirv.h"
 #include "galaxy/render/idle_clock.h"
+#include "galaxy/render/upscaler_status.h"
 
 #include "barriers_vk.h"
 
@@ -338,6 +341,7 @@ void PostProcessorVk::build_scene_pipelines() {
     fxaa_rgb_ = create_pipeline(kFullscreenVs, kFxaaPs, scene_pass_, kRgb, 0);
     smaa_blend_scene_ = create_pipeline(kSmaaBlendVs, kSmaaBlendPs, scene_pass_, kRgba, 0);
     fxaa_scene_ = create_pipeline(kFullscreenVs, kFxaaPs, scene_pass_, kRgba, 0);
+    resample_scene_ = create_pipeline(kFullscreenVs, kResamplePs, scene_pass_, kRgba, 0);
 }
 
 // Deferred: a frame in flight may still draw with them.
@@ -356,7 +360,7 @@ void PostProcessorVk::destroy_scene_pipelines() noexcept {
     }
     scene_pass_failed_ = 0u;
     for (VkPipeline* pipeline : {&to_color_.easu, &to_color_.resample, &smaa_blend_, &smaa_blend_rgb_, &fxaa_, &fxaa_rgb_,
-                                 &smaa_blend_scene_, &fxaa_scene_}) {
+                                 &smaa_blend_scene_, &fxaa_scene_, &resample_scene_}) {
         retire(*pipeline);
     }
 }
@@ -373,6 +377,7 @@ void PostProcessorVk::set_wide(bool wide, VkRenderPass scene_pass, VkRenderPass 
     traded_.reset();
     antialiased_ = {};
     scaled_ = {};
+    internal_ = {};
     if (built_) {
         destroy_scene_pipelines();
         build_scene_pipelines();
@@ -433,7 +438,7 @@ void PostProcessorVk::shutdown() noexcept {
     destroy_pipelines();
     area_texture_.reset();
     search_texture_.reset();
-    edges_ = weights_ = stencil_ = antialiased_ = scaled_ = {};
+    edges_ = weights_ = stencil_ = antialiased_ = scaled_ = internal_ = {};
 }
 
 bool PostProcessorVk::build(const std::array<VkRenderPass, 4>& scene_passes) {
@@ -545,7 +550,7 @@ void PostProcessorVk::trim_idle_targets() {
     if (stencil_.texture && idle_since(smaa_used_)) {
         edges_ = weights_ = stencil_ = {};
     }
-    for (Target* target : {&antialiased_, &scaled_}) {
+    for (Target* target : {&antialiased_, &scaled_, &internal_}) {
         if (target->texture && idle_since(target->used)) {
             *target = {};
         }
@@ -747,6 +752,40 @@ VkPipeline PostProcessorVk::scene_pass_pipeline(bool smaa, VkRenderPass pass, un
     return out;
 }
 
+PostProcessorVk::FinishStep PostProcessorVk::prepare_finish(VkCommandBuffer commands, const Texture& source, Extent scene,
+                                                            Extent target, Extent output, const SetAllocator& allocate) {
+    FinishStep step{};
+    if (!ready_ || resample_scene_ == VK_NULL_HANDLE) {
+        return step;
+    }
+    step.input = source.view;
+    step.output = output;
+    Extent size = scene;
+    const bool enlarges = target != output && to_color_.easu != VK_NULL_HANDLE &&
+                          plan_post_process(scene.first, scene.second, target.first, target.second, settings_, status_.smaa_ok,
+                                            status_.fxaa_ok).easu;
+    if (enlarges && ensure_target(internal_, target.first, target.second, color_format_, color_pass_, false)) {
+        note_spatial_upscale(1u, scene.second, target.second);
+        PostConstants e{};
+        set_post_input_size(e, scene.first, scene.second);
+        set_fsr_easu_constants(e, static_cast<float>(scene.first), static_cast<float>(scene.second),
+                               static_cast<float>(target.first), static_cast<float>(target.second));
+        begin_pass(commands, color_pass_, internal_, false);
+        draw(commands, to_color_.easu, {step.input}, VkRect2D{{0, 0}, {target.first, target.second}}, e, allocate);
+        vkCmdEndRenderPass(commands);
+        step.input = internal_.texture->view;
+        size = target;
+    }
+    set_post_input_size(step.constants, size.first, size.second);
+    set_post_resample_sizes(step.constants, size, output);
+    step.pipeline = resample_scene_;
+    return step;
+}
+
+void PostProcessorVk::finish_scene(VkCommandBuffer commands, const FinishStep& step, const SetAllocator& allocate) const {
+    draw(commands, step.pipeline, {step.input}, VkRect2D{{0, 0}, {step.output.first, step.output.second}}, step.constants, allocate);
+}
+
 PostProcessorVk::PresentStep PostProcessorVk::prepare_present(VkCommandBuffer commands, const Texture& source,
                                                               unsigned source_width, unsigned source_height,
                                                               unsigned target_width, unsigned target_height,
@@ -783,6 +822,7 @@ PostProcessorVk::PresentStep PostProcessorVk::prepare_present(VkCommandBuffer co
     }
     const VkRect2D window{{0, 0}, {target_width, target_height}};
     if (plan.easu) {
+        note_spatial_upscale(1u, source_height, target_height);
         set_fsr_easu_constants(step.constants, static_cast<float>(source_width), static_cast<float>(source_height),
                                static_cast<float>(target_width), static_cast<float>(target_height));
         if (!plan.rcas) {
@@ -947,7 +987,7 @@ void PostProcessorVk::self_test() {
         recorded[i] = true;
     }
     vkEndCommandBuffer(commands);
-    const bool done = context.wait(context.submit(commands), 5'000'000'000ull);
+    const bool done = context.wait(context.submit(commands), kGpuLostAfterNs);
     if (!done) {
         // The GPU may still own these: they stay for the process's life.
         fail(AaRun::kNone, "GPU TIMEOUT");

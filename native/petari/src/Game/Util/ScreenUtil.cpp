@@ -1,5 +1,7 @@
+#include "Game/System/DisplayShape.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/Util/ScreenUtil.hpp"
+#include <nebula_view_policy.h>
 #include "Game/Ui/DrawInfo.hpp"
 #include "Game/Scene/GameSceneFunction.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
@@ -92,19 +94,21 @@ namespace MR {
     }
 
     f32 getLayoutCanvasWidth() {
-        return getDisplay().layout_width * Ui::cAuthoredToSquare;
+        return DisplayShape::canvasWidth(getDisplay());
     }
 
     f32 getLayoutCanvasHeight() {
-        return static_cast< f32 >(getScreenHeight()) * getDisplay().vertical_fit;
+        return DisplayShape::canvasHeight(getDisplay());
     }
 
     f32 getScreenAspect() {
         return getDisplay().content_aspect;
     }
 
+    // Anchored to the height past 16:9 (Hor+, nebula_view_policy.h screenMargin): an ultrawide screen's margin is a 16:9
+    // screen's, the HUD beside the picture's middle.
     s32 getScreenMargin() {
-        return getScreenWidth() * 0.045f;
+        return static_cast< s32 >(nebula_view::screenMargin(static_cast< f32 >(getScreenWidth()), static_cast< f32 >(getScreenHeight())));
     }
 
     void convertScreenPosToFrame(Vec2f* pFrame, const Vec2f& rScreenPos) {

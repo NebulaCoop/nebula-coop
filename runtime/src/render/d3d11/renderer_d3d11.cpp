@@ -1,7 +1,10 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The Direct3D 11 renderer (d3d11/renderer_d3d11.h): device, swap chain, frames, present, the draws' replay, samplers and
 // tables. The scene target, its passes, copies, pictures and the renderer's parts are renderer_d3d11_scene.cpp.
+#include "galaxy/game_step.h"
 #include "galaxy/render/gpu_drains.h"
+#include "galaxy/render/display_wait.h"
 #include "galaxy/render/present_clock.h"
 #include "galaxy/render/d3d11/renderer_d3d11.h"
 #include "render/core/sampler_renewal.h"
@@ -19,6 +22,7 @@
 #include "galaxy/render/program_table.h"
 #include "galaxy/render/release_worker.h"
 #include "galaxy/render/texture_store.h"
+#include "galaxy/render/variable_refresh.h"
 
 #include "sm50/utility_shaders_dxbc.h"
 #include "compose_cs.h"
@@ -145,10 +149,10 @@ bool RendererD3D11::initialize(int window_width, int window_height, const FrameM
             }
             set_post_process_status(post_.status());
             if (!ao_.initialize(d3d)) {
-                std::cerr << "[ambient-occlusion] off on this device" << std::endl;
+                std::cerr << "[ambient-occlusion] off on this device\n";
             }
             if (!scene_camera_.initialize(d3d)) {
-                std::cerr << "[scene-camera] off on this device" << std::endl;
+                std::cerr << "[scene-camera] off on this device\n";
             }
         } else {
             PostProcessStatus off{};
@@ -165,6 +169,10 @@ bool RendererD3D11::initialize(int window_width, int window_height, const FrameM
         // 10-bit output too (Direct3D 12 and Vulkan): named here, and the window stays 8-bit.
         if (get_render_config().ten_bit_output) {
             std::cerr << "[output] 10-bit SDR not offered on Direct3D 11: 8-bit\n";
+        }
+        // Nor ray tracing: the look that asks for it is drawn without the tracer.
+        if (get_render_config().ray_tracing_enabled) {
+            std::cerr << "[rt] Direct3D 11: not started (this renderer does not trace); the scene is drawn without it\n";
         }
     } catch (const std::exception& error) {
         std::cerr << "[Renderer] Direct3D 11 initialize failed: " << error.what() << '\n';
@@ -306,8 +314,8 @@ bool RendererD3D11::create_swap_chain() {
     const d3d11::DeviceCaps& caps = context.caps();
     DXGI_SWAP_CHAIN_DESC1 scd{};
     scd.BufferCount = kSwapChainBuffers;
-    scd.Width = std::max(host_window::backbuffer_width, 1u);
-    scd.Height = std::max(host_window::backbuffer_height, 1u);
+    scd.Width = std::max<UINT>(host_window::backbuffer_width, 1u);
+    scd.Height = std::max<UINT>(host_window::backbuffer_height, 1u);
     scd.Format = swap_format_;
     scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     // DXGI 1.4 (Windows 10): the context takes no adapter without it.
@@ -379,8 +387,8 @@ bool RendererD3D11::take_swap_buffer(UINT width, UINT height) {
 // no tearing (DXGI 1.5): the device holds the frame latency (IDXGIDevice1), and VSync off presents without a wait.
 bool RendererD3D11::create_legacy_swap_chain() {
     d3d11::Context& context = d3d11::Context::get();
-    const UINT width = std::max(host_window::backbuffer_width, 1u);
-    const UINT height = std::max(host_window::backbuffer_height, 1u);
+    const UINT width = std::max<UINT>(host_window::backbuffer_width, 1u);
+    const UINT height = std::max<UINT>(host_window::backbuffer_height, 1u);
     tearing_ = false;
     frame_latency_waitable_ = nullptr;
     d3d11::ComPtr<IDXGISwapChain> chain;
@@ -521,6 +529,7 @@ void RendererD3D11::shutdown() {
             mirrored_store_->backend().set_upload_list(nullptr);
         }
         mirrored_store_ = nullptr;
+        upscaler_report_.cleared();
         post_.shutdown();
         bloom_.shutdown();
         ao_.shutdown();
@@ -571,6 +580,8 @@ void RendererD3D11::shutdown() {
         context.immediate()->Flush();
     }
     surface_lock_ = {};
+    occluded_ = false;    // the next device's window is judged by its own presents
+    loss_asked_ = false;  // an asked loss belongs to the device it was asked of
     context.shutdown();
     present_pacer_.reset();
     if (!keep_window_ && window_owner_ != nullptr) {
@@ -670,6 +681,7 @@ void RendererD3D11::begin_frame() {
     host_window::watch_render_config_file();
     follow_window_and_resize();
     apply_window_size();
+    upscaler_report_.frame(get_render_config().upscaler, 0u, false, false, true);
     apply_dynamic_resolution();
     frame_slot_ = static_cast<unsigned>(frame_index_ % kFramesInFlight);
     Frame& frame = frames_[frame_slot_];
@@ -691,6 +703,8 @@ void RendererD3D11::begin_frame() {
                 ctx->GetData(frame.frame_time[1].Get(), &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && end >= start) {
                 const double gpu_ms = static_cast<double>(end - start) * 1000.0 / static_cast<double>(disjoint.Frequency);
                 frame_gpu_.add(gpu_ms, frame.scene_drawn, frame.generated);
+                // Direct3D 11 has no call that reads its clock beside the runtime's: the length is the card's, the place the read's.
+                galaxy::timeline::record_gpu(0u, gpu_ms, frame.fence);
                 const float before = frame_gpu_ema_ms_.load(std::memory_order_relaxed);
                 frame_gpu_ema_ms_.store(before == 0.0f ? static_cast<float>(gpu_ms)
                                                        : before + (static_cast<float>(gpu_ms) - before) * 0.1f,
@@ -783,13 +797,24 @@ std::uint64_t RendererD3D11::end_frame(bool present_swap_chain, SubmissionCallba
         ctx->End(frame.frame_time[1].Get());
         ctx->End(frame.disjoint.Get());
     }
+    // An asked loss (lose_device) is raised at this frame's end whether or not it presents, as a removed device fails its
+    // next call: a hidden window is occluded and presents nothing, and inside the present alone the loss never came, so no
+    // device-lost test reached Direct3D 11's recovery (Agent 1's item 14).
+    if (loss_asked_) {
+        loss_asked_ = false;
+        surface_lock_ = {};
+        throw std::runtime_error("the Direct3D 11 device was lost at present");
+    }
     const bool presenting = present_swap_chain && presented_ && swap_chain_ && !occluded_;
     double pace_wait_ms = 0.0;
     double present_ms = 0.0;
     if (presenting) {
         const RenderConfig cfg = get_render_config();
-        // The presents' proof: presents held at the probe rate, with VSync on (renderer_d3d12.cpp).
-        refresh_probe_hz_ = refresh_answer_.probe(tearing_, cfg.vsync_interval != 0u);
+        // The presents' proof: presents held at the probe rate, with VSync on (renderer_d3d12.cpp). PW1: only on a mode
+        // whose probe rate keeps the game's steps (probe_keeps_steps: 75 Hz or more): presents held at 48 a second on a
+        // 60 Hz mode held the steps to 48 a second for as long as the proof ran, the step clock falling behind.
+        refresh_probe_hz_ = refresh_answer_.probe(tearing_, cfg.vsync_interval != 0u,
+                                                  probe_keeps_steps(display_refresh_hz_, static_cast<double>(kGameStepsPerSecond)));
         const UINT vsync = present_sync_interval(std::min(2u, cfg.vsync_interval), cfg.max_fps);
         const UINT flags = vsync == 0u && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         // Interpolation presents on the render core's slot clock; otherwise the pacer holds presents to the cap, whole
@@ -803,10 +828,11 @@ std::uint64_t RendererD3D11::end_frame(bool present_swap_chain, SubmissionCallba
         const std::int64_t held = hold ? held_period(paced_fps, galaxy::qpc_frequency()) : 0;
         // The display's own signal that a frame may be queued, awaited asleep and bounded (renderer_d3d12.cpp); it holds a
         // picture drawn early for its refresh until the one before it is shown.
-        const bool timeline_present = galaxy::timeline::enabled();
+        const bool timeline_present = galaxy::timeline::recording();
         DxgiPresent model_present{std::exchange(present_moment_, 0), galaxy::qpc_now(), 0};
         if (frame_latency_waitable_ != nullptr && vsync != 0u) {
             const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Acquire);
+            const DisplayWait waits;
             if (timeline_present) {
                 galaxy::timeline::record(galaxy::timeline::Event::AcquireBegin);
             }
@@ -827,12 +853,8 @@ std::uint64_t RendererD3D11::end_frame(bool present_swap_chain, SubmissionCallba
         HRESULT hr = S_OK;
         {
             const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Present);
-            if (loss_asked_) {
-                loss_asked_ = false;  // lose_device: as the driver reports a removed device
-                hr = DXGI_ERROR_DEVICE_REMOVED;
-            } else {
-                hr = swap_chain_->Present(vsync, flags);
-            }
+            const DisplayWait waits;
+            hr = swap_chain_->Present(vsync, flags);
         }
         if (timeline_present) {
             galaxy::timeline::record(galaxy::timeline::Event::PresentEnd, timeline_present_ordinal);

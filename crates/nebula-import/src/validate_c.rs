@@ -98,6 +98,29 @@ pub struct LumaFinding {
     pub text: *const c_char,
 }
 
+/// Called by `luma_table_rows` once for each row's key.
+pub type LumaTableRowSink = unsafe extern "C" fn(context: *mut c_void, key: *const c_char);
+
+/// The keys of the rows a mod's table sets (luma_validate.h), by the validator's reader of it.
+///
+/// # Safety
+/// `path` is NUL-terminated text and `bytes` `size` bytes, both valid during the call.
+#[no_mangle]
+pub unsafe extern "C" fn luma_table_rows(path: *const c_char, bytes: *const u8, size: u64, sink: Option<LumaTableRowSink>, context: *mut c_void) -> i32 {
+    let Some(path) = text(path) else { return -1 };
+    let bytes = if size == 0 { &[][..] } else if bytes.is_null() { return -1 } else { std::slice::from_raw_parts(bytes, size as usize) };
+    let Some(keys) = luma_validate::tables::row_keys(&path, bytes) else { return -1 };
+    let mut given = 0;
+    for key in keys {
+        let Ok(key) = CString::new(key) else { continue };
+        if let Some(sink) = sink {
+            sink(context, key.as_ptr());
+        }
+        given += 1;
+    }
+    given
+}
+
 /// What `luma_validate` returns.
 pub struct LumaReport {
     /// None when the input was not valid.
@@ -465,8 +488,8 @@ unsafe fn run(input: &LumaValidateInput, pack: bool) -> Result<LumaReport, Strin
     };
     let platforms = [platform.as_str()];
     let position = (input.position != u32::MAX).then(|| input.position as usize - left_out_above);
-    // A placed mod is a folder laid out as the .luma is (luma.md 1); its kept report never stands for it (no
-    // fingerprint), so every rule runs.
+    // A placed mod is a folder laid out as the .luma is (luma.md 1). Its kept report stands for it while its files are
+    // those the report names (source.rs: size and time, then the hash; code is always hashed).
     let source = if path.is_dir() { Source::Folder(&path) } else { Source::File(&path) };
     if pack {
         let checked = luma_validate::pack::validate_pack(&luma_validate::pack::PackInput { source, game: Some(&game), installed: &installed, platforms: &platforms });

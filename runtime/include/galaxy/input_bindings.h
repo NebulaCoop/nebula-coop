@@ -198,6 +198,11 @@ inline constexpr std::uint8_t kShakeSensitivitySteps = 5;
 struct SchemeTuning {
     float stick_deadzone = 0.0f;    // fraction of full deflection
     float pointer_deadzone = 0.0f;  // fraction of full deflection
+    // The move stick's feel (galaxy/input/stick_shape.h): the push that counts as full (an outer dead zone) and the
+    // response curve's exponent on the band between; and the travel from which a trigger presses (0..1).
+    float stick_outer = 1.0f;
+    float stick_curve = 1.0f;
+    float trigger_threshold = 96.0f / 255.0f;
     float pointer_speed = 1.6f;     // pointer units per second at full input
     bool invert_pointer_y = false;
     MotionShake motion_shake = MotionShake::Off;
@@ -280,9 +285,17 @@ struct ControlsConfig {
 
 // A key (virtual-key code) one of `bindings` names as a key; KeyPosition sources are to be turned into keys first
 // (key_positions.h key_position_labels).
+// Shift, Control and Alt match with and without a side (Windows' window keys come without one).
 [[nodiscard]] constexpr bool bindings_take_key(const TargetBindings& bindings, std::uint8_t vk) noexcept {
+    // VK_SHIFT, VK_CONTROL, VK_MENU for their left and right keys (0xA0 .. 0xA5); any other key itself.
+    const auto unsided = [](std::uint8_t key) {
+        return key >= 0xA0u && key <= 0xA5u ? static_cast<std::uint8_t>(0x10u + (key - 0xA0u) / 2u) : key;
+    };
     for (const InputSource& source : bindings) {
-        if (source.kind == SourceKind::Key && source.code == vk && vk != 0u) return true;
+        if (source.kind == SourceKind::Key && vk != 0u &&
+            (source.code == vk || source.code == unsided(vk) || unsided(source.code) == vk)) {
+            return true;
+        }
     }
     return false;
 }
@@ -455,6 +468,22 @@ enum class ButtonIconStyle : std::uint8_t { Game, Xbox, Nintendo, PlayStation, K
     }
     return ButtonIconStyle::Game;
 }
+// What gave player 1 input last, as the Auto icon style takes it: nothing yet (or the controller that did has gone), a
+// key or mouse button, the touch controls, a controller.
+enum class LastInput : std::uint8_t { None, Keyboard, Touch, Pad };
+// The Auto icon style, every host's rule: the keyboard's after a key or mouse button, and with nothing yet where a
+// keyboard is at hand (a desktop; a phone or tablet with one attached); always in the keyboard and mouse input mode,
+// never in the controller one. Else the family of the controller in use (or remembered while attached), else the
+// game's own pictures (the touch controls; the controller mode before a controller is used). A real Wii Remote's own
+// pictures are the host's to choose before this.
+[[nodiscard]] constexpr ButtonIconStyle auto_icon_style(LastInput last, std::optional<ControlScheme> pad, bool keyboard_at_hand,
+                                                        bool keyboard_mode, bool controller_mode) noexcept {
+    const bool keyboard_last = last == LastInput::Keyboard || (last == LastInput::None && keyboard_at_hand);
+    if (keyboard_mode || (!controller_mode && keyboard_last)) {
+        return ButtonIconStyle::Keyboard;
+    }
+    return pad.has_value() ? button_icon_style(*pad) : ButtonIconStyle::Game;
+}
 // A model whose buttons are not its family's (ControllerInfo::icons): the DualShock 3's Select and Start, the GameCube
 // pad's face buttons, analog L and R, ZL and Z shoulders and Start, the Steam controllers' Steam button, quick access,
 // back buttons and trackpads (Xbox style), the DualSense Edge's back paddles and Fn buttons (PlayStation style).
@@ -495,13 +524,17 @@ struct ButtonIconSpec {
     std::array<std::uint16_t, kKeyIconLayoutCount> layout{};
     // Keyboard: an icon on kKeyIconOther: its key's name as keyboards print it (capitals, at most 6), else empty.
     std::array<std::array<char, 8>, kButtonIconCount> other{};
+    // The spin's input (GameInput::Shake), for the game's text that teaches a shake of the Wii Remote ("Shake [remote] to
+    // skate") where no remote is in use (F-001): Keep where nothing on this controller spins, or a key without its own icon.
+    ButtonGlyph spin_glyph = ButtonGlyph::Keep;
+    std::uint8_t spin_place = 0u;
     friend bool operator==(const ButtonIconSpec&, const ButtonIconSpec&) = default;
 };
 // The icons in `style` for a controller's `table`: each game button's first controller input (the keyboard's: its first
 // key or mouse button). In menus B is the button that goes back there (JumpBack's), in play the game's B. HOME shows
 // its input, but on the controller's own home button the game's HOME (the Steam model's Steam button its own); the
 // Control Pad keeps the game's on a controller; the keyboard shows HOME's key and the Control Pad's four. `model` counts
-// only in its family's style.
+// only in its family's style. The spin shows the Shake input's first (the keyboard's: its first key with an icon of its own).
 [[nodiscard]] ButtonIconSpec button_icon_spec(ButtonIconStyle style, const BindingTable& table, bool menu,
                                               ButtonIconModel model = ButtonIconModel::Standard) noexcept;
 

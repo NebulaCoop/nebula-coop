@@ -1,4 +1,5 @@
 #include "Game/Render/FrameList.hpp"
+#include "Game/Util/GameLightSignal.hpp"
 #include "Game/Screen/DepthOfFieldBlur.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Render/Material.hpp"
@@ -17,6 +18,8 @@
 #include <nebula_game_api.h>
 #include <cstring>
 #include "Game/System/LumaCore.hpp"
+#include "Game/System/NebulaHost.hpp"
+#include "Game/Screen/ScreenLens.hpp"
 
 extern "C" const NebulaHostServices* nebula_host(void);
 
@@ -65,6 +68,12 @@ DepthOfFieldBlur::DepthOfFieldBlur(const char* pName)
 
 void DepthOfFieldBlur::draw() const {
     if (!isSomething()) {
+        return;
+    }
+    // The enhanced and traced pictures focus their own light by the depth (ScreenLens.hpp): no copy of the frame.
+    if (!ScreenLens::depthOfFieldCopies(NebulaHost::option(NEBULA_OPTION_LOOK), GameLightSignal::pictureTakes())) {
+        ScreenLens::focus(ScreenLens::record(), mIntensity * getFadeLevel(), distanceOf(mBlurMinDist, 242), distanceOf(mBlurMaxDist, 248), MR::getRenderNearZ(),
+                          MR::getFarZ());
         return;
     }
 

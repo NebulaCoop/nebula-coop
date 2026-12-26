@@ -6,6 +6,7 @@
 #include <nebula_module.h>
 #include "Game/Render/FrameList.hpp"
 #include "Game/System/LumaDrawLight.hpp"
+#include "Game/Util/GameLightSignal.hpp"
 #include "Game/Util/MotionSignal.hpp"
 #include "Game/System/GameDataFunction.hpp"
 #include "Game/LiveActor/LiveActor.hpp"
@@ -40,6 +41,7 @@
 #include "Game/Map/OceanBowl.hpp"
 #include "Game/Map/OceanRing.hpp"
 #include "Game/Map/OceanSphere.hpp"
+#include "Game/Map/WaterAreaHolder.hpp"
 #include "Game/Map/WaterPoint.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
 #include "Game/Player/MarioAccess.hpp"
@@ -147,6 +149,7 @@ GameScene::~GameScene() {
     NebulaCharacter::endScene();
     NebulaCoopWorld::endScene();
     NebulaMods::fire(NEBULA_MOD_EVENT_STAGE_END, 0, nullptr, MR::getCurrentStageName());
+    Frame::setZones(nullptr, 0, 0);  // no zone of this stage outlives it in a list
     MR::destroySceneMessage();
     NPCFunction::deleteNPCData();
     MR::onStarPointerSceneOut();
@@ -257,12 +260,16 @@ bool GameScene::initAfterScenarioChosen() {
     LoadSlice slice(LoadSlice::cItemsPerFrame);
     do {
         switch (mInitializePhase) {
-        case 0:
+        case 0: {
+            const NebulaHostServices* const pHost = nebula_host();
+            mDirectArrival = !MR::hasRetryGalaxySequence() && pHost->benchmark_arrival != nullptr &&
+                             pHost->benchmark_arrival(pHost->user, MR::getCurrentStageName(), MR::getCurrentScenarioNo()) != 0;
             SceneFunction::initAfterScenarioSelected();
             NPCFunction::createNPCData();
             MR::createSceneObj(SceneObj_EventDirector);
             MR::initSceneMessage();
             break;
+        }
         case 1:
             MR::createSceneObj(SceneObj_CameraDirector);
             MR::createSceneObj(SceneObj_GameSceneLayoutHolder);
@@ -784,6 +791,13 @@ void GameScene::drawMirror() const {
         ModelSys::mViewRole = NEBULA_CAMERA_MIRROR;
         NebulaMtxCopy(MR::getMirrorCameraViewMtx(), ModelSys::mViewMtx);
         MR::loadProjectionMtx();
+        // The mirror's plane as the view's near plane (MirrorCamera::calcClipPlaneEye, ObliqueClip.hpp): nothing behind
+        // the glass shows in it, whatever its own draw decides; the eye distance (w) fog reads is unchanged.
+        f32 clipPlane[4];
+        MR::getMirrorCamera()->calcClipPlaneEye(clipPlane);
+        Frame::View mirrorView = Frame::view();
+        mirrorView.clipPlane(clipPlane);
+        Frame::useView(mirrorView);
         CategoryList::entryDrawBufferMirror();
         Frame::setPassAlpha(false);
         CategoryList::drawOpa(MR::DrawBufferType_MirrorMapObj);
@@ -815,6 +829,13 @@ void GameScene::draw3D() const {
     MotionSignal::sceneCamera(sceneCamera);
     NebulaHost::gameStage(MR::getCurrentStageName());
     Frame::sceneBegin(sceneCamera);
+    Vec3f surface;
+    Vec3f surfaceUp;
+    bool inWater;
+    if (WaterAreaFunction::findSurfaceBy(MR::getCamPos(), 200.0f, &surface, &surfaceUp, &inWater)) {
+        Frame::sceneByWater(&surface.x, &surfaceUp.x, inWater);  // ray tracing's view from inside the water (its medium, Snell's window)
+    }
+    GameLightSignal::frame();    // the ray-tracing record opens (the game's own lamps, the sun, the landing cue's input)
     luma::draw::light::frame();  // the mods' lights (draw.light); one load while no mod has one
     CategoryList::execute(MR::DrawType_AstroDomeSkyClear);
     MR::loadViewMtx();
@@ -861,6 +882,7 @@ void GameScene::draw3D() const {
     // How much of the flare's bright object the whole scene leaves seen, while its depth stands.
     MR::drawLensFlareSight();
     Frame::sceneEnd();
+    GameLightSignal::publish();  // the record is whole
     luma::draw::post::stage(LUMA_DRAW_POST_WORLD);  // the mods' post programs over the scene (one load with none)
     MR::clearZBuffer();
 }
@@ -915,7 +937,27 @@ bool GameScene::isValidScenarioOpeningCamera() const {
     return MR::hasStartAnimCamera();
 }
 
+// As a stage that has neither tour nor flight starts, with no wipe of its own: the run's cover is over the picture and the
+// sound, and fades them in on play. The flight's end shows the life meter and starts a comet's event; a stage whose
+// tour leads straight to play (the Observatory) does neither.
+void GameScene::startStagePlayDirect() {
+    MR::forceOpenWipeFade();
+    MR::stopSubBGM(0);
+    MR::stopStageBGM(0);
+    MR::startStageBGMFromStageName("Game", MR::getCurrentStageName(), MR::getCurrentScenarioNo());
+    if (MR::isExistScenarioStarter() || !isValidScenarioOpeningCamera()) {
+        MR::executeOnWelcomeAndRetry();
+    }
+    setNerve(GET_NERVE(GameScene, GameSceneAction));
+    nebula_log("scene: %s starts in play for the benchmark\n", MR::getCurrentStageName());
+}
+
 void GameScene::startStagePlayFirst() {
+    if (mDirectArrival) {
+        startStagePlayDirect();
+        return;
+    }
+
     if (isValidScenarioOpeningCamera()) {
         setNerve(GET_NERVE(GameScene, GameSceneScenarioOpeningCamera));
 

@@ -5,3 +5,17 @@
 # BoringSSL's assembly (third_party/boringssl.cmake; the x86-64 and ARM64 builds) names the CRYPTOGAMS author in each
 # module.
 appro@openssl.org
+
+# The address for legal questions in NVIDIA's RTX SDKs License (NRD-LICENSE.txt in the denoiser plug-in's archives).
+nvidia-rtx-license-questions@nvidia.com
+
+# NebulaCoop (moved from tools/release-allow.txt, which the release workflow gave with -Allow):
+# random bytes of third-party compiled binaries (DXC, Streamline and other embedded libraries) that read as an e-mail address.
+@C.pa
+# The build machine's user folder in compiled binaries (Rust metadata and the like). Only GitHub's runner account is let
+# through, so a release built on, or carrying a path from, anyone's own PC still fails the check.
+C:\Users\runneradmin\
+# Bytes that read as e-mail addresses in tracked binary files: the game's PGO profile (native/pgo/game.profdata) and a cooked
+# texture of a material test mod (tests/mods/materials/3302-material-stripes).
+@Zv.Lz
+@Y.VI

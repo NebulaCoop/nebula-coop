@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Post-processing settings, pass planning, FSR 1 constants, the AA self-test and the overlay's status text.
 #if defined(NEBULA_GPU_VULKAN)
@@ -6,6 +7,7 @@
 #include "galaxy/render/mtl/mtl_context.h"
 #endif
 #include "galaxy/render/post_process_settings.h"
+#include "galaxy/render/colour_assist.h"
 #include "galaxy/render/render_config.h"
 
 #include <cstring>
@@ -20,6 +22,9 @@ namespace galaxy::render {
 PostProcessSettings post_process_settings_from(const RenderConfig& cfg) noexcept {
     PostProcessSettings post{};
     post.aa = static_cast<PostProcessSettings::Aa>(std::min(cfg.aa_mode, 3u));
+    if (post.aa == PostProcessSettings::Aa::kAuto && !cfg.ray_tracing_enabled) {
+        post.aa = PostProcessSettings::Aa::kOff;  // the original and enhanced looks keep the edges the game draws
+    }
     post.smaa_quality = static_cast<std::uint8_t>(std::min(cfg.smaa_quality, 3u));
     post.upscaler = cfg.upscaler == 6u && metalfx_available()
         ? PostProcessSettings::Upscaler::kMetalFx
@@ -40,6 +45,13 @@ void set_post_input_part(PostConstants& constants, unsigned width, unsigned heig
                        (static_cast<float>(width) >= constants.rt_metrics[2] && static_cast<float>(height) >= constants.rt_metrics[3]);
     constants.params[0] = whole ? 0.0f : static_cast<float>(width);
     constants.params[1] = whole ? 0.0f : static_cast<float>(height);
+}
+
+void set_post_resample_sizes(PostConstants& constants, Extent source, Extent target) noexcept {
+    constants.params[0] = static_cast<float>(source.first);
+    constants.params[1] = static_cast<float>(source.second);
+    constants.params[2] = static_cast<float>(target.first);
+    constants.params[3] = static_cast<float>(target.second);
 }
 
 void set_fsr_easu_constants(PostConstants& c, float in_w, float in_h, float out_w, float out_h) noexcept {
@@ -207,6 +219,7 @@ PostOutput post_output_for(const RenderConfig& cfg, const DisplayHdr& display) n
 
 PostOutput capture_output(const PostOutput& shown, bool highlights) noexcept {
     PostOutput capture;
+    capture.capture = true;
     if (shown.hdr && shown.pattern != HdrPattern::None) {
         capture.peak_nits = shown.peak_nits;
         capture.black = shown.black;
@@ -233,7 +246,8 @@ void set_post_output(PostConstants& constants, const PostOutput& output, unsigne
     constants.origin[3] = output.hdr || output.pattern != HdrPattern::None ? post_output_word(output) : 0;
     constants.turn[1] = static_cast<std::int32_t>(picture_width);
     constants.turn[2] = static_cast<std::int32_t>(picture_height);
-    constants.turn[3] = output.still ? 1 : 0;
+    const std::uint32_t assist = output.capture ? 0u : g_colour_assist.load(std::memory_order_relaxed);
+    constants.turn[3] = static_cast<std::int32_t>((output.still ? 1u : 0u) | assist);
 }
 
 float pq_encode(float nits) noexcept {
@@ -257,13 +271,14 @@ void hdr10_encode(const float picture[3], unsigned paper_white_nits, unsigned pe
                      (0.069097f * r + 0.919540f * g + 0.011362f * b) * paper,
                      (0.016391f * r + 0.088013f * g + 0.895595f * b) * paper};
     // BT.2390 on the brightest channel, the other two scaled with it (the hue stays): the roll-off to the display's peak,
-    // then the black level lift to its darkest visible level (true black goes there too, grey).
+    // then the black level lift to its darkest visible level for what is lit; true black (letterbox and pillar bars, a
+    // fade's end) stays at code 0, as the bars outside the picture are.
     const float display_peak = static_cast<float>(peak_nits);
     const float source_peak = std::min(paper * kHdrHeadroom, 10000.0f);
     const float brightest = std::max(nits[0], std::max(nits[1], nits[2]));
     if (brightest <= 0.0f) {
         for (float& value : nits) {
-            value = black_nits;
+            value = 0.0f;
         }
     } else {
         float shown = brightest;

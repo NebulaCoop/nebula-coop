@@ -2,6 +2,7 @@
 // updates from GitHub.
 #pragma once
 
+#include "../../runtime/include/galaxy/nrd_packages.h"
 #include "archive.h"
 
 namespace nebula::setup {
@@ -29,6 +30,8 @@ struct InstallRequest {
     InstallMode Mode = InstallMode::Install;
     std::optional<wstring> GameInput;  // ISO, RVZ or other image, or an extracted folder; none keeps the packed game
     wstring InstallRoot;
+    // The player said yes to an older Nebula over a newer one.
+    bool Older = false;
     bool DesktopShortcut = false;
     // A portable copy: everything (saves and settings too) in InstallRoot, nothing registered with Windows.
     bool Portable = false;
@@ -37,6 +40,9 @@ struct InstallRequest {
     // (paths::UpstreamDataRoot) when this install has none yet.
     std::optional<wstring> ImportFrom;
     bool ImportData = false;
+    // The ray tracing denoiser (NVIDIA NRD) goes in beside the program, downloaded where no folder here has it: the player saw its
+    // licence notice. Without this, an install that has one keeps it, and no other gets it.
+    bool Denoiser = false;
 };
 
 class Progress {
@@ -65,8 +71,11 @@ public:
     // shapes of the store, which need the disc again.
     static constexpr long long kContentFormatVersion = 6;
     static constexpr long long kCookableContentFormatVersion = 1;
-    // The packed game (3.2 GB) and its staging copy for a first install.
-    static constexpr long long kRequiredFreeBytes = 8LL << 30;
+    // The free room an install needs on its drive, over what is there: this version's programs and, when the game is packed, one
+    // more game.pak (build::kRoomNeeded, measured: nothing else is written). The packed game it replaces stays until the switch.
+    static long long RequiredFreeBytes(bool packs);
+    // Whether an install asked for this way packs the game: one is chosen, or none that is there opens with this version.
+    static bool PacksTheGame(const InstallLayout& layout, const std::optional<wstring>& gameInput);
 
     InstallEngine(InstallRequest request, Progress& progress, CancelToken& cancel);
     ~InstallEngine();
@@ -75,14 +84,30 @@ public:
     wstring LogPath;
     std::optional<wstring> InstalledVersionDir;
 
-    static std::vector<wstring> CheckRequirements(const wstring& installRoot);
+    static std::vector<wstring> CheckRequirements(const wstring& installRoot, bool packs);
+    // The version the folder holds: current.json's, or with that unreadable the newest complete version folder's.
+    static std::optional<wstring> InstalledVersion(const InstallLayout& layout);
+    // That version when it is newer than this package's: Run refuses it unless the request says Older.
+    static std::optional<wstring> NewerInstalled(const InstallLayout& layout);
     // The packed game an install keeps is intact, kept aside, can be cooked from or packed again from where it came
     // from, so an update or repair needs no game.
     static bool RetainedGameValid(const InstallLayout& layout);
     // A content folder's format; -1 without its marker or its game.pak.
     static long long ContentFormatOf(const wstring& content);
-    // The content format a version folder reads; 0 when it does not say, -1 when it cannot be read.
-    static long long VersionContentFormat(const wstring& versionDir);
+    // Which packed game a folder holds or a version reads. A version opens only its own store's version, so the format alone does not say
+    // whether the two go together; a store of 0 is a content without one (format 1), or a version that does not say.
+    struct ContentId {
+        long long format = -1;
+        unsigned store = 0;
+        bool operator==(const ContentId&) const = default;
+        bool Known() const { return format == kCookableContentFormatVersion || (format > 0 && store != 0); }
+    };
+    static ContentId CurrentContent();    // what this Setup's version reads
+    static ContentId ContentIdOf(const wstring& content);
+    // What a version folder reads, from its install.json; a version of an earlier Setup is asked through its own nebula_import.dll.
+    static ContentId VersionReads(const wstring& versionDir);
+    // The kept packed game that is `id`; none when there is none.
+    static std::optional<wstring> KeptContent(const InstallLayout& layout, const ContentId& id);
     // A version folder of the recompiled game (1.x): its runtime or its recompiled modules.
     static bool HoldsRecompiledGame(const wstring& versionDir);
 
@@ -90,6 +115,21 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// The ray tracing denoiser's plug-in in a version folder: plugins\nrd, where the game looks first (galaxy/nrd_library.h).
+namespace denoiser {
+// What it is and where it lies (galaxy/nrd_packages.h).
+const galaxy::NrdPackage& Package();
+// A test's own archive in its place; null: the real one.
+void UseForTest(const galaxy::NrdPackage* package);
+// Whether a folder has the library, of this version or another.
+bool Holds(const wstring& folder);
+// Puts its three files into `app`: from the first of `folders` that holds them whole, else, with `download`, from the archive.
+// Nothing but a cancel ends the install here: without a connection, or with an archive that does not match its size and
+// SHA-256, the folder stays without them and `log` says why. True when they are in place.
+bool Put(const wstring& app, const std::vector<wstring>& folders, bool download, const CancelToken& cancel,
+         const std::function<void(const wstring&)>& log);
+}  // namespace denoiser
 
 // Start menu shortcuts, file and link associations, the Add/Remove Programs entry, rollback and uninstall.
 namespace integration {
@@ -99,7 +139,10 @@ std::vector<wstring> Register(const InstallLayout& layout, const wstring& versio
 // Switches back to the kept previous version, with the game files it reads; returns it. A refusal changes nothing.
 // The previous version back in place; the shortcuts that could not be written again, each "<file>: <error>", in
 // `failures` (the restore stands without them).
-wstring Rollback(const InstallLayout& layout, std::vector<wstring>* failures = nullptr);
+// `copy` gets the folder the saves and settings were copied to before going back (empty: there was nothing to copy).
+wstring Rollback(const InstallLayout& layout, std::vector<wstring>* failures = nullptr, wstring* copy = nullptr);
+// Removes the Start menu's and the desktop's shortcuts that lead into `root`; any other file there stays.
+void RemoveShortcuts(const wstring& startMenu, const wstring& desktopLink, const wstring& root);
 // Removes the program; saves, settings and caches stay unless asked.
 void Uninstall(const InstallLayout& layout, bool removeUserData);
 // The temporary copy's part of an uninstall: once Setup (process `setupProcess`) has ended, its copy in the install

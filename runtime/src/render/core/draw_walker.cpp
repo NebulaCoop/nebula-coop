@@ -10,14 +10,23 @@
 #include "galaxy/frame_timeline.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/loss_report.h"
+#include "galaxy/math/continuous_motion.h"
 #include "galaxy/platform_time.h"
 #include "galaxy/render/compose_rows_shape.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/rt/rt_active.h"
 #include "galaxy/render/scene_camera_shape.h"
 #include "render/core/compose_plan.h"
+#if defined(NEBULA_RT_HOST)
+#include "render/core/rt_records.h"
+#include "render/core/rt_stages.h"
+#endif
 #include "render/core/fade_stencil.h"
 #include "render/core/walk_plan.h"
+#include "render/core/shape_walk.h"
 #include "render/core/frame_plan.h"
+#include "render/core/traced_shapes.h"
+#include "render/core/material_block.h"
 #include "render/core/walk_plan_shape.h"
 
 #include <algorithm>
@@ -53,8 +62,12 @@ void note_program_drawn(std::uint64_t vertex, std::uint64_t pixel) {
 
 namespace galaxy::render {
 
+using core::game_lod_bias;
 using core::kRowsPerLight;
 using core::kRowsPerMatrix;
+using core::levels_are_the_picture;
+using core::sampler_generation_in;
+using core::take_made_levels;
 using core::ListData;
 using core::WalkTime;
 
@@ -63,6 +76,9 @@ namespace {
 // The state word's fields (nebula_model.h).
 constexpr bool state_stencil(std::uint32_t s) noexcept { return ((s >> 20u) & 3u) != 0u; }
 constexpr bool state_color_write(std::uint32_t s) noexcept { return (s & NEBULA_STATE_COLOR_WRITE) != 0u; }
+// The game's draw3D phase of the drop shadows' volumes (MotionSignal::ScenePhase_OpaBeforeVolumeShadow, DrawType_ShadowVolume).
+constexpr std::uint8_t kPhaseVolumes = 0u;
+constexpr std::uint8_t kPhaseFill = 6u;  // MotionSignal::ScenePhase_SilhouetteAndFillShadow (rt_glue.cpp kRtPhaseFill)
 
 
 // A material form's record (FRAME-MODEL 2.11): no rows of its own, the form's registered block by `slot`.
@@ -349,7 +365,7 @@ void RenderCore::release_compose_inputs(ListData& now) noexcept {
     }
 }
 
-void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& time) {
+bool RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& time) {
     const std::int64_t rows_start = galaxy::qpc_now();
     const NebulaFrameList& list = *now.list;
     if (!now.scanned) {
@@ -421,6 +437,22 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
     for (std::uint32_t c = 0; c < list.camera_count; ++c) {
         walk_camera_stretch_[c] = core::view_stretch(walk_cameras_[c]);
     }
+    const bool in_water = (list.flags & NEBULA_FRAME_CAMERA_IN_WATER) != 0u;
+    walk_.eye_water = {in_water, in_water};
+    for (std::uint32_t c = 0; c < list.camera_count; ++c) {
+        Affine34 world{};
+        if (list.cameras[c].role != NEBULA_CAMERA_SCENE || !affine_inverse(walk_cameras_[c], world)) {
+            continue;
+        }
+        // The camera's own cut (a turn or a jump past its limits): the new shot from its first picture on.
+        const bool cut = !between || now.cut || (c < now.camera_motion.size() && now.camera_motion[c].cut);
+        const bool was = cut ? in_water : (before->list->flags & NEBULA_FRAME_CAMERA_IN_WATER) != 0u;
+        const auto by_water = [](const NebulaFrameList& l) { return l.water_up[0] != 0.0f || l.water_up[1] != 0.0f || l.water_up[2] != 0.0f; };
+        const NebulaFrameList& wet = cut || by_water(list) ? list : *before->list;
+        walk_.eye_water = core::eye_water(was, in_water, wet.water_point, wet.water_up, {world[3], world[7], world[11]});
+        break;
+    }
+    walk_.eye_in_water = core::eye_in_water(walk_.eye_water, time.t, 0.0f);
 
     // Rows: each block's eye rows, its world rows where a program reads them, the light sets, then the instance rows
     // of instanced draws as the list holds them.
@@ -449,7 +481,24 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
     walk_rows_.resize(std::size_t{instances_first} * 4u + 4u);
     auto* rows = reinterpret_cast<float (*)[4]>(walk_rows_.data());
     UploadRing& matrix_ring = renderer_.matrix_ring();
-    const UploadRing::Allocation rows_at = matrix_ring.allocate(std::size_t{total} * 16u + 16u, 16u);
+    // The ring has no chunks (the compose pass writes into it, its rows indexed from its base): rows that fit neither the
+    // frame's segment nor its spill left miss this frame. Thrown, they stopped the renderer (TO-PEER 27/32); the frame's
+    // ask (render_core.cpp begin_walk_frame) makes the ring large enough before the frame whenever it can be made.
+    const std::size_t rows_bytes = std::size_t{total} * 16u + 16u;
+    const std::size_t instance_bytes = std::size_t{list.item_count} * 16u + 16u;
+    const auto missed = [&](std::size_t bytes) {
+        matrix_ring.require_frame_bytes(matrix_ring.bytes_per_frame() + bytes + instance_bytes);
+        if (matrix_rows_missed_++ < 5u) {
+            std::fprintf(stderr, "[render] the matrix ring had no room for a walk's %zu bytes (asked %zu, segment %zu, "
+                                 "spill left %zu): this frame draws nothing new, and the ring grows before the next\n",
+                         bytes, matrix_ring.requested(), matrix_ring.bytes_per_frame(), matrix_ring.spill_left());
+        }
+        return false;
+    };
+    const UploadRing::Allocation rows_at = matrix_ring.try_allocate(rows_bytes, 16u);
+    if (rows_at.cpu == nullptr) {
+        return missed(rows_bytes);
+    }
     const auto base = static_cast<std::uint32_t>((rows_at.gpu - matrix_ring.gpu_base()) / 16u);
 
     // The compose pass makes every block's rows (compose_rows.hlsl; the CPU makes none, R5.8). A walk whose renderer cannot
@@ -485,6 +534,17 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
         for (std::uint32_t l = 0; l < set.count; ++l) {
             const NebulaFrameLight* a = paired != nullptr && l < paired->count ? before->list->lights + paired->first + l : nullptr;
             light_rows_at(a, lights[l], motion, time.t, out + std::size_t{kRowsPerLight} * l);
+        }
+    }
+
+    // The tracer lights the scene by the game's lamps this walk (rt_takes_lamps): the raster's point lights (a set's light
+    // 4, and the ones from 8 on: program.hlsli's point light terms) are put out, so a lamp lights once, traced, shadowed.
+    if (rt_takes_lamps()) {
+        for (std::uint32_t s = 0; s < list.light_set_count; ++s) {
+            float (*out)[4] = rows + walk_light_rows_[s] + core::kLightSetHeaderRows;
+            for (std::uint32_t l = 4u; l < list.light_sets[s].count; l = l == 4u ? 8u : l + 1u) {
+                out[std::size_t{kRowsPerLight} * l][0] = out[std::size_t{kRowsPerLight} * l][1] = out[std::size_t{kRowsPerLight} * l][2] = 0.0f;
+            }
         }
     }
 
@@ -529,7 +589,10 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
 
     // The instance table: one entry per item, in draw order. An instanced draw's light base is its first instance's
     // row. Vulkan binds it at its offset, which must be a multiple of minStorageBufferOffsetAlignment (at most 256).
-    const UploadRing::Allocation instances = matrix_ring.allocate(std::size_t{list.item_count} * 16u + 16u, 256u);
+    const UploadRing::Allocation instances = matrix_ring.try_allocate(instance_bytes, 256u);
+    if (instances.cpu == nullptr) {
+        return missed(instance_bytes);
+    }
     walk_.instances = instances.gpu;
     {
         auto* out = reinterpret_cast<std::uint32_t*>(instances.cpu);
@@ -573,7 +636,34 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
                              input_bytes);
             }
         } else {
-            core::write_compose_cameras(now, walk_cameras_, reinterpret_cast<float (*)[4]>(cameras.cpu));
+            const float* sky_tilt = nullptr;
+#if defined(NEBULA_RT_HOST)
+            // The ray traced look: the sky the game draws (and with it the picture the rays read of it) turned as the
+            // stage's record turns its sky and its sun, where the game does not turn it so itself. The model's up is its
+            // first joint's; Original and Enhanced draw it as the game does.
+            float tilt[9];
+            if (rt_ready_ && rt::rt_active()) {
+                for (std::uint32_t b = 0; b < list.block_count && sky_tilt == nullptr; ++b) {
+                    const NebulaFrameBlock& block = list.blocks[b];
+                    if ((block.flags & NEBULA_BLOCK_AT_CAMERA) == 0u || block.joint_count == 0u || block.joints == nullptr) {
+                        continue;
+                    }
+                    if (const std::optional<core::RtStageRecord> record = core::rt_surfaces().stage(core::rt_stage_now())) {
+                        const float drawn_up[3] = {block.joints[0][1], block.joints[1][1], block.joints[2][1]};
+                        core::rt_sky_tilt(drawn_up, record->sky_up, tilt);
+                        sky_tilt = tilt;
+                        if (!sky_tilt_told_) {
+                            sky_tilt_told_ = true;
+                            std::fprintf(stderr, "[rt] the sky's up as drawn %.3f %.3f %.3f, as the table holds it %.3f %.3f %.3f\n",
+                                         static_cast<double>(drawn_up[0]), static_cast<double>(drawn_up[1]), static_cast<double>(drawn_up[2]),
+                                         static_cast<double>(record->sky_up[0]), static_cast<double>(record->sky_up[1]),
+                                         static_cast<double>(record->sky_up[2]));
+                        }
+                    }
+                }
+            }
+#endif
+            core::write_compose_cameras(now, walk_cameras_, reinterpret_cast<float (*)[4]>(cameras.cpu), sky_tilt);
             std::uint32_t inputs_at = now.compose_kept_row;
             if (!kept) {
                 std::memcpy(inputs.cpu, now.compose_inputs.data(), input_bytes);
@@ -645,6 +735,9 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
         walk_.same_list_ring = same_list;
         now.ring_address = vertices.gpu;
     }
+    walk_.same_list_shapes = same_list;
+    walk_.shapes_from_before = from_before;
+    walk_kept_shapes(now, before, time, any_placed);
     if (list.ring_index_count != 0u) {
         const std::size_t bytes = std::size_t{list.ring_index_count} * 4u;
         const UploadRing::Allocation indices = renderer_.index_ring().allocate(bytes, 4u);
@@ -652,15 +745,10 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
         walk_.ring_indices = indices.gpu;
     }
 
-    // Views: their projections at t (each value of the record between the two frames'), and where the projection was on
-    // the frame before.
+    // Views: their projections at t (A1.4, galaxy::math::view_lens_at: a perspective lens by its parameters, any other
+    // record each value on a line), and where the projection was on the frame before.
     walk_view_projections_.resize(list.view_count);
     walk_view_previous_.resize(list.view_count);
-    const auto lerp = [&time](float& at, float from, float to) {
-        if (std::isfinite(from) && std::isfinite(to)) {
-            at = from + (to - from) * time.t;
-        }
-    };
     // A placed view (above) moves by the newest pointer's distance from where the step saw it, in the view's own units
     // before its projection. The game's rules keep the step's place.
     bool pointer_moved = false;
@@ -675,14 +763,22 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
         const std::uint32_t pair = now.view_before.empty() ? NEBULA_NONE32 : now.view_before[v];
         const NebulaFrameView* other = pair != NEBULA_NONE32 ? &before->list->views[pair] : nullptr;
         if (between && other != nullptr && other->orthographic == view.orthographic && !now.cut) {
-            for (unsigned r = 0; r < 4u; ++r) {
-                for (unsigned c = 0; c < 4u; ++c) {
-                    lerp(at.matrix[r][c], other->projection[r][c], view.projection[r][c]);
-                }
-            }
-            lerp(at.near_z, other->near_z, view.near_z);
-            lerp(at.far_z, other->far_z, view.far_z);
-            lerp(at.fov_y, other->fov_y, view.fov_y);
+            galaxy::math::ViewLens from;
+            galaxy::math::ViewLens to;
+            std::memcpy(from.matrix, other->projection, sizeof(from.matrix));
+            std::memcpy(to.matrix, view.projection, sizeof(to.matrix));
+            from.near_z = other->near_z;
+            from.far_z = other->far_z;
+            from.fov_y = other->fov_y;
+            to.near_z = view.near_z;
+            to.far_z = view.far_z;
+            to.fov_y = view.fov_y;
+            galaxy::math::ViewLens lens;
+            galaxy::math::view_lens_at(from, to, time.t, lens);
+            std::memcpy(at.matrix, lens.matrix, sizeof(at.matrix));
+            at.near_z = lens.near_z;
+            at.far_z = lens.far_z;
+            at.fov_y = lens.fov_y;
         }
         if (walk_view_placed_[v] != 0u) {
             const NebulaFrameMove& move = list.moves[view.move - 1u];
@@ -696,10 +792,11 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
                     }
                 }
                 if (std::isfinite(by[0]) && std::isfinite(by[1]) && (by[0] != 0.0f || by[1] != 0.0f)) {
-                    // The view's space moved by `by`: projection times a translation.
-                    for (unsigned r = 0; r < 4u; ++r) {
-                        at.matrix[r][3] += at.matrix[r][0] * by[0] + at.matrix[r][1] * by[1];
-                    }
+                    // The view's space moved by `by` at each vertex in the move's weight (galaxy::math::move_projection): all
+                    // of it, or with NEBULA_MOVE_WEIGHTED (A2.6) a trail's head by its depth or a tether along its line.
+                    static constexpr float kWhole[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    galaxy::math::move_projection(at.matrix, by[0], by[1],
+                                                  (move.axes & NEBULA_MOVE_WEIGHTED) != 0u ? move.weight : kWhole);
                 }
                 pointer_moved = pointer_moved || source == 0u;
             }
@@ -752,10 +849,12 @@ void RenderCore::prepare_walk(ListData& now, ListData* before, const WalkTime& t
     walk_views_.assign(list.view_count, WalkView{});
     walk_constants_.assign(list.constants_count, core::StaticSlot{});
     walk_constants_known_.assign(list.constants_count, 0u);
+    rt_white_reset();
     walk_constants_static_.assign(list.constants_count, 0u);
     walk_material_at_.assign(list.constants_count, NEBULA_NONE32);
     walk_lerped_.clear();
     ++walk_view_stamp_;
+    return true;
 }
 
 const RenderCore::WalkView& RenderCore::walk_view(std::uint32_t index, const NebulaFramePass& pass) {
@@ -789,8 +888,34 @@ const RenderCore::WalkView& RenderCore::walk_view(std::uint32_t index, const Neb
     for (unsigned col = 0; col < 4u; ++col) {
         rows.projection[2][col] *= kFarEps;
     }
-    const float width = std::fabs(view.viewport[2]) * map.sx;
-    const float height = std::fabs(view.viewport[3]) * map.sy;
+    float width = std::fabs(view.viewport[2]) * map.sx;
+    float height = std::fabs(view.viewport[3]) * map.sy;
+    if (rt_sky_face_ >= 0 && view.orthographic == 0u) {
+        // A face of the tracer's sky picture (rt_sky_capture): the view's own depth terms (z' = P22 z + P23 at w = -z, the
+        // distance along -z), a square 90-degree frustum turned to the face (clip = P R x, R's rows the face's right, up
+        // and forward), its square of the picture.
+        const auto face = static_cast<unsigned>(rt_sky_face_);
+        const float* forward = kRtSkyFaces[face][0];
+        const float* up = kRtSkyFaces[face][1];
+        const float right[3] = {forward[1] * up[2] - forward[2] * up[1], forward[2] * up[0] - forward[0] * up[2],
+                                forward[0] * up[1] - forward[1] * up[0]};
+        const float depth_scale = -rows.projection[2][2], depth_offset = rows.projection[2][3];
+        std::memset(rows.projection, 0, sizeof(rows.projection));
+        for (unsigned k = 0; k < 3u; ++k) {
+            rows.projection[0][k] = right[k];
+            rows.projection[1][k] = up[k];
+            rows.projection[2][k] = depth_scale * forward[k];
+            rows.projection[3][k] = forward[k];
+        }
+        rows.projection[2][3] = depth_offset;
+        const auto size = static_cast<float>(kRtSkyFace);
+        const float x = static_cast<float>(face % 3u) * size, y = static_cast<float>(face / 3u) * size;
+        entry.viewport = gpu::ViewportRect{x, y, size, size, scaled.min_depth, scaled.max_depth};
+        entry.scissor = gpu::rect(static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), static_cast<std::int32_t>(x + size),
+                                  static_cast<std::int32_t>(y + size));
+        entry.empty = false;
+        width = height = size;
+    }
     float jitter_x = 0.0f, jitter_y = 0.0f;
     if (temporal_scene_ && pass.layer == NEBULA_LAYER_SCENE && view.orthographic == 0u && width > 0.0f && height > 0.0f) {
         jitter_x = 2.0f * scene_jitter_px_[0] / width;
@@ -853,7 +978,8 @@ const core::StaticSlot& RenderCore::walk_material(std::uint32_t index) {
         // A material form's record (FRAME-MODEL 2.11): the registered block as it is, an instance's block written once while
         // its values hold, or rows made for this walk.
         const NebulaFrameConstants* before = walk_material_before(index);
-        if (before == nullptr && !material_moves(constants)) {
+        const bool off = rt_draw_off(index) > 0.0f;  // its colours are this frame's own (core::slate_rows)
+        if (before == nullptr && !material_moves(constants) && !off) {
             slot = registries_.slot(constants.slot);
             walk_constants_static_[index] = 1u;
             return slot;
@@ -861,7 +987,7 @@ const core::StaticSlot& RenderCore::walk_material(std::uint32_t index) {
         const bool held = constants.instance != NEBULA_NONE32 && constants.ambient == NEBULA_NONE32 && constants.source_count == 0u &&
                           constants.camera == NEBULA_NONE32;
         const core::InstanceValues* values = held ? material_instances_.at(constants.instance, walk_.now->serial) : nullptr;
-        const bool still = held && (before == nullptr ||
+        const bool still = held && !off && (before == nullptr ||
                                     (before->instance == constants.instance && before->slot == constants.slot &&
                                      before->ambient == NEBULA_NONE32 && before->source_count == 0u &&
                                      material_instances_.at(before->instance, walk_.before->serial) == values));
@@ -888,6 +1014,9 @@ const core::StaticSlot& RenderCore::walk_material(std::uint32_t index) {
 
     walk_material_settle(index);
     const float* rows = walk_material_rows(index);
+    std::vector<float> lit;
+    rt_white_rows(index, rows, std::size_t{constants.vertex_rows} + constants.pixel_rows, lit);
+    rt_off_rows(index, rows, lit);
     std::memcpy(vertex.cpu, rows, vertex_bytes);
     std::memcpy(pixel.cpu, rows + std::size_t{constants.vertex_rows} * 4u, pixel_bytes);
     return slot;
@@ -1015,11 +1144,7 @@ void RenderCore::walk_material_settle(std::uint32_t index) {
             }
             const float* ma = &other->rows[row][0];
             const float* mb = &constants.rows[row][0];
-            bool spatial = false;
-            for (unsigned component = 0; component < 12u; ++component) {
-                spatial = spatial || ((component & 3u) != 3u && ma[component] != mb[component]);
-            }
-            tex_matrix_at(ma, mb, spatial, t, out + row * 4u);
+            tex_matrix_at(ma, mb, tex_matrix_spatial(ma, mb), t, out + row * 4u);
         }
         at = static_cast<std::uint32_t>(first);
     }
@@ -1077,17 +1202,47 @@ std::uint32_t RenderCore::merge_ring_run(std::uint32_t first, std::uint32_t end,
                    : !walk_same_material(next.constants, head.constants)) {
             break;
         }
+        // A drop shadow's volume the tracer draws, and water or glass whose colour it gave, are left out by themselves:
+        // they never ride in a run that is drawn.
+        if (rt_hides(next.slot) != rt_hides(head.slot) || rt_hides_clear(first + count) != rt_hides_clear(first) ||
+            rt_hides_site(first + count) != rt_hides_site(first)) {
+            break;
+        }
         index_count += next.count;
         ++count;
     }
     return count;
 }
 
+std::uint32_t RenderCore::drawn_picture(std::uint32_t texture) {
+    struct Host {
+        RenderCore& core;
+        [[nodiscard]] static bool traced() noexcept { return rt::rt_wanted(); }
+        [[nodiscard]] bool replaced(std::uint64_t name) const noexcept {
+            const std::uint64_t packs = core.texture_store_.texture_pack_replace_key();
+            return packs == TextureStore::kPackPending || (packs != 0u && core.texture_store_.texture_pack_replaces(name));
+        }
+        // Registered before the model that brought it was handed over, so the store knows its id (Registries::apply).
+        [[nodiscard]] std::uint32_t loaded(std::uint64_t picture) const {
+            const std::uint32_t copy = core.registries_.pictures().texture(picture);
+            return copy != 0u && core.texture_store_.handle(copy).resource != nullptr ? copy : 0u;
+        }
+    };
+    return core::drawn_picture(registries_.clean_pictures(), Host{*this}, texture);
+}
+
+std::uint64_t RenderCore::pictures_revision() noexcept {
+    registries_.clean_pictures().packs(texture_store_.texture_pack_replace_key());
+    return core::pictures_revision(texture_store_.revision(), registries_.clean_pictures().changes(), rt::rt_wanted());
+}
+
 void RenderCore::walk_tables(std::uint32_t id, gpu::Address& lists, std::uint32_t& first, std::uint32_t& targets) {
     core::TextureTable& table = registries_.table(id);
     table.last_frame = walk_.now->serial;
     table.retired = false;
-    const auto generation = renderer_.sampler_generation();
+    const bool traced = rt::rt_wanted();
+    const bool native_look = enhanced_lighting_ || traced;
+    const std::uint32_t generation = sampler_generation_in(renderer_.sampler_generation(), native_look, traced);
     // The targets' pictures stand until the next walk, a picture's view changed (a copy, a take, a target pass or the
     // scene published it in another image), a generated frame's copy was written or the generation moved (the null
     // slot): then the target slots are written again (core::TargetSlots).
@@ -1102,10 +1257,15 @@ void RenderCore::walk_tables(std::uint32_t id, gpu::Address& lists, std::uint32_
         RenderCore& core;
         [[nodiscard]] std::uint64_t walk() const noexcept { return core.walk_.serial; }
         [[nodiscard]] std::uint64_t state() const noexcept { return core.target_state_; }
-        [[nodiscard]] auto generation() const noexcept { return core.renderer_.sampler_generation(); }
-        [[nodiscard]] std::uint64_t revision() const noexcept { return core.texture_store_.revision(); }
+        bool native_look;
+        bool traced;
+        bool sky_only;  // samplers made for a sky's table are stale once another draw names it
+        [[nodiscard]] std::uint32_t generation() const noexcept {
+            return sampler_generation_in(core.renderer_.sampler_generation(), native_look, traced) << 1u | (sky_only ? 1u : 0u);
+        }
+        [[nodiscard]] std::uint64_t revision() const noexcept { return core.pictures_revision(); }
         [[nodiscard]] static bool is_target(std::uint32_t texture) noexcept { return TextureStore::is_target(texture); }
-        [[nodiscard]] TextureHandle handle(std::uint32_t texture) { return core.texture_store_.handle(texture); }
+        [[nodiscard]] TextureHandle handle(std::uint32_t texture) { return core.texture_store_.handle(core.drawn_picture(texture)); }
         [[nodiscard]] std::uint32_t texture_slot(const TextureHandle& handle) const noexcept {
             return core.renderer_.texture_slot(handle);
         }
@@ -1126,14 +1286,11 @@ void RenderCore::walk_tables(std::uint32_t id, gpu::Address& lists, std::uint32_
             mode.mag_linear = t.mag_linear != 0u;
             mode.mip = t.mip_filter;
             mode.anisotropy = t.anisotropy;
-            mode.lod_bias = t.lod_bias;
+            mode.lod_bias = game_lod_bias(t.lod_bias, native_look, levels_are_the_picture(handle, sky_only, traced));
             mode.min_lod = t.min_lod;
             mode.max_lod = t.max_lod;
-            // A draw keeps to the game's first level: the cook's generated levels are not the game's.
-            if (handle.generated_mips) {
-                mode.min_lod = 0.0f;
-                mode.max_lod = 0.0f;
-            }
+            // Original keeps to the game's first level; Enhanced and Ray Traced read the cook's levels too.
+            take_made_levels(mode, handle.generated_mips, native_look);
             const std::uint32_t slot = core.renderer_.sampler_slot(
                 make_sampler_key(mode, handle.mip_levels, handle.lod_shift, handle.lod_arbitrary, handle.authored_levels));
             const auto bias = sampler_frame_bias(mode, handle.lod_arbitrary, handle.authored_levels);
@@ -1150,7 +1307,7 @@ void RenderCore::walk_tables(std::uint32_t id, gpu::Address& lists, std::uint32_
             return chunk;
         }
     };
-    Host host{*this};
+    Host host{*this, native_look, traced, table.sky_only()};
     // The list lives as long as the table (core::TextureLists), written again only when a pair changed; a target is read
     // through the target slots of this state (FRAME-MODEL 2.10).
     if (!core::walk_list(table, host, texture_lists_, target_slots_, walk_handles_, walk_pairs_, targets)) {
@@ -1179,11 +1336,21 @@ void RenderCore::walk_bound_tables(std::uint32_t id, gpu::Table& textures, gpu::
     const auto entry_of = [&](std::uint32_t i) -> const NebulaFrameTexture& {
         return table.count == 0u ? none : table.list[std::min(i, table.count - 1u)];
     };
-    const bool stale = table.textures.ptr == 0u || table.textures_revision != texture_store_.revision();
-    const bool per_walk = table.has_target && (table.walk_stamp != walk_.serial || table.pictures_moved != pictures_moved_);
-    const auto generation = renderer_.sampler_generation();
-    const bool samplers_stale = table.samplers.ptr == 0u || table.samplers_generation != generation;
-    if (stale || per_walk || samplers_stale) {
+    const bool traced = rt::rt_wanted();
+    const bool native_look = enhanced_lighting_ || traced;
+    const bool sky_only = table.sky_only();
+    const core::BoundNow now{pictures_revision(),
+                             sampler_generation_in(renderer_.sampler_generation(), native_look, traced) << 1u | (sky_only ? 1u : 0u),
+                             walk_.serial, pictures_moved_ + generated_notes_, texture_store_.views_changed()};
+    const core::BoundNeed need = core::bound_need(table, table.textures.ptr != 0u, table.samplers.ptr != 0u, now);
+    // The tracer reads each map of the list by its slot in the array of every texture and its sampler's frame bias
+    // (rt_glue.cpp: table.list_pairs), so the list is walked too, as where the draws read that array.
+    if (rt::rt_wanted()) {
+        gpu::Address lists = 0u;
+        std::uint32_t list_first = 0u, list_targets = 0u;
+        walk_tables(id, lists, list_first, list_targets);
+    }
+    if (need.any()) {
         walk_handles_.assign(count, TextureHandle{});
         std::vector<TextureHandle>& handles = walk_handles_;
         bool has_target = false;
@@ -1197,29 +1364,24 @@ void RenderCore::walk_bound_tables(std::uint32_t id, gpu::Table& textures, gpu::
                 const std::uint64_t key = walk_.between && generated_written(texture) ? (kGeneratedPicture | texture) : texture;
                 (void)renderer_.target_picture(key, handles[i]);
             } else {
-                handles[i] = texture_store_.handle(texture);
+                handles[i] = texture_store_.handle(drawn_picture(texture));
             }
         }
-        table.has_target = has_target;
-        if (stale || has_target) {
-            if (has_target) {
-                // A target's picture changes from frame to frame: the table lives for this frame.
-                table.textures = renderer_.texture_table_for(handles.data(), count, texture_store_);
-                table.walk_stamp = walk_.serial;
-                table.pictures_moved = pictures_moved_;
-            } else {
-                table.textures = renderer_.persistent_texture_table(handles.data(), count, texture_store_, table.textures);
-            }
-            table.textures_revision = texture_store_.revision();
+        if (need.textures || has_target) {
+            // A target's picture changes from frame to frame: its table lives for this frame.
+            table.textures = has_target ? renderer_.texture_table_for(handles.data(), count, texture_store_)
+                                        : renderer_.persistent_texture_table(handles.data(), count, texture_store_, table.textures);
+            core::note_bound_textures(table, has_target, now);
         }
         // A sampler depends on its texture as well (levels, generated levels, a replacement's shift), so new textures
         // take new samplers: a painted replacement kept its original's single level before (N-1032).
-        if (stale || samplers_stale || has_target) {
+        if (need.textures || need.samplers || has_target) {
             std::vector<SamplerKey>& keys = walk_keys_;
             keys.assign(count, SamplerKey{});
             table.map_bias = 0u;
             for (std::uint32_t i = 0; i < count; ++i) {
                 const NebulaFrameTexture& t = entry_of(i);
+                const TextureHandle& handle = handles[i];
                 TextureSampler mode;
                 mode.wrap_s = static_cast<TexWrap>(t.wrap_s);
                 mode.wrap_t = static_cast<TexWrap>(t.wrap_t);
@@ -1227,29 +1389,25 @@ void RenderCore::walk_bound_tables(std::uint32_t id, gpu::Table& textures, gpu::
                 mode.mag_linear = t.mag_linear != 0u;
                 mode.mip = t.mip_filter;
                 mode.anisotropy = t.anisotropy;
-                mode.lod_bias = t.lod_bias;
+                mode.lod_bias = game_lod_bias(t.lod_bias, native_look, levels_are_the_picture(handle, sky_only, traced));
                 mode.min_lod = t.min_lod;
                 mode.max_lod = t.max_lod;
-                const TextureHandle& handle = handles[i];
-                // A draw keeps to the game's first level: the cook's generated levels are not the game's.
-                if (handle.generated_mips) {
-                    mode.min_lod = 0.0f;
-                    mode.max_lod = 0.0f;
-                }
+                // Original keeps to the game's first level; Enhanced and Ray Traced read the cook's levels too.
+                take_made_levels(mode, handle.generated_mips, native_look);
                 keys[i] = make_sampler_key(mode, handle.mip_levels, handle.lod_shift, handle.lod_arbitrary,
                                            handle.authored_levels);
                 table.map_bias |= static_cast<std::uint32_t>(
                     sampler_frame_bias(mode, handle.lod_arbitrary, handle.authored_levels)) << (2u * i);
             }
             table.samplers = renderer_.sampler_table_for(keys.data(), count);
-            table.samplers_generation = generation;
+            core::note_bound_samplers(table, now);
         }
-    } else if (table.touched_walk != walk_.serial) {
+    } else if (table.bound.touched_walk != walk_.serial) {
         // The table stands as it was built: its textures are named again all the same (the budget evicts the unnamed ones). Once
         // a walk is enough (the store counts frames), and this runs for every draw that binds the table.
-        table.touched_walk = walk_.serial;
+        table.bound.touched_walk = walk_.serial;
         for (std::uint32_t i = 0; i < count; ++i) {
-            texture_store_.touch(entry_of(i).texture);
+            texture_store_.touch(drawn_picture(entry_of(i).texture));
         }
     }
     textures = table.textures;
@@ -1347,6 +1505,10 @@ bool RenderCore::item_culled(const NebulaFrameItem& item, const NebulaFramePass&
 // orthographic view, the eye inside its bound) is drawn at every level but the last.
 unsigned RenderCore::far_fade(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
                               const core::GpuMesh* mesh, const WalkView& view) const noexcept {
+    // A solid the game fades: its own share, whatever the detail level.
+    if ((item.flags & NEBULA_ITEM_FADE) != 0u) {
+        return core::game_fade(item.flags);
+    }
     if (!(detail_eased_ > 0.0f)) {
         return kFadeSteps;
     }
@@ -1375,117 +1537,83 @@ unsigned RenderCore::far_fade(const NebulaFrameItem& item, const NebulaFramePass
     return fade(2.0f * radius * view.pixel_scale / nearest);
 }
 
-// A curved mesh's refined triangles by how far its plain triangles stand off the round shape in pixels: its largest plain
-// bow (the cook's, model units) scaled as its place scales it (its bound's radius over its box's half diagonal), over the
-// depth of its bound's nearest point, against the eased level's thresholds (eased_detail_share: none under the level's
-// pixels, all from twice them, a cross-fade between). Level 0 refines every mesh; the last refines none. A mesh of an
-// older cook (no bow) or one the walk cannot size (no bound, an orthographic view, the eye inside its bound) is refined at
-// every level but the last; one shrunk to nothing is sized as the smallest.
-unsigned RenderCore::refine_fade(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
-                                 const core::GpuMesh& mesh, const WalkView& view) const noexcept {
-    if (!(detail_eased_ > 0.0f)) {
-        return kFadeSteps;
-    }
-    const auto fade = [this](float bow) { return detail_fade(eased_detail_share(kDetailRefinePixels, bow, detail_eased_)); };
-    constexpr float kUnsized = std::numeric_limits<float>::infinity();
-    const std::array<float, 4>* bound =
-        view.pixel_scale > 0.0f && mesh.refined_bow > 0.0f ? cull_bound(item, pass, state, &mesh) : nullptr;
-    if (bound == nullptr) {
-        return fade(kUnsized);
-    }
-    float half_diagonal = 0.0f;
-    for (unsigned c = 0; c < 3u; ++c) {
-        const float d = (mesh.max[c] - mesh.min[c]) * 0.5f;
-        half_diagonal += d * d;
-    }
-    half_diagonal = std::sqrt(half_diagonal);
-    const std::uint32_t camera = walk_.now->list->blocks[item.block].camera;
-    const float* rows = walk_cameras_[camera].data();
-    const float depth = -(rows[11] + rows[8] * (*bound)[0] + rows[9] * (*bound)[1] + rows[10] * (*bound)[2]);
-    const float radius = (*bound)[3] * walk_camera_stretch_[camera];
-    const float nearest = depth - radius;
-    const float scale = half_diagonal > 0.0f ? radius / half_diagonal : 0.0f;
-    if (!(nearest > 0.0f) || !std::isfinite(nearest) || !std::isfinite(scale)) {
-        return fade(kUnsized);
-    }
-    if (!(scale > 0.0f)) {
-        return fade(0.0f);  // shrunk to nothing (a model scaled to 0): as the smallest, so its last sizes do not switch it
-    }
-    return fade(mesh.refined_bow * scale * view.pixel_scale / nearest);
-}
-
-// The pipeline a fading draw takes: the game's with its stencil a test of the dither's steps (core::stencil_state). It is
+// The pipeline a fading draw takes: the game's with its stencil a test of the stipple's steps (core::stencil_state). It is
 // registered once and made as any pipeline is (Pipelines::get: null until made).
 gpu::Pipeline* RenderCore::fade_pipeline(std::uint32_t id, const core::PipelineEntry& entry, unsigned variant, std::uint8_t aux,
-                                         bool above) {
-    auto [it, added] = fade_ids_.try_emplace(id << 1u | (above ? 1u : 0u), NEBULA_NONE32);
+                                         bool parked) {
+    auto [it, added] = fade_ids_.try_emplace(id << 1u | (parked ? 1u : 0u), NEBULA_NONE32);
     if (added) {
         NebulaPipelineDesc desc = entry.desc;
-        desc.state = (desc.state & ~core::kStateRendererBits) | (above ? core::kStateFadeAbove : core::kStateFadeBelow);
+        desc.state = (desc.state & ~core::kStateRendererBits) | (parked ? core::kStateFadeParked : core::kStateFadeBelow);
         it->second = registries_.pipeline_register(desc, entry.inputs.data());
     }
     if (it->second >= registries_.pipeline_count()) {
         return nullptr;  // registered this list: the next takes it
     }
-    return pipelines_.get(it->second, registries_.pipeline(it->second), variant, aux);
+    return pipelines_.get(it->second, registries_.pipeline(it->second), variant, aux, true);
 }
 
-void RenderCore::ask_fade_forms(std::uint32_t id, const core::PipelineEntry& entry, bool both) {
-    const std::uint8_t want = both ? 3u : 1u;
+void RenderCore::ask_fade_forms(std::uint32_t id, const core::PipelineEntry& entry, bool parked) {
+    const std::uint8_t want = parked ? 3u : 1u;
     if (id < fade_asked_.size() && (fade_asked_[id] & want) == want) {
         return;
     }
     if (id >= fade_asked_.size()) {
         fade_asked_.resize(std::size_t{id} + 1u, 0u);
     }
-    for (unsigned side = 0; side < (both ? 2u : 1u); ++side) {
-        auto [it, added] = fade_ids_.try_emplace(id << 1u | side, NEBULA_NONE32);
+    for (unsigned form = 0; form < (parked ? 2u : 1u); ++form) {
+        auto [it, added] = fade_ids_.try_emplace(id << 1u | form, NEBULA_NONE32);
         if (added) {
             NebulaPipelineDesc desc = entry.desc;
-            desc.state = (desc.state & ~core::kStateRendererBits) | (side != 0u ? core::kStateFadeAbove : core::kStateFadeBelow);
+            desc.state = (desc.state & ~core::kStateRendererBits) | (form != 0u ? core::kStateFadeParked : core::kStateFadeBelow);
             it->second = registries_.pipeline_register(desc, entry.inputs.data());
         }
     }
-    for (unsigned b = 0; b < 5u; ++b) {
-        std::uint32_t& pattern = pattern_ids_[b];
-        if (pattern == NEBULA_NONE32) {
-            NebulaPipelineDesc desc{};
-            desc.vertex = NEBULA_PROGRAM_SITE | static_cast<std::uint64_t>(NEBULA_SHADER_FADE_PATTERN) << 1u;
-            desc.pixel = desc.vertex;
-            desc.state = core::kStatePatternWrite | (b < 4u ? b << core::kStatePatternShift : core::kStateFadeBelow);
-            pattern = registries_.pipeline_register(desc, nullptr);
-        }
+    for (unsigned form = 0; form < kPatternForms; ++form) {
+        (void)pattern_id(form);
     }
     fade_asked_[id] |= want;
 }
 
+// The pattern's own pipelines: 0 to 3 the writes of a step bit each, 4 the erase, 5 the erase beside the parked mark.
+std::uint32_t RenderCore::pattern_id(unsigned form) {
+    std::uint32_t& id = pattern_ids_[form];
+    if (id == NEBULA_NONE32) {
+        NebulaPipelineDesc desc{};
+        desc.vertex = NEBULA_PROGRAM_SITE | static_cast<std::uint64_t>(NEBULA_SHADER_FADE_PATTERN) << 1u;
+        desc.pixel = desc.vertex;
+        desc.state = form < 4u    ? core::kStatePatternWrite | form << core::kStatePatternShift
+                     : form == 4u ? core::kStatePatternErase
+                                  : core::kStatePatternEraseParked;
+        id = registries_.pipeline_register(desc, nullptr);
+    }
+    return id;
+}
+
+// The pattern's pipelines in the pass form `aux`, each one not made yet asked of the workers; false until all are made.
+bool RenderCore::pattern_made(std::uint8_t aux, std::array<gpu::Pipeline*, kPatternForms>& made) {
+    bool all = true;
+    for (unsigned form = 0; form < kPatternForms; ++form) {
+        const std::uint32_t id = pattern_id(form);
+        // One registered this list: the next takes it.
+        made[form] = id < registries_.pipeline_count() ? pipelines_.get(id, registries_.pipeline(id), renderer_.scene_variant(), aux, true) : nullptr;
+        all = all && made[form] != nullptr;
+    }
+    return all;
+}
+
 // The pattern's four writes (one bit of the steps each: the pixels whose step has it) and its erase (the steps set to 0 again,
-// every pixel), each a triangle over the whole target that writes only the stencil's high bits. All five pipelines are made
+// every pixel), each a triangle over the whole target that writes only the stencil's high bits. All its pipelines are made
 // before any is drawn, so steps written are always erased again: outside a pass's fading draws the high bits are 0.
 template <class Draws>
-bool RenderCore::fade_pattern(Draws& encoder, bool erase, std::uint8_t aux) {
-    gpu::Pipeline* made[5]{};
-    for (unsigned b = 0; b < 5u; ++b) {
-        std::uint32_t& id = pattern_ids_[b];
-        const std::uint32_t state = core::kStatePatternWrite | (b < 4u ? b << core::kStatePatternShift : core::kStateFadeBelow);
-        if (id == NEBULA_NONE32) {
-            NebulaPipelineDesc desc{};
-            desc.vertex = NEBULA_PROGRAM_SITE | static_cast<std::uint64_t>(NEBULA_SHADER_FADE_PATTERN) << 1u;
-            desc.pixel = desc.vertex;
-            desc.state = state;
-            id = registries_.pipeline_register(desc, nullptr);
-        }
-        if (id >= registries_.pipeline_count()) {
-            return false;  // registered this list: the next takes it
-        }
-        made[b] = pipelines_.get(id, registries_.pipeline(id), renderer_.scene_variant(), aux);
-        if (made[b] == nullptr) {
-            return false;
-        }
+bool RenderCore::fade_pattern(Draws& encoder, bool erase, bool parked, std::uint8_t aux) {
+    std::array<gpu::Pipeline*, kPatternForms> made{};
+    if (!pattern_made(aux, made)) {
+        return false;
     }
     const FrameMap& map = renderer_.frame_map();
     const gpu::ViewportRect whole{0.0f, 0.0f, static_cast<float>(map.width), static_cast<float>(map.height), 0.0f, 1.0f};
-    const unsigned first = erase ? 4u : 0u, last = erase ? 5u : 4u;
+    const unsigned first = erase ? (parked ? 5u : 4u) : 0u, last = erase ? first + 1u : core::pattern_writes(parked);
     for (unsigned b = first; b < last; ++b) {
         if (count_draws_) [[unlikely]] {
             ++draw_counts_.fade_patterns;
@@ -1494,7 +1622,8 @@ bool RenderCore::fade_pattern(Draws& encoder, bool erase, std::uint8_t aux) {
         encoder.set_pipeline(made[b]);
         encoder.set_stencil_reference(erase ? 0u : core::kPatternReference);
         gpu::DrawRoot root;
-        root.flags = erase ? 1u << 10u : b << 8u;
+        // The bit, and the frame's shift of the blue-noise tile (core::fade_shift): every write of a pass the same.
+        root.flags = erase ? 1u << 10u : core::pattern_step_bit(b, parked) << 8u | core::fade_shift(frame_index_) << 12u;
         encoder.set_root(root);
         encoder.set_scissor(gpu::rect(0, 0, static_cast<std::int32_t>(map.width), static_cast<std::int32_t>(map.height)));
         encoder.set_viewport(whole);
@@ -1598,6 +1727,9 @@ core::ReplayKey RenderCore::replay_key() {
     key.flags |= renderer_.bindless() ? 32u : 0u;
 #endif
     key.detail = detail_eased_;
+    key.flags |= rt_sky_walk_ ? 256u : 0u;
+    key.flags |= rt_early_drawn_ ? 512u : 0u;
+    key.rt = rt_replay_state() << 1u | (traced_picture_ ? 1u : 0u);
     return key;
 }
 
@@ -1629,6 +1761,8 @@ void RenderCore::replay_pass(core::PassReplay& replay, const NebulaFramePass& pa
         gpu::Address ring_vertices() const noexcept { return core.walk_.ring_vertices; }
         gpu::Address ring_before(std::uint32_t item, gpu::Address own) const noexcept { return core.ring_item_before(item, own); }
         gpu::Address ring_indices() const noexcept { return core.walk_.ring_indices; }
+        gpu::Address shape_positions(std::uint32_t item) const { return core.shape_positions(item); }
+        gpu::Address shape_before(std::uint32_t item) const { return core.shape_before(item); }
         gpu::Address zero(std::uint32_t bytes) { return core.renderer_.zero_stream(bytes); }
         const core::ReplayTable& table(std::uint32_t slot) const noexcept { return core.replay_tables_[slot]; }
     };
@@ -1922,13 +2056,22 @@ void RenderCore::walk_draw_pass(const NebulaFramePass& pass) {
             (pass.layer == NEBULA_LAYER_TARGET ? draw_counts_.asked_target : draw_counts_.asked_scene) += tris;
         }
     }
-    const unsigned workers = recording_workers(pass);
+    // The pass at whose draw the clear layer's colour is drawn over the scene (rt_clear_over) makes its draws at once, in
+    // the walk's order with that draw: neither recorded nor replayed.
+    const bool clear_over = rt_clear_over_in(pass);
+    const unsigned workers = clear_over ? 0u : recording_workers(pass);
+    rt_count_overlay_pass(pass, 9u);
     // G2.8: a list's later pictures replay what its first in-between picture recorded of a pass, with their own addresses.
-    if (replay_walk_ != ReplayWalk::None) {
+    if (clear_over && replay_walk_ != ReplayWalk::None) {
+        if (const auto index = static_cast<std::uint32_t>(&pass - walk_.now->list->passes); index < replays_.size()) {
+            replays_[index].held = false;
+        }
+    } else if (replay_walk_ != ReplayWalk::None) {
         const auto index = static_cast<std::uint32_t>(&pass - walk_.now->list->passes);
         core::PassReplay& replay = replays_[index];
         if (replay_walk_ == ReplayWalk::Replay) {
             if (replay.held && replay.key == replay_key()) {
+                rt_count_overlay_pass(pass, 0u);
                 replay_pass(replay, pass, workers);
                 if (::galaxy::diagnosing(::galaxy::kDiagnoseReplayCheck)) [[unlikely]] {
                     check_replay(replay, pass, workers);
@@ -1946,6 +2089,7 @@ void RenderCore::walk_draw_pass(const NebulaFramePass& pass) {
             replay_table_slots_.clear();
             replay.ops.begin(workers != 0u ? std::max(kRecordMinChunkDraws, pass.item_count / (workers * 2u)) : ~0u);
             ReplayDraws draws(replay, renderer_, replay_table_slots_);
+            rt_count_overlay_pass(pass, 1u);
             walk_draw_items(pass, draws);
             replay.ops.finish();
             replay.held = draws.complete();
@@ -1955,10 +2099,12 @@ void RenderCore::walk_draw_pass(const NebulaFramePass& pass) {
         }
     }
     if (workers == 0u) {
+        rt_count_overlay_pass(pass, 2u);
         DirectDraws draws(renderer_.encoder(), renderer_);
         walk_draw_items(pass, draws);
         return;
     }
+    rt_count_overlay_pass(pass, 3u);
     // A big pass is resolved here as ever, in order; its encoder calls are recorded and replayed afterwards.
     draw_counts_.recorded_passes += count_draws_ ? 1u : 0u;
     draw_record_.begin(std::max(kRecordMinChunkDraws, pass.item_count / (workers * 2u)));
@@ -1974,25 +2120,65 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
     encoder.set_rows(walk_.rows_address, walk_.instances);
     const unsigned target_variant = renderer_.scene_variant();
     const bool scene_layer = pass.layer == NEBULA_LAYER_SCENE;
+    // The scene's own picture (not a picture drawn into a texture, not the sky picture): where the clear layer's colour is.
+    const bool scene_picture = scene_layer && pass.target == 0u && !rt_sky_walk_;
     const bool layer_window = renderer_.layer_window();
     const bool one_pass = renderer_.motion_pass_only();
     const bool collect_ao = collect_ao_objects_ && scene_layer;
-    bool pattern_live = false;    // G10.15: the dither's steps stand in the stencil (fade_pattern)
+    bool pattern_live = false;    // G10.15: the stipple's steps stand in the stencil (fade_pattern)
+    bool pattern_parked = false;  // ... as half steps, beside the traced fill's parked mark (kStateFadeParked)
     std::uint8_t pattern_aux = 0u;  // the pass form they were written in, the erase's at the walk's end
-    // The planner's order of the pass's items (frame_plan.h): the list's, or a sort run's at this picture's camera.
-    const auto pass_index = static_cast<std::uint32_t>(&pass - list.passes);
+    // The player's draws: his fading forms are asked for at his first whole draw, so they stand before the camera nears him.
+    const bool player_here = scene_picture && rt_zeroes_in(pass);
+    // The planner's order of the pass's items (frame_plan.h): the list's, or a sort run's at this picture's camera. The sky
+    // picture draws a copy of a scene pass in the target layer (rt_sky_capture): the list's pass is the one it names.
+    const auto pass_index = rt_sky_walk_ ? rt_sky_pass_ : static_cast<std::uint32_t>(&pass - list.passes);
     core::ordered_ranges(
         list, pass_index,
         [this](std::uint32_t camera) -> const float* {
             return walk_.between && camera < walk_cameras_.size() ? walk_cameras_[camera].data() : nullptr;
         },
         walk_ranges_, walk_order_);
+    // The tracer reads the raster's visibility buffer (vis_scene): the scene picture's motion draws write the word too
+    // (aux 5; 6 for the draws that leave the motion), each naming its frame list item (program.hlsli NATIVE_VIS_WORD).
+    const bool vis_picture = scene_picture && motion_scene_ && renderer_.vis_scene();
     for (const core::ItemRange& range : walk_ranges_) {
         const std::uint32_t end = range.end;
         for (std::uint32_t i = range.first; i < end;) {
+            // The clear layer's first interface (rt_water_vis): its draws alone, whatever else holds them back.
+            if (rt_water_vis_walk_ && !rt_water_vis_item(i)) {
+                ++i;
+                continue;
+            }
+            // An overlay held back until the clear layer's colour is drawn (rt_holds_overlay); in that walk, it alone.
+            // The game's fill: drawn at its place too, by the form that parks the stencil's bit (rt_fill_pipeline).
+            const bool fill = scene_picture && !rt_zero_walk_ && rt_fills(i);
+            if (scene_picture && (rt_zero_walk_ ? !rt_zeroes_stencil(i)
+                                                : rt_holds_overlay(i) != rt_overlay_walk_ && !(fill && !rt_overlay_walk_))) {
+                ++i;
+                continue;
+            }
+            // A code-drawn stand-in the traced picture replaces (rt_hides_site), in whichever layer it is drawn.
+            if (rt_hides_site(i)) {
+                ++i;
+                continue;
+            }
+            // A whole solid the game draws after the tracer's point stands in the depth already (rt_draw_early): there, and there alone.
+            if (scene_picture && (rt_early_walk_ ? !rt_early_item(i) : rt_early_drawn_ && rt_early_item(i))) {
+                ++i;
+                continue;
+            }
             const NebulaFrameItem& item = list.items[i];
+            if (!core::item_in_picture(item, traced_picture_)) {
+                ++i;
+                continue;
+            }
             const bool ring = (item.flags & NEBULA_ITEM_RING) != 0u;
             const bool instanced = (item.flags & NEBULA_ITEM_INSTANCES) != 0u;
+            if (rt_water_vis_walk_ && instanced) {
+                ++i;  // its instances are rows, not items: it names none, so its depth would hide what is behind it
+                continue;
+            }
             const core::GpuMesh* mesh = ring || instanced ? nullptr : &registries_.mesh(item.mesh);
             const core::PipelineEntry& entry = registries_.pipeline(item.pipeline);
             const std::uint32_t state = entry.desc.state;
@@ -2003,6 +2189,42 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                 if constexpr (Draws::kReplay) {
                     encoder.occluder(item.block, item.mesh);
                 }
+            }
+            // A drop shadow's stencil volume whose shadow the tracer draws (rt_drops) is left out, in the game's volume
+            // phase alone: the player's mark where a surface hides him (DrawType_PlayerSilhouette, the phase after) writes
+            // the same stencil, and left out with the volumes it took his shape from the fill. A lamp beam's draws are left
+            // out where the tracer lights by the beam (rt_light_volumes): its colour draw and the volume's marks with it.
+            // Its colour draw clears the marks it reads (IF_SET, ZERO); left out alone, the marks stood in the stencil
+            // and every later draw that reads it (the player's silhouette, a fill) took the beam's shape (C5).
+            if (scene_layer && state_stencil(state) &&
+                (rt_hides_light(item.slot) || (!state_color_write(state) && pass.phase == kPhaseVolumes && rt_hides(item.slot)))) {
+                ++i;
+                continue;
+            }
+            // Water or glass whose colour the tracer gave (rt_clear.hlsl) is left out; at the first, that colour is drawn
+            // over the scene (the pass is walked with its draws made at once: walk_draw_pass).
+            if (scene_picture && !rt_water_vis_walk_ && rt_hides_clear(i)) {
+                if (pattern_live && rt_clear_over_in(pass)) {  // what is held is drawn there, with steps of its own
+                    pattern_live = !fade_pattern(encoder, true, pattern_parked, pattern_aux);
+                }
+                rt_clear_over_at(i);
+                ++i;
+                continue;
+            }
+            // An overlay the game draws over the clear layer (rt_lays_clear): that layer's colour first.
+            if (scene_picture && !rt_water_vis_walk_) {
+                rt_count_overlay(i);
+            }
+            if (scene_picture && !rt_water_vis_walk_ && rt_lays_clear(i)) {
+                if (pattern_live && rt_clear_over_in(pass)) {
+                    pattern_live = !fade_pattern(encoder, true, pattern_parked, pattern_aux);
+                }
+                rt_clear_over_at(i);
+            }
+            // The tracer's sky picture: the sky's items alone (rt_sky_capture).
+            if (rt_sky_walk_ && !core::item_draws_sky_picture(item)) {
+                ++i;
+                continue;
             }
             const WalkView& view = walk_view(item.view, pass);
             // A recorded pass leaves out only what every picture of the pair would (item_culled_pair).
@@ -2033,10 +2255,71 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
             if (scene_layer && motion_scene_ && one_pass && aux != 1u) {
                 aux = 4u;
             }
+            if (vis_picture) {
+                aux = static_cast<std::uint8_t>(aux_with_vis(aux));  // the motion draws write the word, 4's bind it
+            }
+            if (rt_water_vis_walk_) {
+                aux = static_cast<std::uint8_t>(kAuxFirstInterface);  // the word alone, over the first interface's depth
+            }
             if (::galaxy::diagnosing(::galaxy::kDiagnoseProgramsDrawn)) [[unlikely]] {
                 note_program_drawn(entry.desc.vertex, entry.desc.pixel);
             }
-            gpu::Pipeline* pipeline = pipelines_.get(item.pipeline, entry, target_variant, aux);
+            // A blended code-drawn surface the tracer shades (a flag, a vine, a normal-mapped object) is drawn as a solid,
+            // its visibility word with it; as the game draws it until that form is made.
+            gpu::Pipeline* pipeline = nullptr;
+            if (vis_picture && !rt_zero_walk_ && !rt_water_vis_walk_ && !fill && rt_solid_site(i)) {
+                const std::uint8_t solid_aux = static_cast<std::uint8_t>(aux_with_vis(core::scene_aux(core::rt_solid_state(state), false)));
+                pipeline = rt_solid_pipeline(item.pipeline, entry, target_variant, solid_aux);
+                aux = pipeline != nullptr ? solid_aux : aux;
+            }
+            if (pipeline == nullptr) {
+                // A fur shell held over the traced picture multiplies it (rt_fur_pipeline): its own blend would lay the
+                // game's light over the light the tracer gave the skin.
+                const RtFurForm fur = rt_overlay_walk_ && !rt_zero_walk_ && !fill
+                                          ? rt_fur_pipeline(item.pipeline, entry, target_variant, aux)
+                                          : RtFurForm{};
+                if (fur.shell && fur.pipeline == nullptr) {
+                    ++i;  // its form is not made yet: the lit skin shows alone
+                    continue;
+                }
+                pipeline = fur.shell      ? fur.pipeline
+                           : rt_zero_walk_ ? rt_zero_pipeline(item.pipeline, entry, target_variant, aux)
+                           : fill          ? rt_fill_pipeline(item.pipeline, entry, target_variant, aux)
+                                           : pipelines_.get(item.pipeline, entry, target_variant, aux, rt_water_vis_walk_);
+            }
+            if (pipeline == nullptr && aux_vis(aux) && !rt_zero_walk_ && !fill) {
+                // Its visibility form not made yet (ray tracing just turned on in play): its motion form, the word left as
+                // cleared there (no item: the tracer keeps the frame's own light on those pixels). Without a temporal
+                // upscaler the motion forms were never made: the colour alone, which is made for every scene. Neither is
+                // asked for: the visibility form is on its way.
+                const auto motion_form = static_cast<std::uint8_t>(aux == 5u ? 1u : 4u);
+                pipeline = pipelines_.made(item.pipeline, target_variant, motion_form);
+                if (pipeline != nullptr) {
+                    aux = motion_form;
+                } else if (!one_pass && (pipeline = pipelines_.made(item.pipeline, target_variant, 0u)) != nullptr) {
+                    aux = 0u;
+                }
+                if constexpr (Draws::kReplay) {
+                    encoder.lacks();  // a later picture of the list may have the visibility form: it walks the pass
+                }
+            }
+            // The fill by one of its parked forms takes the parked bit as its stencil reference. Before its forms are
+            // made (its first frames) it is the game's own pipeline, which holds its own reference: Vulkan refuses a
+            // reference set for it (VUID-vkCmdDrawIndexed-None-08608, four at each boot's title).
+            const bool fill_parked = fill && pipeline != nullptr && pipeline != pipelines_.get(item.pipeline, entry, target_variant, aux);
+            if (pipeline == nullptr && fill && rt_overlay_walk_) {
+                ++i;  // not parked at its place: drawn there as the game's
+                continue;
+            }
+            if (pipeline == nullptr && rt_water_vis_walk_) {
+                ++i;  // no visibility form (a mod's program without one) or not made yet: the tracer finds it by a ray
+                continue;
+            }
+            if (pipeline == nullptr && rt_zero_walk_) {
+                rt_zero_lacking_ = true;  // the tracer's own draw, not one the game asked for: no loss; the fill waits
+                ++i;
+                continue;
+            }
             if (pipeline == nullptr) {  // refused, or not made yet (Pipelines::missing): this picture lacks the draw
                 galaxy::loss::note(galaxy::loss::Kind::DrawNoPipeline);
                 ++stat_draws_no_pipeline_;
@@ -2047,21 +2330,36 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                 continue;
             }
             // G10.15: far scenery at its share of the eased detail level (far_fade): whole, through its pipeline's fading
-            // form on the dither's steps, or left out. A fading form not made yet: drawn whole from half its share, else
+            // form on the stipple's steps, or left out. A fading form not made yet: drawn whole from half its share, else
             // left out (a recorded pass is not held then: a later picture walks it).
-            const bool far_item = (item.flags & NEBULA_ITEM_FAR) != 0u;
+            const bool far_item = (item.flags & (NEBULA_ITEM_FAR | NEBULA_ITEM_FADE)) != 0u;
             unsigned fade = kFadeSteps;
             bool fade_unmade = false;  // drawn whole or left out because a fading form is not made yet
+            if (player_here && !rt_zero_walk_ && !state_stencil(state) && rt_zeroes_stencil(i)) {
+                ask_fade_forms(item.pipeline, entry, true);
+                std::array<gpu::Pipeline*, kPatternForms> made{};
+                (void)fade_pipeline(item.pipeline, entry, target_variant, aux, rt_stencil_parked_);
+                (void)pattern_made(aux, made);
+            }
             if (far_item) {
                 if (!state_stencil(state)) {
-                    ask_fade_forms(item.pipeline, entry, false);
+                    ask_fade_forms(item.pipeline, entry, rt_stencil_parked_);
                 }
                 fade = far_fade(item, pass, state, mesh, view);
+                if ((rt_water_vis_walk_ || rt_zero_walk_) && fade != 0u) {
+                    // Whole where seen: the first interface's depth has no stencil for the stipple, and the fill's mark goes
+                    // wherever the player stands, or the ground between his pixels would be darkened.
+                    fade = kFadeSteps;
+                }
                 if (fade != 0u && fade != kFadeSteps) {
                     // A draw of the game's stencil has no fading form (its stencil is its own): whole or left out.
+                    const bool parked = rt_stencil_parked_;  // the top step bit holds the fill's mark: eighths under it
                     gpu::Pipeline* const fading =
-                        state_stencil(state) ? nullptr : fade_pipeline(item.pipeline, entry, target_variant, aux);
-                    if (fading == nullptr || (!pattern_live && !fade_pattern(encoder, false, aux))) {
+                        state_stencil(state) ? nullptr : fade_pipeline(item.pipeline, entry, target_variant, aux, parked);
+                    if (pattern_live && pattern_parked != parked) {
+                        pattern_live = !fade_pattern(encoder, true, pattern_parked, aux);
+                    }
+                    if (fading == nullptr || (!pattern_live && !fade_pattern(encoder, false, parked, aux))) {
                         if (!state_stencil(state)) {
                             if (count_draws_) [[unlikely]] {
                                 ++draw_counts_.fade_unmade;
@@ -2074,6 +2372,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                         fade_unmade = true;
                     } else {
                         pattern_live = true;
+                        pattern_parked = parked;
                         pattern_aux = aux;
                         pipeline = fading;
                     }
@@ -2095,52 +2394,16 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
             }
             if (pattern_live && state_stencil(state)) {
                 // The game's counts are the low bits, its saturating steps the whole value's: the steps go first.
-                pattern_live = !fade_pattern(encoder, true, aux);
+                pattern_live = !fade_pattern(encoder, true, pattern_parked, aux);
             }
-            // G10.15 (e): a curved mesh's refined triangles at their share (refine_fade): whole, none (its plain triangles),
-            // or both cross-faded on the dither's two sides, the refined through the fading form, the plain through the
-            // other side's. A mesh that also fades as far scenery takes the side with the larger share alone (inside its
-            // far fade); so does one whose fading forms are not made yet. One with a stencil of its own has no cross-fade:
-            // it is refined at every level but the last, so it switches only where the level changes.
+            // G10.15 (e): a curved mesh's refined triangles, whole at every detail level (detail_governor.h
+            // kDetailRefinePixels, detail_keeps_shape): a level that drew its plain facets would draw what the tracer's
+            // structures and the visibility buffer do not hold (audit 02 2.7), one with a stencil of its own included.
             const bool refinable = mesh != nullptr && !ring && !instanced && curved_refine_ && mesh->site_stride == 0u &&
                                    mesh->refined_index_count != 0u && (item.flags & NEBULA_ITEM_PLAIN_MESH) == 0u;
-            if (refinable && !state_stencil(state)) {
-                ask_fade_forms(item.pipeline, entry, true);
-            }
-            const bool own_stencil = state_stencil(state);
-            const unsigned stencil_refine =
-                detail_eased_ < static_cast<float>(kDetailLevelCount - 1u) ? kFadeSteps : 0u;
-            unsigned refine = !refinable ? 0u : own_stencil ? stencil_refine : refine_fade(item, pass, state, *mesh, view);
-            const unsigned refine_chosen = refine, far_chosen = fade;  // what the run's instances must match
-            gpu::Pipeline* plain_pipeline = nullptr;  // the cross-fade's plain side; null: one draw
-            if (refinable && refine != 0u && refine != kFadeSteps) {
-                gpu::Pipeline* below = nullptr;
-                gpu::Pipeline* above = nullptr;
-                if (fade == kFadeSteps && !state_stencil(state)) {
-                    below = fade_pipeline(item.pipeline, entry, target_variant, aux, false);
-                    above = below != nullptr ? fade_pipeline(item.pipeline, entry, target_variant, aux, true) : nullptr;
-                    if (below == nullptr || above == nullptr || (!pattern_live && !fade_pattern(encoder, false, aux))) {
-                        below = above = nullptr;
-                        fade_unmade = true;
-                        if (count_draws_) [[unlikely]] {
-                            ++draw_counts_.fade_unmade;
-                        }
-                        if constexpr (Draws::kReplay) {
-                            encoder.lacks();
-                        }
-                    }
-                }
-                if (above != nullptr) {
-                    pattern_live = true;
-                    pattern_aux = aux;
-                    pipeline = below;
-                    plain_pipeline = above;
-                    fade = refine;
-                } else {
-                    refine = refine * 2u >= kFadeSteps ? kFadeSteps : 0u;
-                }
-            }
-            const bool refined = refinable && refine != 0u;
+            const unsigned refine = refinable ? kFadeSteps : 0u;
+            const unsigned far_chosen = fade;  // what the run's instances must match
+            const bool refined = refinable;
 
             // Consecutive draws of one mesh under one material are one instanced draw.
             std::uint32_t instances = 1u;
@@ -2173,9 +2436,16 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                     } else {
                         next_culled = item_culled(next, pass, state, mesh);
                     }
-                    if (next_culled || (far_item && far_fade(next, pass, state, mesh, view) != far_chosen) ||
-                        (refinable && !own_stencil && refine_fade(next, pass, state, *mesh, view) != refine_chosen)) {
-                        break;
+                    if (next_culled ||
+                        (scene_layer && state_stencil(state) && (state_color_write(state) ? rt_hides_light(next.slot) : rt_hides(next.slot))) ||
+                        rt_hides_site(i + instances) ||
+                        (scene_picture && (rt_hides_clear(i + instances) || rt_lays_clear(i + instances) ||
+                                            rt_holds_overlay(i + instances) != rt_overlay_walk_ ||
+                                            (rt_zero_walk_ && !rt_zeroes_stencil(i + instances)) || rt_solid_site(i + instances) != rt_solid_site(i) ||
+                                            rt_early_item(i + instances) != rt_early_item(i))) ||
+                        (far_item && far_fade(next, pass, state, mesh, view) != far_chosen) ||
+                        (rt_water_vis_walk_ && !rt_water_vis_item(i + instances))) {
+                        break;  // a traced drop shadow's volume (left out when its turn comes), or another fade's step
                     }
                     ++instances;
                 }
@@ -2193,17 +2463,14 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                 }
                 count_draw(item, mesh, pass, pipeline, instances, ring ? ring_index_count : 0u, refined);
                 draw_counts_.faded_draws += fade != kFadeSteps ? 1u : 0u;
-                if (plain_pipeline != nullptr) {
-                    count_draw(item, mesh, pass, plain_pipeline, instances, 0u, false);
-                    draw_counts_.faded_draws += 1u;
-                    ++draw_counts_.cross_fades;
-                }
             }
             encoder.set_draw_aux(aux);
             renderer_.note_scene_draw(state);
             encoder.set_pipeline(pipeline);
             if (fade != kFadeSteps) {
-                encoder.set_stencil_reference(core::fade_reference(fade));
+                encoder.set_stencil_reference(pattern_parked ? core::parked_fade_reference(fade) : core::fade_reference(fade));
+            } else if (fill_parked || rt_zero_walk_) {
+                encoder.set_stencil_reference(core::kParkStencilBit);  // the game's tests read it 0 (kGameStencilMask)
             }
             encoder.set_view(view.address);
             if constexpr (Draws::kReplay) {
@@ -2222,6 +2489,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
     #if defined(NEBULA_GPU_VULKAN) || defined(NEBULA_GPU_METAL) || defined(NEBULA_GPU_D3D11)
             if (!renderer_.bindless()) {
                 gpu::Table textures{}, samplers{};
+                registries_.table(item.textures).name(item);
                 walk_bound_tables(item.textures, textures, samplers, root.maps);
                 encoder.set_tables(textures, samplers);
                 if constexpr (Draws::kReplay) {
@@ -2231,6 +2499,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
     #endif
             {
                 gpu::Address lists = 0u;
+                registries_.table(item.textures).name(item);
                 walk_tables(item.textures, lists, root.table, root.maps);
                 encoder.bind_textures(lists);
                 if constexpr (Draws::kReplay) {
@@ -2238,9 +2507,15 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                 }
             }
             root.first_instance = i;
+            // The visibility form's word: the draw's frame list item from 1, each instance the next (a run's draws and
+            // a mesh's batch are one item an instance). A ring draw of its own instances (NEBULA_ITEM_INSTANCES: rows,
+            // not items) names none.
+            const bool names_items = aux_vis_form(aux) && !instanced;
+            root.vis_item = vis_item_of(names_items, i);
             root.flags = ((item.flags & NEBULA_ITEM_SPREAD_LINES) != 0u ? 1u : 0u) |
                          ((item.flags & NEBULA_ITEM_SPREAD_POINTS) != 0u ? 2u : 0u) |
                          ((item.flags & NEBULA_ITEM_BAND) != 0u ? 4u : 0u);
+            root.wrap = mesh != nullptr ? mesh->wrap : 0u;
             root.half_line = item.line_width * view.frame_height;
             root.half_point = item.point_size * view.frame_height;
             encoder.set_root(root);
@@ -2282,6 +2557,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                         const NebulaFrameItem& run = list.items[i + k];
                         if (k != 0u) {
                             root.first_instance = i + k;
+                            root.vis_item = vis_item_of(names_items, i + k);
                             encoder.set_root(root);
                             if constexpr (Draws::kReplay) {
                                 encoder.fix_table(core::ReplayFixKind::Root, item.textures);
@@ -2299,6 +2575,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                         const NebulaFrameItem& run = list.items[i + k];
                         if (k != 0u) {
                             root.first_instance = i + k;
+                            root.vis_item = vis_item_of(names_items, i + k);
                             encoder.set_root(root);
                             if constexpr (Draws::kReplay) {
                                 encoder.fix_table(core::ReplayFixKind::Root, item.textures);
@@ -2310,18 +2587,17 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                     encoder.draw(item.count, 1u, item.first);
                 }
             } else if (mesh->site_stride != 0u) {
+                // A state mesh whose shape changed since the step before is drawn between the two (walk_kept_shapes).
                 const std::uint32_t bytes = mesh->vertex_count * mesh->site_stride;
-                encoder.set_stream(gpu::kStreamPosition, {mesh->positions, bytes, mesh->site_stride});
+                encoder.set_stream(gpu::kStreamPosition, {shape_positions(i), bytes, mesh->site_stride});
+                if constexpr (Draws::kReplay) {
+                    encoder.fix(core::ReplayFixKind::ShapePositions, i);
+                }
                 if (motion_form) {
-                    // A state mesh's shape a list before, when it has the same vertices (NEBULA_ITEM_BEFORE_MESH).
-                    gpu::Address before = mesh->positions;
-                    if ((item.flags & NEBULA_ITEM_BEFORE_MESH) != 0u) {
-                        const core::GpuMesh& previous = registries_.mesh(item.ring_count);
-                        if (previous.positions != 0u && previous.site_stride == mesh->site_stride && previous.vertex_count == mesh->vertex_count) {
-                            before = previous.positions;
-                        }
+                    encoder.set_stream(gpu::kStreamBefore, {shape_before(i), bytes, mesh->site_stride});
+                    if constexpr (Draws::kReplay) {
+                        encoder.fix(core::ReplayFixKind::ShapeBefore, i);
                     }
-                    encoder.set_stream(gpu::kStreamBefore, {before, bytes, mesh->site_stride});
                 }
                 encoder.set_stream(gpu::kStreamZero, {renderer_.zero_stream(16u), 16u, 0u});
                 if (mesh->index_count != 0u) {
@@ -2334,7 +2610,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                     encoder.draw(mesh->vertex_count, instances, 0u);
                 }
             } else {
-                // The refined triangles (or the plain ones), then a cross-fade's plain side through its own pipeline.
+                // The refined triangles (or the plain ones).
                 const auto draw_mesh = [&](bool with_refined) {
                     const std::uint32_t vertices = with_refined ? mesh->refined_vertex_count : mesh->vertex_count;
                     encoder.set_stream(gpu::kStreamPosition, {mesh->positions, vertices * 12u, 12u});
@@ -2352,19 +2628,132 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                     encoder.draw_indexed(index_count, instances, 0u, 0);
                 };
                 draw_mesh(refined);
-                if (plain_pipeline != nullptr) {
-                    encoder.set_draw_aux(aux);
-                    encoder.set_pipeline(plain_pipeline);
-                    encoder.set_stencil_reference(core::fade_reference(refine));
-                    draw_mesh(false);
-                }
             }
             i += instances;
         }
     }
     if (pattern_live) {
-        (void)fade_pattern(encoder, true, pattern_aux);
+        (void)fade_pattern(encoder, true, pattern_parked, pattern_aux);
     }
+}
+
+// Ropes, vines, webs, flags, ribbons, water plants and shadows are kept meshes, rewritten on the step: each draw of a
+// changed one that pairs with its shape before is moved at t in a copy of the mesh (its own run of the indices), so it is
+// drawn between the two steps as Mario and the ring's vertices are.
+void RenderCore::walk_kept_shapes(const core::ListData& now, const core::ListData* before, const core::WalkTime& time, bool any_placed) {
+    const NebulaFrameList& list = *now.list;
+    walk_shapes_last_.swap(walk_shapes_);
+    walk_shapes_.clear();
+    walk_shape_bytes_.clear();
+    const bool moving = time.t < 1.0f && before != nullptr && !now.cut;
+    std::uint32_t from_mesh = NEBULA_NONE32, from_stride = 0u;  // the mesh walk_shape_from_ holds (many draws share one)
+    for (std::uint32_t i = 0; i < list.item_count; ++i) {
+        const NebulaFrameItem& item = list.items[i];
+        if ((item.flags & NEBULA_ITEM_BEFORE_MESH) == 0u || (item.flags & (NEBULA_ITEM_RING | NEBULA_ITEM_INSTANCES)) != 0u) {
+            continue;
+        }
+        auto shape = std::find_if(walk_shapes_.begin(), walk_shapes_.end(), [&](const KeptShape& s) { return s.mesh == item.mesh; });
+        if (shape == walk_shapes_.end()) {
+            walk_shapes_.push_back(KeptShape{item.mesh});
+            shape = walk_shapes_.end() - 1;
+        }
+        if (!moving || (any_placed && item.view < list.view_count && walk_view_placed_[item.view] != 0u)) {
+            continue;
+        }
+        const std::uint32_t pair = now.item_before[i];
+        if (pair == NEBULA_NONE32 || !core::shape_pair_matches(item, before->list->items[pair])) {
+            continue;
+        }
+        const NebulaFrameItem& other = before->list->items[pair];
+        // Two visits, one at a time: each takes the registry's lock.
+        if (other.mesh != from_mesh) {
+            from_mesh = NEBULA_NONE32;
+            if (!registries_.with_live_mesh(other.mesh, [&](const std::byte* v, std::uint32_t bytes, std::uint32_t stride,
+                                                            const std::uint32_t* indices, std::uint32_t count) {
+                    walk_shape_from_.assign(v, v + bytes);
+                    walk_shape_from_indices_.assign(indices, indices + count);
+                    from_stride = stride;
+                })) {
+                continue;
+            }
+            from_mesh = other.mesh;
+        }
+        registries_.with_live_mesh(item.mesh, [&](const std::byte* v, std::uint32_t bytes, std::uint32_t stride,
+                                                  const std::uint32_t* indices, std::uint32_t count) {
+            if (!shape->copied) {
+                shape->at = walk_shape_bytes_.size();
+                shape->bytes = bytes;
+                shape->copied = true;
+                walk_shape_bytes_.insert(walk_shape_bytes_.end(), v, v + bytes);
+            }
+            const core::ShapeMesh to{v, bytes, stride, indices, count};
+            const core::ShapeMesh from{walk_shape_from_.data(), static_cast<std::uint32_t>(walk_shape_from_.size()), from_stride,
+                                       walk_shape_from_indices_.data(), static_cast<std::uint32_t>(walk_shape_from_indices_.size())};
+            const std::uint32_t run = std::min(item.count, count - std::min(item.first, count));
+            shape->moved = core::blend_shape(to, item.first, from, other.first, run, core::shape_floats(item), time.t,
+                                             walk_shape_bytes_.data() + shape->at) ||
+                           shape->moved;
+        });
+    }
+    for (KeptShape& shape : walk_shapes_) {
+        if (!shape.moved) {
+            continue;
+        }
+        const UploadRing::Allocation out = renderer_.vertex_ring().try_allocate(shape.bytes, 16u);
+        if (out.cpu == nullptr) {
+            continue;  // no room: drawn as the step left it
+        }
+        std::memcpy(out.cpu, walk_shape_bytes_.data() + shape.at, shape.bytes);
+        shape.address = out.gpu;
+    }
+}
+
+gpu::Address RenderCore::shape_positions(std::uint32_t index) const {
+    const std::uint32_t mesh = walk_.now->list->items[index].mesh;
+    for (const KeptShape& shape : walk_shapes_) {
+        if (shape.mesh == mesh && shape.address != 0u) {
+            return shape.address;
+        }
+    }
+    return registries_.mesh(mesh).positions;
+}
+
+gpu::Address RenderCore::shape_before(std::uint32_t index) const {
+    const NebulaFrameItem& item = walk_.now->list->items[index];
+    const core::GpuMesh& mesh = registries_.mesh(item.mesh);
+    // What the last walk drew under `id`: its moved copy, when it has these vertices.
+    const auto drawn = [&](std::uint32_t id) -> gpu::Address {
+        const core::GpuMesh& other = registries_.mesh(id);
+        if (other.site_stride != mesh.site_stride || other.vertex_count != mesh.vertex_count) {
+            return 0u;
+        }
+        for (const KeptShape& shape : walk_shapes_last_) {
+            if (shape.mesh == id && shape.address != 0u) {
+                return shape.address;
+            }
+        }
+        return 0u;
+    };
+    if (walk_.same_list_shapes) {
+        const gpu::Address at = drawn(item.mesh);
+        return at != 0u ? at : mesh.positions;  // this list again: its own shape as it was drawn
+    }
+    if (walk_.shapes_from_before && !walk_.now->item_before.empty()) {
+        const std::uint32_t pair = walk_.now->item_before[index];
+        if (pair != NEBULA_NONE32) {
+            if (const gpu::Address at = drawn(walk_.before->list->items[pair].mesh); at != 0u) {
+                return at;
+            }
+        }
+    }
+    // A state mesh's shape a list before, when it has the same vertices (NEBULA_ITEM_BEFORE_MESH).
+    if ((item.flags & NEBULA_ITEM_BEFORE_MESH) != 0u) {
+        const core::GpuMesh& previous = registries_.mesh(item.ring_count);
+        if (previous.positions != 0u && previous.site_stride == mesh.site_stride && previous.vertex_count == mesh.vertex_count) {
+            return previous.positions;
+        }
+    }
+    return mesh.positions;
 }
 
 gpu::Address RenderCore::ring_item_before(std::uint32_t index, gpu::Address own) const noexcept {
@@ -2391,7 +2780,7 @@ void RenderCore::set_scene_sky(const NebulaFramePass& scene_begin) {
     const NebulaFrameList& list = *walk_.now->list;
     const bool wide = wide_scene_;
     std::memcpy(sky_up_, list.sky_up, sizeof(sky_up_));
-    view_flags_ = (list.sky_up_known != 0u ? 1u : 0u) | (enhanced_lighting_ ? 2u : 0u) | (wide ? 4u : 0u);
+    view_flags_ = (list.sky_up_known != 0u ? 1u : 0u) | (enhanced_lighting_ ? 2u : 0u) | (wide ? 4u : 0u) | (effects_lit_ ? 8u : 0u);
     if (scene_begin.scene_camera != NEBULA_NONE32 && walk_.between && list.sky_up_known != 0u) {
         eye_direction_at(list.sky_up, affine_of(list.cameras[scene_begin.scene_camera].view),
                          walk_cameras_[scene_begin.scene_camera], sky_up_);
@@ -2411,6 +2800,7 @@ float program_mip_bias(R& renderer) {
 }  // namespace
 
 void RenderCore::walk_scene_begin(const NebulaFramePass& pass) {
+    pipelines_settle_list_ = walk_.now->serial;
     const NebulaFrameList& list = *walk_.now->list;
     const bool wide = wide_scene_;
     // The scene is drawn in dynamic resolution's rectangle from here (its clear may have opened it already).
@@ -2440,7 +2830,12 @@ void RenderCore::walk_scene_begin(const NebulaFramePass& pass) {
         }
     }
     motion_scene_ = renderer_.begin_motion_scene();
-    if (walk_.time.reset || walk_.now->cut) {
+    traced_picture_ = motion_scene_ && renderer_.vis_scene();
+    // F5: the temporal histories start over on a shot's first picture alone (core/temporal_continuity.h), not on each
+    // picture of its list (four at 240 Hz).
+    walk_resets_ = continuity_.picture(walk_.now->list->game_frame, walk_.time.t, walk_.now->cut || walk_.time.reset,
+                                       walk_.now->cut ? CutReason::GameCut : CutReason::Resume);
+    if (walk_resets_.upscaler) {
         renderer_.reset_temporal_history();
     }
     if (pass.scene_view != NEBULA_NONE32) {
@@ -2469,6 +2864,11 @@ void RenderCore::walk_scene_begin(const NebulaFramePass& pass) {
             post_scene_view_ = scene_depth_view(walk_view_projections_[pass.scene_view], viewport);
             std::memcpy(post_scene_camera_.data(), walk_cameras_[pass.scene_camera].data(), sizeof(post_scene_camera_));
             post_scene_ortho_ = view.orthographic != 0u;
+            if (!post_scene_ortho_) {
+                picture_eye_view_ = post_scene_camera_;
+                picture_eye_fov_y_ = walk_view_projections_[pass.scene_view].fov_y;
+                picture_eye_known_ = true;
+            }
             post_scene_target_[0] = static_cast<float>(renderer_.frame_map().width);
             post_scene_target_[1] = static_cast<float>(renderer_.frame_map().height);
             post_scene_known_ = true;
@@ -2488,6 +2888,11 @@ void RenderCore::walk_opaque_end(const NebulaFramePass& pass) {
             post_scene_view_ = scene_depth_view(walk_view_projections_[pass.scene_view], viewport);
             std::memcpy(post_scene_camera_.data(), walk_cameras_[pass.scene_camera].data(), sizeof(post_scene_camera_));
             post_scene_ortho_ = view.orthographic != 0u;
+            if (!post_scene_ortho_) {
+                picture_eye_view_ = post_scene_camera_;
+                picture_eye_fov_y_ = walk_view_projections_[pass.scene_view].fov_y;
+                picture_eye_known_ = true;
+            }
             post_scene_target_[0] = static_cast<float>(renderer_.frame_map().width);
             post_scene_target_[1] = static_cast<float>(renderer_.frame_map().height);
             post_scene_known_ = true;
@@ -2497,6 +2902,8 @@ void RenderCore::walk_opaque_end(const NebulaFramePass& pass) {
             renderer_.set_scene_camera(projection.near_z, projection.far_z, projection.fov_y);
         }
     }
+    rt_draw_early();     // the whole solids the game draws after this point: in the depth and the names the tracer reads
+    rt_scene_end(pass);  // ray tracing's frame, where the scene's depth is final (core/rt_glue.cpp); nothing when it is off
     if (!ambient_occlusion_ || !scene_phase_ || pass.scene_view == NEBULA_NONE32) {
         return;
     }
@@ -2512,7 +2919,25 @@ void RenderCore::walk_opaque_end(const NebulaFramePass& pass) {
     renderer_.record_scene_ao();
 }
 
+void RenderCore::follow_vis_forms() {
+    // On while the player wants ray tracing on a device that traces (or a first start makes its pipelines ahead), off with the setting. Asked for here, before the
+    // frame's pipelines are queued, they are made beside the tracer's own passes, and the start's set that a load waits
+    // for holds them. Asked for by the first scene that drew the visibility buffer, as they once were, they came after
+    // that scene: on a cold driver cache its first pictures lacked hundreds of draws.
+    const bool want = rt::rt_makes_pipelines() && renderer_.draws_vis();
+    // The raster's own stay made and drawn with, and a start waits for the visibility forms (rt_ready_told).
+    if (want != pipelines_.vis_forms()) {
+        pipelines_.set_vis_forms(want);
+        if (pipelines_.vis_forms() && pipelines_queued_.exchange(0u, std::memory_order_relaxed) != 0u) {
+            std::fprintf(stderr, "[pipelines] the visibility forms on: every pipeline is queued again\n");
+        }
+    }
+}
+
 void RenderCore::walk_scene_end() {
+    rt_clear_over();  // a clear layer whose draws the walk never reached (all culled): over the scene as it ends
+    rt_draw_held_overlays();  // the held overlays where no clear layer was drawn: at the scene's end
+    rt_reactive();    // the blended draws wrote their alpha into the reactive mask: the traced light's changes join it
     pipelines_.scene_drawn();
     scene_phase_ = false;
     temporal_scene_ = false;
@@ -2520,6 +2945,7 @@ void RenderCore::walk_scene_end() {
     scene_mip_bias_ = program_mip_bias(renderer_);
     collect_ao_objects_ = false;
     renderer_.end_wide_scene();
+    rt_light_to_denoiser();
     // Once 3D is complete, post-AA and the 2D layer need one value per pixel. Keep all the selected
     // geometry samples through the resolve, without writing their identical post-AA result back N times.
     if (renderer_.begin_output_scene(true)) {
@@ -2580,6 +3006,182 @@ void RenderCore::walk_target_begin(const NebulaFramePass& pass) {
     renderer_.clear_scene(pass.clear_rgba, true, true);
 }
 
+#if defined(NEBULA_RT_HOST)
+// The tracer's sky picture (render_core.h kRtSkyPicture), at the scene's opaque end (rt_scene_end, before its passes):
+// the scene's sky draws since its begin, again, under each face's view into its square of one target (the target layer:
+// no jitter, no culling by the screen's frustum, no motion), behind them what the screen has there (the frame's last
+// clear before the scene). None where the scene draws no sky: a ray that leaves the scene then reads the dome's own
+// colour (rt_shade.hlsli rt_dome_light).
+void RenderCore::rt_sky_capture(const NebulaFramePass& end) {
+    rt_sky_drawn_ = false;
+    const NebulaFrameList& list = *walk_.now->list;
+    const auto at = static_cast<std::uint32_t>(&end - list.passes);
+    std::uint32_t begin = at;
+    while (begin > 0u && list.passes[begin].kind != NEBULA_PASS_SCENE_BEGIN) {
+        --begin;
+    }
+    if (list.passes[begin].kind != NEBULA_PASS_SCENE_BEGIN) {
+        return;
+    }
+    const auto scene_draw = [&](const NebulaFramePass& pass) {
+        return pass.kind == NEBULA_PASS_DRAW && pass.layer == NEBULA_LAYER_SCENE;
+    };
+    bool any = false;
+    for (std::uint32_t p = begin + 1u; p < at && !any; ++p) {
+        const NebulaFramePass& pass = list.passes[p];
+        for (std::uint32_t i = pass.first_item; scene_draw(pass) && !any && i < pass.first_item + pass.item_count; ++i) {
+            any = core::item_draws_sky_picture(list.items[i]);
+        }
+    }
+    if (!any) {
+        return;
+    }
+    std::uint32_t clear = 0u;
+    for (std::uint32_t q = begin; q-- > 0u;) {
+        const NebulaFramePass& pass = list.passes[q];
+        if (pass.kind == NEBULA_PASS_CLEAR && pass.layer != NEBULA_LAYER_TARGET && (pass.clear_channels & 1u) != 0u) {
+            clear = pass.clear_rgba;
+            break;
+        }
+    }
+    if (!renderer_.begin_target_pass(kRtSkyPicture, 3u * kRtSkyFace, 2u * kRtSkyFace)) {
+        return;
+    }
+    ++walk_view_stamp_;
+    renderer_.clear_scene(clear, true, true);
+    rt_sky_walk_ = true;
+    for (int face = 0; face < 6; ++face) {
+        rt_sky_face_ = face;
+        ++walk_view_stamp_;  // each view's rows again, for this face
+        for (std::uint32_t p = begin + 1u; p < at; ++p) {
+            if (scene_draw(list.passes[p])) {
+                NebulaFramePass pass = list.passes[p];
+                pass.layer = NEBULA_LAYER_TARGET;
+                rt_sky_pass_ = p;
+                DirectDraws draws(renderer_.encoder(), renderer_);
+                walk_draw_items(pass, draws);
+            }
+        }
+    }
+    rt_sky_walk_ = false;
+    rt_sky_face_ = -1;
+    renderer_.end_target_pass(0u, texture_store_);
+    ++walk_view_stamp_;
+    rt_sky_drawn_ = true;
+}
+
+// The overlays the walk held back (rt_holds_overlay), drawn in the list's order over the clear layer's colour: from
+// rt_clear_over, perhaps at a draw's turn inside another pass's walk, whose ranges are kept and given back.
+void RenderCore::rt_draw_held_overlays() {
+    const std::vector<std::uint32_t>* const taken = rt_overlay_walk_ || walk_.now == nullptr ? nullptr : rt_take_held_overlays();
+    if (taken == nullptr) {
+        return;
+    }
+    const NebulaFrameList& list = *walk_.now->list;
+    const std::vector<std::uint32_t>& held = *taken;
+    std::vector<core::ItemRange> ranges = std::move(walk_ranges_);
+    rt_overlay_walk_ = true;
+    view_flags_ |= 16u;  // fur.hlsl: a shell held over the traced picture
+    ++walk_view_stamp_;
+    bool zeroed = false;
+    for (std::uint32_t p = 0; p < list.pass_count; ++p) {
+        const NebulaFramePass& pass = list.passes[p];
+        if (pass.kind != NEBULA_PASS_DRAW || pass.layer != NEBULA_LAYER_SCENE || pass.target != 0u) {
+            continue;
+        }
+        const auto first = std::lower_bound(held.begin(), held.end(), pass.first_item);
+        if (first == held.end() || *first >= pass.first_item + pass.item_count) {
+            continue;
+        }
+        // Before the fill, and the player's rim the phase before it: the player's visible draws, the stencil set to 0
+        // where they pass the depth, so his marks stay only where a surface hides him (the game draws him after its
+        // fill, over it wherever he is seen).
+        const bool fills = pass.phase == kPhaseFill || rt_fills_in(pass);
+        if (fills && !zeroed) {
+            zeroed = true;
+            rt_zero_walk_ = true;
+            rt_zero_lacking_ = false;
+            for (std::uint32_t z = 0; z < list.pass_count; ++z) {
+                const NebulaFramePass& own = list.passes[z];
+                if (own.kind == NEBULA_PASS_DRAW && own.layer == NEBULA_LAYER_SCENE && own.target == 0u && rt_zeroes_in(own)) {
+                    DirectDraws zero_draws(renderer_.encoder(), renderer_);
+                    walk_draw_items(own, zero_draws);
+                }
+            }
+            rt_zero_walk_ = false;
+        }
+        // Where one of them is not made yet (its first frames), no fill: the visible Mario is never darkened.
+        if (fills && rt_zero_lacking_) {
+            continue;
+        }
+        DirectDraws draws(renderer_.encoder(), renderer_);
+        walk_draw_items(pass, draws);
+    }
+    rt_overlay_walk_ = false;
+    view_flags_ &= ~16u;
+    ++walk_view_stamp_;
+    if (!rt_zero_lacking_) {
+        rt_stencil_parked_ = false;  // the held fill cleared its bit
+    }
+    walk_ranges_ = std::move(ranges);
+}
+
+// The whole solids the game draws after the tracer's point (core::rt_fade_draw Early), drawn before it, in the list's order and in their
+// solid form: in the depth, the motion and the names the tracer reads. Their own passes leave them out from here on (walk_draw_items).
+// Only where the scene writes those names: any other picture draws them at their place, as the game does.
+void RenderCore::rt_draw_early() {
+    const std::vector<std::uint32_t>* const early = rt_early_drawn_ || walk_.now == nullptr ? nullptr : rt_early_items();
+    if (early == nullptr || !motion_scene_ || !renderer_.vis_scene()) {
+        return;
+    }
+    const NebulaFrameList& list = *walk_.now->list;
+    std::vector<core::ItemRange> ranges = std::move(walk_ranges_);
+    rt_early_walk_ = true;
+    for (std::uint32_t p = 0; p < list.pass_count; ++p) {
+        const NebulaFramePass& pass = list.passes[p];
+        if (pass.kind != NEBULA_PASS_DRAW || pass.layer != NEBULA_LAYER_SCENE || pass.target != 0u) {
+            continue;
+        }
+        const auto first = std::lower_bound(early->begin(), early->end(), pass.first_item);
+        if (first == early->end() || *first >= pass.first_item + pass.item_count) {
+            continue;
+        }
+        DirectDraws draws(renderer_.encoder(), renderer_);
+        walk_draw_items(pass, draws);
+    }
+    rt_early_walk_ = false;
+    rt_early_drawn_ = true;
+    walk_ranges_ = std::move(ranges);
+}
+
+// The clear layer's first interface (rt_water_vis): the draws of rt_water_vis_items_, each in its own programs'
+// visibility form (its vertex program's waves and all), the word alone over the first interface's own depth (aux 7: the
+// nearest wins, colour and motion not written), in the list's order.
+void RenderCore::walk_water_vis() {
+    if (walk_.now == nullptr || rt_water_vis_items_.empty() || !renderer_.rt_water_vis_begin()) {
+        return;
+    }
+    const NebulaFrameList& list = *walk_.now->list;
+    std::vector<core::ItemRange> ranges = std::move(walk_ranges_);
+    rt_water_vis_walk_ = true;
+    for (std::uint32_t p = 0; p < list.pass_count; ++p) {
+        const NebulaFramePass& pass = list.passes[p];
+        if (pass.kind != NEBULA_PASS_DRAW || pass.layer != NEBULA_LAYER_SCENE || pass.target != 0u) {
+            continue;
+        }
+        const auto first = std::lower_bound(rt_water_vis_items_.begin(), rt_water_vis_items_.end(), pass.first_item);
+        if (first == rt_water_vis_items_.end() || *first >= pass.first_item + pass.item_count) {
+            continue;
+        }
+        DirectDraws draws(renderer_.encoder(), renderer_);
+        walk_draw_items(pass, draws);
+    }
+    rt_water_vis_walk_ = false;
+    walk_ranges_ = std::move(ranges);
+    renderer_.rt_water_vis_end();
+}
+#endif
+
 void RenderCore::walk_target_end(std::uint32_t channels) {
     renderer_.end_target_pass(static_cast<std::uint8_t>(channels), texture_store_);
     target_open_ = false;
@@ -2593,7 +3195,10 @@ void RenderCore::walk_list(ListData& now, ListData* before, const WalkTime& time
     if (now.refused) {
         return;  // it names an id no table holds (Registries::bad_id): nothing of it is drawn, the picture shown stays
     }
-    prepare_walk(now, before, time);
+    if (!prepare_walk(now, before, time)) {
+        return;  // no room for its rows (prepare_walk): the picture shown stays
+    }
+    rt_mark_first_draw();
     const NebulaFrameList& list = *now.list;
     count_draws_ = ::galaxy::diagnosing(::galaxy::kDiagnoseGpuPasses) || count_every_draw_.load(std::memory_order_relaxed);
     if (count_draws_) [[unlikely]] {
@@ -2654,7 +3259,7 @@ void RenderCore::walk_list(ListData& now, ListData* before, const WalkTime& time
     if (!now.targets_planned) {
         now.targets_planned = true;
         const PlanLookup lookup{registries_};
-        now.plan_dropped = core::plan_frame(list, now.plan_runs);
+        now.plan_dropped = core::plan_frame(list, now.plan_runs, get_render_config().bloom == 0u);
         core::plan_depth_needs(list, now.plan_runs, now.scene_depth);
         now.color_fresh = core::written_whole_first(list, NEBULA_KEY_FRAME_COLOR);
         now.copies_unmade.clear();
@@ -2980,12 +3585,16 @@ void RenderCore::walk_pass(ListData& now, std::uint32_t p, std::uint32_t& target
             break;
         }
         case NEBULA_PASS_TAKE_FRAME: {
+            const core::FrameTake take = core::frame_take(list, p, [this](std::uint32_t i) { return rt_hides_site(i); });
+            if (take == core::FrameTake::Leave) {
+                break;
+            }
             std::uint64_t key = pass.target;
             if (walk_.between) {
                 key |= kGeneratedPicture;
                 note_generated_written(pass.target);
             }
-            if (renderer_.can_take_scene()) {
+            if (take == core::FrameTake::Trade && renderer_.can_take_scene()) {
                 const FrameMap& map = renderer_.frame_map();
                 const auto width = static_cast<std::uint32_t>(map.width);
                 const auto height = static_cast<std::uint32_t>(map.height);
@@ -3015,7 +3624,12 @@ void RenderCore::walk_pass(ListData& now, std::uint32_t p, std::uint32_t& target
         case NEBULA_PASS_BLOOM_HOLD:
         case NEBULA_PASS_BLOOM_NORMAL:
         case NEBULA_PASS_BLOOM_SIMPLE:
-            renderer_.game_bloom(pass.kind, bloom_values(list, pass));
+            if (pass.kind == NEBULA_PASS_BLOOM_HOLD) {
+                walk_.bloom_left_out = core::bloom_left_out(list, p, [this](std::uint32_t i) { return rt_hides_site(i); });
+            }
+            if (!walk_.bloom_left_out || pass.kind == NEBULA_PASS_BLOOM_SIMPLE) {
+                renderer_.game_bloom(pass.kind, bloom_values(list, pass));
+            }
             break;
         case NEBULA_PASS_SHOW:
             walk_show();
@@ -3113,6 +3727,10 @@ void RenderCore::walk_native(const NebulaFrameList& list, const NebulaFramePass&
     frame.point = pass.arg0;
     frame.game_frame = list.game_frame;
     frame.picture = walk_picture_;
+    // As a post program's (walk_post): between the frame before (t = 0) and this one (t = 1) in a generated picture.
+    frame.time = (static_cast<double>(list.game_frame) - 1.0 + static_cast<double>(walk_.time.t)) / kGameStepRate;
+    frame.contract = LUMA_RENDER_CONTRACT;
+    frame.traced = traced_picture_ ? 1u : 0u;
     // Points 0 to 2 are in the scene. view: the game's 3x4 camera and 0 0 0 1. projection: the one the host draws the
     // scene with, in Direct3D's clip space (x right, y up, z 0 to 1 reversed: near 1), with this picture's jitter,
     // and the scene's viewport and depth range folded in: a vertex drawn with projection x view through a viewport

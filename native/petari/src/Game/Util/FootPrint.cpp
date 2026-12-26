@@ -1,7 +1,11 @@
 #include "Game/Util/FootPrint.hpp"
+#include "Game/Util/GameLightSignal.hpp"
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Render/FrameList.hpp"
+#include "Game/Render/SurfaceDecal.hpp"
+#include "Game/System/NebulaHost.hpp"
+#include "Game/Util/CameraUtil.hpp"
 #include "Game/Scene/SceneFunction.hpp"
 #include "Game/Util/Color.hpp"
 #include "Game/Util/DirectDraw.hpp"
@@ -130,6 +134,27 @@ bool FootPrint::addPrint(const Vec3f& rPos, const Vec3f& rUp, const Vec3f& rNorm
 
 void FootPrint::draw() const {
     if (mPrintNum <= 0) {
+        return;
+    }
+
+    // The enhanced and traced looks press each print into the ground (Game/Render/SurfaceDecal.hpp) while the host's picture
+    // takes the decals: a decal the picture puts on before any light, its strength the print's fade, in place of the quad
+    // below. Otherwise the quad, in every look.
+    if (SurfaceDecals::drawsDecals(NebulaHost::option(NEBULA_OPTION_LOOK), GameLightSignal::pictureTakes())) {
+        const f32 (*pView)[4] = MR::getCameraViewMtx().mMtx;
+        for (int i = 0; i < mPrintNum; i++) {
+            if (!mPrints[i].mIsValid) {
+                continue;
+            }
+            const Vec3f cross = mPrints[i].mUp.cross(mPrints[i].mNormal);
+            // On the ground itself: the quad's lift over it is the raster's, against the ground's depth.
+            const Vec3f centre = (i & 1) != 0 ? mPrints[i].mPos + cross * mSideOffset : mPrints[i].mPos - cross * mSideOffset;
+            NebulaSurfaceDecal decal;
+            if (SurfaceDecals::footprint(&decal, pView, centre, mPrints[i].mNormal, mPrints[i].mUp, mHeight, mWidth, mPrints[i].mIsFlipX,
+                                         MR::normalize(mPrints[i].mTimeLeft, 0.0f, ::sFadeOutTime))) {
+                Frame::addSurfaceDecal(decal);
+            }
+        }
         return;
     }
 

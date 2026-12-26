@@ -22,11 +22,15 @@ struct OutputReport {
     std::uint32_t period_frames = 0u;
     std::uint32_t fill_frames = 0u;
     std::uint64_t underruns = 0u;  // wakes that found the device holding nothing
+    std::uint32_t low_frames = 0u;  // the fewest left made when the device took its own (SDL's output)
+    std::uint64_t refused = 0u;     // writes the system refused (SDL's output)
     std::uint64_t changes = 0u;
+    std::uint64_t opens = 0u;      // endpoints opened: a change of the default output opens it again (0: no endpoint)
 };
 
 // Destroying a device stops it: no render call runs or starts after its destructor returns, and every thread it made
-// is joined.
+// is joined, but one held in the system's open of an endpoint past its bound (a stuck driver, AU1): that one is left to
+// end by itself and calls nothing of the host's.
 class AudioDevice {
 public:
     // `frames` frames of speakers() channels into `out` at `rate` Hz; both change when the device does. On the device's
@@ -59,5 +63,15 @@ std::unique_ptr<AudioDevice> open_audio_device();
 std::unique_ptr<AudioDevice> open_null_audio_device(std::uint32_t rate);
 // Names the calling thread (the device's) for profilers and the CPU report.
 void set_audio_thread_name();
+
+#if defined(_WIN32)
+namespace detail {
+// Tests: the next `opens` opens of an endpoint each take `milliseconds` longer, as a stuck driver's do.
+void set_audio_open_delay_for_tests(std::uint32_t milliseconds, std::uint32_t opens);
+// Tests: every open device sees the default output change, as when Windows makes a newly plugged controller's speaker the
+// default (GH/89): each opens the default endpoint again.
+void raise_audio_device_change_for_tests();
+}  // namespace detail
+#endif
 
 }  // namespace galaxy::host

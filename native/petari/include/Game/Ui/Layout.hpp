@@ -110,6 +110,7 @@ namespace Ui {
         // A pane being constructed takes the next id (Pane's constructors call it).
         void Join(Pane* pPane);
         // The tree or a name changed: the order and the name index are rebuilt before the next use.
+        void buildMissingParts();
         void TouchStructure() { mStructureVersion++; }
         // The pane and its branch through the draw pass (a branch drawn on its own: SysInfoWindow's dim).
         void DrawBranch(const Pane* pPane, const DrawInfo& rInfo);
@@ -166,6 +167,8 @@ namespace Ui {
         void ApplyAnchor(const Order& rOrder, const Anchor& rAnchor, u32 place);
         // Moves the screen matrices of the drawn part of a branch.
         void TranslateBranch(const Order& rOrder, u32 place, f32 x, f32 y);
+        // Scales them about a place on the canvas.
+        void ScaleBranch(const Order& rOrder, u32 place, f32 scale, f32 x, f32 y);
 
         const Anchor* mpAnchors = nullptr;
         u32 mAnchorNum = 0;

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy;
 
@@ -46,6 +47,8 @@ import org.libsdl.app.SDLSurface;
 public class GameActivity extends SDLActivity implements SensorEventListener {
     private static final String TAG = "Nebula";
     private SensorManager sensors;
+    private boolean started;          // between onStart and onStop
+    private boolean motionListened;   // the phone's sensors registered (syncPhoneMotion)
     private final float[] phoneGyro = new float[3];
     // Controllers' own motion sensors, every sample, to libmain.so.
     private final PadSensors padSensors = new PadSensors(this, new PadSensors.Sink() {
@@ -66,6 +69,19 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         }
     });
 
+    // The game's place among the phone's sounds.
+    private final SoundFocus soundFocus = new SoundFocus(this, new SoundFocus.Game() {
+        @Override
+        public void silent(boolean silent) {
+            nativeSoundSilent(silent);
+        }
+
+        @Override
+        public void stop() {
+            nativeSoundStops();
+        }
+    });
+
     // libmain.so (platform/sdl/host_window_sdl.cpp).
     static native void nativeTouchControls(int buttons, float stickX, float stickY);
     static native void nativeTouchSettings(int sizePercent, int opacityPercent, boolean vibration);
@@ -73,19 +89,28 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     static native int nativeTouchWanted(int which);
     static native void nativeInputDevices(boolean keyboard, boolean mouse);
     static native int nativeInputMode();
+    // The touch controls asked for by a finger (Controller or a Wii Remote mode with nothing in hand).
+    static native void nativeUseTouchControls();
     // As RuntimeInputMode.
     private static final int INPUT_AUTO = 0;
+    private static final int INPUT_CONTROLLER = 2;
+    private static final int INPUT_REAL_WIIMOTE = 3;
     private static final int INPUT_PHONE = 4;
+    private static final int INPUT_WIIMOTE_MOTION = 5;
     static native void nativePointer(int action, int id, float x, float y);
     static native boolean nativeMenuContext();
     static native boolean nativeTitleScreen();
     static native boolean nativeTouchTargetAt(float x, float y);
     static native float nativeCornerButtonsFoot();
     static native void nativeSetVisible(boolean visible);
+    static native void nativeSoundSilent(boolean silent);
+    static native void nativeSoundStops();
     static native void nativeSurfaceWithdrawn();
     static native void nativeSurfaceReturned();
     static native void nativePhoneMotion(float ax, float ay, float az, float gx, float gy, float gz, long timeNs);
-    static native void nativePanelRate(float hz);
+    static native void nativePanelRate(float hz, float evenHz);
+    static native void nativeCutouts(int[] sides);
+    static native boolean nativeEvenRefreshAsked();
     static native float nativeStepRate();
     static native void nativeDisplayVaries(int sdk, boolean hasArrSupport);
     static native void nativePlatformOffers(int gameMode, boolean powerKnown, boolean sustainedSupported);
@@ -106,6 +131,9 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     private static final int SAVE_COPY_REQUEST = 0x4E43;
 
     private int pickKind;
+    // A picker this activity opened and has not had the answer of. After Android ends the process behind the picker, the
+    // activity made again has none: the game that asked is gone, and the answer is dropped (C-30).
+    private boolean pickWaiting;
     private File saveCopyFile;
 
     private TouchControlsView controls;
@@ -201,14 +229,16 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     // The display mode for a frame-rate setting (max_fps; 0: the display's own; infinite: unlimited, the fastest
     // mode). Interpolated rates take the mode that
     // shows them (DisplayRate.modeFor): without the request most variable-rate panels hold the game at 60 Hz. The
-    // game's own frames (FrameRates.own: up to the step rate) leave the mode to the system.
+    // game's own frames (FrameRates.own: up to the step rate) leave the mode to the system, unless the game has seen it
+    // stay at a rate that shows them unevenly (nativeEvenRefreshAsked): then the slowest even mode is asked for.
     private void applyDisplayRate(float maxFps) {
         final Display display = windowDisplay();
         if (display == null) {
             return;
         }
         final boolean own = FrameRates.own(maxFps, nativeStepRate());
-        final Display.Mode mode = own ? null : DisplayRate.modeFor(display, maxFps);
+        final Display.Mode mode = !own ? DisplayRate.modeFor(display, maxFps)
+            : nativeEvenRefreshAsked() ? DisplayRate.evenMode(display, nativeStepRate()) : null;
         final int wanted = mode != null ? mode.getModeId() : 0;
         final WindowManager.LayoutParams attributes = getWindow().getAttributes();
         if (attributes.preferredDisplayModeId == wanted) {
@@ -225,7 +255,8 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     private void reportPanelRate() {
         final Display display = windowDisplay();
         if (display != null) {
-            nativePanelRate(DisplayRate.fastestMode(display).getRefreshRate());
+            final Display.Mode even = DisplayRate.evenMode(display, nativeStepRate());
+            nativePanelRate(DisplayRate.fastestMode(display).getRefreshRate(), even != null ? even.getRefreshRate() : 0.0f);
             final int sdk = android.os.Build.VERSION.SDK_INT;
             nativeDisplayVaries(sdk, sdk >= 36 && display.hasArrSupport());
         }
@@ -256,9 +287,55 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             if (mode != lastGameMode) {
                 reportPlatformOffers();
             }
+            reportGameState(true);
             gameModeHandler.postDelayed(this, 1000);
         }
     };
+
+    // What the game is doing, told to the system when it changes (GameStates; GameManager.setGameState, API 33): its
+    // menus and title screen, its play, nothing while out of sight. Read with the game mode, once a second in sight.
+    private int lastGameState = -1;
+
+    private void reportGameState(boolean inSight) {
+        if (!GameStates.offered(android.os.Build.VERSION.SDK_INT)) {
+            return;
+        }
+        final int state = GameStates.mode(inSight, inSight && nativeTitleScreen(), inSight && nativeMenuContext());
+        if (state == lastGameState) {
+            return;
+        }
+        final android.app.GameManager games = getSystemService(android.app.GameManager.class);
+        if (games != null) {
+            games.setGameState(new android.app.GameState(false, state));
+            lastGameState = state;
+        }
+    }
+
+    // Predictive back (BackGesture, Android 13+): the system sends no back key once the app says it takes back
+    // (android:enableOnBackInvokedCallback), so this callback hands the game the key itself, or cancels arranging.
+    private void takeBack() {
+        if (!BackGesture.predictive(android.os.Build.VERSION.SDK_INT)) {
+            return;
+        }
+        final android.window.OnBackInvokedCallback callback = () -> BackGesture.deliver(
+            controls != null && controls.isArranging(), new BackGesture.Sink() {
+                @Override
+                public void finishArranging() {
+                    controls.finishArranging(false);
+                }
+
+                @Override
+                public void key(int keyCode, boolean down) {
+                    if (down) {
+                        SDLActivity.onNativeKeyDown(keyCode);
+                    } else {
+                        SDLActivity.onNativeKeyUp(keyCode);
+                    }
+                }
+            });
+        getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            callback);
+    }
 
     // The game mode the player or the system set (GameManager, API 31); -1 below Android 12 or without a GameManager.
     private int gameMode() {
@@ -322,6 +399,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             return;
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        takeBack();
         // A test run's named window (Harness.window): the game draws into its SurfaceView at that size, the screen
         // showing it stretched, as the window of the PC's run; the touch controls stay a view above it.
         final int[] fixed = Harness.window(this);
@@ -432,6 +510,9 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         // Focus gained or lost: the display's answer is read again (G2.3.5 point 5 (b)).
         reportPanelRate();
         if (hasFocus) {
+            if (!mBrokenLibraries) {
+                soundFocus.take();
+            }
             // The whole display for the picture; the bars come back with a swipe from the edge.
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 final WindowInsetsController insets = getWindow().getInsetsController();
@@ -460,10 +541,23 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         super.onStart();
         if (!mBrokenLibraries) {
             nativeSetVisible(true);
-            listenToPhoneMotion(true);
+            soundFocus.start();
+            started = true;
+            syncPhoneMotion();
             padSensors.start();
             gameModeHandler.removeCallbacks(gameModePoll);
             gameModeHandler.postDelayed(gameModePoll, 1000);
+        }
+    }
+
+    // The phone's own sensors are the touch controls' remote: read while the game is in sight and the touch controls are
+    // the way it is played (Phone, or Auto with no controller in hand), never while a controller is (a hand moving the
+    // phone beside a USB-C pad would shake Mario's spin).
+    private void syncPhoneMotion() {
+        final boolean listen = started && controlsWanted;
+        if (listen != motionListened) {
+            motionListened = listen;
+            listenToPhoneMotion(listen);
         }
     }
 
@@ -516,9 +610,12 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     protected void onStop() {
         if (!mBrokenLibraries) {
             gameModeHandler.removeCallbacks(gameModePoll);
-            listenToPhoneMotion(false);
+            started = false;
+            syncPhoneMotion();
             padSensors.stop();
             nativeSetVisible(false);
+            soundFocus.stop();
+            reportGameState(false);
         }
         super.onStop();
     }
@@ -661,6 +758,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     public void pickFiles(int kind) {
         runOnUiThread(() -> {
             pickKind = kind;
+            pickWaiting = true;
             final Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("*/*");
@@ -669,6 +767,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
                 startActivityForResult(intent, PICK_FILES_REQUEST);
             } catch (android.content.ActivityNotFoundException e) {
                 Log.e(TAG, "no document picker", e);
+                pickWaiting = false;
                 nativeFilesPicked(new byte[0][], 0, false);
             }
         });
@@ -705,6 +804,16 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         if (requestCode == SAVE_COPY_REQUEST) {
             final File file = saveCopyFile;
             saveCopyFile = null;
+            if (file == null && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                // Made by a game this process no longer runs: the empty document it would have filled goes.
+                Log.w(TAG, "an export's answer came to a game that did not ask for it: its document is removed");
+                try {
+                    android.provider.DocumentsContract.deleteDocument(getContentResolver(), data.getData());
+                } catch (Exception e) {
+                    Log.w(TAG, "the unwritten export could not be removed", e);
+                }
+                return;
+            }
             if (resultCode != RESULT_OK || data == null || data.getData() == null || file == null) {
                 nativeCopySaved(1);
                 return;
@@ -741,6 +850,11 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             super.onActivityResult(requestCode, resultCode, data);
             return;
         }
+        if (!pickWaiting) {
+            Log.w(TAG, "a picker's answer came to a game that did not ask for it: dropped");
+            return;
+        }
+        pickWaiting = false;
         final java.util.ArrayList<android.net.Uri> uris = new java.util.ArrayList<>();
         if (resultCode == RESULT_OK && data != null) {
             if (data.getClipData() != null) {
@@ -867,12 +981,20 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         if (controls != null) {
             controls.setControlsShown(controlsWanted && !menuOpen);
         }
+        syncPhoneMotion();
     }
 
     private void revealControls() {
-        if (nativeInputMode() == INPUT_AUTO && !controlsWanted) {
+        final int mode = nativeInputMode();
+        if (mode == INPUT_AUTO && !controlsWanted) {
             controlsWanted = true;
             applyControlsVisibility();
+        }
+        // Controller or a Wii Remote mode with nothing in hand: the finger asks for the touch controls, as the lost
+        // controller's message says (the game applies and saves it, then inputModeChanged shows them).
+        if ((mode == INPUT_CONTROLLER || mode == INPUT_REAL_WIIMOTE || mode == INPUT_WIIMOTE_MOTION)
+                && !controllerConnected() && !realWiimote) {
+            nativeUseTouchControls();
         }
     }
 
@@ -948,6 +1070,26 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     static final class GameSurface extends SDLSurface {
         GameSurface(Context context) {
             super(context);
+        }
+
+        // SDL's safe area holds the strips the system keeps for its gestures too; the game's corner displays keep clear of the
+        // cutouts alone (ui/safe_area.h corner_insets), so it is told where those stand.
+        @Override
+        public WindowInsets onApplyWindowInsets(android.view.View view, WindowInsets insets) {
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                final android.view.DisplayCutout cutout = insets.getDisplayCutout();
+                final java.util.List<android.graphics.Rect> holes = cutout != null ? cutout.getBoundingRects() : new ArrayList<>();
+                final int[] sides = new int[holes.size() * 4];
+                for (int i = 0; i < holes.size(); ++i) {
+                    final android.graphics.Rect hole = holes.get(i);
+                    sides[i * 4] = hole.left;
+                    sides[i * 4 + 1] = hole.top;
+                    sides[i * 4 + 2] = hole.right;
+                    sides[i * 4 + 3] = hole.bottom;
+                }
+                nativeCutouts(sides);
+            }
+            return super.onApplyWindowInsets(view, insets);
         }
 
         // The activity window's own surface once the game took it (one layer), else null: then SDL's own.

@@ -10,6 +10,15 @@
 #include <string_view>
 #include <vector>
 
+#include "galaxy/ui/commit_token.h"
+
+namespace galaxy::settings {
+struct Descriptor;
+}  // namespace galaxy::settings
+namespace galaxy::input {
+struct ControlsConfig;
+}  // namespace galaxy::input
+
 namespace galaxy {
 
 // Auto: keyboard, mouse and every controller are live together and the pointer follows whichever moved
@@ -32,6 +41,12 @@ enum class RuntimeInputMode : std::uint32_t {
 // matrix-encoded for a receiver that decodes it) on the front pair; 3.1, 5.1 and 7.1 where the device has them.
 enum class SpeakerChoice : std::uint8_t { Auto, Mono, Stereo, Encoded, Layout31, Layout51, Layout71 };
 
+// The game's sound response (audio_dsp.h DspProfile): Native, every sound at its place, a reverb network and the device's
+// own render (the default), or Authored, the console's echo lines and matrix sample for sample. The space Native's reverb takes (audio_dsp.h
+// SpaceChoice): Auto from the game's echo lines, or one fixed.
+enum class SoundProfile : std::uint8_t { Authored, Native };
+enum class SoundSpace : std::uint8_t { Auto, Observatory, Underwater, Cave, OpenSpace };
+
 struct RuntimeAudioSettings {
     float master = 1.0f;
     float music = 1.0f;
@@ -43,6 +58,9 @@ struct RuntimeAudioSettings {
     // What the game plays on the Wii Remote speaker, mixed into the output; off unless chosen.
     float wiimote_speaker = 0.0f;
     SpeakerChoice speakers = SpeakerChoice::Auto;
+    SoundProfile profile = SoundProfile::Native;
+    SoundSpace space = SoundSpace::Auto;
+    bool headphones = false;  // two channels heard on headphones: Native renders them binaurally
 
     friend bool operator==(const RuntimeAudioSettings&, const RuntimeAudioSettings&) = default;
 };
@@ -187,6 +205,33 @@ struct NamedColor {
 // its base's.
 [[nodiscard]] CoopPalette own_palette(const RuntimeCoopSettings& coop);
 
+
+// The languages Nebula itself speaks, one for each column of NebulaText.tsv, in the order the LANGUAGE row steps through
+// them. The player can choose any the disc's fonts draw (text_language_drawn); which language the story is in is the
+// disc's to say (story_language_resolved).
+struct TextLanguage {
+    std::string_view name;    // the value of RuntimeSettings::language
+    std::string_view column;  // the column of NebulaText.tsv
+    std::string_view game;    // the game's language it goes with
+    std::string_view shown;   // the language's name for itself
+};
+inline constexpr TextLanguage kTextLanguages[] = {
+    {"EnglishUs", "UsEnglish", "English", "English (US)"},
+    {"EnglishUk", "EuEnglish", "English", "English (UK)"},
+    {"German", "EuGerman", "German", "Deutsch"},
+    {"FrenchFrance", "EuFrench", "French", "Fran\xC3\xA7" "ais (France)"},
+    {"FrenchCanada", "UsFrench", "French", "Fran\xC3\xA7" "ais (Canada)"},
+    {"SpanishSpain", "EuSpanish", "Spanish", "Espa\xC3\xB1" "ol (Espa\xC3\xB1" "a)"},
+    {"SpanishLatinAmerica", "UsSpanish", "Spanish", "Espa\xC3\xB1" "ol (Latinoam\xC3\xA9rica)"},
+    {"Italian", "EuItalian", "Italian", "Italiano"},
+    {"Dutch", "EuDutch", "Dutch", "Nederlands"},
+    {"Portuguese", "UsPortuguese", "Portuguese", "Portugu\xC3\xAAs"},
+    {"Japanese", "JpJapanese", "Japanese", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E"},
+    {"Korean", "KrKorean", "Korean", "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4"},
+    {"SimpChinese", "CnSimpChinese", "SimpChinese", "\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87"},
+    {"TradChinese", "TwTradChinese", "TradChinese", "\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87"},
+};
+
 // What the game does while its window is not in front (another program is; Windows): goes on, pauses through its own pause menu
 // (the pause button's path, so its timers stop), or goes on with its sound silent. A minimised window holds the game in every
 // case, as it always has.
@@ -196,16 +241,58 @@ enum class FocusLoss : std::uint8_t { KeepRunning = 0, Pause = 1, Mute = 2 };
 // long each picture took.
 enum class ShowFps : std::uint8_t { Off = 0, Rate = 1, RateAndTime = 2 };
 
+// How wide the corner displays (stars, coins, lives, the meters) and the menus' corner buttons spread on a picture wider
+// than 16:9: to its edges, or as far as a 16:9 or 21:9 picture's.
+enum class HudShape : std::uint8_t { Match = 0, Wide16x9 = 1, Wide21x9 = 2 };
+
+// The sign of the controller's battery in the picture's corner: never, when little is left, or always.
+enum class BatterySign : std::uint8_t { Off = 0, Low = 1, Always = 2 };
+
+struct HudSettings {
+    HudShape shape = HudShape::Match;
+    unsigned margin = 0u;   // further in from the edges, in percent of the picture's height (0 to 15)
+    unsigned scale = 100u;  // the corner displays' size in percent (70 to 160)
+    BatterySign battery = BatterySign::Low;
+
+    friend bool operator==(const HudSettings&, const HudSettings&) = default;
+};
+
+// The colours moved apart for eyes that see fewer of them (render/colour_assist.h), by the kind of sight.
+enum class ColourFilter : std::uint8_t { Off = 0, Protanopia = 1, Deuteranopia = 2, Tritanopia = 3 };
+
+struct AccessSettings {
+    ColourFilter colour_filter = ColourFilter::Off;
+    unsigned colour_strength = 100u;   // percent
+    bool comet_badges = false;         // each Prankster Comet's own shape beside its colour
+    bool clear_pointer = false;        // the star pointer in two plain colours with a thick edge
+    unsigned screen_shake = 100u;      // percent of the game's own; 0 none
+    bool reduce_motion = false;        // Nebula's menus fade in and out and turn pages at once, nothing slides
+    bool high_contrast = false;        // Nebula's menus in darker inks, every text at least 7:1
+    unsigned subtitle_scale = 100u;    // the dialogue's and captions' letters, percent (80 to 180)
+    unsigned subtitle_backing = 0u;    // a dark plate behind them, percent
+    bool speaker_names = false;        // who speaks, above what they say
+    bool toggle_crouch = false;        // a press crouches, the next one stands up
+    bool hold_to_spin = false;         // the spin goes on as long as its button is held
+    bool early_spin = false;           // a spin asked for a moment too early is kept until it can start
+    bool mono_audio = false;           // both sides play the same sum
+
+    friend bool operator==(const AccessSettings&, const AccessSettings&) = default;
+};
+
 struct RuntimeSettings {
     // Auto: whatever is attached and in use.
     RuntimeInputMode input_mode = RuntimeInputMode::Auto;
     RuntimeAudioSettings audio{};
     // Steps of dialogue text revealed per frame: 1 the game's pace, 2 or 3; 4 each page at once (instant).
     unsigned text_speed = 1u;
-    // Takes effect at the next start; empty: Auto.
+    // Nebula's own language: one of kTextLanguages, or a language alone ("French": the system's region picks its
+    // column); empty: Auto, the system's. Takes effect at the next start.
     GameLanguage language;
+    // The language of the story and dialogue, one the game's data has; empty: Auto, the one that fits `language`. Takes
+    // effect at the next start.
+    GameLanguage story_language;
     // Discord shows what the player is doing (galaxy, star, Power Stars) while Discord runs.
-    bool discord_status = true;
+    bool discord_status = false;
     ButtonIcons button_icons = ButtonIcons::Auto;
     // Co-star mode: with two controllers attached, the second plays player 2.
     bool co_star = false;
@@ -224,6 +311,11 @@ struct RuntimeSettings {
     FocusLoss focus_loss = FocusLoss::KeepRunning;
     // The frame counter (runtime_settings.ini: show_fps=off|fps|fps_frame_time).
     ShowFps show_fps = ShowFps::Off;
+    // A mod the player let read the picture or the microphone goes on doing so while the window is minimised
+    // (runtime_settings.ini: capture_while_hidden). Off: it reads nothing until the window is back.
+    bool capture_while_hidden = false;
+    HudSettings hud{};
+    AccessSettings access{};
 
     friend bool operator==(const RuntimeSettings&, const RuntimeSettings&) = default;
 };
@@ -238,20 +330,51 @@ void set_game_languages(std::span<const std::string> folders);
 // letters of a release, then a capital).
 [[nodiscard]] GameLanguage folder_language(std::string_view folder);
 [[nodiscard]] bool game_language_available(std::string_view language);
-// The language `setting` plays in with this data: itself where the data has it; else (and for Auto) the system's
-// language where the data has it, else English, else the first the data has.
+// The language `setting` plays in with this data: itself where the data has it ("FrenchCanada": French); else (and for
+// Auto) the system's language where the data has it, else English, else the first the data has.
 [[nodiscard]] GameLanguage game_language_resolved(std::string_view setting);
+// The language the story and dialogue are in with these two settings: `story` where the data has it, else what fits
+// `language`.
+[[nodiscard]] GameLanguage story_language_resolved(std::string_view language, std::string_view story);
+// A language's name for itself, without a region: "Deutsch"; one with no column (a language pack's) by its name.
+[[nodiscard]] constexpr std::string_view language_shown(std::string_view language) noexcept {
+    for (const TextLanguage& own : kTextLanguages) {
+        if (language == own.game || language == own.name) return own.shown.substr(0, own.shown.find(" ("));
+    }
+    return language;
+}
 // The folder the game reads `language` from for the release `game_id` names (its fourth letter): the release's own
 // (UsFrench for RMGE01), else the Americas', Europe's, Japan's or Korea's, else any the data has; with no folder of it
 // known, the release's own name.
 [[nodiscard]] std::string game_language_folder(std::string_view game_id, std::string_view language);
 
+// What a system's locale name says: "zh-Hant-TW", "fr_CA.UTF-8", "es-419". The language as the game names it (empty: none it
+// names); Chinese by its script, and by its region when it names no script. The region, as capitals or digits; empty when
+// it names none.
+struct SystemLanguage {
+    GameLanguage language;
+    std::string region;
+};
+[[nodiscard]] SystemLanguage read_locale(std::string_view locale);
+
 // The column of NebulaText.tsv (a language folder's spelling) that `language` reads in for a system of `region` (two
-// letters, "CA"): French is Canada's in Canada, Spanish Spain's in Spain, Chinese Traditional in Taiwan, Hong Kong and
+// letters, "CA"): a language of kTextLanguages its own; "English" Europe's in Britain, Ireland, Australia, New Zealand and
+// South Africa, "French" Canada's in Canada, "Spanish" Spain's in Spain, "Chinese" Traditional in Taiwan, Hong Kong and
 // Macau. Empty for a language the table has no column for.
 [[nodiscard]] std::string_view host_text_column(std::string_view language, std::string_view region) noexcept;
-// The column the host's own texts (its windows, menus, dialogs, setup) use: the language the game runs in once it has
-// asked, else the setting; Auto, or a language with no column, the system's; else English (P-106).
+// Whether the game's fonts draw Nebula's text in `language` with this data. Nebula's text is drawn with the disc's own
+// fonts only, and every release's message font holds the Latin letters, the kana and the kanji Nebula's Japanese uses
+// (tools/disc_font_metrics.py checks the table against it); Korean and Chinese are drawn only where the data has the
+// language (its release's font, or a language pack's in the font's place). Before the data is read, the game's own
+// languages.
+[[nodiscard]] bool text_language_drawn(const TextLanguage& language);
+// The column Nebula's texts are in with this `language` setting; Auto, a language with no column or one the game's fonts
+// do not draw (text_language_drawn): the system's, else English.
+[[nodiscard]] std::string_view text_column(std::string_view language);
+// The column of this session: the setting's when the game first asks (at boot), then fixed with the game's language. The
+// host's own texts (its windows, menus, dialogs, setup) and the game's menus both use it; before the game has asked, the
+// setting's.
+[[nodiscard]] std::string text_column_for_boot();
 [[nodiscard]] std::string host_text_language();
 
 // The language the game runs in this session: the setting when the game first asks (at boot), then
@@ -259,12 +382,18 @@ void set_game_languages(std::span<const std::string> folders);
 [[nodiscard]] GameLanguage game_language_for_boot();
 // Whether the game has asked yet, and if so, its language.
 [[nodiscard]] bool running_game_language(GameLanguage& language);
-// "auto", or the language's name in lower case ("english", "portuguese") (runtime_settings.ini).
+// Whether the next start would speak or play another language than this session does.
+[[nodiscard]] bool language_restart_pending(const RuntimeSettings& settings);
+// "auto", or the language's name in lower case, its words apart ("english", "simp_chinese") (runtime_settings.ini).
 [[nodiscard]] std::string game_language_key(std::string_view language);
 // "auto", "game", "xbox", "nintendo", "playstation" or "keyboard" (runtime_settings.ini; "wii" is read as "game").
 [[nodiscard]] const char* button_icons_key(ButtonIcons icons) noexcept;
 // "auto", "mono", "stereo", "encoded", "3.1", "5.1" or "7.1" (runtime_settings.ini audio_speakers).
 [[nodiscard]] const char* speaker_choice_key(SpeakerChoice choice) noexcept;
+// "authored" or "native" (runtime_settings.ini audio_profile).
+[[nodiscard]] const char* sound_profile_key(SoundProfile profile) noexcept;
+// "auto", "observatory", "underwater", "cave" or "open_space" (runtime_settings.ini audio_space).
+[[nodiscard]] const char* sound_space_key(SoundSpace space) noexcept;
 // "keep", "pause" or "mute" (runtime_settings.ini).
 [[nodiscard]] const char* focus_loss_key(FocusLoss focus_loss) noexcept;
 // "off", "fps" or "fps_frame_time" (runtime_settings.ini).
@@ -299,15 +428,45 @@ struct RuntimeInputModeState {
 }
 
 [[nodiscard]] RuntimeSettings get_runtime_settings();
+// What the sound's thread takes of them each frame: never waits for a lock or the heap.
+struct SoundSettings {
+    RuntimeAudioSettings audio;
+    bool mono_audio = false;
+};
+[[nodiscard]] SoundSettings get_sound_settings() noexcept;
 [[nodiscard]] RuntimeInputModeState get_runtime_input_mode_state();
-void set_runtime_settings(const RuntimeSettings& settings);
-// Missing files keep the defaults. Invalid explicit paths and read failures throw before any setting is
-// published. Gains use the C numeric locale and complete finite tokens. A malformed value keeps its prior
-// or default gain.
+// The settings as Apply or the start's file sets them: only the settings transaction and the start's loader can make the
+// token (galaxy/ui/commit_token.h).
+void set_runtime_settings(const RuntimeSettings& settings, const ui::CommitToken&);
+// The engine's own writes, from the files galaxy/ui/commit_token.h names.
+void set_runtime_settings(const RuntimeSettings& settings, ui::EngineCaller = NEBULA_ENGINE_CALLER);
+// runtime_settings.ini's settings in the order the file has them (galaxy/ui/settings_keys.inc, SETTING_RUNTIME), of a
+// RuntimeSettings. The controls' own lines (tune., bind., modbind.) are input_bindings.h's and mod_actions.h's.
+[[nodiscard]] std::span<const settings::Descriptor> runtime_descriptors();
+// runtime_settings.ini's text for these settings and controls. `mod_bindings`: the mods' own lines
+// (input::mod_actions::format_settings).
+[[nodiscard]] std::string runtime_settings_text(const RuntimeSettings& settings, const input::ControlsConfig& controls,
+                                                std::string_view mod_bindings);
+// The same for an Apply: the file's input mode stays what it names while the player has not changed it here (a file edited
+// while the game runs; see save_runtime_settings_to_file), and what was written is noted once it is.
+[[nodiscard]] std::string runtime_settings_text_to_apply(const RuntimeSettings& settings, const input::ControlsConfig& controls,
+                                                         std::string_view mod_bindings);
+void note_runtime_settings_written(const RuntimeSettings& settings);
+[[nodiscard]] std::filesystem::path runtime_settings_file() noexcept;
+// Missing files keep the defaults. Invalid explicit paths throw before any setting is published. A file that cannot
+// be read now (another program holds it, the drive answers with an error) publishes nothing and is written by nobody
+// until it has been read (read_held_runtime_settings). Gains use the C numeric locale and complete finite tokens.
+// A malformed value keeps its prior or default gain.
 void load_runtime_settings_from_file();
+// A settings file that could not be read at its load: read here, and once it can be, its settings are taken and saves
+// work again (save_runtime_settings_to_file and the menu's Apply ask first). False: it still cannot be read.
+bool read_held_runtime_settings();
 // Returns false on an invalid explicit path or a failed write; a bad override never redirects the save to
 // the normal settings file.
 [[nodiscard]] bool save_runtime_settings_to_file();
+// While an input mode waits to be kept (the settings menu's question), every save writes `before`, the one that worked:
+// a game ended meanwhile starts with it. nullopt: nothing waits.
+void hold_unconfirmed_input_mode(std::optional<RuntimeInputMode> before);
 // The folder of the settings file (--settings, else Nebula's data folder); empty when unknown.
 [[nodiscard]] std::filesystem::path runtime_settings_folder() noexcept;
 

@@ -1,9 +1,11 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "render/core/pipelines.h"
 
 #include "render/core/fade_stencil.h"
 #include "render/core/pipeline_part_state.h"
 #include "render/core/pipeline_cache_file.h"
+#include "galaxy/benchmark.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/render/program_table.h"
 #include "galaxy/render/render_config.h"
@@ -17,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -204,6 +207,26 @@ private:
     std::uint64_t hash_ = 0xCBF29CE484222325ull;
 };
 
+// One creation in the driver. A worker's goes through its crew (pipeline_crew.h): none begins once a stop has, and one the stop
+// went on without ends its worker here, the new pipeline kept for the lost device's end. The driver's function is read before the
+// crew is told: volk's pointers are the next device's from the moment the stop may go on.
+VkResult create_pipeline(VkDevice device, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info, VkPipeline& made) {
+    const PFN_vkCreateGraphicsPipelines create = vkCreateGraphicsPipelines;
+    const PipelineSeat seat = pipeline_seat();
+    if (seat.crew == nullptr) {
+        return create(device, cache, 1u, &info, nullptr, &made);
+    }
+    if (!seat.crew->enter(seat.worker)) {
+        note_pipeline_device_lost();  // the stop's doing, not the pipeline's: the next device is asked for it
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const VkResult result = create(device, cache, 1u, &info, nullptr, &made);
+    if (!seat.crew->leave(seat.worker, (std::uint64_t)made)) {
+        throw PipelineWorkerLeft{};
+    }
+    return result;
+}
+
 // The part under `key`, made from `info` (a library create info) the first time. Two threads may both make it; one is kept.
 VkPipeline library_part(std::unordered_map<std::uint64_t, VkPipeline>& parts, std::uint64_t key, VkDevice device, VkPipelineCache cache,
                         const VkGraphicsPipelineCreateInfo& info) {
@@ -214,7 +237,7 @@ VkPipeline library_part(std::unordered_map<std::uint64_t, VkPipeline>& parts, st
         }
     }
     VkPipeline made = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(device, cache, 1u, &info, nullptr, &made) != VK_SUCCESS) {
+    if (create_pipeline(device, cache, info, made) != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
     std::lock_guard guard(gParts.lock);
@@ -374,7 +397,7 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
     const auto* layout = static_cast<const vk::RenderLayout*>(root_);
     const VkDevice device = device_;
     const unsigned samples_log2 = variant & kSceneVariantSamplesMask;
-    const unsigned program = program_variant(desc.pixel, aux,
+    const unsigned program = program_variant(desc.vertex, desc.pixel, aux,
         (desc.state & NEBULA_STATE_PIXEL_SHADING) != 0u ? 0u : samples_log2);
     const ProgramBytes vs = program_bytes(desc.vertex, program, false);
     const ProgramBytes ps = program_bytes(desc.pixel, program, true);
@@ -383,7 +406,12 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
                      static_cast<unsigned long long>(desc.pixel), program);
         return nullptr;
     }
-    const unsigned bound = aux;  // the targets beside the colour: 0-4
+    const unsigned bound = aux;  // the targets beside the colour: 0-7 (program_table.h)
+    // 7, the clear layer's first interface: the visibility form alone writes its word (none: the draw names nothing).
+    const bool vis_written = aux_vis_form(bound) && program == kProgramVis;
+    if (bound == kAuxFirstInterface && !vis_written) {
+        return nullptr;
+    }
     const VkShaderModule vs_module = module_of(device, vs);
     const VkShaderModule ps_module = module_of(device, ps);
     if (vs_module == VK_NULL_HANDLE || ps_module == VK_NULL_HANDLE) {
@@ -510,6 +538,35 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
         };
         depth.front = face(stencil.front);
         depth.back = face(stencil.back);
+        // A clamped volume (NEBULA_STENCIL_VOLUME_CLAMPED): its depth clamped, never clipped (a back face past the far
+        // plane still counts). The clip control off where the device has it; plain depthClampEnable clamps without
+        // clipping otherwise. A device without depthClamp clips a face past the far plane as before.
+        if (stencil.depth_clamp && layout->depth_clamp) {
+            raster.depthClampEnable = VK_TRUE;
+            if (layout->depth_clip_enable) {
+                depth_clip.depthClipEnable = VK_FALSE;
+                raster.pNext = &depth_clip;
+            } else {
+                raster.pNext = nullptr;
+            }
+        }
+    }
+    if (bound == kAuxFirstInterface) {
+        // The first interface's own depth: the nearest water or glass draw stands (reversed: greater is nearer), whatever
+        // the draw's own test, write or stencil (the scene's depth and stencil are not attached).
+        const VkStencilOpState front = depth.front, back = depth.back;
+        depth = VkPipelineDepthStencilStateCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        depth.front = front;  // the dynamic reference's faces kept, the test off
+        depth.back = back;
+        depth.depthTestEnable = VK_TRUE;
+        depth.depthCompareOp = VK_COMPARE_OP_GREATER;
+        depth.depthWriteEnable = VK_TRUE;
+        // Never cut by the near plane (pipelines_d3d12.cpp).
+        if (layout->depth_clamp) {
+            raster.depthClampEnable = VK_TRUE;
+            depth_clip.depthClipEnable = VK_FALSE;
+            raster.pNext = layout->depth_clip_enable ? &depth_clip : nullptr;
+        }
     }
 
     const bool target = (variant & kSceneVariantTarget) != 0u;
@@ -539,10 +596,18 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
         color.alphaBlendOp = color.colorBlendOp;
     }
     VkPipelineColorBlendAttachmentState targets[4]{color, {}, {}, {}};
-    // Aux 4: the motion pass's second target is there and left as it is.
-    if (bound == 1u) {
+    // Aux 4: the motion pass's second target is there and left as it is; 6 its visibility target too. 5 writes the motion
+    // and the word (a program without a visibility form leaves the word), 7 the word alone.
+    if (bound == 1u || bound == 5u) {
         targets[1].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
-    } else if (bound == 2u || bound == 3u) {
+    }
+    if (vis_written) {
+        targets[2].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+    }
+    if (bound == kAuxFirstInterface) {
+        targets[0] = VkPipelineColorBlendAttachmentState{};
+    }
+    if (bound == 2u || bound == 3u) {
         targets[1].blendEnable = VK_TRUE;
         targets[1].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         targets[1].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -567,7 +632,7 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
         targets[3].alphaBlendOp = VK_BLEND_OP_ADD;
     }
     VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    blend.attachmentCount = bound == 3u ? 4u : bound != 0u ? 2u : 1u;
+    blend.attachmentCount = aux_targets(bound);
     blend.pAttachments = targets;
 
     // The dynamic states of the whole pipeline and of each library part (core/pipeline_part_state.h): the stencil reference
@@ -601,8 +666,7 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
     info.pColorBlendState = &blend;
     info.pDynamicState = &dynamic;
     info.layout = layout->layout;
-    info.renderPass = bound != 0u ? layout->aux_pass_for(variant, bound == 4u ? 1u : std::min(bound, 3u))
-                                  : layout->pass_for(variant, false);
+    info.renderPass = bound != 0u ? layout->aux_pass_for(variant, bound) : layout->pass_for(variant, false);
     if (info.renderPass == VK_NULL_HANDLE) {
         // The device cannot draw this variant (the effects layer's pass is absent): the walker misses this draw.
         return nullptr;
@@ -699,7 +763,7 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
             linked.renderPass = info.renderPass;
             linked.basePipelineIndex = -1;
             VkPipeline whole = VK_NULL_HANDLE;
-            if (vkCreateGraphicsPipelines(device, cache, 1u, &linked, nullptr, &whole) == VK_SUCCESS) {
+            if (create_pipeline(device, cache, linked, whole) == VK_SUCCESS) {
                 g_pipelines_made.fetch_add(1u, std::memory_order_relaxed);
                 std::lock_guard guard(lock_);
                 owned_.push_back(whole);
@@ -711,31 +775,113 @@ gpu::Pipeline* Pipelines::build_vk(const PipelineEntry& entry, unsigned variant,
         }
     }
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VkResult result = vkCreateGraphicsPipelines(device, cache, 1u, &info, nullptr, &pipeline);
-    if (result != VK_SUCCESS && raster.depthClampEnable == VK_TRUE) {
+    const auto began = std::chrono::steady_clock::now();
+    VkResult result = create_pipeline(device, cache, info, pipeline);
+    if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && raster.depthClampEnable == VK_TRUE) {
         // A driver that refuses the depth-clip control still draws, unclamped.
         raster.depthClampEnable = VK_FALSE;
         raster.pNext = nullptr;
-        result = vkCreateGraphicsPipelines(device, cache, 1u, &info, nullptr, &pipeline);
+        result = create_pipeline(device, cache, info, pipeline);
     }
     if (result != VK_SUCCESS) {
         if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
             note_pipeline_out_of_memory();
         } else if (result == VK_ERROR_DEVICE_LOST) {
             note_pipeline_device_lost();
+            return nullptr;  // told once, by the loss itself: every job in the queue would say it again
         }
         std::fprintf(stderr, "[pipelines] create failed %d: %llx %llx state %08x variant %u aux %u\n", static_cast<int>(result),
                      static_cast<unsigned long long>(desc.vertex), static_cast<unsigned long long>(desc.pixel), state, variant, aux);
         return nullptr;
     }
     g_pipelines_made.fetch_add(1u, std::memory_order_relaxed);
+    char name[64];
+    std::snprintf(name, sizeof(name), "draw %llx %llx %08x", static_cast<unsigned long long>(desc.vertex),
+                  static_cast<unsigned long long>(desc.pixel), state);
+    galaxy::bench::note_pipeline(name, galaxy::bench::PipelineSet::Raster, began, true);
     std::lock_guard guard(lock_);
     owned_.push_back(pipeline);
     return pipeline;
 }
 
+// The cache goes, or to the thread that ends a lost device still compiling with it (Context::retire_with). Under gModules.lock.
+static void drop_driver_cache(VkDevice device) {
+    const VkPipelineCache cache = std::exchange(gModules.cache, VkPipelineCache{VK_NULL_HANDLE});
+    if (cache == VK_NULL_HANDLE) {
+        return;
+    }
+    if (vk::Context::get().retiring()) {
+        vk::Context::get().retire_cache(cache);
+    } else {
+        vkDestroyPipelineCache(device, cache, nullptr);
+    }
+}
+
+// What the workers a stop left behind may still be compiling with or over, freed once they are out of the driver: on the thread
+// that ends their lost device (Context::retire_with), with that device's own functions.
+struct LeftBehind {
+    VkDevice device = VK_NULL_HANDLE;
+    std::shared_ptr<PipelineCrew> crew;
+    std::vector<std::thread> threads;
+    std::vector<VkPipeline> pipelines;
+    std::vector<VkShaderModule> modules;
+    PFN_vkDestroyPipeline destroy_pipeline = vkDestroyPipeline;
+    PFN_vkDestroyShaderModule destroy_module = vkDestroyShaderModule;
+    void finish() {
+        for (std::thread& thread : threads) {
+            thread.join();
+        }
+        for (const std::uint64_t stray : crew->strays()) {
+            destroy_pipeline(device, (VkPipeline)stray, nullptr);
+        }
+        for (const VkPipeline pipeline : pipelines) {
+            destroy_pipeline(device, pipeline, nullptr);
+        }
+        for (const VkShaderModule module : modules) {
+            destroy_module(device, module, nullptr);
+        }
+    }
+};
+
 void Pipelines::destroy_all() noexcept {
     const VkDevice device = device_;
+    if (!left_threads_.empty()) {
+        // Everything the lost device's pipelines are made of goes with it; only the cache is written here, for the next one.
+        const auto left = std::make_shared<LeftBehind>();
+        left->device = device;
+        left->crew = std::move(crew_);
+        left->threads = std::move(left_threads_);
+        left_threads_.clear();
+        {
+            std::lock_guard guard(lock_);
+            left->pipelines.assign(owned_.begin(), owned_.end());
+            owned_.clear();
+        }
+        {
+            std::lock_guard parts(gParts.lock);
+            for (auto* map : {&gParts.input, &gParts.pre_raster, &gParts.fragment, &gParts.output}) {
+                for (const auto& [key, part] : *map) {
+                    left->pipelines.push_back(part);
+                }
+                map->clear();
+            }
+            gParts.told.store(false);
+        }
+        {
+            std::lock_guard guard(gModules.lock);
+            for (const auto& [data, module] : gModules.modules) {
+                left->modules.push_back(module);
+            }
+            gModules.modules.clear();
+        }
+        vk::Context::get().retire_with([left] { left->finish(); });
+        write_driver_cache();
+        std::lock_guard guard(gModules.lock);
+        drop_driver_cache(device);
+        gModules.file_read = false;
+        std::vector<char>().swap(gModules.initial);
+        return;
+    }
     // A simulated loss leaves the queue alive; complete its references before destroying pipelines.
     // On a real loss this returns VK_ERROR_DEVICE_LOST and teardown can continue.
     if (device != VK_NULL_HANDLE) (void)vkDeviceWaitIdle(device);
@@ -763,10 +909,7 @@ void Pipelines::destroy_all() noexcept {
         vkDestroyShaderModule(device, module, nullptr);
     }
     gModules.modules.clear();
-    if (gModules.cache != VK_NULL_HANDLE) {
-        vkDestroyPipelineCache(device, gModules.cache, nullptr);
-        gModules.cache = VK_NULL_HANDLE;
-    }
+    drop_driver_cache(device);
     gModules.file_read = false;
     std::vector<char>().swap(gModules.initial);
 }
@@ -801,10 +944,7 @@ VkPipelineCache shared_pipeline_cache() {
 void release_shared_pipeline_cache() noexcept {
     (void)core::write_driver_cache();
     std::lock_guard guard(core::gModules.lock);
-    if (core::gModules.cache != VK_NULL_HANDLE) {
-        vkDestroyPipelineCache(core::gModules.device, core::gModules.cache, nullptr);
-        core::gModules.cache = VK_NULL_HANDLE;
-    }
+    core::drop_driver_cache(core::gModules.device);
     core::gModules.file_read = false;
     std::vector<char>().swap(core::gModules.initial);
 }

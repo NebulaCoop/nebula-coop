@@ -28,7 +28,7 @@ extern "C" {
 
 /* Upstream Nebula's number for this interface. Co-op changes leave it as it is (docs/COOP_PLAN.md "Versions"): the
    host checks the module against the header's fingerprint (nebula_game_api_fingerprint), which the build works out. */
-#define NEBULA_GAME_API_VERSION 179u
+#define NEBULA_GAME_API_VERSION 188u
 
 
 /* The game's fixed step: nebula_game_run's loop runs this many steps a second (frame_wait paces them), whatever the
@@ -144,7 +144,11 @@ typedef struct NebulaVoice {
     float panner_target;     /* gain reached over the next subframe */
     uint8_t category;        /* NEBULA_SOUND_*: the volume setting it follows */
     uint8_t named;           /* the game knows the sound playing it (else its source's format chose the category) */
-    uint16_t reserved_category;
+    uint8_t has_place;       /* the sound comes from `place`; panner is then PANNER or PLACED with the same sound's pan and rear */
+    uint8_t reserved_place;
+    /* Where the sound is from the listener, in metres: to the right, up, behind. */
+    float place[3];
+    float occlusion;         /* 0: nothing between them .. 1: wholly behind something */
 } NebulaVoice;
 
 /* One of the four effect lines: a delay of `subframes` subframes fed by its input bus, an 8-tap FIR over the delayed
@@ -166,7 +170,11 @@ typedef struct NebulaEffectLine {
    not. The operation runs where the test and the depth test pass; add and take stop at the ends. Volume: one draw of a
    closed shape, no face culled: back faces add and front faces take, both wrapping past the ends (the faces of its two
    saturating passes: add with front faces culled, take with back faces culled). Where the camera is outside every
-   shape and at most 15 overlap a pixel the count is theirs in any order of faces (FRAME-MODEL 2.12, P-143). The count is
+   shape and at most 15 overlap a pixel the count is theirs in any order of faces (FRAME-MODEL 2.12, P-143). A volume's
+   material tests the depth GEQUAL (MR::initShadowVolumeMaterial): its faces pass behind the surface, so the count is of
+   the faces behind it (Carmack's reverse), right with the camera inside a shape too. Volume clamped: the same, the
+   shape's depth clamped at the near and far planes instead of clipped, so a back face past the far plane still counts
+   and a shape reaching past it keeps its count. The count is
    four bits: the stencil's other four are the renderer's (the fade of its own far scenery, G10.15). */
 enum {
     NEBULA_STENCIL_OFF = 0,
@@ -180,6 +188,7 @@ enum {
     NEBULA_STENCIL_TAKE,
     NEBULA_STENCIL_ZERO,
     NEBULA_STENCIL_VOLUME,
+    NEBULA_STENCIL_VOLUME_CLAMPED,
 };
 /* A light: colour, angle and distance terms, position and direction in view space. */
 typedef struct NebulaLight {
@@ -254,8 +263,14 @@ typedef enum NebulaShaderId {
     NEBULA_SHADER_PARTICLE_SHAPES = 49, /* the particle material's vertex stage building each shape from the picture's camera */
     NEBULA_SHADER_FIELD_MASK = 50, /* FallOutFieldDraw: where the field marked the nearest depth, as a mask (the frame's
                                       depth read by name) */
-    NEBULA_SHADER_FADE_PATTERN = 51, /* the renderer's own, never the game's: the fade's dither steps into the stencil's
+    NEBULA_SHADER_FADE_PATTERN = 51, /* the renderer's own, never the game's: the fade's stipple steps into the stencil's
                                         high bits (G10.15, runtime/src/render/core/fade_stencil.h) */
+    NEBULA_SHADER_SILHOUETTE_RIM = 52, /* PlayerModel's body behind a surface in the enhanced and traced looks: a Fresnel rim
+                                          of its eye-space normals, strictly behind the frame's depth (W4d) */
+    NEBULA_SHADER_SNOW_FIELD = 53,     /* a snow floor's height field pressed by its stamps, into one of its two field
+                                          targets, in the enhanced and traced looks (W4d) */
+    NEBULA_SHADER_SNOW_SURFACE = 54,   /* a snow floor's layer lit as snow from its height field in the enhanced and traced
+                                          looks (W4d) */
     NEBULA_SHADER_COUNT
 } NebulaShaderId;
 
@@ -312,6 +327,7 @@ enum {
 enum {
     NEBULA_SETTING_SOUND_MODE = 2,
     NEBULA_SETTING_WIDESCREEN,
+    NEBULA_SETTING_REMOTE_SPEAKER, /* 1 while player 1's remote speaker can be heard (speaker_samples), else 0 */
 };
 
 /* A player's controller this frame, whatever the device (input_read). */
@@ -387,12 +403,20 @@ enum {
        launcher's view, page 1). LAUNCHER_POLL then answers 0 for Later (the game goes on) or 3 for Update. Once a
        session. */
     NEBULA_HOME_MENU_LAUNCHER_NOTICE,
-    /* Each frame no reset of the game's own runs, past the boot: 1 once when the host asks the game back to its title
+    /* Each frame no reset of the game's own runs, past the boot: once when the host asks the game back to its title
        through its reset (GameSystemRestartProcess), the saves read again and the file in play left blank (the benchmark
-       in the running game, at its start and at its end); else 0. */
+       in the running game, at its start and at its end), how it begins (NEBULA_HOME_RESET_*); else
+       NEBULA_HOME_RESET_NONE. */
     NEBULA_HOME_MENU_RESET,
     /* That reset's saves are read: the title comes next. */
     NEBULA_HOME_MENU_RESET_DONE,
+};
+
+/* How the reset NEBULA_HOME_MENU_RESET asks for begins. */
+enum {
+    NEBULA_HOME_RESET_NONE = 0, /* none asked */
+    NEBULA_HOME_RESET_FADE,     /* the picture fades to black first, as for any reset (the benchmark's start) */
+    NEBULA_HOME_RESET_BLACK,    /* from black: the host has the picture black and the sound silent already (its end) */
 };
 
 /* What the settings' galaxy select asks of the scene (galaxy_travel). */
@@ -412,9 +436,9 @@ enum {
 typedef struct NebulaDisplay {
     int32_t wide;          /* 0: 16:9, nothing changes */
     float content_aspect;  /* width / height, NEBULA_DISPLAY_NARROWEST_ASPECT to NEBULA_DISPLAY_WIDEST_ASPECT */
-    int32_t screen_width;  /* MR::getScreenWidth in the 16:9 mode (832 at 16:9) */
+    int32_t screen_width;  /* MR::getScreenWidth: 832 at 16:9, in proportion to the shape (nebula_view::screenWidthUnits) */
     float layout_width;    /* the layout canvas (608 at 16:9 and narrower) */
-    float vertical_fit;    /* the layouts' height scale under 16:9 (1 at 16:9 and wider) */
+    float vertical_fit;    /* how much taller than 16:9's the view and the layouts' canvas are (1 at 16:9 and wider) */
 } NebulaDisplay;
 
 /* The input mode the player chose (NEBULA_OPTION_INPUT_MODE). */
@@ -701,6 +725,50 @@ enum {
        game last took, the game reads its messages again from the store as it is now, then reports
        NEBULA_CONTEXT_DEV_TEXT_READ with it. */
     NEBULA_OPTION_DEV_TEXT_RELOAD,
+    /* NEBULA_OPTION_SAFE_TOP_RIGHT's for the top left corner: the left inset in the high 16 bits. */
+    NEBULA_OPTION_SAFE_TOP_LEFT,
+    /* What the corner displays keep clear of inside the picture: a cutout that stands in a corner, never a strip the
+       system keeps for its gestures (what the bars beside a fitted picture already keep clear taken off), in thousandths
+       of the picture's height in the low 16 bits and of its width in the high 16: top and left, bottom and right. */
+    NEBULA_OPTION_PICTURE_SAFE_TOP_LEFT,
+    NEBULA_OPTION_PICTURE_SAFE_BOTTOM_RIGHT,
+    /* The corner displays (runtime settings HUD SHAPE, MARGIN and SIZE): bits 0-7 NEBULA_HUD_*, 8-15 the margin in
+       hundredths of the picture's height, 16-31 the size in percent. */
+    NEBULA_OPTION_HUD,
+    /* The controller's battery to show in the corner (CONTROLLER BATTERY): bits 0-7 its percent plus 1, 0 nothing to show;
+       bit 8 it charges. 0 while a benchmark runs and while a test's extension is attached. */
+    NEBULA_OPTION_PAD_BATTERY,
+    NEBULA_OPTION_PLAY_AIDS,    /* NEBULA_AID_* (the ACCESSIBILITY page) */
+    NEBULA_OPTION_SCREEN_SHAKE, /* percent of the game's own */
+    NEBULA_OPTION_DIALOGUE,     /* bits 0-15 the dialogue's letters in percent, 16-31 the plate behind a story scene's text in percent */
+    NEBULA_OPTION_EFFECT_LIGHT, /* 1: the effects take the light about them, shine past white and meet surfaces softly */
+    /* The look the frame is drawn in: 0 Original, 1 Enhanced, 2 ray traced (the setting on and the tracer drawing; a
+       tracer that could not start draws the enhanced look, 1). Draw code that only stands in for what the enhanced or
+       traced picture does itself (the player's wall shade) reads it; game steps never do. */
+    NEBULA_OPTION_LOOK,
+    /* 1 when an actor may show its distance model ("<name>Low", LodCtrl) where its view group says far: the far scenery
+       governor is on Auto and at its last level (the console's picture, detail_governor.h). 0: every actor keeps its full
+       model at every distance (nebula_view_policy.h). Read each step. */
+    NEBULA_OPTION_DISTANCE_MODELS,
+    /* 1 where the system has on-screen controls (phones and tablets): a tap on the screen there turns a lost controller's
+       Controller or Wii Remote mode into the touch controls (galaxy::host::touch_controls_present). 0 elsewhere. */
+    NEBULA_OPTION_TOUCH_CONTROLS,
+};
+
+/* NEBULA_OPTION_HUD's shapes: the corner displays at the picture's edges, or as far apart as on a 16:9 or 21:9 picture. */
+enum { NEBULA_HUD_MATCH = 0, NEBULA_HUD_16_9 = 1, NEBULA_HUD_21_9 = 2 };
+
+/* NEBULA_OPTION_PLAY_AIDS. */
+enum {
+    NEBULA_AID_GIVEN = 1u << 0,         /* always set by a host that has the settings */
+    NEBULA_AID_SPEAKER_NAMES = 1u << 1, /* who speaks, above what they say */
+    NEBULA_AID_TOGGLE_CROUCH = 1u << 2, /* a press of crouch crouches, the next one stands up */
+    NEBULA_AID_HOLD_TO_SPIN = 1u << 3,  /* a held spin button spins again whenever Mario can */
+    NEBULA_AID_EARLY_SPIN = 1u << 4,    /* a spin asked for a moment too early is kept until it can start */
+    NEBULA_AID_COMET_BADGES = 1u << 5,  /* each Prankster Comet's own shape beside its colour */
+    NEBULA_AID_CLEAR_POINTER = 1u << 6, /* the star pointer in two plain colours with a thick edge */
+    NEBULA_AID_REDUCE_MOTION = 1u << 7, /* Nebula's menus fade in and out and turn pages at once: nothing slides or drops */
+    NEBULA_AID_HIGH_CONTRAST = 1u << 8, /* Nebula's menus in darker inks: every text at least 7:1 (WCAG AAA) */
 };
 
 /* post_register's result (draw.post, docs/modding/reference/services/draw.md). */
@@ -740,6 +808,7 @@ enum {
     NEBULA_SAVE_NO_FILE = -1,   /* read or delete of a file that is not there */
     NEBULA_SAVE_TOO_LARGE = -2, /* read: the file is longer than the buffer */
     NEBULA_SAVE_FAILED = -3,    /* the file system refused */
+    NEBULA_SAVE_HELD = -4,      /* read: the file is there and cannot be read now; not damaged and not missing */
 };
 typedef struct NebulaSaveRequest {
     uint32_t op;
@@ -775,7 +844,8 @@ enum {
     NEBULA_SETTINGS_ROW_BINDING = 1024,  /* a control's binding: changing it waits for an input */
     NEBULA_SETTINGS_ROW_SHARED = 2048,   /* shown red: a binding with an input another control is bound to as well, or
                                             (with MOD_OFF or MOD_ON) a mod with errors */
-    NEBULA_SETTINGS_ROW_TEXT = 4096,     /* a text (a name, an address); pressed, it is edited in place */
+    NEBULA_SETTINGS_ROW_CHANGED = 4096,  /* the player changed it and has not applied it: marked */
+    NEBULA_SETTINGS_ROW_TEXT = 8192,     /* NebulaCoop: a text (a name, an address); pressed, it is edited in place */
 };
 
 /* The game's button icons (its picture font's A, B, C, Z, 1, 2, Plus, Minus, HOME and Control Pad, in this order):
@@ -879,6 +949,10 @@ typedef struct NebulaButtonIcons {
     uint16_t layout[NEBULA_KEY_LAYOUT_KEYS];
     /* KEYBOARD: each icon on NEBULA_KEY_OTHER, its key's name in capitals (ASCII, at most 6), else empty */
     char other[NEBULA_BUTTON_ICONS][NEBULA_KEY_NAME_CHARS];
+    /* The spin's input (the Wii Remote's shake), as glyphs[] and places[] name an icon's: what the game's text that teaches
+       a shake ("Shake [remote] to skate") shows where no remote is in use. NEBULA_ICON_KEEP: the remote's own picture. */
+    uint8_t spin_glyph;
+    uint8_t spin_place;
 } NebulaButtonIcons;
 
 /* What the line under the page says (with `status_number` or `status_text` where it has one). */
@@ -899,7 +973,11 @@ enum {
     NEBULA_SETTINGS_STATUS_LANGUAGE_RESTART, /* the new language applies at the next start */
     NEBULA_SETTINGS_STATUS_MODS_RESTART,     /* the mod changes apply at the next start */
     NEBULA_SETTINGS_STATUS_GPU_RESTART,      /* the new graphics card applies at the next start */
-    NEBULA_SETTINGS_STATUS_LEAVE,            /* leaving with changes not applied: apply them or discard them? */
+    NEBULA_SETTINGS_STATUS_LEAVE,            /* leaving with changes not applied: apply them or discard them?
+                                                `status_number`: how many in its low 16 bits, then the page of the list
+                                                shown (8 bits, from 0) and the list's pages; `long_text`: the page, a line
+                                                a change (NEBULA_SETTINGS_LEAVE_LINES at most), its cells split by '\t':
+                                                NEBULA_SETTINGS_LEAVE_* in decimal, the setting, its value before, now */
     NEBULA_SETTINGS_STATUS_MODS_RESTART_ASK, /* mod changes applied: restart now? yes: APPLY, later: CLOSE */
     NEBULA_SETTINGS_STATUS_JOYCON,           /* Pair Joy-Con: `status_number` NEBULA_JOYCON_* bits; CLOSE leaves */
     NEBULA_SETTINGS_STATUS_DIAGNOSTICS_ASK,  /* restart and record a diagnostics run (the launcher's recording)? yes:
@@ -925,7 +1003,8 @@ enum {
     NEBULA_SETTINGS_STATUS_MOD_REMOVE_ASK,   /* remove the mod whose page is open? `status_number` 1: it goes to the
                                                 recycle bin, 0: it is deleted. yes: APPLY, no: CLOSE */
     NEBULA_SETTINGS_STATUS_MOD_FORGET_ASK,   /* forget what a removed mod kept (its numbers and saved data)?
-                                                `status_text` its id. yes: APPLY, no: CLOSE */
+                                                `status_text` its id; `status_number` 1: delete the profile `status_text`
+                                                names? yes: APPLY, no: CLOSE */
     NEBULA_SETTINGS_STATUS_BENCHMARK_ASK,    /* restart and run the benchmark? yes: APPLY, no: CLOSE */
     NEBULA_SETTINGS_STATUS_BENCHMARK_RESULTS, /* the benchmark's results, a page at a time: `status_text` the page's
                                                 title, `long_text` its table (below), `status_number` the page from 0
@@ -951,7 +1030,20 @@ enum {
                                                 hidden. At the peak and black steps the last write draws a test box over
                                                 the picture (NEBULA_HDR_BOX_*) on black, the window under it; at the
                                                 paper white step the game shows as it is over the window. */
+    NEBULA_SETTINGS_STATUS_KEEP_INPUT,      /* keep this input mode? the countdown in `status_number` (yes: APPLY, undo: CLOSE) */
+    NEBULA_SETTINGS_STATUS_DENOISER_ASK,    /* ray tracing needs its denoiser, NVIDIA NRD: download it (`status_number`
+                                                megabytes)? yes: APPLY, its license: REVERT, no: CLOSE */
+    NEBULA_SETTINGS_STATUS_DENOISER_INSTALLING, /* it downloads (`status_number` percent); CLOSE stops it */
+    NEBULA_SETTINGS_STATUS_DENOISER_RESTART, /* it is installed: restart now? yes: APPLY, later: CLOSE */
+    NEBULA_SETTINGS_STATUS_DENOISER_NOT_INSTALLED, /* it is not, and nothing was applied: `status_number` 1 without an
+                                                internet connection. OK: APPLY or CLOSE */
 };
+/* A line of the leave question's list: which of its words are shown as they are, not translated. */
+#define NEBULA_SETTINGS_LEAVE_LINES 8
+#define NEBULA_SETTINGS_LEAVE_LABEL_NAME 1
+#define NEBULA_SETTINGS_LEAVE_VALUE_NAME 2
+#define NEBULA_SETTINGS_LEAVE_INPUTS 4
+
 /* The benchmark's results table (NEBULA_SETTINGS_STATUS_BENCHMARK_RESULTS' `long_text`): lines split by '\n', cells by
    '\t'. A cell starts with any of these, in this order: '*' the shown run's line (the menu's blue), '#' a heading (the
    help's grey), '<' left aligned (column 0 always is), then '@' a stage, named in the game's own words, or '"' a name
@@ -965,6 +1057,9 @@ enum { NEBULA_BENCHMARK_RESULTS_SENDABLE = 1 << 16, NEBULA_BENCHMARK_RESULTS_SEN
 /* The send's question and screens' `status_number`: they were opened from the results window, which they replace in
    place (its size) and which shows again after them. */
 enum { NEBULA_BENCHMARK_FROM_RESULTS = 1 << 18 };
+/* NEBULA_SETTINGS_STATUS_BENCHMARK_RESULTS' `status_number` on a page that compares two runs, in SENDABLE's and SENT's
+   place: Export offered (PRESS writes the comparison to a file), or greyed, as it was written or is being written. */
+enum { NEBULA_BENCHMARK_RESULTS_EXPORT = 1 << 19, NEBULA_BENCHMARK_RESULTS_EXPORTED = 1 << 20 };
 /* Why a report was not sent (NEBULA_SETTINGS_STATUS_BENCHMARK_SEND_FAILED). */
 enum {
     NEBULA_BENCHMARK_SEND_NO_CONNECTION = 1, /* the server did not answer */
@@ -1071,17 +1166,13 @@ typedef struct NebulaSettingsView {
     uint32_t picture_height;
     uint32_t help_as_is; /* 1: `help` is already in the played language (a mod's refusal, as the validator words it):
                             shown as is, not translated */
-    /* The benchmark's frame rate graph in `picture` (NEBULA_SETTINGS_STATUS_BENCHMARK_RESULTS' summary); 0 otherwise.
-       The plot inside the picture, in texels: 0 FPS at `graph_bottom`, `graph_top_fps` at `graph_top`. The scale's
-       lines are every `graph_step_fps`; the game writes their values, names the 60 and 30 FPS lines and numbers
-       the stages, each from its column in `graph_stage_starts` (`graph_stage_count` of them, the first at
-       `graph_left`). */
-    uint32_t graph_left;
-    uint32_t graph_top;
-    uint32_t graph_right;
-    uint32_t graph_bottom;
-    float graph_top_fps;
-    float graph_step_fps;
+    /* The benchmark's frames along the run (NEBULA_SETTINGS_STATUS_BENCHMARK_RESULTS' summary); 0 and NULL otherwise:
+       `graph_columns` mean frame times and as many longest ones, in milliseconds, which the game draws as its two
+       graphs (NebulaBenchmarkSummary.hpp), and the column each stage starts at (`graph_stage_count` of them, the
+       first 0). */
+    uint32_t graph_columns;
+    const float* graph_mean_ms;
+    const float* graph_longest_ms;
     uint32_t graph_stage_count;
     const uint32_t* graph_stage_starts;
     /* 1: the scene plays under the menu (a mod's live pause), given no controls, so the menu does not hold it; it holds
@@ -1118,6 +1209,19 @@ enum {
     NEBULA_BENCHMARK_PART_AGAIN,     /* the first stage again, the device warmed up */
 };
 
+/* The run panel's line and bars (galaxy/benchmark_live.h, which the host checks these against): the line's pieces, and
+   where a frame's time goes, the processor's parts first. */
+enum { NEBULA_BENCHMARK_COLUMNS = 96, NEBULA_BENCHMARK_BUCKETS = 7, NEBULA_BENCHMARK_CPU_BUCKETS = 3 };
+enum {
+    NEBULA_BENCHMARK_BUCKET_GAME_THREAD,
+    NEBULA_BENCHMARK_BUCKET_RENDER_THREAD,
+    NEBULA_BENCHMARK_BUCKET_AUDIO,
+    NEBULA_BENCHMARK_BUCKET_SCENE,
+    NEBULA_BENCHMARK_BUCKET_RAY_TRACING,
+    NEBULA_BENCHMARK_BUCKET_EFFECTS,
+    NEBULA_BENCHMARK_BUCKET_OUTPUT,
+};
+
 /* A benchmark run as the game's run panel shows it (benchmark_state). */
 typedef struct NebulaBenchmarkState {
     uint32_t step;       /* the step running, from 1 */
@@ -1131,6 +1235,9 @@ typedef struct NebulaBenchmarkState {
     uint32_t input;      /* what the player last used, for the stop hint: NEBULA_SETTINGS_INPUT_* */
     uint32_t cover;      /* black over the game, under the panel, 0 to 255: a step's settings change under full black */
     char stage[64];      /* the step's stage, the game's name for it (CosmosGardenGalaxy), NUL-ended */
+    float frame_ms[NEBULA_BENCHMARK_COLUMNS];  /* the last moments, oldest first: the longest frame on screen in each 25
+                                                  milliseconds; 0: none was shown */
+    float bucket_ms[NEBULA_BENCHMARK_BUCKETS]; /* milliseconds for each shown picture; below 0: not known */
 } NebulaBenchmarkState;
 
 /* The player's input to the settings menu (settings_input); the keyboard and controllers reach it through the host. */
@@ -1328,7 +1435,7 @@ typedef struct NebulaHostServices {
        Each ends with asset_unmap. */
     void* (*asset_map_private)(void* user, int32_t file);
     void (*asset_unmap)(void* user, void* data, uint64_t size);
-    /* The game's id ("RMGE01", "RMGP01" or "RMGJ01", NUL-terminated), valid for the process's life: the release
+    /* The game's id ("RMGE01", "RMGP01", "RMGJ01" or "RMGK01", NUL-terminated), valid for the process's life: the release
        whose few differences the module follows (NebulaRegion.hpp) and whose folder holds its saves. */
     const char* (*game_id)(void* user);
 
@@ -1455,12 +1562,6 @@ typedef struct NebulaHostServices {
     /* A name for the galaxy select in the game's own words in the played language (UTF-16, NUL-terminated): galaxy
        `index`'s (`star` 0) or its star's. */
     void (*galaxy_select_name)(void* user, uint32_t index, uint32_t star, const uint16_t* name);
-    /* `hd`: a texture record, the image handed over at `image` as the game painted it larger; the renderer draws it in
-       that image's place while the image's texels are what they are now (a texture pack's name for them wins). NULL:
-       what was handed over for `texture` goes. The renderer reads it before this returns and keeps no copy: the game may
-       write `hd` again at once, and after a device restart the image is drawn as it is until it is handed over again
-       (texture_hd_lost). */
-    void (*texture_hd)(void* user, uint32_t texture, const void* hd);
     /* The Miis in the player's Mii library (any number; nebula_game_mii_changed says when it changed). */
     uint32_t (*mii_count)(void* user);
     /* The library's Mii at `place` (0 to mii_count - 1): 1 when there is one (`mii` filled when not NULL), 0 past
@@ -1563,6 +1664,10 @@ typedef struct NebulaHostServices {
     /* While a benchmark runs (Nebula --benchmark 1): `state` filled, 1; else 0 and nothing written. The game shows its
        run panel from it; the host takes the stop (Escape, a controller's B, Android's back). Game thread. */
     int32_t (*benchmark_state)(void* user, NebulaBenchmarkState* state);
+    /* Once as a game scene is made, before any of its actors: not 0 when a benchmark run in the running game asked for this
+       very scene (its stage and star, made for the first time, under the run's black). The scene then starts in play: no
+       opening tour, no flight in, no welcome. Game thread. */
+    uint32_t (*benchmark_arrival)(void* user, const char* stage, int32_t scenario);
     /* The finger on a touch screen, for Nebula's menus (NebulaMenuFinger): 1 and `finger` filled while a finger is the
        pointer, 0 while a mouse moved last or none has touched. Game thread. */
     int32_t (*menu_finger)(void* user, NebulaMenuFinger* finger);
@@ -1583,6 +1688,14 @@ typedef struct NebulaHostServices {
        data holds it (UsEnglish, EuGerman, JpJapanese, a language pack's EuPortuguese). Written into `folder` with its 0;
        returns its length, 0 when it does not fit in `capacity` bytes. Game thread. */
     uint32_t (*language_folder)(void* user, char* folder, uint32_t capacity);
+    /* The column of localization/NebulaText.tsv Nebula's own words are in this session (UsEnglish, KrKorean, CnSimpChinese),
+       fixed with language_folder: the player's language, which the disc need not have. Written and returned as
+       language_folder's. Game thread. */
+    uint32_t (*text_column)(void* user, char* column, uint32_t capacity);
+    /* The sign of the microphone or camera number `index` a mod has open now, in the player's language with the mod's own
+       name, UTF-8 ("Voice Chat is using the microphone"), written with its terminator; its length, 0 past the last (and
+       for one that does not fit). Asked each picture (NebulaDeviceSign). Game thread. */
+    uint32_t (*device_sign)(void* user, uint32_t index, char* text, uint32_t capacity);
     /* The game step's worker threads (P-040): work(context, first, last) over items [0, count) in ranges of `grain`
        items (the last may be shorter; a range may also be several of them, or the whole pass), each starting at a multiple
        of `grain`, on the host's worker threads and on the calling thread, each item once; returns once every item is
@@ -1598,9 +1711,6 @@ typedef struct NebulaHostServices {
        returns at once, so the later asset_map, asset_map_private or asset_read of it does not wait for the drive. It
        changes nothing the game reads; a file that is not there is passed over. Any thread. */
     void (*asset_read_ahead)(void* user, int32_t file);
-    /* How many device restarts have dropped what texture_hd handed over: when it changes, the game hands its larger
-       paintings again. Game thread. */
-    uint32_t (*texture_hd_lost)(void* user);
     /* A mod's input action (a key option of its luma.json, services/input.md) as the player presses it now, for its
        keycap: on the controller the button icons show, the player's first binding there, else its default there (the
        keyboard's key, or its game controls joined by '+'). Short names as Controls shows them ("F5", "W",

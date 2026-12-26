@@ -26,6 +26,13 @@ pub const MINOR: u32 = include!("../../../../runtime/include/galaxy/store_minor.
 /// The files start past this.
 pub const HEADER: u64 = 64;
 
+/// A new store at `path`, emptied if one was there: open to read as well as to write, for the cook reads what it placed
+/// back from the same file before the index is written (fluid_embed::read_back verifies each fluid pack). A file made
+/// to write alone gives that read EBADF on Linux and Android and ERROR_ACCESS_DENIED on Windows.
+pub fn create(path: &std::path::Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)
+}
+
 /// A store's header as every read of a store takes it: the magic, then this version. A store of another version holds
 /// its files in another form (or lacks some): the game refuses it (runtime/src/asset_store.cpp), and so does every read
 /// here, by name, rather than failing later on a file the old form does not have.
@@ -59,11 +66,19 @@ struct Node {
     children: Vec<usize>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many paths this thread has made into store paths, for the tests that count a cook's work.
+    pub static STORE_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The store's name for a path of the disc or of a mod, where any part may be an archive ("X.arc/y"): an archive or
 /// a compressed file loses its container's extension, and an archive in a stage's folder (StageData/<S>/<S>Scenario.arc)
 /// leaves that folder for StageData (StageData/<S>Scenario), whose StageData/<S> is the stage's archive. A store path
 /// maps to itself.
 pub fn store_path(path: &str) -> String {
+    #[cfg(test)]
+    STORE_PATHS.with(|n| n.set(n.get() + 1));
     let body = path.trim_start_matches('/');
     let mut out = path[..path.len() - body.len()].to_string();
     for (index, (part, _)) in store_parts(body).iter().enumerate() {
@@ -98,6 +113,11 @@ fn store_parts(path: &str) -> Vec<(&str, bool)> {
 /// Whether two disc, mod or store paths name the same place in a store.
 pub fn same_path(a: &str, b: &str) -> bool {
     store_path(a).eq_ignore_ascii_case(&store_path(b))
+}
+
+/// What names a path's place in a store: equal for two paths that are the same_path.
+pub fn place_key(path: &str) -> String {
+    store_path(path).to_ascii_lowercase()
 }
 
 /// What the game makes of a file, by its name: a node's flags bits 8-15 (nebula_game_api.h NEBULA_ASSET_KIND_*).

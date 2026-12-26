@@ -19,9 +19,12 @@
 #include <dwmapi.h>
 #endif
 #include "galaxy/frame_phase.h"
+#include "galaxy/math/slot_phase.h"
+#include "galaxy/render/present_slots.h"
 #include "galaxy/profiled_threads.h"
 #include "galaxy/signal_stack.h"
 #include "galaxy/whole_lines.h"
+#include "galaxy/render/detail_governor.h"
 #include "galaxy/render/present_clock.h"
 #include <nebula_cooked_texture.h>
 #include <nebula_fingerprint.h>
@@ -40,6 +43,7 @@
 #include "galaxy/coop_world.h"
 #include "galaxy/luma_assets_service.h"
 #include "galaxy/luma_audio_service.h"
+#include "galaxy/luma_capture_service.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/dev_session.h"
 #include "galaxy/host_extension.h"
@@ -54,6 +58,7 @@
 #include "galaxy/crash_report.h"
 #include "galaxy/game_module.h"
 #include "galaxy/luma_guard_host.h"
+#include <luma_guard.h>
 #include "galaxy/luma_system_platform.h"
 #include "galaxy/live_pause.h"
 #include "message_text.h"
@@ -71,6 +76,7 @@
 #include "galaxy/luma_input_service.h"
 #include "galaxy/luma_mods_service.h"
 #include "galaxy/mod_support.h"
+#include "galaxy/mod_consent.h"
 #include "galaxy/mods.h"
 #include "galaxy/game_instance.h"
 #include "galaxy/mod_crash.h"
@@ -82,27 +88,45 @@
 #include "galaxy/mod_log.h"
 #include "galaxy/mod_screens.h"
 #include "galaxy/mod_start_check.h"
+#include "galaxy/one_game.h"
 #include "galaxy/mod_plugins.h"
 #include "galaxy/render/mod_post.h"
 #include "galaxy/render/mod_shaders.h"
 #include "galaxy/render/program_table.h"
 #include "galaxy/pointer_control.h"
+#if defined(_WIN32)
+// Thread naming and the stack guarantee (ST4): every host build's threads, the plain host's crash writer among them.
+#include "galaxy/windows_power.h"
+#endif
+#include "galaxy/ui/safe_area.h"
 #if defined(NEBULA_HOST_RENDERER)
 #include "galaxy/display_aspect.h"
+#include "../../runtime/src/rt_game_bridge.h"  // the ray-tracing record taken with each frame list (svc_submit_frame)
+#include "galaxy/render/rt/rt_fluid_stage.h"
+#include "galaxy/render/rt/rt_stage.h"
+#include "galaxy/render/rt/rt_shaders.h"
 #include "galaxy/pacing_recorder.h"
 #include "galaxy/benchmark.h"
 #include "galaxy/ui/benchmark_menu.h"
+#include "galaxy/ui/device_sign.h"
+#include "galaxy/pad_battery.h"
+#include "galaxy/ui/menu_steps.h"
 #include "galaxy/ui/hdr_calibration.h"
 #include "galaxy/ui/settings_benchmark_page.h"
+#include "galaxy/ui/settings_diff.h"
 #include "galaxy/ui/settings_threads.h"
 #if defined(NEBULA_DIAG_REPORTS)
+#include "galaxy/connectivity.h"
 #include "galaxy/diag_report.h"
 #endif
 #include "galaxy/frame_timeline.h"
+#include "galaxy/input/co_star.h"
 #include "galaxy/input/host_input.h"
 #include "galaxy/input/mod_actions.h"
 #if defined(NEBULA_HOST_RENDERER) && defined(_WIN32)
 #include "galaxy/controller_hid.h"
+#include "galaxy/input/crash_choice.h"
+#include <Xinput.h>
 #endif
 #include "galaxy/render_api.h"
 #include "galaxy/native_audio.h"
@@ -115,10 +139,8 @@
 #endif
 #include "galaxy/perf_hint.h"
 #include "galaxy/power_policy.h"
-#if defined(_WIN32)
-#include "galaxy/windows_power.h"
-#endif
 #include "galaxy/input/controls_engine.h"
+#include "galaxy/input/spin_hold.h"
 #include "galaxy/input/wiimote_motion.h"
 #include "galaxy/achievements.h"
 #include "galaxy/achievement_hook.h"
@@ -137,6 +159,7 @@
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/texture_store.h"
 #if defined(NEBULA_HOST_RENDERER)
+#include "galaxy/render/rt/rt_active.h"
 #include "render/core/frame_core.h"
 #include "galaxy/ui/launcher.h"
 #include "galaxy/ui/launcher_model.h"
@@ -164,6 +187,7 @@
 #include "galaxy/frame_due.h"
 #include "galaxy/vsync_grid.h"
 #include "galaxy/first_start_note.h"
+#include "galaxy/load_wait.h"
 #include "galaxy/start_watch.h"
 #include "galaxy/precise_wait.h"
 #if !defined(NEBULA_HOST_RENDERER)
@@ -244,7 +268,6 @@ inline void perf_hint_workload_spike(const char*) noexcept {}
 #include <dbghelp.h>
 #include <psapi.h>
 #include <tlhelp32.h>
-#include "cpu_level_x86.h"
 #else
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -265,6 +288,7 @@ inline void perf_hint_workload_spike(const char*) noexcept {}
 #include <sys/wait.h>
 #endif
 #include "galaxy/platform_paths.h"
+#include "cpu_level_x86.h"
 
 namespace fs = std::filesystem;
 
@@ -274,7 +298,7 @@ using Clock = std::chrono::steady_clock;
 
 // Sleeps until `when` on a high-resolution waitable timer (Windows 10 1803+; the scheduler tick otherwise), so the
 // frame, the audio interface and the remotes keep their periods to well under a millisecond.
-void sleep_until_precise(Clock::time_point when) {
+[[maybe_unused]] void sleep_until_precise(Clock::time_point when) {  // the Windows frame loop's
 #if defined(_WIN32)
     thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                        TIMER_ALL_ACCESS);
@@ -368,13 +392,12 @@ galaxy::crash::Facts gCrashFacts;
 char gCrashText[1024];
 char gCrashActivityFile[512];
 char gCrashModRead[640];
-char gCrashPlugin[128];
+[[maybe_unused]] char gCrashPlugin[128];  // the Windows crash report's
 
+// On the failing thread: what it knows, into fixed buffers. The pads' rumble is stopped by the report's writer
+// (report_crash_facts), not here: its HID writes take locks the failing thread may hold (ST3).
 void gather_crash_facts(galaxy::crash::Facts::Kind kind, const char* text, bool in_game = false,
                         bool stack_overflow = false) noexcept {
-#if defined(NEBULA_HOST_RENDERER) && defined(_WIN32)
-    galaxy::host::stop_all_rumble();
-#endif
     // While mods change the game: the crash record for the next start (mod_crash.h). The mod is named after, when it
     // can be (note_crash_plugin).
     galaxy::mod_crash::write(nullptr);
@@ -457,9 +480,133 @@ void flush_progress_bounded(unsigned wait_ms) {
 }
 #endif
 
+#if defined(_WIN32)
+// The crash folder in a fixed buffer, taken when the reporter starts (crash_folder() makes its path on the heap, which
+// the thread that failed may hold the lock of).
+wchar_t gCrashFolder[galaxy::crash::kCrashPathChars];
+LONG gCrashFiles = 0;  // the reports this process wrote with no dump beside them: each name carries its count
+
+const wchar_t* crash_folder_fixed() {
+    if (gCrashFolder[0] == L'\0') {
+        std::size_t at = 0;
+        if (!galaxy::crash::append_whole(gCrashFolder, std::size(gCrashFolder), &at, crash_folder().wstring().c_str())) {
+            gCrashFolder[0] = L'\0';
+        }
+    }
+    return gCrashFolder;
+}
+
+// The file name in `path` (after its last separator).
+const wchar_t* file_name_of(const wchar_t* path) {
+    const wchar_t* name = path;
+    for (const wchar_t* at = path; *at != L'\0'; ++at) {
+        if (*at == L'\\' || *at == L'/') name = at + 1;
+    }
+    return name;
+}
+
+// `folder` and every folder above it made, one level at a time, with no heap.
+void make_folders(const wchar_t* folder) {
+    wchar_t part[galaxy::crash::kCrashPathChars];
+    std::size_t at = 0;
+    if (!galaxy::crash::append_whole(part, std::size(part), &at, folder)) return;
+    for (std::size_t i = 3; i < at; ++i) {  // past "C:\"
+        if (part[i] == L'\\' || part[i] == L'/') {
+            const wchar_t kept = part[i];
+            part[i] = L'\0';
+            (void)CreateDirectoryW(part, nullptr);
+            part[i] = kept;
+        }
+    }
+    (void)CreateDirectoryW(part, nullptr);
+}
+
 // gCrashFacts as a report: its code logged, its text written beside `dump` (or as nebula-<time>.txt in the crash
-// folder) and, for the player, shown by a new instance of this executable (this process may be what failed; it ends
-// right after). The SDL hosts show it in a message box here.
+// folder) and, for the player and when `show` asks, shown by a new instance of this executable (this process may be
+// what failed; it ends right after). From the crash writer's thread, in fixed buffers: no heap but log_line's (ST3).
+// The rumble is stopped here, off the thread that failed.
+void report_crash_facts(const wchar_t* dump, bool show = true) {
+#if defined(NEBULA_HOST_RENDERER)
+    galaxy::host::stop_all_rumble();
+#endif
+    const galaxy::crash::Report report = galaxy::crash::classify(gCrashFacts);
+    char line[galaxy::crash::kCrashPathChars * 3u + 32u];
+    std::snprintf(line, sizeof(line), "%s %s", report.code, report.title);
+    log_line("crash:", line);
+    static char dump_name[galaxy::crash::kCrashPathChars * 3u];
+    dump_name[0] = '\0';
+    if (dump != nullptr) (void)galaxy::crash::utf8_of_wide(file_name_of(dump), dump_name, sizeof(dump_name));
+    static char technical[1600 + sizeof(dump_name)];
+    std::snprintf(technical, sizeof(technical), "%s%s%s%s%s", gCrashText,
+                  gCrashFacts.last_mod_read.empty() ? "" : "\nLast file read from a mod: ", gCrashModRead,
+                  dump == nullptr ? "" : "\nDump: ", dump_name);
+    static char text[8192];
+    const std::size_t length = galaxy::crash::format_report(report, technical, text, sizeof(text));
+    // The report's file: the dump's name with .txt, or a name of its own in the crash folder.
+    static wchar_t file[galaxy::crash::kCrashPathChars];
+    std::size_t at = 0;
+    bool named = false;
+    if (dump != nullptr) {
+        named = galaxy::crash::append_whole(file, std::size(file), &at, dump);
+        wchar_t* dot = nullptr;
+        for (wchar_t* c = const_cast<wchar_t*>(file_name_of(file)); *c != L'\0'; ++c) {
+            if (*c == L'.') dot = c;
+        }
+        if (dot == nullptr) dot = file + at;
+        named = named && static_cast<std::size_t>(dot - file) + 5u <= std::size(file);
+        if (named) std::wmemcpy(dot, L".txt", 5u);
+    } else {
+        const wchar_t* folder = crash_folder_fixed();
+        make_folders(folder);
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        const galaxy::crash::DumpStamp stamp{now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds};
+        wchar_t name[96];
+        named = folder[0] != L'\0' &&
+                galaxy::crash::dump_file_name(name, std::size(name), L"nebula", stamp, GetCurrentProcessId(),
+                                              static_cast<unsigned>(InterlockedIncrement(&gCrashFiles)), L".txt") &&
+                galaxy::crash::append_whole(file, std::size(file), &at, folder) &&
+                galaxy::crash::append_whole(file, std::size(file), &at, L"\\") &&
+                galaxy::crash::append_whole(file, std::size(file), &at, name);
+    }
+    if (!named) {
+        log_line("crash:", "no report file: its path is longer than the report's room");
+        return;
+    }
+    const HANDLE out = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        const BOOL wrote = WriteFile(out, text, static_cast<DWORD>(length), &written, nullptr);
+        CloseHandle(out);
+        static char report_name[galaxy::crash::kCrashPathChars * 3u];
+        (void)galaxy::crash::utf8_of_wide(file_name_of(file), report_name, sizeof(report_name));
+        std::snprintf(line, sizeof(line), "%s %s", wrote != FALSE && written == length ? "report" : "report cut short:", report_name);
+        log_line("crash:", line);
+    }
+    if (!show || !crash_dialog_wanted()) return;
+#if defined(NEBULA_HOST_RENDERER)
+    static wchar_t exe[galaxy::crash::kCrashPathChars];
+    const DWORD exe_length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    static wchar_t command[galaxy::crash::kCrashPathChars * 2u + 32u];
+    std::size_t used = 0;
+    if (exe_length != 0u && exe_length < std::size(exe) && galaxy::crash::append_whole(command, std::size(command), &used, L"\"") &&
+        galaxy::crash::append_whole(command, std::size(command), &used, exe) &&
+        galaxy::crash::append_whole(command, std::size(command), &used, L"\" --crash-report \"") &&
+        galaxy::crash::append_whole(command, std::size(command), &used, file) &&
+        galaxy::crash::append_whole(command, std::size(command), &used, L"\"")) {
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(exe, command, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+    }
+#endif
+}
+#else
+// gCrashFacts as a report: its code logged, its text written beside `dump` (or as nebula-<time>.txt in the crash
+// folder) and, for the player, shown in a message box here (the SDL hosts).
 void report_crash_facts(const fs::path& dump) {
     const galaxy::crash::Report report = galaxy::crash::classify(gCrashFacts);
     char line[160];
@@ -490,23 +637,14 @@ void report_crash_facts(const fs::path& dump) {
         log_line("crash:", line);
     }
     if (!crash_dialog_wanted()) return;
-#if defined(_WIN32) && defined(NEBULA_HOST_RENDERER)
-    const std::wstring exe = ::galaxy::windows::executable_path();
-    std::wstring command = L"\"" + exe + L"\" --crash-report \"" + file.wstring() + L"\"";
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!exe.empty() && CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
-#elif defined(NEBULA_HOST_SDL)
+#if defined(NEBULA_HOST_SDL)
     const std::string_view shown(text, length);
     const std::size_t technical_at = shown.find("\nTechnical details:");
     const std::string message(shown.substr(0, technical_at));
     galaxy::sdl::show_fatal(message.c_str());
 #endif
 }
+#endif
 
 // What the game thread is inside on the host's side when it can wait there: named in the log when a start stops (the main
 // loop's start watch), and by its own line when it took a second or more. A length of time only, so steady_clock.
@@ -829,30 +967,31 @@ std::vector<galaxy::modlog::StartPackage> gStartPackages;
 // - the program's folder (program_directory(), executable_path()): one for both CPU levels, since Nebula.exe and
 //   Nebula-x86-64-v2.exe lie side by side. Tables, dxc\, nebula-import.exe, the restart's and the
 //   crash report's program come from there.
-// - module_folder(): the folder of the game module actually loaded (the program's folder, x86-64-v2\ on a CPU without
-//   x86-64-v3, or --module's folder). Everything that belongs to one build of the module is read from here, never from
-//   the program's folder: each CPU folder holds its own module and the files made with it.
+// - module_folder(): the folder of the game module actually loaded (the program's folder, its x86-64-v2 folder on a CPU
+//   without x86-64-v3, or --module's folder). Everything that belongs to one build of the module is read from here,
+//   never from the program's folder: each CPU folder holds its own module and the files made with it.
 fs::path gModuleFolder;
 
 [[maybe_unused]] const fs::path& module_folder() {
     return gModuleFolder;
 }
 
-// The module beside the program for this CPU: x86-64-v2\ holds the build for a CPU without x86-64-v3 (native/build.ps1).
+// The module beside the program for this CPU: on x86-64 Windows and Linux, x86-64-v2 holds the build for a CPU without
+// x86-64-v3 (native/build.ps1, platform/linux/build_linux.sh).
 fs::path default_module_path(const fs::path& program_folder) {
-#if defined(_WIN32)
     fs::path module = program_folder;
-#if defined(_M_X64)
+#if NEBULA_CPU_LEVEL_X86 && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
     if (!cpu_runs_x86_64_v3()) {
         module /= "x86-64-v2";
         log_line("host:", "the CPU lacks x86-64-v3: the x86-64-v2 game module");
     }
 #endif
+#if defined(_WIN32)
     return module / "smg_game.dll";
 #elif defined(__APPLE__)
-    return program_folder / "libsmg_game.dylib";
+    return module / "libsmg_game.dylib";
 #else
-    return program_folder / "libsmg_game.so";
+    return module / "libsmg_game.so";
 #endif
 }
 
@@ -883,7 +1022,9 @@ std::string windows_error_text(DWORD code) {
 // `why` is the line to stop with.
 void* open_module(const fs::path& path, std::string& why) {
 #if defined(_WIN32)
-    void* module = LoadLibraryW(path.wstring().c_str());
+    // By its \\?\ form where the path is long (windows_paths.h library_path): from a 240-character folder the plain
+    // form was refused with error 206 and the game stopped at its start (RTQA-019).
+    void* module = LoadLibraryW(::galaxy::windows::library_path(path.wstring()).c_str());
     const std::string system_text = module == nullptr ? windows_error_text(GetLastError()) : std::string{};
 #else
     // Global: find_function (a native plugin's hook) finds the game's functions here.
@@ -903,7 +1044,8 @@ void load_module(const fs::path& path) {
     const fs::path absolute = fs::absolute(path, absolute_error);
     gModuleFolder = (absolute_error ? path : absolute).parent_path();
     std::string why;
-    void* const module = open_module(path, why);
+    // By its whole path: library_path gives a long one its \\?\ form only from a drive or a share.
+    void* const module = open_module(absolute_error ? path : absolute, why);
     if (module == nullptr) {
         // The whole path in the log (the line the report quotes names the file and its folder's last two names).
         log_line("game module:", ("tried " + utf8_of(absolute_error ? path : absolute)).c_str());
@@ -980,11 +1122,11 @@ bool open_pak(const fs::path& path) {
 #endif
         return false;
     }
-    // The releases the module plays (NebulaRegion.hpp): North America, Europe and Japan.
+    // The releases the module plays (NebulaRegion.hpp): North America, Europe, Japan and Korea.
     std::snprintf(gPak.id, sizeof(gPak.id), "%.6s", std::string(gPak.store.game_id()).c_str());
     if (std::strcmp(gPak.id, "RMGE01") != 0 && std::strcmp(gPak.id, "RMGP01") != 0 &&
-        std::strcmp(gPak.id, "RMGJ01") != 0) {
-        die("%s holds %.6s, not Super Mario Galaxy for North America, Europe or Japan", utf8_of(path.filename()).c_str(), gPak.id);
+        std::strcmp(gPak.id, "RMGJ01") != 0 && std::strcmp(gPak.id, "RMGK01") != 0) {
+        die("%s holds %.6s, not Super Mario Galaxy for North America, Europe, Japan or Korea", utf8_of(path.filename()).c_str(), gPak.id);
     }
     return true;
 }
@@ -994,6 +1136,7 @@ bool open_pak(const fs::path& path) {
 void name_thread(const wchar_t* name) {
     galaxy::signal_stack::enter();
 #if defined(_WIN32)
+    (void)galaxy::host::set_thread_stack_guarantee();  // ST4: room for its own stack overflow's report
     ::galaxy::win::set_thread_description(GetCurrentThread(), name);
 #else
     char narrow[16];
@@ -1125,7 +1268,7 @@ std::atomic<bool> gPauseRequest{false};
 // not in front (`away`, minimised included) and whether it is minimised now. PAUSE has the game open its pause menu (the
 // pause button's path, so its timers stop), MUTE silences the sound (the mixer reads background_muted) and the game goes
 // on; KEEP RUNNING does nothing. Minimising holds the game whatever is chosen.
-void follow_focus_loss(bool away, bool minimised_now) {
+[[maybe_unused]] void follow_focus_loss(bool away, bool minimised_now) {  // desktop windows only
     static bool was_away = false;
     static bool away_minimised = false;
     static std::chrono::steady_clock::time_point lapse{};
@@ -1158,6 +1301,10 @@ void follow_focus_loss(bool away, bool minimised_now) {
     }
     was_away = away;
     galaxy::set_background_muted(away && focus == galaxy::FocusLoss::Mute);
+#if defined(NEBULA_REAL_WIIMOTE)
+    // CT1: a real Wii Remote's motor stops while the window is not in front, whatever ON LOSING FOCUS says.
+    galaxy::host::real_wiimote_set_focused(!away);
+#endif
 }
 #endif
 
@@ -1244,6 +1391,24 @@ void sound_clock_thread() {
 }
 #endif
 
+#if defined(NEBULA_HOST_RENDERER)
+// The player's sound profile (runtime_settings.h audio_profile, audio_space, audio_headphones) for the mixer, which takes
+// it between frames (native_audio.cpp, audio_dsp.h). The host's loop, every turn: a change in the settings applies at the
+// next frame of sound.
+static_assert(static_cast<int>(galaxy::SoundSpace::OpenSpace) == static_cast<int>(galaxy::audio::SpaceChoice::OpenSpace) &&
+                  static_cast<int>(galaxy::SoundSpace::Cave) == static_cast<int>(galaxy::audio::SpaceChoice::Cave),
+              "the settings' spaces are the mixer's, in order");
+void publish_sound_profile() {
+    const galaxy::RuntimeAudioSettings audio = galaxy::get_runtime_settings().audio;
+    galaxy::audio::DspSettings dsp;
+    dsp.profile = audio.profile == galaxy::SoundProfile::Native ? galaxy::audio::DspProfile::Native
+                                                                : galaxy::audio::DspProfile::Authored;
+    dsp.space = static_cast<galaxy::audio::SpaceChoice>(static_cast<std::uint8_t>(audio.space));
+    dsp.headphones = audio.headphones;
+    galaxy::audio::publish_dsp_settings(dsp);
+}
+#endif
+
 // The device asks for the game's next frame of sound, on its thread.
 void audio_frame_tick() {
     gSoundBlocks.fetch_add(1, std::memory_order_relaxed);
@@ -1251,27 +1416,41 @@ void audio_frame_tick() {
 }
 
 #if defined(_WIN32) && defined(NEBULA_HOST_RENDERER) && !defined(NEBULA_HOST_SDL)
-// The display's refreshes by the compositor's clock, looked at twice a second.
+// The refreshes of the display the game window is on, looked at twice a second (PW5): the window's own monitor's vblanks
+// (host_window::vblank_grid, timed on that monitor's output). DwmGetCompositionTimingInfo takes no window since
+// Windows 8.1 and reads the compositor's clock, the primary monitor's: on a desktop of mixed refresh rates with the game
+// on another monitor, the step's phase and lock followed the wrong panel. It stands in only while the window's grid is
+// not timed yet, and only for a window on the primary monitor.
 std::optional<galaxy::host::DisplayRefresh> display_refresh() {
     static std::optional<galaxy::host::DisplayRefresh> known;
     static int64_t earlier_vblank_ns = 0;
     static galaxy::ClockInterval look{500, true};
     if (!look.due()) return known;
     known.reset();
-    DWM_TIMING_INFO timing{};
-    timing.cbSize = sizeof(timing);
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
-    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) && timing.qpcRefreshPeriod != 0u) {
-        const auto to_ns = [&](uint64_t qpc) {
-            const uint64_t whole = qpc / static_cast<uint64_t>(frequency.QuadPart);
-            const uint64_t part = qpc % static_cast<uint64_t>(frequency.QuadPart);
-            return static_cast<int64_t>(whole * 1000000000ull + part * 1000000000ull / static_cast<uint64_t>(frequency.QuadPart));
-        };
-        const galaxy::host::DisplayRefresh now{to_ns(timing.qpcVBlank), to_ns(timing.qpcRefreshPeriod),
-                                               galaxy::render::g_variable_refresh.load(std::memory_order_relaxed)};
-        if (earlier_vblank_ns != 0 && galaxy::host::refreshes_in_step(earlier_vblank_ns, now)) known = now;
-        earlier_vblank_ns = now.vblank_ns;
+    const bool variable = galaxy::render::g_variable_refresh.load(std::memory_order_relaxed);
+    const HWND window = reinterpret_cast<HWND>(
+        galaxy::render::host_window::pointer_hwnd.load(std::memory_order_acquire));
+    std::optional<galaxy::host::DisplayRefresh> now;
+    int64_t vblank_qpc = 0;
+    int64_t period_qpc = 0;
+    if (window != nullptr && galaxy::render::host_window::vblank_grid(window, vblank_qpc, period_qpc) && period_qpc > 0) {
+        now = galaxy::host::DisplayRefresh{galaxy::qpc_to_ns(vblank_qpc), galaxy::qpc_to_ns(period_qpc), variable};
+    } else {
+        const POINT origin{0, 0};
+        const bool primary = window == nullptr || MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) ==
+                                                      MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+        DWM_TIMING_INFO timing{};
+        timing.cbSize = sizeof(timing);
+        if (primary && SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) && timing.qpcRefreshPeriod != 0u) {
+            now = galaxy::host::DisplayRefresh{galaxy::qpc_to_ns(static_cast<int64_t>(timing.qpcVBlank)),
+                                               galaxy::qpc_to_ns(static_cast<int64_t>(timing.qpcRefreshPeriod)), variable};
+        }
+    }
+    if (now) {
+        if (earlier_vblank_ns != 0 && galaxy::host::refreshes_in_step(earlier_vblank_ns, *now)) known = now;
+        earlier_vblank_ns = now->vblank_ns;
+    } else {
+        earlier_vblank_ns = 0;
     }
     return known;
 }
@@ -1291,7 +1470,7 @@ int64_t next_frame_start(int64_t start_ns, std::chrono::nanoseconds period) {
 }
 
 // Tells the OS about the player's presence (power_policy.h) when it changes: the process asks for efficiency (EcoQoS) while the
-// window is behind another, minimised, or left alone for a minute with no cutscene; the display is held on only while the window
+// window is covered, minimised, or left alone for a minute with no cutscene; the display is held on only while the window
 // is in front and someone plays or watches. Called from the host's main loop, which is also the thread that holds the display.
 void apply_power_wish(bool background, bool minimised) {
     static galaxy::host::PowerWish applied;  // the OS's state at the start: full speed, the display's own timers
@@ -1388,10 +1567,32 @@ void svc_frame_wait(void*) {
 #if defined(NEBULA_HOST_RENDERER)
         galaxy::timeline::record(galaxy::timeline::Event::StepWaitBegin, static_cast<std::uint64_t>(galaxy::qpc_from_ns(kept.ns)), 0u);
 #endif
-        const bool vsync = galaxy::sdl::wait_display_frame(period.count(), vsync_ns,
-                                                           galaxy::render::g_in_between_on.load(std::memory_order_relaxed));
+        const bool in_between_now = galaxy::render::g_in_between_on.load(std::memory_order_relaxed);
+        const bool vsync = galaxy::sdl::wait_display_frame(period.count(), vsync_ns, in_between_now);
         if (vsync) {
             due_qpc = vsync_ns;
+            // A2.4: the step starts as late in its slot as its work and the compositor's latch allow (SlotPhase), as
+            // Windows' FramePhase starts it: the input it reads is that much fresher, its picture shown at the same
+            // refresh. The step's moment stays the slot. The last step's work runs from its slot to its list done less
+            // the hold it was given.
+            static galaxy::math::SlotPhase slot_phase;
+            static std::int64_t held_slot_ns = 0;
+            static std::int64_t held_ns = 0;
+            std::int64_t refresh_ns = 0;
+            std::int64_t latest_vsync_ns = 0;
+            const bool refresh_known = galaxy::sdl::vsync_grid(latest_vsync_ns, refresh_ns);
+#if defined(NEBULA_HOST_RENDERER)
+            const std::int64_t since_slot = held_slot_ns != 0 ? galaxy::render::g_step_work.work(held_slot_ns) : 0;
+#else
+            const std::int64_t since_slot = 0;
+#endif
+            const std::int64_t last_work = since_slot > held_ns ? since_slot - held_ns : 0;
+            const std::int64_t lead = refresh_known ? galaxy::math::SlotPhase::least_lead(
+                                                          period.count(), galaxy::render::PresentSlots::kLeastDepthNs, refresh_ns)
+                                                    : 0;
+            held_ns = slot_phase.hold(last_work, lead, period.count(), in_between_now);
+            held_slot_ns = vsync_ns;
+            if (held_ns > 0) galaxy::PreciseWait::for_this_thread().until(vsync_ns + held_ns);
         } else {
             due_qpc = galaxy::qpc_from_ns(kept.ns);
             galaxy::PreciseWait::for_this_thread().until(due_qpc);
@@ -1652,9 +1853,68 @@ void report_thread_cpu(double tsc_hz) {
 }
 #endif
 
-std::string gSceneStage;
+// The stage the game reports (svc_game_stage): the game thread's own copy, and the one any thread reads with no lock
+// and no heap, the crash handler's (ST12).
+std::string gSceneStage;  // the game thread's only
+galaxy::crash::SharedText gCrashStage;
 
 #if defined(_WIN32)
+// The lines the failing thread has to say, kept in a fixed buffer for the crash writer to log (log_line takes the heap,
+// whose lock the failing thread may hold). Written only by the thread that won gCrashing, before it hands over.
+char gCrashNotes[4096];
+std::size_t gCrashNotesUsed = 0;
+std::atomic<bool> gCrashNotesLogged{false};
+// A second fault while the first is written: its code and thread, said by the writer.
+std::atomic<DWORD> gCrashSecondCode{0};
+std::atomic<DWORD> gCrashSecondThread{0};
+
+void crash_note(const char* tag, const char* text) noexcept {
+    for (const char* part : {tag, " ", text}) {
+        for (; *part != '\0' && gCrashNotesUsed + 2u < sizeof(gCrashNotes); ++part) gCrashNotes[gCrashNotesUsed++] = *part;
+    }
+    gCrashNotes[gCrashNotesUsed++] = '\n';
+    gCrashNotes[gCrashNotesUsed] = '\0';
+}
+
+// The noted lines, logged once, on the writer's thread (or, with no writer, the failing thread's own as a last resort).
+void log_crash_notes() {
+    if (gCrashNotesLogged.exchange(true)) return;
+    if (const DWORD second = gCrashSecondThread.load(std::memory_order_acquire); second != 0u) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "another fault 0x%08lX (thread %lu) waits for the dump",
+                      gCrashSecondCode.load(std::memory_order_relaxed), second);
+        log_line("crash:", text);
+    }
+    char line[sizeof(gCrashNotes)];
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < gCrashNotesUsed; ++i) {
+        if (gCrashNotes[i] != '\n') continue;
+        const std::size_t length = i - start;
+        std::memcpy(line, gCrashNotes + start, length);
+        line[length] = '\0';
+        // "crash: stage <name>", "crash: guard: <text>" and "crash: <text>": the tag ends at the space after its last colon.
+        char* space = std::strchr(line, ' ');
+        if (space != nullptr && std::strncmp(line, "crash: stage ", 13u) == 0) space = line + 12;
+        if (space != nullptr && std::strncmp(line, "crash: guard: ", 14u) == 0) space = line + 13;
+        if (space != nullptr) {
+            *space = '\0';
+            log_line(line, space + 1);
+        }
+        start = i + 1u;
+    }
+}
+
+// Who the dumps are for (galaxy::crash::DumpPolicy), set when the reporter starts.
+galaxy::crash::DumpPolicy gDumpPolicy;
+// MINIDUMP_TYPE bits every dump has: the threads, their stacks and what they point at; a region that cannot be read
+// is left out, not the end of the dump (without it a wide dump stopped at ERROR_PARTIAL_COPY with no module list,
+// p0479 kit-replay).
+constexpr unsigned kBaseDump = MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpIgnoreInaccessibleMemory;
+unsigned dump_type_for(bool foreign) {
+    return galaxy::crash::dump_type(kBaseDump, MiniDumpWithPrivateReadWriteMemory | MiniDumpWithHandleData, MiniDumpFilterModulePaths,
+                                    foreign, gDumpPolicy);
+}
+
 // Crash reports. A fatal exception in the game module or the host, or the game's own fatal call, writes a minidump and
 // the report (report_crash_facts) to the crash folder from a thread kept for it (the failing thread's stack may be what
 // failed), logs where it happened and the game's threads, and ends the process.
@@ -1676,7 +1936,7 @@ constexpr DWORD kHeapCorruption = 0xC0000374u;  // STATUS_HEAP_CORRUPTION (ntsta
 // Defined with the co-op session, below.
 void leave_coop_room_at_crash();
 
-[[noreturn]] void finish_crash_report(const fs::path& dump) {
+[[noreturn]] void finish_crash_report(const wchar_t* dump) {
     report_crash_facts(dump);
     // The dump and report first (what the crash left must not cost them): then the room hears this player go, so the
     // others don't wait for it to stop answering.
@@ -1694,28 +1954,29 @@ void leave_coop_room_at_crash();
 }
 
 void crash_writer() {
+    galaxy::host::name_current_thread(L"Nebula Crash Writer");
     gCrashWriterThread.store(GetCurrentThreadId());
     for (;;) {
         WaitForSingleObject(gCrashRequest, INFINITE);
         // Stacks and what they point at (the module's data segments would add its half-gigabyte image window); for a
-        // fault outside our code, the private memory and the handles as well. A region that cannot be read (freed or
-        // made inaccessible while the dump is written) is left out, not the end of the dump: without it a wide dump
-        // stopped at ERROR_PARTIAL_COPY with no module list (p0479 kit-replay).
-        const unsigned dump_type = MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpIgnoreInaccessibleMemory |
-                                   (gCrashForeign ? MiniDumpWithPrivateReadWriteMemory | MiniDumpWithHandleData : 0u);
-        // The watcher writes the dump from outside (crash_watch.h), asked with no heap and no lock of this process.
-        static wchar_t watched[1024];
+        // fault outside our code, the private memory and the handles as well where the policy allows (dump_type_for).
+        const unsigned dump_type = dump_type_for(gCrashForeign);
+        // The watcher writes the dump from outside (crash_watch.h), asked with no heap and no lock of this process. The
+        // dump first: what follows may meet a lock the failing thread holds.
+        static wchar_t watched[galaxy::crash::kCrashPathChars];
         DWORD watch_error = 0;
         DWORD watch_snapshot = 0;
         const galaxy::crash_watch::Result watch = galaxy::crash_watch::write_dump(
-            gCrashThread, gCrashInfo, dump_type, watched, sizeof(watched) / sizeof(watched[0]), &watch_error, &watch_snapshot, 30000u);
+            gCrashThread, gCrashInfo, dump_type, watched, std::size(watched), &watch_error, &watch_snapshot, 30000u);
+        log_crash_notes();
+        char text[galaxy::crash::kCrashPathChars * 3u + 64u];
+        static char name[galaxy::crash::kCrashPathChars * 3u];
         if (watch != galaxy::crash_watch::Result::kNoWatcher) {
-            const fs::path path(watched);
-            char text[MAX_PATH + 64];
+            (void)galaxy::crash::utf8_of_wide(file_name_of(watched), name, sizeof(name));
             if (watch == galaxy::crash_watch::Result::kWritten) {
-                std::snprintf(text, sizeof(text), "minidump %ls", path.filename().c_str());
+                std::snprintf(text, sizeof(text), "minidump %s", name);
             } else {
-                std::snprintf(text, sizeof(text), "minidump failed (0x%08lX): %ls", watch_error, path.filename().c_str());
+                std::snprintf(text, sizeof(text), "minidump failed (0x%08lX): %s", watch_error, name);
             }
             log_line("crash:", text);
             // How it was read: a snapshot (the process held still), or the live process and why no snapshot.
@@ -1725,41 +1986,51 @@ void crash_writer() {
                 std::snprintf(text, sizeof(text), "the dump read the live process: no snapshot (0x%08lX)", watch_snapshot);
             }
             log_line("crash:", text);
-            finish_crash_report(path);
+            finish_crash_report(watch == galaxy::crash_watch::Result::kWritten ? watched : nullptr);
         }
-        const fs::path folder = crash_folder();
-        std::error_code ignored;
-        fs::create_directories(folder, ignored);
+        // No watcher (it could not start): written here, which can stop on a lock a suspended thread holds. The path in
+        // fixed buffers: the folder, then the kind, the time to the millisecond, the process and a count.
+        static wchar_t path[galaxy::crash::kCrashPathChars];
+        const wchar_t* folder = crash_folder_fixed();
+        make_folders(folder);
         SYSTEMTIME now;
         GetLocalTime(&now);
-        // The file name is fixed width (a date, a time and a process id); the folder is any length.
-        wchar_t dump_name[64];
-        std::swprintf(dump_name, sizeof(dump_name) / sizeof(dump_name[0]), L"nebula-native-%04u%02u%02u-%02u%02u%02u-%lu.dmp", now.wYear,
-                      now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, GetCurrentProcessId());
-        const std::wstring path = (folder / dump_name).wstring();
+        const galaxy::crash::DumpStamp stamp{now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds};
+        wchar_t dump_name[96];
+        std::size_t at = 0;
+        if (folder[0] == L'\0' ||
+            !galaxy::crash::dump_file_name(dump_name, std::size(dump_name), L"nebula-native", stamp, GetCurrentProcessId(),
+                                           static_cast<unsigned>(InterlockedIncrement(&gCrashFiles)), L".dmp") ||
+            !galaxy::crash::append_whole(path, std::size(path), &at, folder) ||
+            !galaxy::crash::append_whole(path, std::size(path), &at, L"\\") ||
+            !galaxy::crash::append_whole(path, std::size(path), &at, dump_name)) {
+            log_line("crash:", "no minidump: the crash folder's path is longer than the dump's room");
+            finish_crash_report(nullptr);
+        }
         const HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
         const auto write = dbghelp != nullptr
                                ? reinterpret_cast<MiniDumpWriteDumpFn>(GetProcAddress(dbghelp, "MiniDumpWriteDump"))
                                : nullptr;
-        const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        BOOL ok = FALSE;
         if (write != nullptr && file != INVALID_HANDLE_VALUE) {
-            // No watcher (it could not start): written here, which can stop on a lock a suspended thread holds.
             MINIDUMP_EXCEPTION_INFORMATION exception{gCrashThread, gCrashInfo, FALSE};
-            const BOOL ok = write(GetCurrentProcess(), GetCurrentProcessId(), file, static_cast<MINIDUMP_TYPE>(dump_type),
-                                  gCrashInfo != nullptr ? &exception : nullptr, nullptr, nullptr);
-            char text[MAX_PATH + 32];
-            std::snprintf(text, sizeof(text), "%s %ls", ok ? "minidump" : "minidump failed:", fs::path(path).filename().c_str());
+            ok = write(GetCurrentProcess(), GetCurrentProcessId(), file, static_cast<MINIDUMP_TYPE>(dump_type),
+                       gCrashInfo != nullptr ? &exception : nullptr, nullptr, nullptr);
+            (void)galaxy::crash::utf8_of_wide(dump_name, name, sizeof(name));
+            std::snprintf(text, sizeof(text), "%s %s", ok ? "minidump" : "minidump failed:", name);
             log_line("crash:", text);
         }
         if (file != INVALID_HANDLE_VALUE) {
             CloseHandle(file);
         }
-        finish_crash_report(fs::path(path));
+        finish_crash_report(ok ? path : nullptr);
     }
 }
 
 void report_crash(EXCEPTION_POINTERS* info) {
     if (gCrashRequest == nullptr) {
+        log_crash_notes();  // no writer thread: said here, the last resort
         return;
     }
     gCrashInfo = info;
@@ -1816,7 +2087,7 @@ __declspec(noinline) const char* plugin_in_fault(const EXCEPTION_POINTERS* info,
 void note_crash_plugin(const EXCEPTION_POINTERS* info) noexcept {
     // A fault the guard saw in a mod's code and did not resume: its sentence, and the mod is the guard's.
     if (const char* guard = galaxy::luma_guard::note_text(info->ExceptionRecord->ExceptionAddress)) {
-        log_line("crash: guard:", guard);
+        crash_note("crash: guard:", guard);
         std::snprintf(gCrashPlugin, sizeof(gCrashPlugin), "%s", galaxy::luma_guard::note_mod());
         gCrashFacts.plugin_mod = gCrashPlugin;
         gCrashFacts.in_plugin = true;
@@ -1831,7 +2102,7 @@ void note_crash_plugin(const EXCEPTION_POINTERS* info) noexcept {
         galaxy::mod_crash::write(gCrashPlugin);
         char line[192];
         std::snprintf(line, sizeof(line), in_plugin ? "in the code of the mod %s" : "in a call the code of the mod %s made", gCrashPlugin);
-        log_line("crash:", line);
+        crash_note("crash:", line);
     }
 }
 
@@ -1839,20 +2110,24 @@ void note_crash_plugin(const EXCEPTION_POINTERS* info) noexcept {
 [[noreturn]] __declspec(noinline) void report_fatal_exception(EXCEPTION_POINTERS* info, HMODULE owner) {
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     const void* address = info->ExceptionRecord->ExceptionAddress;
-    wchar_t name[MAX_PATH] = {};
-    GetModuleFileNameW(owner, name, MAX_PATH);
+    // Fixed buffers only from here to the hand-over: this thread may hold the heap's lock (ST3).
+    wchar_t name[MAX_PATH] = L"?";
+    if (owner != nullptr) GetModuleFileNameW(owner, name, MAX_PATH);
     char text[MAX_PATH + 160];
-    std::snprintf(text, sizeof(text), "exception 0x%08lX at %ls+0x%llx (thread %lu), address 0x%llx", code,
-                  fs::path(name).filename().c_str(),
+    std::snprintf(text, sizeof(text), "exception 0x%08lX at %ls+0x%llx (thread %lu), address 0x%llx", code, file_name_of(name),
                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(owner)),
                   GetCurrentThreadId(),
                   static_cast<unsigned long long>(info->ExceptionRecord->NumberParameters >= 2
                                                       ? info->ExceptionRecord->ExceptionInformation[1]
                                                       : 0));
-    log_line("crash:", text);
-    log_line("crash: stage", gSceneStage.c_str());
+    crash_note("crash:", text);
+    char stage[galaxy::crash::SharedText::kSize];
+    (void)gCrashStage.read(stage, sizeof(stage));  // empty when the game thread stopped mid-write
+    crash_note("crash: stage", stage);
     gather_crash_facts(galaxy::crash::Facts::Kind::Fault, text, owner == static_cast<HMODULE>(gModule.module),
                        code == EXCEPTION_STACK_OVERFLOW);
+    gCrashFacts.game_data_unreadable = code == EXCEPTION_IN_PAGE_ERROR && info->ExceptionRecord->NumberParameters >= 2 &&
+                                       galaxy::assets::in_store_view(info->ExceptionRecord->ExceptionInformation[1]);
     note_crash_plugin(info);
     report_crash(info);
     galaxy::whole_lines::flush(1000u);
@@ -1960,12 +2235,17 @@ LONG CALLBACK crash_handler(EXCEPTION_POINTERS* info) {
         code != EXCEPTION_IN_PAGE_ERROR) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    // Only faults in the game module or this executable: drivers and system libraries handle their own.
+    // Only faults in the game module or this executable: drivers and system libraries handle their own. ST8: an in-page
+    // error in a view of the game content's file is the drive's, whichever code touched it (the C runtime's copy, a
+    // driver uploading a texture from the view): reported here as the content unreadable.
     HMODULE owner = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            static_cast<LPCWSTR>(info->ExceptionRecord->ExceptionAddress), &owner) ||
-        (owner != GetModuleHandleW(nullptr) && owner != static_cast<HMODULE>(gModule.module) &&
-         galaxy::mods::plugin_at(info->ExceptionRecord->ExceptionAddress) == nullptr)) {
+    const bool found_owner = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                                static_cast<LPCWSTR>(info->ExceptionRecord->ExceptionAddress), &owner) != FALSE;
+    const bool store_unreadable = code == EXCEPTION_IN_PAGE_ERROR && info->ExceptionRecord->NumberParameters >= 2 &&
+                                  galaxy::assets::in_store_view(info->ExceptionRecord->ExceptionInformation[1]);
+    if (!store_unreadable &&
+        (!found_owner || (owner != GetModuleHandleW(nullptr) && owner != static_cast<HMODULE>(gModule.module) &&
+                          galaxy::mods::plugin_at(info->ExceptionRecord->ExceptionAddress) == nullptr))) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (gCrashing.exchange(1) != 0) {
@@ -1977,20 +2257,20 @@ LONG CALLBACK crash_handler(EXCEPTION_POINTERS* info) {
 // abort(), which std::terminate calls for an uncaught C++ exception: no exception filter sees it. Logs what was
 // thrown, when that is why, and writes the dump from the aborting thread's context.
 void abort_handler(int) {
+    static char what[640];
     const char* text = "abort";
-    std::string what;
     if (const std::exception_ptr active = std::current_exception()) {
         try {
             std::rethrow_exception(active);
         } catch (const std::exception& error) {
-            what = std::string("uncaught exception: ") + error.what();
-            text = what.c_str();
+            std::snprintf(what, sizeof(what), "uncaught exception: %s", error.what());
+            text = what;
         } catch (...) {
             text = "uncaught exception of unknown type";
         }
     }
-    log_line("crash:", text);
     if (gCrashing.exchange(1) == 0) {
+        crash_note("crash:", text);
         gather_crash_facts(galaxy::crash::Facts::Kind::Abort, text);
         CONTEXT context{};
         RtlCaptureContext(&context);
@@ -1999,6 +2279,8 @@ void abort_handler(int) {
         record.ExceptionAddress = _ReturnAddress();
         EXCEPTION_POINTERS pointers{&record, &context};
         report_crash(&pointers);
+    } else {
+        log_line("crash:", text);  // another crash is being written: this one is only said
     }
     galaxy::whole_lines::flush(1000u);
     TerminateProcess(GetCurrentProcess(), 3);
@@ -2014,10 +2296,9 @@ LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* info) {
         // after them), so the first fault's dump is whole. Passed on, the system would end the process mid-write (an
         // empty dump). The writer's own fault is passed on: nothing would be left to wait for.
         if (GetCurrentThreadId() != gCrashWriterThread.load() && gCrashDone != nullptr) {
-            char line[96];
-            std::snprintf(line, sizeof(line), "another fault 0x%08lX (thread %lu) waits for the dump",
-                          info->ExceptionRecord->ExceptionCode, GetCurrentThreadId());
-            log_line("crash:", line);
+            // Said by the writer (log_crash_notes): this thread too may hold the heap's lock.
+            gCrashSecondCode.store(info->ExceptionRecord->ExceptionCode, std::memory_order_relaxed);
+            gCrashSecondThread.store(GetCurrentThreadId(), std::memory_order_release);
             WaitForSingleObject(gCrashDone, 60000);
             Sleep(INFINITE);
         }
@@ -2052,10 +2333,13 @@ LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* info) {
     }
     char line[640];
     std::snprintf(line, sizeof(line), "%s (thread %lu)", text, GetCurrentThreadId());
-    log_line("crash:", line);
+    crash_note("crash:", line);
     gather_crash_facts(cpp ? galaxy::crash::Facts::Kind::Exception : galaxy::crash::Facts::Kind::Fault, line,
                        !cpp && owner != nullptr && owner == static_cast<HMODULE>(gModule.module),
                        info->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW);
+    gCrashFacts.game_data_unreadable = info->ExceptionRecord->ExceptionCode == EXCEPTION_IN_PAGE_ERROR &&
+                                       info->ExceptionRecord->NumberParameters >= 2 &&
+                                       galaxy::assets::in_store_view(info->ExceptionRecord->ExceptionInformation[1]);
     if (!cpp) {
         note_crash_plugin(info);
     }
@@ -2087,6 +2371,60 @@ std::wstring wide_of(std::string_view text) {
     return wide;
 }
 
+// The crash and stall questions answered from a controller as well as the mouse and the keys (galaxy/input/crash_choice.h):
+// while the message box is open a thread reads every controller each 16 ms (XInput's slots and the HID controllers, in
+// the overlay's button word) and moves the box's focus between Yes and No, or presses the button chosen.
+BOOL CALLBACK find_message_box(HWND window, LPARAM found) {
+    wchar_t name[16] = {};
+    if (GetClassNameW(window, name, 16) > 0 && std::wcscmp(name, L"#32770") == 0) {
+        *reinterpret_cast<HWND*>(found) = window;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int pad_message_box(const wchar_t* text, const wchar_t* caption, UINT flags) {
+    const DWORD box_thread = GetCurrentThreadId();
+    std::atomic<bool> closed{false};
+    std::thread pads([box_thread, &closed] {
+        galaxy::host::ensure_controller_hid_started();
+        galaxy::input::CrashChoice choice;
+        bool shown_yes = true;
+        std::vector<galaxy::host::HidPadState> hid;
+        while (!closed.load(std::memory_order_acquire)) {
+            HWND box = nullptr;
+            EnumThreadWindows(box_thread, find_message_box, reinterpret_cast<LPARAM>(&box));
+            if (box != nullptr) {
+                std::uint16_t buttons = 0u;
+                for (DWORD slot = 0; slot < XUSER_MAX_COUNT; ++slot) {
+                    XINPUT_STATE state{};
+                    // XInput's buttons are the overlay's word as they come.
+                    if (XInputGetState(slot, &state) == ERROR_SUCCESS) buttons |= state.Gamepad.wButtons;
+                }
+                const std::size_t count = galaxy::host::read_hid_pads(hid, galaxy::host::HidRead::Look);
+                for (std::size_t i = 0; i < count; ++i) {
+                    buttons |= galaxy::input::settings_pad_buttons(hid[i].scheme, hid[i].decoded.buttons);
+                }
+                const galaxy::input::CrashAnswer answer = galaxy::input::crash_choice_step(choice, buttons);
+                if (answer != galaxy::input::CrashAnswer::None) {
+                    const int id = answer == galaxy::input::CrashAnswer::Yes ? IDYES : IDNO;
+                    PostMessageW(box, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(box, id)));
+                    return;
+                }
+                if (choice.yes_focused != shown_yes) {
+                    shown_yes = choice.yes_focused;
+                    PostMessageW(box, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(GetDlgItem(box, shown_yes ? IDYES : IDNO)), TRUE);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+    });
+    const int answer = MessageBoxW(nullptr, text, caption, flags);
+    closed.store(true, std::memory_order_release);
+    pads.join();
+    return answer;
+}
+
 int show_crash_report_dialog() {
     ::galaxy::win::set_process_dpi_awareness_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int count = 0;
@@ -2112,8 +2450,7 @@ int show_crash_report_dialog() {
     text += galaxy::crash::translated("Open the folder with the report?", language);
     const std::wstring wide = wide_of(text);
     const std::wstring caption = wide_of(galaxy::crash::translated("Nebula stopped", language));
-    if (MessageBoxW(nullptr, wide.c_str(), caption.c_str(), MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST) ==
-        IDYES) {
+    if (pad_message_box(wide.c_str(), caption.c_str(), MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST) == IDYES) {
         const std::wstring select = L"/select,\"" + file.wstring() + L"\"";
         ShellExecuteW(nullptr, L"open", L"explorer.exe", select.c_str(), nullptr, SW_SHOWNORMAL);
     }
@@ -2121,7 +2458,83 @@ int show_crash_report_dialog() {
 }
 #endif
 
+#if defined(_WIN32)
+// ST1's dump of a stall, once a run. The watch loop asks for it on a thread of its own and reads the answer on a later
+// tick: the loop is the window's on Windows, and a dump of a big process on a loaded machine has taken past 30 s
+// (device-lost-busy-cpu, rc4g: the window went unanswered meanwhile and the next tick read the wait as sleep). The
+// thread writes the answer's fields, then kAnswered (release); the loop reads them after it (acquire).
+struct StallDump {
+    enum State : int { kIdle, kWriting, kAnswered, kTold };
+    static constexpr DWORD kWaitMs = 120000u;  // the watcher's own bound; nothing waits on it but its own thread
+    std::atomic<int> state{kIdle};
+    galaxy::crash_watch::Result written = galaxy::crash_watch::Result::kFailed;
+    wchar_t path[galaxy::crash::kCrashPathChars] = {};
+    DWORD error = 0;
+    DWORD snapshot = 0;
+    std::chrono::steady_clock::time_point asked{};
+    std::chrono::steady_clock::time_point answered{};  // when write_dump returned, on the dump's thread
+    uint32_t frames_asked = 0;
+    char facts[384] = {};
+};
+StallDump gStallDump;
+
+// The answer's line: the dump (or why there is none), how long the watcher took, and the frame the game is at now.
+std::string stall_dump_answer(uint32_t frames_now) {
+    const long long took_ms = std::chrono::duration_cast<std::chrono::milliseconds>(gStallDump.answered - gStallDump.asked).count();
+    char text[MAX_PATH + 256];
+    std::snprintf(text, sizeof(text), "the stall's dump: %s %ls (0x%08lX, snapshot 0x%08lX), answered in %lld ms; the game %s (frame %u)",
+                  gStallDump.written == galaxy::crash_watch::Result::kWritten ? "every thread's stack in" : "no stall dump",
+                  file_name_of(gStallDump.path), gStallDump.error, gStallDump.snapshot, took_ms,
+                  frames_now != gStallDump.frames_asked ? "has made frames since" : "has made none since", frames_now);
+    return text;
+}
+
+// The loop's end: a dump still being written is waited for (to its own bound), so its file is whole and said.
+void finish_stall_dump() {
+    if (gStallDump.state.load(std::memory_order_acquire) != StallDump::kWriting) return;
+    const auto bound = gStallDump.asked + std::chrono::milliseconds(StallDump::kWaitMs) + std::chrono::seconds(1);
+    while (gStallDump.state.load(std::memory_order_acquire) == StallDump::kWriting && std::chrono::steady_clock::now() < bound) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (gStallDump.state.load(std::memory_order_acquire) == StallDump::kAnswered) {
+        gStallDump.state.store(StallDump::kTold, std::memory_order_relaxed);
+        log_line("host:", stall_dump_answer(gGameFrames.load(std::memory_order_relaxed)).c_str());
+        if (gCrashing.load() == 0) {
+            gather_crash_facts(galaxy::crash::Facts::Kind::Hang, gStallDump.facts);
+            report_crash_facts(gStallDump.written == galaxy::crash_watch::Result::kWritten ? gStallDump.path : nullptr, false);
+        }
+    }
+}
+#endif
+
+// ST1: the player is asked, on a thread of its own (the loop that found the stall goes on watching), whether to start
+// again. Yes: the loop ends the game with a new start (finish_and_exit(true), whose waits are each bounded).
+std::atomic<bool> gHangRestart{false};
+void hang_offer() {
+#if defined(NEBULA_HOST_RENDERER)
+    std::thread([] {
+        const std::string language = crash_dialog_language();
+        const std::wstring text = wide_of(galaxy::crash::translated(
+            "NEB-N05: No new frame has been rendered for 10 seconds.\n\nRestart Nebula? Your progress up to the last save is safe. A crash report has been saved.",
+            language));
+        const std::wstring caption = wide_of(galaxy::crash::translated("Nebula stopped responding", language));
+        if (pad_message_box(text.c_str(), caption.c_str(), MB_ICONWARNING | MB_YESNO | MB_SETFOREGROUND | MB_TOPMOST) == IDYES) {
+            gHangRestart.store(true, std::memory_order_release);
+        }
+    }).detach();
+#endif
+}
+
 void install_crash_reporter() {
+    // The crash folder in a fixed buffer now, and who the dumps are for: the crash path makes no path on the heap.
+    (void)crash_folder_fixed();
+    gDumpPolicy.test_run = !::galaxy::launch_args().extensions.empty();
+    std::error_code missing;
+    gDumpPolicy.opted_in = fs::exists(crash_folder() / "full-dumps.txt", missing);
+    if (gDumpPolicy.opted_in) {
+        log_line("crash:", "full dumps: the player asked for them (full-dumps.txt in the crash folder)");
+    }
+    (void)galaxy::host::set_thread_stack_guarantee();  // ST4: the main thread's own (the reporter starts on it)
     gCrashRequest = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     gCrashDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 #if defined(NEBULA_HOST_RENDERER)
@@ -2269,6 +2682,9 @@ unsigned gStartCheckResizeHeight = 0u;
 
 // Official Dev Mode's session, taken at this start, handed on to the start that takes over (take_dev_session).
 void hand_on_dev_session();
+// The same for a program this process starts and waits for in its place (hand_off_to): its session file. Empty: Dev
+// Mode is off. Nullopt: it is on and no session could be written.
+std::optional<fs::path> dev_session_for_sibling();
 
 #if defined(NEBULA_HOST_RENDERER)
 // The renderer: the game's records reach it in frames (render_frame at the game's frame end and, while the start runs
@@ -2565,6 +2981,11 @@ void submit_frame(bool present, bool black, bool list_shows = false) {
 void svc_game_stage(void*, const char* name) {
     if (name != nullptr && gSceneStage != name) {
         gSceneStage = name;
+        gCrashStage.write(gSceneStage);  // the crash handler's copy, read whole from any thread
+#if defined(NEBULA_HOST_RENDERER)
+        galaxy::render::rt::note_rt_stage(name);  // the tracer's row for the stage (render/core/rt_stages.h)
+        galaxy::render::rt::note_rt_fluid_stage(name);  // and its water's pak (render/rt/rt_fluid_stage.h)
+#endif
         // Another stage is loaded (the name comes with each 3D scene, so only a change is one): its first cycles are not
         // the hint session's measure of the work (Android, API 36).
         galaxy::host::perf_hint_workload_spike("stage load");
@@ -2870,27 +3291,25 @@ void publish_settings_view(SettingsContent next, NebulaSettingsView* view) {
         view->picture_width = content.picture->width;
         view->picture_height = content.picture->height;
         view->picture_header = content.picture_header;
-        const galaxy::render::NativeSettingsGraph& graph = content.graph;
-        if (graph.right > graph.left && graph.bottom > graph.top && graph.right <= content.picture->width &&
-            graph.bottom <= content.picture->height && graph.top_fps > 0.0f) {
-            view->graph_left = graph.left;
-            view->graph_top = graph.top;
-            view->graph_right = graph.right;
-            view->graph_bottom = graph.bottom;
-            static_assert(galaxy::ui::kBenchmarkResultsSendable == NEBULA_BENCHMARK_RESULTS_SENDABLE &&
-                          galaxy::ui::kBenchmarkResultsSent == NEBULA_BENCHMARK_RESULTS_SENT &&
-                          galaxy::ui::kBenchmarkFromResults == NEBULA_BENCHMARK_FROM_RESULTS);
-            using galaxy::ui::benchmark_menu::SendOutcome;
-            static_assert(static_cast<int>(SendOutcome::NoConnection) == NEBULA_BENCHMARK_SEND_NO_CONNECTION &&
-                          static_cast<int>(SendOutcome::TooMany) == NEBULA_BENCHMARK_SEND_TOO_MANY &&
-                          static_cast<int>(SendOutcome::ServerBusy) == NEBULA_BENCHMARK_SEND_SERVER_BUSY &&
-                          static_cast<int>(SendOutcome::Refused) == NEBULA_BENCHMARK_SEND_REFUSED &&
-                          static_cast<int>(SendOutcome::NotMade) == NEBULA_BENCHMARK_SEND_NOT_MADE);
-            view->graph_top_fps = graph.top_fps;
-            view->graph_step_fps = graph.step_fps;
-            view->graph_stage_count = static_cast<uint32_t>(graph.stage_starts.size());
-            view->graph_stage_starts = graph.stage_starts.empty() ? nullptr : graph.stage_starts.data();
-        }
+    }
+    const galaxy::render::NativeSettingsGraph& graph = content.graph;
+    static_assert(galaxy::ui::kBenchmarkResultsSendable == NEBULA_BENCHMARK_RESULTS_SENDABLE &&
+                  galaxy::ui::kBenchmarkResultsSent == NEBULA_BENCHMARK_RESULTS_SENT &&
+                  galaxy::ui::kBenchmarkFromResults == NEBULA_BENCHMARK_FROM_RESULTS &&
+                  galaxy::ui::kBenchmarkResultsExport == NEBULA_BENCHMARK_RESULTS_EXPORT &&
+                  galaxy::ui::kBenchmarkResultsExported == NEBULA_BENCHMARK_RESULTS_EXPORTED);
+    using galaxy::ui::benchmark_menu::SendOutcome;
+    static_assert(static_cast<int>(SendOutcome::NoConnection) == NEBULA_BENCHMARK_SEND_NO_CONNECTION &&
+                  static_cast<int>(SendOutcome::TooMany) == NEBULA_BENCHMARK_SEND_TOO_MANY &&
+                  static_cast<int>(SendOutcome::ServerBusy) == NEBULA_BENCHMARK_SEND_SERVER_BUSY &&
+                  static_cast<int>(SendOutcome::Refused) == NEBULA_BENCHMARK_SEND_REFUSED &&
+                  static_cast<int>(SendOutcome::NotMade) == NEBULA_BENCHMARK_SEND_NOT_MADE);
+    if (!graph.mean_ms.empty() && graph.mean_ms.size() == graph.longest_ms.size() && !graph.stage_starts.empty()) {
+        view->graph_columns = static_cast<uint32_t>(graph.mean_ms.size());
+        view->graph_mean_ms = graph.mean_ms.data();
+        view->graph_longest_ms = graph.longest_ms.data();
+        view->graph_stage_count = static_cast<uint32_t>(graph.stage_starts.size());
+        view->graph_stage_starts = graph.stage_starts.data();
     }
 }
 // The game's reads of the menu's view in a row that found it open (svc_settings_view; 0 once one finds it closed): at 1
@@ -2900,6 +3319,7 @@ std::atomic<bool> gSettingsViewOpen{false};  // the menu is open (svc_settings_v
 
 #if defined(NEBULA_HOST_RENDERER)
 static_assert(galaxy::kGameStepsPerSecond == NEBULA_STEPS_PER_SECOND, "the game and the host step at one rate");
+static_assert(galaxy::ui::kChangesAPage == NEBULA_SETTINGS_LEAVE_LINES, "a page of the leave question's changes");
 static_assert(static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::Preparing) == NEBULA_SETTINGS_STATUS_PREPARING &&
               static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::Arrange) == NEBULA_SETTINGS_STATUS_ARRANGE &&
               static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::ModAbout) == NEBULA_SETTINGS_STATUS_MOD_ABOUT &&
@@ -2938,6 +3358,10 @@ static_assert(static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::Prepar
               static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::ModsCodeAsk) == NEBULA_SETTINGS_STATUS_MODS_CODE_ASK &&
               static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::XessAsk) == NEBULA_SETTINGS_STATUS_XESS_ASK &&
               static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::License) == NEBULA_SETTINGS_STATUS_LICENSE &&
+              static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::KeepInput) == NEBULA_SETTINGS_STATUS_KEEP_INPUT &&
+              static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::DenoiserAsk) == NEBULA_SETTINGS_STATUS_DENOISER_ASK &&
+              static_cast<uint32_t>(galaxy::render::NativeSettingsStatus::DenoiserNotInstalled) ==
+                  NEBULA_SETTINGS_STATUS_DENOISER_NOT_INSTALLED &&
               galaxy::render::kJoyConLeftBit == NEBULA_JOYCON_LEFT && galaxy::render::kJoyConRightBit == NEBULA_JOYCON_RIGHT &&
               galaxy::render::kJoyConLeftHeldBit == NEBULA_JOYCON_LEFT_HELD &&
               galaxy::render::kJoyConRightHeldBit == NEBULA_JOYCON_RIGHT_HELD &&
@@ -3922,7 +4346,7 @@ void svc_settings_view(void*, NebulaSettingsView* view) {
                     (row.mod_list == 2u ? NEBULA_SETTINGS_ROW_MOD_ON : 0u) | (row.held ? NEBULA_SETTINGS_ROW_HELD : 0u) |
                     (row.slider_steps != 0u ? NEBULA_SETTINGS_ROW_SLIDER : 0u) |
                     (row.inputs ? NEBULA_SETTINGS_ROW_BINDING : 0u) |
-                    (row.shared ? NEBULA_SETTINGS_ROW_SHARED : 0u) |
+                    (row.shared ? NEBULA_SETTINGS_ROW_SHARED : 0u) | (row.changed ? NEBULA_SETTINGS_ROW_CHANGED : 0u) |
                     (row.text ? NEBULA_SETTINGS_ROW_TEXT : 0u);
         out.slider_steps = static_cast<uint16_t>(row.slider_steps);
         out.slider_at = static_cast<uint16_t>(row.slider_at);
@@ -3939,7 +4363,7 @@ void svc_settings_view(void*, NebulaSettingsView* view) {
     next.long_text = source.long_text;
     next.picture = source.picture;
     next.picture_header = source.picture != nullptr && source.picture_header ? 1u : 0u;
-    next.graph = source.picture != nullptr ? source.graph : galaxy::render::NativeSettingsGraph{};
+    next.graph = source.graph;
     next.scene_live = galaxy::live_pause::active() ? 1u : 0u;  // a mod's live pause: the scene plays under the menu
     next.locked = source.locked ? 1u : 0u;
     next.pending = source.pending ? 1u : 0u;
@@ -3952,6 +4376,16 @@ void svc_settings_view(void*, NebulaSettingsView* view) {
     publish_settings_view(std::move(next), view);
 #else
     if (gCoopMenu.is_open()) fill_coop_menu_view(view, NEBULA_SETTINGS_INPUT_KEYBOARD);
+#endif
+}
+
+uint32_t svc_benchmark_arrival(void*, const char* stage, int32_t scenario) {
+#if defined(NEBULA_HOST_RENDERER)
+    return stage != nullptr ? galaxy::bench::take_direct_arrival(stage, scenario) : 0u;
+#else
+    static_cast<void>(stage);
+    static_cast<void>(scenario);
+    return 0u;
 #endif
 }
 
@@ -3975,6 +4409,19 @@ int32_t svc_benchmark_state(void*, NebulaBenchmarkState* state) {
     state->input = galaxy::render::native_settings_hint_input();
     state->cover = std::min(live.cover, 255u);
     std::snprintf(state->stage, sizeof(state->stage), "%s", live.stage.c_str());
+    using galaxy::bench::LiveBucket;
+    static_assert(galaxy::bench::kLiveColumns == NEBULA_BENCHMARK_COLUMNS && galaxy::bench::kLiveBuckets == NEBULA_BENCHMARK_BUCKETS &&
+                      galaxy::bench::kLiveCpuBuckets == NEBULA_BENCHMARK_CPU_BUCKETS &&
+                      static_cast<int>(LiveBucket::GameThread) == NEBULA_BENCHMARK_BUCKET_GAME_THREAD &&
+                      static_cast<int>(LiveBucket::RenderThread) == NEBULA_BENCHMARK_BUCKET_RENDER_THREAD &&
+                      static_cast<int>(LiveBucket::Audio) == NEBULA_BENCHMARK_BUCKET_AUDIO &&
+                      static_cast<int>(LiveBucket::Scene) == NEBULA_BENCHMARK_BUCKET_SCENE &&
+                      static_cast<int>(LiveBucket::RayTracing) == NEBULA_BENCHMARK_BUCKET_RAY_TRACING &&
+                      static_cast<int>(LiveBucket::Effects) == NEBULA_BENCHMARK_BUCKET_EFFECTS &&
+                      static_cast<int>(LiveBucket::Output) == NEBULA_BENCHMARK_BUCKET_OUTPUT,
+                  "the panel's line and bars are the host's");
+    std::copy(live.times.frame_ms.begin(), live.times.frame_ms.end(), state->frame_ms);
+    std::copy(live.times.bucket_ms.begin(), live.times.bucket_ms.end(), state->bucket_ms);
     return 1;
 #else
     (void)state;
@@ -4761,10 +5208,20 @@ void svc_button_icons(void*, NebulaButtonIcons* icons) {
         std::memcpy(icons->other[i], spec.other[i].data(), NEBULA_KEY_NAME_CHARS);
         icons->other[i][NEBULA_KEY_NAME_CHARS - 1] = '\0';
     }
+    icons->spin_glyph = static_cast<uint8_t>(spec.spin_glyph);
+    icons->spin_place = spec.spin_place;
+#endif
+    // The game's pictures of the Wii Remote's gestures (how to shake it to spin, tilt it to steer) show where they teach
+    // what the player does (A3.4): a real remote in hand, or a controller (or a phone) that makes the gesture by its own
+    // motion. A controller that spins by a button and steers by its stick is shown none.
+    bool gesture_pictures = false;
+#if defined(NEBULA_HOST_RENDERER)
+    gesture_pictures = galaxy::host::g_gestures_by_motion.load(std::memory_order_relaxed);
 #endif
 #if defined(NEBULA_REAL_WIIMOTE)
-    icons->wii_remote = galaxy::host::real_wiimote_in_use() ? 1u : 0u;
+    gesture_pictures = gesture_pictures || galaxy::host::real_wiimote_in_use();
 #endif
+    icons->wii_remote = gesture_pictures ? 1u : 0u;
 }
 
 // The scale the renderer last drew the 2D layer at (render_core: the scene target in use when the scene ends).
@@ -4858,12 +5315,15 @@ void svc_mesh_free(void*, uint32_t mesh) {
 }
 uint32_t svc_texture_register(void*, const NebulaTextureImage* image) {
     const RegisterSpan span;
-    return galaxy::render::textures().register_image(*image);
+    const uint32_t texture = galaxy::render::textures().register_image(*image);
+    galaxy::render::registries().note_picture(texture, *image);
+    return texture;
 }
 void svc_texture_update(void*, uint32_t texture, const void* bytes, uint32_t size) {
     galaxy::render::textures().update_image(texture, bytes, size);
 }
 void svc_texture_free(void*, uint32_t texture) {
+    galaxy::render::registries().forget_picture(texture);
     galaxy::render::textures().free_image(texture);
 }
 uint32_t svc_texture_target(void*) {
@@ -4882,12 +5342,6 @@ uint32_t svc_material_form_register(void*, const float (*rows)[4], const NebulaM
 uint32_t svc_pipeline_register(void*, const NebulaPipelineDesc* desc, const NebulaLayoutInput* inputs) {
     return galaxy::render::registries().pipeline_register(*desc, inputs);
 }
-void svc_texture_hd(void*, uint32_t texture, const void* hd) {
-    galaxy::render::textures().set_built_in(texture, hd);
-}
-uint32_t svc_texture_hd_lost(void*) {
-    return galaxy::render::textures().built_ins_lost();
-}
 void svc_submit_frame(void*, NebulaFrameList* list) {
     if ((list->flags & NEBULA_FRAME_HAS_SCENE) != 0u) {
         // The first 3D scene (the title's, or a test's galaxy) is where the game first shows a menu: one the boot's
@@ -4899,6 +5353,8 @@ void svc_submit_frame(void*, NebulaFrameList* list) {
         if (!gStartDone) note_start_done();
     }
     list->game_frame = gGameFrames.load(std::memory_order_relaxed);
+    // The ray-tracing record as this list's step left it, for the renderer to light this list by (rt_game_bridge.h).
+    galaxy::rt_game_capture(list->game_frame);
     galaxy::render::attach_frame_list(list);
     // Its picture is shown when the frame clock shows the game's picture and the start does not skip frames: with
     // in-between pictures its sequence then starts as it arrives (I-004), not at the present the next frame asks for,
@@ -4947,10 +5403,6 @@ uint32_t svc_material_form_register(void*, const float (*)[4], const NebulaModel
 }
 uint32_t svc_pipeline_register(void*, const NebulaPipelineDesc*, const NebulaLayoutInput*) {
     return 0u;
-}
-void svc_texture_hd(void*, uint32_t, const void*) {}
-uint32_t svc_texture_hd_lost(void*) {
-    return 0;
 }
 void svc_submit_frame(void*, NebulaFrameList* list) {
     if ((list->flags & NEBULA_FRAME_HAS_SCENE) != 0u) {
@@ -5076,6 +5528,7 @@ int32_t svc_menu_finger(void*, NebulaMenuFinger* finger) {
 
 std::atomic<uint32_t> gTiltSection{0};
 std::atomic<uint8_t> gMotor{0};
+std::atomic<uint8_t> gMotor2{0};  // player 2's (co-star mode)
 
 // The game's thread only: the pointer mode the controls follow, held while a closed wipe covers the screen.
 galaxy::input::CoveredModeHold gModeHold;
@@ -5136,6 +5589,36 @@ const galaxy::assets::AssetStore& asset_table() {
     return gPak.store;
 }
 
+#if defined(NEBULA_HOST_RENDERER)
+// Ray tracing's table of each stage's numbers in the pak (nebula-import cook/rt_data.rs, with the mods' rows), read once
+// before the renderer starts; a pak without it leaves every stage the defaults.
+// So are its table of the particle effects that are lights and its section of surfaces and suns.
+void load_rt_stage_table() {
+    const auto read = [](const char* path) {
+        std::string text;
+        const std::optional<galaxy::assets::Entry> entry = asset_table().find(path);
+        if (entry && !entry->folder) {
+            text.resize(static_cast<std::size_t>(entry->length));
+            if (!gPak.store.read(entry->position, text.size(), text.data())) {
+                text.clear();
+            }
+        }
+        return text;
+    };
+    galaxy::render::rt::set_rt_stage_table(read(galaxy::render::rt::kRtStagesPath));
+    galaxy::render::rt::set_rt_effect_table(read(galaxy::render::rt::kRtEffectsPath));
+    galaxy::render::rt::set_rt_surfaces(read(galaxy::render::rt::kRtSurfacesPath));
+    // The stages' water paks (cook/fluid_embed.rs), read when the game names a stage (render/rt/rt_fluid_stage.h).
+    galaxy::render::rt::set_rt_pak_reader([](std::string_view path, std::vector<std::byte>& out) {
+        const std::optional<galaxy::assets::Entry> entry = asset_table().find(path);
+        if (!entry || entry->folder) {
+            return false;
+        }
+        out.resize(static_cast<std::size_t>(entry->length));
+        return gPak.store.read(entry->position, out.size(), out.data());
+    });
+}
+#endif
 
 int asset_entry_out(const std::optional<galaxy::assets::Entry>& entry, NebulaAssetEntry* out) {
     if (!entry) {
@@ -5382,6 +5865,19 @@ int32_t read_asset(int32_t file, uint64_t file_offset, uint32_t size, void* dst,
                      static_cast<unsigned long long>(file_offset), size, entry && entry->name != nullptr ? entry->name : "?",
                      cold.cold, cold.pages, thread_page_reads_since_last());
     }
+    // A test's failing drive (the extension's unreadable_files; a test run's GALAXY_TEST_UNREADABLE, which the shipped
+    // program never names: tools/release_check.ps1 refuses a test switch in it): every read of the file fails as a lost
+    // drive's does; the first is logged.
+    if (entry && entry->name != nullptr && galaxy::extensions::unreadable(entry->name)) {
+        static std::mutex said_lock;
+        static std::vector<int32_t> said;
+        const std::lock_guard<std::mutex> hold(said_lock);
+        if (std::find(said.begin(), said.end(), file) == said.end()) {
+            said.push_back(file);
+            log_line("host:", ("test: a read of " + std::string(entry->name) + " fails (a test's unreadable file)").c_str());
+        }
+        return -1;
+    }
     if (provided) {
         return galaxy::luma_assets::provided_read(file, file_offset, size, dst) ? static_cast<int32_t>(size) : -1;
     }
@@ -5571,46 +6067,39 @@ bool scene_textures_wait() {
     return false;
 }
 
-// NEBULA_OPTION_SCENE_PIPELINES: a loaded scene waits for every pipeline the game has registered so far (its materials')
-// and for the forms the start's set left for a load (PipelineProgress::later, made at no other time), the workers raised
-// to the normal priority meanwhile, at most kScenePipelinesMostMs (a driver that never returns). The loading screen steps
-// meanwhile; play then starts with no creation in flight, so no Present waits for one (present_gate.h). In deterministic
-// mode the frames waited would be the machine's: the game never waits, and the render thread makes them before its next
-// picture instead (drain_pipelines).
-struct ScenePipelinesWait {
-    bool waiting = false;
-    std::chrono::steady_clock::time_point since{};
-};
-ScenePipelinesWait gScenePipelinesWait;
-constexpr int64_t kScenePipelinesMostMs = 60000;
+// A wait for the pipelines, the workers raised to the normal priority meanwhile, for as long as they keep being made
+// (load_wait.h). `start` (NEBULA_OPTION_PREPARATION): the first start's behind its preparing screen, and the one after the
+// programs, the driver or the settings changed, for everything the settings need. Else a loaded scene's
+// (NEBULA_OPTION_SCENE_PIPELINES), for its raster's; none before the start's, whose screen the game makes after its first load.
+// The screen steps meanwhile; play then starts with no creation in flight that a Present waits for (present_gate.h). In
+// deterministic mode the frames waited would be the machine's: the game never waits, and the render thread makes them before
+// its next picture instead (drain_pipelines).
+galaxy::LoadWait gScenePipelinesWait;
 
-bool scene_pipelines_wait() {
-    ScenePipelinesWait& wait = gScenePipelinesWait;
+bool pipelines_wait(bool start) {
     if (deterministic_mode()) {
         galaxy::render::drain_pipelines();
-        wait.waiting = false;
+        gScenePipelinesWait = {};
+        return false;
+    }
+    if (!start && !gPipelinesPrepared) {
         return false;
     }
     const galaxy::render::PipelineProgress progress = galaxy::render::pipeline_progress();
-    const auto now = std::chrono::steady_clock::now();
-    if (!wait.waiting) {
-        wait.waiting = true;
-        wait.since = now;
-    }
-    const int64_t waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - wait.since).count();
-    const uint32_t left = progress.left + progress.later;
-    if (left != 0u && waited < kScenePipelinesMostMs) {
+    const uint32_t left = start ? progress.left_for_start() : progress.left_for_load();
+    if (gScenePipelinesWait.waits(left, progress.done + progress.passes_done, std::chrono::steady_clock::now())) {
         galaxy::render::set_pipelines_hurried(true);
         return true;
     }
     galaxy::render::set_pipelines_hurried(false);
-    wait.waiting = false;
+    const int64_t waited = gScenePipelinesWait.waited().count();
+    const std::string who = start ? "the start" : "the scene";
     if (left != 0u) {
-        const std::string text = "the scene starts with " + std::to_string(left) + " pipelines still to make (" +
+        const std::string text = who + " goes on with " + std::to_string(left) + " pipelines still to make (" +
                                  std::to_string(waited) + " ms)";
         log_line("pipelines:", text.c_str());
     } else if (waited >= 100) {
-        const std::string text = "the scene waited " + std::to_string(waited) + " ms for its pipelines";
+        const std::string text = who + " waited " + std::to_string(waited) + " ms for its pipelines";
         log_line("pipelines:", text.c_str());
     }
     return false;
@@ -5622,6 +6111,22 @@ uint32_t gRenderPathsNew = 0u;
 
 // NEBULA_OPTION_DEV_PRESET_SAVE: whether the start plays on Dev Mode's 120-star preset saves (after gDevStart).
 bool dev_preset_saves();
+
+// What the corner displays keep clear of inside the picture, as the game's canvas has it (ui/safe_area.h): a cutout in a corner, never a
+// strip the system keeps for its gestures.
+galaxy::ui::SafeInsets picture_safe_insets() {
+    const LumaSystemDisplay display = galaxy::luma_system::current_display();
+#if defined(NEBULA_HOST_RENDERER)
+    const double aspect = galaxy::latched_content_aspect();
+#else
+    const double aspect = 0.0;
+#endif
+    return galaxy::ui::picture_insets(display.width, display.height, galaxy::luma_system::corner_insets(), aspect);
+}
+
+#if defined(NEBULA_HOST_RENDERER)
+galaxy::input::PadBattery hand_battery();  // after the input's own state, below
+#endif
 
 uint32_t svc_option(void*, uint32_t what) {
     switch (what) {
@@ -5637,6 +6142,12 @@ uint32_t svc_option(void*, uint32_t what) {
         const galaxy::render::RenderConfig render = galaxy::render::get_render_config();
         return galaxy::render::lights_at_pixel(render) ? 1u : 0u;
     }
+#else
+        return 0;
+#endif
+    case NEBULA_OPTION_EFFECT_LIGHT:
+#if defined(NEBULA_HOST_RENDERER)
+        return galaxy::render::lights_effects(galaxy::render::get_render_config()) ? 1u : 0u;
 #else
         return 0;
 #endif
@@ -5687,16 +6198,11 @@ uint32_t svc_option(void*, uint32_t what) {
             return mods;
         }
 #if defined(NEBULA_HOST_RENDERER)
-        // The title waits once for the pipeline list, the first run and after the programs, the driver or the settings
-        // changed; what a later settings change adds prepares behind the game. Not when the driver's cache from an earlier
-        // run holds the whole list (warm): each is then a load, made behind the title, and the first scene's load waits for
-        // what is left (NEBULA_OPTION_SCENE_PIPELINES). Deterministic test mode doesn't: how long the workers take is the
-        // machine's, so the frames waited would differ run to run, and a draw waits for its own pipeline's worker instead.
-        if (!gPipelinesPrepared) {
-            const galaxy::render::PipelineProgress progress = galaxy::render::pipeline_progress();
-            gPipelinesPrepared = deterministic_mode() || progress.left == 0u || progress.warm;
+        if (!gPipelinesPrepared && !pipelines_wait(true)) {
+            gPipelinesPrepared = true;
+            galaxy::render::set_start_prepared();
         }
-        return gPipelinesPrepared ? 0u : 2u;
+        return gPipelinesPrepared ? 0u : galaxy::start_wait_phase(galaxy::render::pipeline_progress().compiles, gScenePipelinesWait.waited());
 #else
         return 0u;
 #endif
@@ -5704,9 +6210,7 @@ uint32_t svc_option(void*, uint32_t what) {
     case NEBULA_OPTION_PREPARE_PROGRESS: {
         if (gModsPreparing.load(std::memory_order_acquire) == 0u) {
 #if defined(NEBULA_HOST_RENDERER)
-            const galaxy::render::PipelineProgress progress = galaxy::render::pipeline_progress();
-            const uint64_t all = uint64_t{progress.done} + progress.left;
-            return all != 0u ? static_cast<uint32_t>(progress.done * uint64_t{10000u} / all) : 0u;
+            return galaxy::render::pipeline_progress().share();
 #else
             return 0u;
 #endif
@@ -5758,7 +6262,7 @@ uint32_t svc_option(void*, uint32_t what) {
 #endif
     case NEBULA_OPTION_SCENE_PIPELINES:
 #if defined(NEBULA_HOST_RENDERER)
-        return scene_pipelines_wait() ? 1u : 0u;
+        return pipelines_wait(false) ? 1u : 0u;
 #else
         return 0u;
 #endif
@@ -5769,6 +6273,26 @@ uint32_t svc_option(void*, uint32_t what) {
             return 0u;
         }
         return static_cast<uint32_t>(galaxy::get_runtime_settings().show_fps);
+#else
+        return 0u;
+#endif
+    case NEBULA_OPTION_DISTANCE_MODELS:
+        // An actor's distance model only at the far scenery governor's last level on Auto (detail_governor.h), or in a
+        // run of --diagnostics distance-models (the console's levels: the proof of a model's levels).
+        if ((::galaxy::launch_args().diagnostics & ::galaxy::kDiagnoseDistanceModels) != 0u) {
+            return 1u;
+        }
+#if defined(NEBULA_HOST_RENDERER)
+        return galaxy::render::detail_allows_distance_models(galaxy::render::get_render_config().far_scenery_governor,
+                                                             galaxy::render::g_detail_eased.load(std::memory_order_relaxed))
+                   ? 1u
+                   : 0u;
+#else
+        return 0u;
+#endif
+    case NEBULA_OPTION_TOUCH_CONTROLS:
+#if defined(NEBULA_HOST_RENDERER)
+        return galaxy::host::touch_controls_present() ? 1u : 0u;
 #else
         return 0u;
 #endif
@@ -5789,10 +6313,82 @@ uint32_t svc_option(void*, uint32_t what) {
         const uint64_t right = uint64_t{display.safe_right} * 1000u / display.width;
         return static_cast<uint32_t>(std::min<uint64_t>(top, 0xFFFFu) | (std::min<uint64_t>(right, 0xFFFFu) << 16));
     }
+    case NEBULA_OPTION_SAFE_TOP_LEFT: {
+        const LumaSystemDisplay display = galaxy::luma_system::current_display();
+        if (display.width == 0u || display.height == 0u) {
+            return 0u;
+        }
+        const uint64_t top = uint64_t{display.safe_top} * 1000u / display.height;
+        const uint64_t left = uint64_t{display.safe_left} * 1000u / display.width;
+        return static_cast<uint32_t>(std::min<uint64_t>(top, 0xFFFFu) | (std::min<uint64_t>(left, 0xFFFFu) << 16));
+    }
+    case NEBULA_OPTION_PICTURE_SAFE_TOP_LEFT: {
+        const galaxy::ui::SafeInsets safe = picture_safe_insets();
+        return galaxy::ui::pack_insets(safe.top, safe.left);
+    }
+    case NEBULA_OPTION_PICTURE_SAFE_BOTTOM_RIGHT: {
+        const galaxy::ui::SafeInsets safe = picture_safe_insets();
+        return galaxy::ui::pack_insets(safe.bottom, safe.right);
+    }
+    case NEBULA_OPTION_HUD:
+#if defined(NEBULA_HOST_RENDERER)
+    {
+        const galaxy::HudSettings hud = galaxy::get_runtime_settings().hud;
+        return static_cast<uint32_t>(hud.shape) | std::min(hud.margin, 15u) << 8u | std::clamp(hud.scale, 70u, 160u) << 16u;
+    }
+#else
+        return 100u << 16u;
+#endif
+    case NEBULA_OPTION_PAD_BATTERY:
+#if defined(NEBULA_HOST_RENDERER)
+        if (galaxy::bench::running() || galaxy::extensions::attached()) {
+            return 0u;
+        }
+        return galaxy::input::battery_sign_word(hand_battery(), galaxy::get_runtime_settings().hud.battery);
+#else
+        return 0u;
+#endif
+    case NEBULA_OPTION_PLAY_AIDS:
+#if defined(NEBULA_HOST_RENDERER)
+    {
+        const galaxy::AccessSettings access = galaxy::get_runtime_settings().access;
+        return NEBULA_AID_GIVEN | (access.speaker_names ? NEBULA_AID_SPEAKER_NAMES : 0u) |
+               (access.toggle_crouch ? NEBULA_AID_TOGGLE_CROUCH : 0u) | (access.hold_to_spin ? NEBULA_AID_HOLD_TO_SPIN : 0u) |
+               (access.early_spin ? NEBULA_AID_EARLY_SPIN : 0u) | (access.comet_badges ? NEBULA_AID_COMET_BADGES : 0u) |
+               (access.clear_pointer ? NEBULA_AID_CLEAR_POINTER : 0u) | (access.reduce_motion ? NEBULA_AID_REDUCE_MOTION : 0u) |
+               (access.high_contrast ? NEBULA_AID_HIGH_CONTRAST : 0u);
+    }
+#else
+        return 0u;
+#endif
+    case NEBULA_OPTION_SCREEN_SHAKE:
+#if defined(NEBULA_HOST_RENDERER)
+        return std::min(galaxy::get_runtime_settings().access.screen_shake, 100u);
+#else
+        return 100u;
+#endif
+    case NEBULA_OPTION_DIALOGUE:
+#if defined(NEBULA_HOST_RENDERER)
+    {
+        const galaxy::AccessSettings access = galaxy::get_runtime_settings().access;
+        return std::clamp(access.subtitle_scale, 80u, 180u) | std::min(access.subtitle_backing, 100u) << 16u;
+    }
+#else
+        return 100u;
+#endif
     case NEBULA_OPTION_DEV_PRESET_SAVE:
         return dev_preset_saves() ? 1u : 0u;
     case NEBULA_OPTION_DEV_TEXT_RELOAD:
         return static_cast<uint32_t>(galaxy::mods::text_reload_asked());
+    case NEBULA_OPTION_LOOK:
+#if defined(NEBULA_HOST_RENDERER)
+    {
+        const galaxy::render::RenderConfig render = galaxy::render::get_render_config();
+        return render.ray_tracing_enabled && galaxy::render::rt::rt_active() ? 2u : render.enhanced_lighting || render.ray_tracing_enabled ? 1u : 0u;
+    }
+#else
+        return 0;
+#endif
     default:
         return 0;
     }
@@ -5800,7 +6396,7 @@ uint32_t svc_option(void*, uint32_t what) {
 
 static_assert(int{galaxy::saves::kDone} == NEBULA_SAVE_DONE && int{galaxy::saves::kNoFile} == NEBULA_SAVE_NO_FILE &&
                   int{galaxy::saves::kTooLarge} == NEBULA_SAVE_TOO_LARGE &&
-                  int{galaxy::saves::kFailed} == NEBULA_SAVE_FAILED,
+                  int{galaxy::saves::kFailed} == NEBULA_SAVE_FAILED && int{galaxy::saves::kHeld} == NEBULA_SAVE_HELD,
               "save results are the game's");
 
 // The save half of the Mods page's REMOVED MODS line (services/save.md 5, services/mods.md 8): the mods' global files,
@@ -5857,6 +6453,24 @@ std::vector<std::pair<std::string, std::string>> gCookOwners;
 std::mutex gSavesMutex;
 std::condition_variable gSavesDone;
 
+// A save import that stopped half way and cannot be undone yet leaves the main save folder half old and half new
+// (save_transfer::recover_import): nothing of it is read or written until it is undone. Every save request tries again;
+// with no journal that costs one question of the file system. On the save worker.
+bool saves_half_imported() {
+#if !defined(NEBULA_HOST_RENDERER)
+    return false;  // no menu, no import
+#else
+    const fs::path& root = gModSaveRoot.empty() ? gSaveRoot : gModSaveRoot;  // the saves the game plays
+    if (root.empty()) return false;
+    bool unfinished = false;
+    const std::string said = galaxy::save_transfer::recover_import(root, &unfinished);
+    static bool told = false;
+    if (!said.empty() && !(unfinished && told)) log_line("saves:", said.c_str());
+    told = unfinished;
+    return unfinished;
+#endif
+}
+
 // gFs stays one worker taking its queue in order (FIFO): the game's save, save.global's luma/<id>.bin writes and a
 // broken file's luma/<id>.bin.broken copy rely on a later request never passing an earlier one.
 void svc_save_request(void*, const NebulaSaveRequest* request) {
@@ -5895,7 +6509,9 @@ void svc_save_request(void*, const NebulaSaveRequest* request) {
                 std::error_code made;
                 placed = !file.empty() && (r.op != NEBULA_SAVE_WRITE || fs::create_directories(folder, made) || !made);
             }
-            if (placed) {
+            if (placed && saves_half_imported()) {
+                result = r.op == NEBULA_SAVE_READ ? galaxy::saves::kHeld : galaxy::saves::kFailed;
+            } else if (placed) {
                 switch (r.op) {
                 case NEBULA_SAVE_READ:
                     result = galaxy::saves::read(folder, file, r.buffer, r.size, r.length);
@@ -5945,6 +6561,41 @@ void svc_parallel_for(void*, uint32_t count, uint32_t grain, void (*work)(void*,
     galaxy::process_workers().run(count, grain, work, context);
 }
 
+#if defined(NEBULA_HOST_RENDERER)
+// The language the disc's words and voices are in: the player's story language, else the one that fits Nebula's language.
+galaxy::GameLanguage story_language() {
+    const galaxy::RuntimeSettings settings = galaxy::get_runtime_settings();
+    return galaxy::story_language_resolved(settings.language, settings.story_language);
+}
+#endif
+
+// The sign of a mod's open microphone or camera (M-16).
+uint32_t svc_device_sign(void*, uint32_t index, char* text, uint32_t capacity) {
+#if defined(NEBULA_HOST_RENDERER)
+    const std::string line = galaxy::ui::device_sign(index);
+    if (text == nullptr || line.size() >= capacity) return 0;
+    std::memcpy(text, line.c_str(), line.size() + 1u);
+    return static_cast<uint32_t>(line.size());
+#else
+    (void)index;
+    (void)text;
+    (void)capacity;
+    return 0;
+#endif
+}
+
+// The column of localization/NebulaText.tsv Nebula's own words are in, fixed with the language folder.
+uint32_t svc_text_column(void*, char* column, uint32_t capacity) {
+#if defined(NEBULA_HOST_RENDERER)
+    const std::string name = galaxy::text_column_for_boot();
+#else
+    const std::string name = "UsEnglish";
+#endif
+    if (column == nullptr || name.size() >= capacity) return 0;
+    std::memcpy(column, name.c_str(), name.size() + 1u);
+    return static_cast<uint32_t>(name.size());
+}
+
 uint32_t svc_language_folder(void*, char* folder, uint32_t capacity) {
 #if defined(NEBULA_HOST_RENDERER)
     const std::string name = galaxy::game_language_folder(gPak.store.game_id(), galaxy::game_language_for_boot());
@@ -5984,6 +6635,18 @@ uint32_t svc_system_setting(void*, uint32_t item) {
 #endif
     case NEBULA_SETTING_WIDESCREEN:
         return 1;
+    case NEBULA_SETTING_REMOTE_SPEAKER: {
+#if defined(NEBULA_HOST_RENDERER)
+#if defined(NEBULA_REAL_WIIMOTE)
+        const auto sink = galaxy::audio::remote_speaker_sink(0u, galaxy::host::real_wiimote_in_use(), galaxy::host::real_wiimote_speaker_ready());
+#else
+        const auto sink = galaxy::audio::RemoteSpeakerSink::Output;
+#endif
+        return galaxy::audio::remote_speaker_heard(sink, galaxy::get_runtime_settings().audio.wiimote_speaker) ? 1u : 0u;
+#else
+        return 0u;
+#endif
+    }
     default:
         return 0;
     }
@@ -6000,13 +6663,14 @@ NebulaInputSample rest_input_sample() {
 }
 
 #if defined(NEBULA_HOST_RENDERER)
-static_assert(NEBULA_BUTTON_A == galaxy::input::kButtonA && NEBULA_BUTTON_B == galaxy::input::kButtonB &&
-              NEBULA_BUTTON_1 == galaxy::input::kButton1 && NEBULA_BUTTON_2 == galaxy::input::kButton2 &&
-              NEBULA_BUTTON_PLUS == galaxy::input::kButtonPlus && NEBULA_BUTTON_MINUS == galaxy::input::kButtonMinus &&
-              NEBULA_BUTTON_HOME == galaxy::input::kButtonHome && NEBULA_BUTTON_UP == galaxy::input::kButtonUp &&
-              NEBULA_BUTTON_DOWN == galaxy::input::kButtonDown && NEBULA_BUTTON_LEFT == galaxy::input::kButtonLeft &&
-              NEBULA_BUTTON_RIGHT == galaxy::input::kButtonRight && NEBULA_BUTTON_C == galaxy::input::kButtonC &&
-              NEBULA_BUTTON_Z == galaxy::input::kButtonZ,
+// Unary plus: the two anonymous enums compared as numbers (C++20 deprecates enum-to-enum comparison).
+static_assert(+NEBULA_BUTTON_A == +galaxy::input::kButtonA && +NEBULA_BUTTON_B == +galaxy::input::kButtonB &&
+              +NEBULA_BUTTON_1 == +galaxy::input::kButton1 && +NEBULA_BUTTON_2 == +galaxy::input::kButton2 &&
+              +NEBULA_BUTTON_PLUS == +galaxy::input::kButtonPlus && +NEBULA_BUTTON_MINUS == +galaxy::input::kButtonMinus &&
+              +NEBULA_BUTTON_HOME == +galaxy::input::kButtonHome && +NEBULA_BUTTON_UP == +galaxy::input::kButtonUp &&
+              +NEBULA_BUTTON_DOWN == +galaxy::input::kButtonDown && +NEBULA_BUTTON_LEFT == +galaxy::input::kButtonLeft &&
+              +NEBULA_BUTTON_RIGHT == +galaxy::input::kButtonRight && +NEBULA_BUTTON_C == +galaxy::input::kButtonC &&
+              +NEBULA_BUTTON_Z == +galaxy::input::kButtonZ,
               "the host's buttons are the game's");
 
 NebulaInputSample input_sample(const galaxy::input::PlayerInput& input) {
@@ -6047,17 +6711,17 @@ public:
             sample.lean[i] = lean_[i];
             sample.sub_lean[i] = sub_lean_[i];
         }
-        sample.spin_presses = input.shake && !held_ ? 1u : 0u;
-        sample.sub_spin_presses = input.nunchuk_shake && !sub_held_ ? 1u : 0u;
-        held_ = input.shake;
-        sub_held_ = input.nunchuk_shake;
+        const bool again = galaxy::get_runtime_settings().access.hold_to_spin;
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        sample.spin_presses = main_spin_.update(input.shake, again, now);
+        sample.sub_spin_presses = sub_spin_.update(input.nunchuk_shake, again, now);
     }
 
 private:
     galaxy::input::Lean lean_{0.0f, 0.0f, 1.0f};
     galaxy::input::Lean sub_lean_{0.0f, 0.0f, 1.0f};
-    bool held_ = false;
-    bool sub_held_ = false;
+    galaxy::input::SpinHold main_spin_;
+    galaxy::input::SpinHold sub_spin_;
 };
 ControlsMotion gControlsMotion;
 galaxy::input::wiimote::Motion gRemoteMotion;
@@ -6069,6 +6733,38 @@ std::atomic<bool> gControlsInput{true};  // player 1 is the controls (not a real
 std::atomic<uint8_t> gInputNunchuk{1};
 std::atomic<uint8_t> gInputBattery{4};
 std::atomic<uint8_t> gInputConnected{1};
+
+#if defined(NEBULA_HOST_RENDERER)
+// The battery of what the player holds: the real Wii Remote's, or the controller that gave input last. Looked at twice a
+// second (game thread).
+galaxy::input::PadBattery hand_battery() {
+    static unsigned tick = 0;
+    static galaxy::input::PadBattery battery;
+    if (tick++ % 30u != 0u) {
+        return battery;
+    }
+    battery = {};
+    if (!gControlsInput.load(std::memory_order_relaxed)) {
+        battery = galaxy::input::remote_battery(gInputBattery.load(std::memory_order_relaxed));
+        return battery;
+    }
+    const std::optional<galaxy::input::DeviceKey> device = galaxy::host::last_input_device();
+    if (!device.has_value() || device->scheme == galaxy::input::ControlScheme::Keyboard) {
+        return battery;
+    }
+    static std::array<galaxy::input::ControllerInfo, galaxy::input::kMaxControllers> connected{};
+    const std::size_t count = galaxy::host::connected_controllers(connected);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (connected[i].scheme == device->scheme && (connected[i].slot == device->slot || !battery.known())) {
+            battery = connected[i].battery;
+            if (connected[i].slot == device->slot) {
+                break;
+            }
+        }
+    }
+    return battery;
+}
+#endif
 
 // The chosen input mode has nothing to play with: the game shows its message (GameSystemErrorWatcher) until that changes.
 // Looked at ten times a second.
@@ -6096,6 +6792,8 @@ bool input_device_missing(bool wii_remote) {
 galaxy::input::PlayerInput controls_input() {
     const int32_t mode = gStarPointerMode.load(std::memory_order_relaxed);
     const uint8_t strength = std::max(gMotor.load(std::memory_order_relaxed), galaxy::luma_input::mod_rumble(0));
+    galaxy::host::native_game_co_star_rumble(
+        std::max(gMotor2.load(std::memory_order_relaxed), galaxy::luma_input::mod_rumble(1)));
     galaxy::host::native_game_rumble(strength, mode);
     galaxy::extensions::motor(strength);
     return galaxy::host::native_game_input(gGameFrames.load(std::memory_order_relaxed), mode,
@@ -6177,6 +6875,21 @@ bool local_input_held() noexcept {
 }
 #endif
 
+#if defined(NEBULA_HOST_RENDERER)
+// The game's thread: who plays player 2 (co-star mode), a line of the log at each change, so a run says why player 2 did
+// or did not answer.
+void note_player_two(galaxy::host::PlayerTwo by) {
+    static galaxy::host::PlayerTwo before = galaxy::host::PlayerTwo::Nobody;
+    if (by == before) {
+        return;
+    }
+    before = by;
+    log_line("input:", by == galaxy::host::PlayerTwo::Controller ? "player 2 plays with a controller"
+                       : by == galaxy::host::PlayerTwo::Mouse    ? "player 2 plays with the mouse"
+                                                                 : "nobody plays player 2");
+}
+#endif
+
 uint32_t svc_input_read(void*, uint32_t player, NebulaInputDevice* device, NebulaInputSample* sample) {
 #if defined(NEBULA_HOST_RENDERER)
     // A benchmark plays nothing: player 1's remote connected and at rest.
@@ -6206,13 +6919,17 @@ uint32_t svc_input_read(void*, uint32_t player, NebulaInputDevice* device, Nebul
         // Player 2, when someone plays it (co-star mode): the pointer and its buttons, no move stick.
         if (player == kHostPlayerCoStar) {
             galaxy::input::PlayerInput co_star{};
-            if (galaxy::host::native_game_co_star(&co_star)) {
+            const galaxy::host::PlayerTwo by = galaxy::host::native_game_co_star(&co_star);
+            note_player_two(by);
+            if (by != galaxy::host::PlayerTwo::Nobody) {
                 device->connected = 1;
                 device->battery = 4;
                 if (sample != nullptr) {
                     *sample = local_input_held() ? rest_input_sample() : input_sample(co_star);
-                    // Player 2 is always a controller (the last one attached); the worker drives no motor for it.
-                    galaxy::luma_input::game_read(1u, sample, LUMA_INPUT_DEVICE_PAD, false);
+                    // A controller, whose motor is player 2's (co_star_rumble), or the mouse beside player 1's only one.
+                    const uint32_t kind =
+                        by == galaxy::host::PlayerTwo::Controller ? LUMA_INPUT_DEVICE_PAD : LUMA_INPUT_DEVICE_KEYBOARD_MOUSE;
+                    galaxy::luma_input::game_read(1u, sample, kind, main_motor(kind));
                     return 1;
                 }
             }
@@ -6249,6 +6966,8 @@ uint32_t svc_input_read(void*, uint32_t player, NebulaInputDevice* device, Nebul
         const uint32_t device = missing ? LUMA_INPUT_DEVICE_NONE : main_device_kind(false);
         galaxy::luma_input::game_read(0u, sample, device, main_motor(device));
     } else {
+        // The remote's samples read no controls: player 2 would stay as the last of those left it, a held button held.
+        galaxy::host::rest_native_game_co_star();
         galaxy::input::wiimote::MotionFrame frame;
         const galaxy::input::PlayerInput input =
             gRemoteMotion.read(galaxy::input::tilt::section_of(gTiltSection.load(std::memory_order_relaxed)), frame);
@@ -6270,6 +6989,13 @@ uint32_t svc_input_read(void*, uint32_t player, NebulaInputDevice* device, Nebul
             motor_share -= 255u;
         }
         galaxy::host::real_wiimote_set_rumble(motor_on);
+        // CT1: in a menu (the pause menu, the HOME menu, any pointer mode that is not play) the motor stays off.
+        const int32_t pointer_mode = gStarPointerMode.load(std::memory_order_relaxed);
+        const bool in_menu = galaxy::render::home_menu_visible() ||
+                             (pointer_mode >= 0 && static_cast<uint32_t>(pointer_mode) < galaxy::input::kStarPointerModeCount &&
+                              galaxy::input::play_context_from_star_pointer_mode(static_cast<uint32_t>(pointer_mode)) !=
+                                  galaxy::input::PlayContext::Play);
+        galaxy::host::real_wiimote_set_paused(in_menu);
 #endif
     }
     note_input_activity(*sample);
@@ -6291,8 +7017,13 @@ void svc_input_control(void*, uint32_t player, uint32_t what, uint32_t value) {
         return;
     }
 #endif
+    if (player == 1 && what == NEBULA_INPUT_RUMBLE) {
+        // Player 2's vibration (co-star mode): taken with the next input sample, as player 1's is renewed there.
+        gMotor2.store(static_cast<uint8_t>(value), std::memory_order_relaxed);
+        return;
+    }
     if (player != 0 || what != NEBULA_INPUT_RUMBLE) {
-        return;  // player 1's controller is never let go; there are no others
+        return;  // player 1's controller is never let go; player 2 only vibrates
     }
     gMotor.store(static_cast<uint8_t>(value), std::memory_order_relaxed);
 #if defined(NEBULA_REAL_WIIMOTE)
@@ -6360,6 +7091,7 @@ void input_thread() {
         const bool wii_remote_mode = galaxy::is_wii_remote_mode(galaxy::get_runtime_input_mode_state().mode);
         if (event == galaxy::host::RealWiimoteEvent::Connected) {
             remote = real_connection;
+            gRemoteMotion.restart();
             gRemoteConnected.store(true, std::memory_order_relaxed);
             reader.connect(real_connection.eeprom, real_connection.extension_calibration, real_connection.nunchuk,
                            real_connection.motion_plus
@@ -6378,6 +7110,7 @@ void input_thread() {
         if (event == galaxy::host::RealWiimoteEvent::Disconnected) {
             use_remote(false);
             remote.reset();
+            gRemoteMotion.restart();
             gRemoteConnected.store(false, std::memory_order_relaxed);
             continue;
         }
@@ -6422,11 +7155,21 @@ void input_thread() {
 #include "galaxy/wiimote_speaker.h"
 #endif
 
-// The remote speaker's sound, player 1's (6 kHz blocks): the audio output mixes it at the speaker gain.
+// The remote speaker's sound, player 1's (6 kHz blocks): the real remote's own speaker plays it while that remote is in
+// use and its speaker took its setup (RC12); otherwise the audio output mixes it at the speaker gain.
 void svc_speaker_samples(void*, uint32_t player, const int16_t* samples, uint32_t count) {
 #if defined(NEBULA_HOST_RENDERER)
-    if (player == 0u && samples != nullptr) {
-        galaxy::input::speaker::game_speaker().push(std::span<const std::int16_t>(samples, count), 6000u);
+    if (samples == nullptr) return;
+    const std::span<const std::int16_t> sound(samples, count);
+#if defined(NEBULA_REAL_WIIMOTE)
+    if (galaxy::audio::remote_speaker_sink(player, galaxy::host::real_wiimote_in_use(), galaxy::host::real_wiimote_speaker_ready()) ==
+        galaxy::audio::RemoteSpeakerSink::Remote) {
+        galaxy::host::real_wiimote_speaker_push(sound);
+        return;
+    }
+#endif
+    if (player == 0u) {
+        galaxy::input::speaker::game_speaker().push(sound, 6000u);
     }
 #else
     (void)player, (void)samples, (void)count;
@@ -6577,7 +7320,8 @@ void start_achievement_hook() {
 
 // The benchmark in the running game (bench::Options::here), from the settings menu's Run benchmark or the home screen's
 // Benchmark: the game goes back to its title for it (NEBULA_HOME_MENU_RESET) and again at its end, then the settings
-// menu opens on its result.
+// menu opens on its result. It measures the built-in stages as the player plays them, and nothing else: no probe, and no
+// benchmark.tsv that may lie beside the pak.
 std::filesystem::path gPakFolder;
 bool start_benchmark_here() {
     // A mod's live pause holds: the benchmark would measure a game the mod keeps playing (luma_system.h set_live_pause).
@@ -6588,6 +7332,9 @@ bool start_benchmark_here() {
     galaxy::bench::Options options;
     options.pak_folder = gPakFolder;
     options.here = true;
+    options.mode = galaxy::bench::TestMode::AsPlayed;
+    options.probes = false;
+    options.stage_file = false;
     options.mods_loaded = !galaxy::mods::session_mods().active.empty();
     options.ended = [](const std::filesystem::path& result) {
         log_line("host:", "the benchmark ended: its results open at the title");
@@ -6671,7 +7418,15 @@ int svc_home_menu(void*, uint32_t what, uint32_t value) {
     case NEBULA_HOME_MENU_LAUNCHER_TEXT:
         return static_cast<int>(galaxy::ui::launcher_text(value >> 16, value & 0xFFFFu));
     case NEBULA_HOME_MENU_RESET:
-        return galaxy::bench::take_reset() ? 1 : 0;
+        switch (galaxy::bench::take_reset()) {
+        case galaxy::bench::Reset::Fade:
+            return NEBULA_HOME_RESET_FADE;
+        case galaxy::bench::Reset::Black:
+            return NEBULA_HOME_RESET_BLACK;
+        case galaxy::bench::Reset::None:
+            break;
+        }
+        return NEBULA_HOME_RESET_NONE;
     case NEBULA_HOME_MENU_RESET_DONE:
         galaxy::bench::reset_done();
         return 0;
@@ -6745,9 +7500,26 @@ void extension_menu_key(void*, uint32_t key) {
         }
     }
     static constexpr int kKeys[] = {0,         VK_UP,  VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN,
-                                    VK_ESCAPE, VK_TAB, VK_BACK, VK_SPACE, VK_F1};
-    if (key != 0u && key < std::size(kKeys)) {
-        galaxy::render::native_settings_post_keyboard_key(static_cast<std::uintptr_t>(kKeys[key]));
+                                    VK_ESCAPE, VK_TAB, VK_BACK, VK_SPACE, VK_F1, VK_HOME};
+    if (key == 0u || key >= std::size(kKeys)) {
+        return;
+    }
+    const std::uint64_t done = galaxy::render::native_settings_window_keys_done();
+    galaxy::render::native_settings_post_keyboard_key(static_cast<std::uintptr_t>(kKeys[key]));
+    if (!deterministic_mode()) {
+        return;
+    }
+    // The window's own thread takes the key a moment later. With fixed steps the game runs on meanwhile, so the step at
+    // which the menu answers would be whatever step was running then: on a Mac whose main thread macOS held for a second
+    // after the start (an accessibility client loads its bundles there), hundreds of steps late. The step waits for the
+    // key to be taken, bounded as a resize's wait is (extension_resize_window).
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (galaxy::render::native_settings_window_keys_done() == done) {
+        if (std::chrono::steady_clock::now() >= until) {
+            std::fprintf(stderr, "[settings] the window's thread did not take a test's key within 2 s: the menu answers when it does\n");
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
 uint32_t extension_menu_open(void*) {
@@ -6761,6 +7533,17 @@ void extension_open_settings(void*, uint32_t page) {
 }
 uint32_t extension_choose_settings_row(void*, const char* label) {
     return label != nullptr && galaxy::render::host_window::choose_native_settings_row(label) ? 1u : 0u;
+}
+uint32_t extension_menu_step(void*, const char* step, char* shown, uint32_t size) {
+    const galaxy::ui::MenuStepAnswer answer = galaxy::ui::menu_step(step != nullptr ? step : "");
+    if (shown != nullptr && size != 0u) {
+        // Cut between characters: what is cut is one line of a test's reason.
+        std::size_t length = std::min<std::size_t>(answer.shown.size(), size - 1u);
+        while (length > 0u && length < answer.shown.size() && (static_cast<unsigned char>(answer.shown[length]) & 0xC0u) == 0x80u) --length;
+        std::memcpy(shown, answer.shown.data(), length);
+        shown[length] = '\0';
+    }
+    return static_cast<uint32_t>(answer.result);
 }
 void extension_resize_window(void*, uint32_t width, uint32_t height) {
     galaxy::render::host_window::resize_window_client(width, height);
@@ -6841,6 +7624,7 @@ void attach_extensions() {
     host.menu_open = extension_menu_open;
     host.open_settings = extension_open_settings;
     host.choose_settings_row = extension_choose_settings_row;
+    host.menu_step = extension_menu_step;
     host.resize_window = extension_resize_window;
     host.lose_gpu_device = extension_lose_gpu_device;
     host.type_text = extension_type_text;
@@ -6984,6 +7768,17 @@ bool claim_game_instance(int argc, char** argv) {
     return true;
 }
 
+#elif defined(NEBULA_HOST_SDL) && !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
+// The same on Linux and macOS (one_game.h).
+bool one_game_at_a_time() {
+    using galaxy::one_game::Start;
+    const Start start = galaxy::one_game::take(galaxy::runtime_settings_folder(), galaxy::launch_args().imports, std::chrono::seconds(3));
+    if (start == Start::kFirst) return false;
+    log_line("host:", "the game is already running");
+    if (start == Start::kNotTaken) log_line("host:", "the running game did not answer: what this start was to open is not opened");
+    return true;
+}
+
 #endif
 
 // A second game's saves (galaxy/game_instance.h): its own folder, which starts as a copy of the first's.
@@ -7120,7 +7915,8 @@ void hand_over(HANDLE event, const std::wstring& cooked) {
 }
 
 // The new process's half: before it touches the mods folder it waits, at most 10 s, for the old one's event or its end,
-// whichever comes first, and says how long in the log and as the harness fact host.handover_ms. Without the event (an
+// whichever comes first, and says how long in the log and as the harness fact host.handover_ms. The event is there
+// however late this process starts: the old one gave it a handle of it when it started it. Without the event (an
 // old process of before it) or past the bound, it waits for the old process to end instead, at most 60 s, said. Then a
 // thread says when the old process ended. The id is checked against its creation time, so a process that took
 // a freed id is never waited for.
@@ -7151,6 +7947,8 @@ void wait_for_hand_over() {
     if (event != nullptr && before != nullptr) {
         const HANDLE either[2] = {event, before};
         came = WaitForMultipleObjects(2, either, FALSE, 10000);
+    } else if (event != nullptr && WaitForSingleObject(event, 0) == WAIT_OBJECT_0) {
+        came = WAIT_OBJECT_0;  // the old process handed over and has ended since (its event lives by this one's handle)
     }
     if (event != nullptr) CloseHandle(event);
     std::string said;
@@ -7278,10 +8076,23 @@ void hand_off_to(galaxy::render::RendererKind kind, const char* why) {
     if (path.empty()) {
         return;
     }
+    // This start took Dev Mode's session and its file is gone: the other program gets one of its own, or it would play
+    // on the player's saves.
+    const std::optional<fs::path> session = dev_session_for_sibling();
+    if (!session) {
+        log_line("dev mode:", "the session could not be handed on: this program plays");
+        return;
+    }
+    const std::wstring more = session->empty() ? std::wstring() : L" --dev-session \"" + session->wstring() + L"\"";
     log_line((std::string("host: ") + renderer_title(kind) + " takes the start:").c_str(), why);
     galaxy::whole_lines::flush();
     unsigned long code = 1u;
-    if (!nebula_run_sibling(path.c_str(), &code)) {
+    const int ran = nebula_run_sibling_adding(path.c_str(), more.c_str(), &code);
+    if (!session->empty()) {
+        std::error_code error;
+        fs::remove(*session, error);  // taken by the other program, or left by one that did not start
+    }
+    if (!ran) {
         log_line((std::string("host: the ") + renderer_title(kind) + " program did not start or was lost (ended):").c_str(), why);
         return;
     }
@@ -7326,6 +8137,14 @@ galaxy::saves::ExitAnswer ask_wait_for_save() {
 }
 
 [[noreturn]] void finish_and_exit(bool restart) {
+    // One thread ends the game: the window's close and a start-again of the thread that prepares the mods' files may come together. The
+    // first goes on (each of its waits is bounded), so a player's close is not followed by a new start; another thread waits for its end.
+    static std::atomic<bool> ending{false};
+    static thread_local bool ours = false;
+    if (ending.exchange(true) && !ours) {
+        for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    ours = true;
 #if defined(_WIN32)
     game_profile::finish();
 #endif
@@ -7338,19 +8157,23 @@ galaxy::saves::ExitAnswer ask_wait_for_save() {
 #if defined(_WIN32)
         // The render thread did not answer: every thread's stack, as the stall watch writes them, so the call that
         // held it is named (ledger P-322).
-        static wchar_t held[1024];
+        static wchar_t held[galaxy::crash::kCrashPathChars];
         DWORD held_error = 0;
         DWORD held_snapshot = 0;
         const galaxy::crash_watch::Result written = galaxy::crash_watch::write_dump(
-            GetCurrentThreadId(), nullptr,
-            MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpIgnoreInaccessibleMemory, held,
-            sizeof(held) / sizeof(held[0]), &held_error, &held_snapshot, 30000u, L"nebula-hang");
+            GetCurrentThreadId(), nullptr, dump_type_for(false), held, std::size(held), &held_error, &held_snapshot, 30000u,
+            L"nebula-hang");
         char text[MAX_PATH + 160];
         std::snprintf(text, sizeof(text), "the render thread held at exit: %s %ls (0x%08lX, snapshot 0x%08lX)",
                       written == galaxy::crash_watch::Result::kWritten ? "every thread's stack in" : "no dump",
-                      fs::path(held).filename().c_str(), held_error, held_snapshot);
+                      file_name_of(held), held_error, held_snapshot);
         log_line("host:", text);
 #endif
+    }
+    // What was made since the start's set joins the pipeline cache here, for no shutdown writes it: before a restart's
+    // new process reads the file. A driver that holds it is not waited for past 3 s.
+    if (!galaxy::render::save_pipelines_at_exit(3000u)) {
+        log_line("host:", "the pipeline cache was not written at exit: the next start makes the run's late pipelines again");
     }
 #endif
 #if defined(NEBULA_HOST_RENDERER)
@@ -7396,6 +8219,11 @@ galaxy::saves::ExitAnswer ask_wait_for_save() {
     // The achievements' event stream: a listener that stopped reading is given up, never waited for (INST-03).
     if (!galaxy::achievement_hook::shutdown(std::chrono::milliseconds(500))) {
         log_line("host:", "the achievements' event stream did not end in 0.5 s: left to end by itself");
+    }
+    // RC9: the player's Discord status is cleared and its worker joined. The Windows exit is TerminateProcess, so the
+    // presence's own exit handler never runs there; each pipe write is bounded at 2 s.
+    if (!galaxy::discord::stop(std::chrono::milliseconds(2500))) {
+        log_line("host:", "the Discord status did not clear in 2.5 s: left to end by itself");
     }
     // The settings menu's threads: its save waited for (at most 5 s), its workers joined (P-306).
     galaxy::ui::finish_settings_threads(5000u);
@@ -7505,6 +8333,14 @@ galaxy::saves::ExitAnswer ask_wait_for_save() {
             log_line("host:", "handing over to a new process");
             if (CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, passed != 0u ? TRUE : FALSE,
                                passed != 0u ? EXTENDED_STARTUPINFO_PRESENT : 0u, nullptr, nullptr, &startup.StartupInfo, &process)) {
+                // The event lives while a handle of it does. This process ends soon after its hand-over, and a new one
+                // slow to start (a busy machine: 600 ms before its main) then found no event and could not tell a
+                // hand-over from an end without one. So the new process holds a handle of it from its first moment; it
+                // finds the event by name as before, and the one handle stays unused until it ends.
+                if (gHandOver != nullptr) {
+                    HANDLE theirs = nullptr;
+                    DuplicateHandle(GetCurrentProcess(), gHandOver, process.hProcess, &theirs, SYNCHRONIZE, FALSE, 0);
+                }
                 // Where crash reports go (--crash-dumps), `restarted` names the process that took over, so a tool
                 // waiting for this one follows it: its id and its creation time (FILETIME as one number), so an id the
                 // system gives again to another process later is never taken for it (crash_folder.h write_hand_over).
@@ -7519,6 +8355,18 @@ galaxy::saves::ExitAnswer ask_wait_for_save() {
                 }
                 CloseHandle(process.hThread);
                 CloseHandle(process.hProcess);
+            } else {
+                // The player asked for a start again: told why there is none.
+                const DWORD why = GetLastError();
+                log_line("host:", ("the game could not start again: error " + std::to_string(why)).c_str());
+#if defined(NEBULA_HOST_RENDERER)
+                if (::galaxy::ordinary_start()) {
+                    const std::string language = crash_dialog_language();
+                    const std::wstring title = wide_of(galaxy::crash::translated("Nebula could not start again", language));
+                    const std::wstring text = wide_of(galaxy::crash::translated("Start Nebula again yourself.", language));
+                    MessageBoxW(nullptr, text.c_str(), title.c_str(), MB_ICONWARNING | MB_OK | MB_SETFOREGROUND | MB_TOPMOST);
+                }
+#endif
             }
             if (startup.lpAttributeList != nullptr) DeleteProcThreadAttributeList(startup.lpAttributeList);
         }
@@ -7546,8 +8394,15 @@ galaxy::saves::ExitAnswer ask_wait_for_save() {
 #else
         std::string exe = "/proc/self/exe";
         // An AppImage: the image file itself, which mounts itself again (the program in the old mount goes with the
-        // mount, which ends when the descriptors closed at the exec do).
-        if (const char* image = std::getenv("APPIMAGE"); image != nullptr && image[0] == '/') exe = image;
+        // mount, which ends when the descriptors closed at the exec do). A folder install that an update moved to another
+        // version: its nebula-launch, which starts that one (/proc/self/exe is still the version that was running).
+        if (const char* image = std::getenv("APPIMAGE"); image != nullptr && image[0] == '/') {
+            exe = image;
+#if defined(NEBULA_UPDATE_CHECK)
+        } else if (const fs::path launcher = galaxy::update::restart_launcher(galaxy::program_directory()); !launcher.empty()) {
+            exe = launcher.string();
+#endif
+        }
         const char* const folder = "/proc/self/fd";
 #endif
         std::vector<char*> arguments;
@@ -7713,6 +8568,7 @@ void layers_chosen(const std::vector<galaxy::mods::ChosenLayers>& chosen) {
     }
     log_line("mods:", ("the code of " + ids + " chose other layers than the content was cooked with: the game starts again with them").c_str());
     std::ofstream(galaxy::mods::code_layers_restart_file(), std::ios::binary) << "layers\n";
+    galaxy::mods::quit_mods(kQuitModsWait);
     finish_and_exit(true);
 }
 
@@ -7784,7 +8640,7 @@ void svc_mods_start(void*) {
 #endif
 #if defined(NEBULA_HOST_RENDERER)
     galaxy::mods::set_message_language(galaxy::game_language_folder(
-        gPak.store.game_id(), galaxy::game_language_resolved(galaxy::get_runtime_settings().language)));
+        gPak.store.game_id(), story_language()));
 #endif  // a headless host has no language setting: refusals stay in English, the default
     galaxy::mods::start_plugins(gPlugins, gModRows, game_api(),
                                 [](const char* name) -> void* {
@@ -7909,7 +8765,7 @@ void cook_mod_files(const galaxy::mods::ModPlan& plan, const fs::path& settings_
 // `mods`: the start's scan (scan_mods(game_id) with the played language set).
 void prepare_mod_files(const fs::path& settings_folder, const std::string& game_id, std::vector<galaxy::mods::ModInfo> mods) {
     const std::string language =
-        galaxy::game_language_folder(game_id, galaxy::game_language_resolved(galaxy::get_runtime_settings().language));
+        galaxy::game_language_folder(game_id, story_language());
     // Started again because a mod's code chose other layers: read once and gone, so this start never starts again for
     // them.
     {
@@ -7993,25 +8849,44 @@ void prepare_mod_files(const fs::path& settings_folder, const std::string& game_
         // A clone starts from the player's save the first time, the rest starts new; the player's stays as it is.
         const fs::path mine = gSaveRoot / gSaveDataPath.substr(1);
         const fs::path theirs = plan.save_folder / gSaveDataPath.substr(1);
+        using galaxy::save_transfer::copy_folder_whole;
         std::error_code save_error;
+        // Each copy is made whole beside its place first, so a start cut off or a full drive never leaves a part of a save as the pack's.
         // Copy Vanilla Save Here (a pack's own saves): the player's main save in place of the pack's, which is kept
         // beside until the next such copy.
-        if (galaxy::mods::take_main_save_copy(plan.save_folder) && fs::exists(mine, save_error)) {
+        // Never a copy of a main save an import left half changed.
+        const bool half = saves_half_imported();
+        if (!half && galaxy::mods::main_save_copy_waits(plan.save_folder) && fs::exists(mine, save_error)) {
             const fs::path kept = theirs.parent_path() / (theirs.filename().native() + fs::path(".before-copy").native());
-            fs::remove_all(kept, save_error);
-            fs::rename(theirs, kept, save_error);
-            save_error.clear();
-            fs::create_directories(theirs, save_error);
-            fs::copy(mine, theirs, fs::copy_options::recursive | fs::copy_options::overwrite_existing, save_error);
-            log_line("mods:", save_error ? "the main save could not be copied to the pack's saves" : "the main save was copied to the pack's saves");
-        } else if (!fs::exists(theirs, save_error)) {
-            fs::create_directories(theirs, save_error);
+            const bool copied = copy_folder_whole(mine, theirs, kept);
+            // The wish goes once it is done or refused; a start cut off before this does it again.
+            (void)galaxy::mods::take_main_save_copy(plan.save_folder);
+            log_line("mods:", copied ? "the main save was copied to the pack's saves"
+                                     : "the main save could not be copied to the pack's saves (is the drive full?): the pack's own stay as they were");
+        } else if (!fs::exists(theirs, save_error) && !(half && plan.save_clone)) {
             if (!plan.save_start.empty()) {
-                fs::copy(plan.save_start, plan.save_folder, fs::copy_options::recursive | fs::copy_options::skip_existing, save_error);
+                const fs::path start = plan.save_start / gSaveDataPath.substr(1);
+                fs::create_directories(plan.save_folder, save_error);
+                for (fs::recursive_directory_iterator it(plan.save_start, save_error), end; !save_error && it != end; it.increment(save_error)) {
+                    if (it->path() == start) {
+                        it.disable_recursion_pending();  // the saves themselves, last and whole
+                        continue;
+                    }
+                    const fs::path place = plan.save_folder / it->path().lexically_relative(plan.save_start);
+                    std::error_code file_error;
+                    if (it->is_directory(file_error)) fs::create_directories(place, file_error);
+                    else fs::copy_file(it->path(), place, fs::copy_options::skip_existing, file_error);
+                }
+                if (fs::exists(start, save_error) && !copy_folder_whole(start, theirs, {})) {
+                    log_line("mods:", "the pack's starting save could not be copied (is the drive full?): the pack starts with no save");
+                }
             } else if (plan.save_clone) {
-                fs::copy(mine, theirs, fs::copy_options::recursive | fs::copy_options::skip_existing, save_error);
+                if (fs::exists(mine, save_error) && !copy_folder_whole(mine, theirs, {})) {
+                    log_line("mods:", "the main save could not be copied to the mod's saves (is the drive full?): the mod starts with no save");
+                }
                 galaxy::save_transfer::copy_left_console_save(gSaveRoot, plan.save_folder, std::string_view(gPak.id, 4));
             }
+            fs::create_directories(theirs, save_error);
         }
         gModSaveRoot = plan.save_folder;
         log_line("mods:", "saves go to the mod's save folder");
@@ -8221,6 +9096,12 @@ galaxy::mods::OverlayRecook dev_recook(bool shaders) {
         galaxy::render::load_mod_program_flags(sources / "flags.tsv");
         out.programs = built.built;
     }
+    // The game stopped waiting and said the reload failed: what runs stays (M-8).
+    if (!galaxy::mods::overlay_recook_turn()) {
+        out = {};
+        out.why = "the game no longer waits for this reload";
+        return out;
+    }
     if (!gPak.store.replace_overlay(overlay)) {
         out = {};
         out.why = "the cooked mods could not be put in place";
@@ -8369,6 +9250,7 @@ void cook_mod_files(const galaxy::mods::ModPlan& plan, const fs::path& settings_
                 if (cook_now(used, used_signature)) {
                     // Planned with this start's answer: the next start does not start again for layers.
                     if (chosen) std::ofstream(galaxy::mods::code_layers_restart_file(), std::ios::binary) << "layers\n";
+                    galaxy::mods::quit_mods(kQuitModsWait);
                     finish_and_exit(true);
                 }
                 gModsPreparing.store(0u, std::memory_order_release);
@@ -8678,6 +9560,15 @@ void hand_on_dev_session() {
 #endif
 }
 
+#if defined(_WIN32)
+std::optional<fs::path> dev_session_for_sibling() {
+    if (!gDevStart.on) return fs::path();
+    fs::path file = galaxy::dev_session::hand_on(gDevStart.session, GetCurrentProcessId());
+    if (file.empty()) return std::nullopt;
+    return file;
+}
+#endif
+
 // The save folder a start plays on: the player's, or Dev Mode's own under it.
 fs::path dev_save_root(const fs::path& saves) {
     if (!gDevStart.on || saves.empty()) return saves;
@@ -8761,7 +9652,9 @@ void read_launch_args(int argc, char** argv) {
         } else if (key == "--achievement-hook") {
             args.achievement_hook = argv[i + 1];
         } else if (key == "--import") {
-            args.imports.push_back(path_at(i + 1));
+            // A file manager's file address (the Linux menu entry's %u) or a path as typed.
+            const std::string address = galaxy::file_address_path(galaxy::path_text(path_at(i + 1)));
+            args.imports.push_back(address.empty() ? path_at(i + 1) : galaxy::text_path(address));
         } else if (key == "--imports-taken") {
             imports_taken = argv[i + 1][0] == '1';
         } else if (key == "--safe-start") {
@@ -8805,10 +9698,12 @@ void read_launch_args(int argc, char** argv) {
         } else if (key == "--diagnostics") {
             std::string_view unknown;
             std::uint64_t what = 0u;
-            if (!galaxy::diagnostics_from_text(argv[i + 1], what, args.hint_share, unknown)) {
+            std::uint32_t rt_what = 0u;
+            if (!galaxy::diagnostics_from_text(argv[i + 1], what, rt_what, args.hint_share, unknown)) {
                 die("--diagnostics: %.*s is not a diagnostic's name or a value it takes (docs/using-nebula/diagnostics.md)", static_cast<int>(unknown.size()), unknown.data());
             }
             args.diagnostics |= what;
+            args.rt_diagnostics |= rt_what;
         } else {
             continue;
         }
@@ -8922,6 +9817,9 @@ void print_version(const char* program) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    galaxy::luma::set_table_reader(&galaxy::modlog::check::table_rows);  // before the mods are first listed
+    // The permissions no service here can serve (a capture backend this system lacks): never asked (mod_consent.h).
+    galaxy::mods::set_absent_permissions(galaxy::luma_capture::absent_permissions());
     // Before any thread writes: every line of the log whole (galaxy/whole_lines.h).
     galaxy::whole_lines::install();
     // --help and --version alone: printed, and nothing else runs (no log, no crash report).
@@ -9048,6 +9946,10 @@ int main(int argc, char** argv) {
     }
     // Displays a restart handed over with Windows HDR on, or that an end the watcher missed left on (render/os_hdr.h).
     galaxy::render::os_hdr::adopt();
+#elif defined(NEBULA_HOST_SDL) && !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IPHONE)
+    if (one_game_at_a_time()) {
+        return 0;
+    }
 #endif
 #if defined(NEBULA_HOST_SDL)
     if (!galaxy::sdl::start()) {
@@ -9137,7 +10039,7 @@ int main(int argc, char** argv) {
 #endif
         return fs::path(argv[index]);
     };
-    // The module beside the program for this CPU (default_module_path: x86-64-v2\ on a CPU without x86-64-v3).
+    // The module beside the program for this CPU (default_module_path: x86-64-v2 on a CPU without x86-64-v3).
     const auto default_module = [&] {
 #if defined(_WIN32)
         return default_module_path(arg_path(0).parent_path());
@@ -9190,6 +10092,7 @@ int main(int argc, char** argv) {
     }
     attach_extensions();
     boot_mark("main");
+    log_line("Nebula Engine " NEBULA_VERSION, "\xE2\x80\x94 Copyright (C) 2026 keepvaibin");  // NOTICE
     double seconds = 0;
     std::error_code error;
     [[maybe_unused]] bool benchmark = false;  // --benchmark 1: benchmark.h's run, then exit
@@ -9223,7 +10126,8 @@ int main(int argc, char** argv) {
                    key == "--crash-dumps" || key == "--gpu-validation" || key == "--console-log" ||
                    key == "--gpu-start-retry" || key == "--extension" || key == "--achievement-hook" || key == "--import" ||
                    key == "--imports-taken" ||
-                   key == "--safe-start" || key == "--shipped-mods" || key == "--luma-facts" || key == "--mod-dev" || key == "--renderer" || key == "--started-again" ||
+                   key == "--safe-start" || key == "--shipped-mods" || key == "--luma-facts" ||
+                   key == "--mod-dev" || key == "--renderer" || key == "--started-again" ||
                    key == "--dev-mode" || key == "--dev-session" || key == "--mandatory-mod" || key == "--dev-save" ||
                    key == "--start-again-of" || key == "--hidden" || key == "--no-focus" || key == "--gpu-driver" || key == "--gpu-driver-library" ||
                    key == "--gpu-driver-hooks" || key == "--start-check-resize" || key == "--start-check" ||
@@ -9309,6 +10213,7 @@ int main(int argc, char** argv) {
         seconds = 0;
         galaxy::bench::Options options;
         options.pak_folder = pak.parent_path();
+        options.stage_file = true;
         options.out_file = benchmark_out;
         (void)galaxy::bench::start(options);
     }
@@ -9379,6 +10284,7 @@ int main(int argc, char** argv) {
         if (galaxy::mod_support() && !settings_folder.empty()) {
             fs::create_directories(settings_folder / "mods", error);
             galaxy::mods::apply_pending_updates(settings_folder / "mods");
+            galaxy::mods::name_folders_by_id(settings_folder / "mods", settings_folder / "mods.ini");
             mods_folder = settings_folder / "mods";
         }
         // The safe start is taken before the choice (and read again at the mods below): with every mod off no mod's
@@ -9539,11 +10445,14 @@ int main(int argc, char** argv) {
 #endif
             const auto played = [&game_id] {
                 return galaxy::game_language_folder(game_id,
-                                                    galaxy::game_language_resolved(galaxy::get_runtime_settings().language));
+                                                    story_language());
             };
             const std::string scanned_in = played();
             galaxy::mods::set_played_language(scanned_in);
             std::vector<galaxy::mods::ModInfo> mods = galaxy::mods::scan_mods(game_id);
+#if defined(NEBULA_HOST_RENDERER)
+            galaxy::render::host_window::mods_scanned_at_start(mods);  // the player's own choices, before a safe start's
+#endif
             // Safe start: every mod off for this start only (the copy planned; mods.ini stays the player's).
             if (const galaxy::mods::SafeStart safe = galaxy::mods::take_safe_start(safe_start_asked());
                 safe != galaxy::mods::SafeStart::kNo) {
@@ -9565,8 +10474,17 @@ int main(int argc, char** argv) {
                                                                 : ": it is off for this start");
                         log_line("mods:", line.c_str());
                         found->enabled = false;
-                        if (crashed.twice && !galaxy::mods::save_mod_settings(mods)) {
-                            log_line("mods:", "the mods' settings could not be saved");
+                        if (crashed.twice) {
+                            if (!galaxy::mods::save_mod_settings(mods)) {
+                                log_line("mods:", "the mods' settings could not be saved");
+                            }
+#if defined(NEBULA_HOST_RENDERER)
+                            // mods.ini has it off now: the MODS page's copy of the start's scan is mods.ini's, so it
+                            // takes this one (the copy above was taken before; the page showed the mod on, mod test 6704).
+                            else {
+                                galaxy::render::host_window::mods_scanned_at_start(mods);
+                            }
+#endif
                         }
                     }
                 }
@@ -9603,6 +10521,9 @@ int main(int argc, char** argv) {
             galaxy::render::set_movie_mod_folders(galaxy::mods::movie_folders(mods));
             prepare_mod_files(settings_folder, game_id, std::move(mods));
         }
+#if defined(NEBULA_HOST_RENDERER)
+        load_rt_stage_table();  // with the mods' rows, now that their store is attached
+#endif
         {
             // The session's mods, for crash reports: one line each, and whether one changes the game itself.
             std::string lines;
@@ -9656,6 +10577,7 @@ int main(int argc, char** argv) {
     services.stat_get = svc_stat_get;
     services.settings_view = svc_settings_view;
     services.benchmark_state = svc_benchmark_state;
+    services.benchmark_arrival = svc_benchmark_arrival;
     services.settings_input = svc_settings_input;
     services.sharp_2d = svc_sharp_2d;
     services.button_icons = svc_button_icons;
@@ -9671,8 +10593,6 @@ int main(int argc, char** argv) {
     // A mod's request screen pauses the game as Start does (services/mods.md 9, services/save.md 8).
     galaxy::mods::set_screen_pause([] { gPauseRequest.store(true, std::memory_order_release); });
     services.test_frame_step = deterministic_mode() ? svc_test_frame_step : nullptr;
-    services.texture_hd = svc_texture_hd;
-    services.texture_hd_lost = svc_texture_hd_lost;
     services.mod_action_keys = svc_mod_action_keys;
     services.model_register = svc_model_register;
     services.model_free = svc_model_free;
@@ -9714,6 +10634,8 @@ int main(int argc, char** argv) {
     services.asset_read_ahead = svc_asset_read_ahead;
     services.system_setting = svc_system_setting;
     services.language_folder = svc_language_folder;
+    services.text_column = svc_text_column;
+    services.device_sign = svc_device_sign;
     // The worker threads: threads_for the processors the process may use (galaxy::logical_cores), or a test's count.
     {
         const std::uint32_t tested = galaxy::extensions::worker_threads();
@@ -9859,10 +10781,12 @@ int main(int argc, char** argv) {
         galaxy::ui::hdr_calibration::set_scene_check([]() { return gInPlay.load(std::memory_order_relaxed); });
     }
 #if defined(NEBULA_DIAG_REPORTS)
-    // Send to developer, where the build has the developer's endpoint; What is sent where the system has a viewer.
+    // Send to developer, where the build has the developer's endpoint and while the device is online; What is sent where
+    // the system has a viewer.
     if (galaxy::diag::uploads_enabled()) {
         galaxy::ui::benchmark_menu::Reports reports;
         reports.send = send_benchmark_report;
+        reports.online = galaxy::system_online;
 #if defined(NEBULA_HOST_SHOW_REPORT)
         reports.show = show_benchmark_report;
 #endif
@@ -9891,7 +10815,12 @@ int main(int argc, char** argv) {
         // it, and the game's first load converts it once and writes Nebula.sav (nebula_save_import.h). Every player's
         // host has the importer; the headless test host has none and reads Nebula.sav only.
         const fs::path root = !gModSaveRoot.empty() ? gModSaveRoot : gSaveRoot;
-        if (!root.empty() && !gSaveDataPath.empty()) {
+        // A mod that keeps its own saves: the SAVES rows export and import the save the game plays, never the main one.
+        if (!gModSaveRoot.empty()) {
+            galaxy::save_transfer::set_game_saves(gModSaveRoot, std::string_view(gPak.id, 4), true);
+            log_line("saves:", "export and import use the mod's own save");
+        }
+        if (!root.empty() && !gSaveDataPath.empty() && !saves_half_imported()) {
             gLeftConsoleSave = galaxy::save_transfer::left_console_save(root, std::string_view(gPak.id, 4));
         }
         if (!gLeftConsoleSave.empty() && gLeftConsoleSave.size() <= UINT32_MAX) {
@@ -9954,17 +10883,51 @@ int main(int argc, char** argv) {
     uint32_t reported = 0;
     auto next_report = Clock::now() + std::chrono::seconds(1);
 #if defined(_WIN32)
-    // A test run's stall: the game made no frame for kStall while in sight. Once per run, every thread's stack is
-    // dumped from outside (crash_watch, nebula-hang-*.dmp beside the crash dumps), for d/tools/read_dump.py; the run
-    // goes on, and the runner fails it for the stall. Test runs only (an extension loaded): a player's long stop (a
-    // debugger, a sleeping laptop) is not a fault worth a file.
+    // A stall (ST1): the game made no frame for kStall while in sight. Once per run, every thread's stack is dumped
+    // from outside (crash_watch, nebula-hang-*.dmp beside the crash dumps), for d/tools/read_dump.py, with a report
+    // (NEB-N05) beside it. A test run goes on, and the runner fails it for the stall; a player is offered a new start
+    // (hang_offer). Not a stall: a debugger attached, a laptop asleep (this loop itself stopped for the time), a
+    // minimised window, a graphics device being made again.
     constexpr auto kStall = std::chrono::seconds(10);
+    // A mod's code that does not return is the guard's to stop, at LUMA_GUARD_STUCK_MS (10 s: the same as kStall, so the
+    // two raced and a stuck mod gave a hang report as well as its GUARD). While the game's thread is inside a mod's
+    // guarded code the stall waits this long in all: past the guard's stop and the next frame, and still a dump when
+    // the guard never stops it.
+    constexpr auto kGuardBackstop = std::chrono::milliseconds(LUMA_GUARD_STUCK_MS) + std::chrono::seconds(20);
+    // A hidden test's start held on purpose for the tracer's pipelines (rt_stage.h rt_start_hold_active): a cold shader
+    // cache is some seconds (vk-warm-q1: 12.5 s, read as a hang at kStall), one cold reference pass alone 20.6 s
+    // (gold-ref-q1). Each pipeline the hold's threads make (rt_pipelines_made) is progress, as a frame is: the gap starts
+    // again. The renderer ends a hold that has made none for kRtStartStillMost (rt_shaders.h, 60 s); the gap may be that
+    // and kStall more, so a hold the renderer did not end is still dumped, and a moving one never is, however long a cold
+    // cache takes (a fixed 120 s would dump a slow machine's).
+#if defined(NEBULA_HOST_RENDERER)
+    constexpr auto kStartStill = galaxy::render::kRtStartStillMost + kStall;
+#else
+    constexpr auto kStartStill = kStall;
+#endif
+    const auto start_held = [] {
+#if defined(NEBULA_HOST_RENDERER)
+        return galaxy::render::rt::rt_start_hold_active();
+#else
+        return false;
+#endif
+    };
+    const auto start_made = []() -> std::uint32_t {
+#if defined(NEBULA_HOST_RENDERER)
+        return galaxy::render::rt::rt_pipelines_made();
+#else
+        return 0u;
+#endif
+    };
     // A new graphics device after a loss is no stall while it is being made (a loaded PC's driver can take seconds,
     // N-1072), for up to kRebuild: a driver call that never returns is still one.
     constexpr auto kRebuild = std::chrono::seconds(60);
-    const bool watch_stalls = !::galaxy::launch_args().extensions.empty();
-    uint32_t stall_frames = 0;
-    auto stall_since = Clock::now();
+    // This loop ticks each second: a gap this long between two ticks is the machine asleep, not the game stalled.
+    constexpr auto kAsleep = std::chrono::seconds(3);
+    auto last_tick = Clock::now();
+    galaxy::StallGap stall_gap;
+    std::uint32_t stall_made = 0;  // rt_pipelines_made at the last tick, while a start's hold lasts
+    bool stall_held = false;       // whether a start's hold lasted at the last tick
     auto rebuild_since = Clock::time_point{};
     bool stall_dumped = false;
 #endif
@@ -9979,6 +10942,8 @@ int main(int argc, char** argv) {
         // old when the game reads it once a frame, and a phone's main thread wakes 125 times a second, not 250.
 #if defined(NEBULA_HOST_SDL)
         galaxy::sdl::pump_events(8);
+        // Out of sight, no mod hears or sees the player unless they allowed it (M-16).
+        galaxy::luma_capture::set_window_hidden(galaxy::sdl::in_background(), galaxy::get_runtime_settings().capture_while_hidden);
         if (const bool away = galaxy::sdl::in_background(); away != gSuspended) {
             {
                 std::lock_guard<std::mutex> lock(gSuspendLock);
@@ -10027,16 +10992,21 @@ int main(int argc, char** argv) {
         // own. The game's clock starts again from the return (svc_frame_wait: no step is owed), and the device is kept, so
         // showing the window again rebuilds nothing. A covered window is not this: the game and its sound go on, and the
         // renderer alone stops presenting (RenderCore, which looks at the window itself every 100 ms).
-        // A window that is not in front: the player's ON LOSING FOCUS (follow_focus_loss).
+        // A window that is not in front: the player's ON LOSING FOCUS (follow_focus_loss). In sight it is shown as one in
+        // front, in-between pictures and all (PW4: a game on a second monitor dropped to 60 pictures a second when the player
+        // clicked elsewhere); only minimised or covered stops the renderer's pictures, the 1 ms timer and full speed. The
+        // timer is held from this thread alone (PW11).
         {
             const bool minimised_now = galaxy::render::host_window::is_minimized();
             const bool away = galaxy::render::host_window::is_background() || minimised_now;
+            const bool covered = !minimised_now && galaxy::render::window_occluded();
             follow_focus_loss(away, minimised_now);
-            // Behind another window (not minimised, which holds the game): the renderer shows the game's own frames only.
-            galaxy::render::set_window_background(away && !minimised_now);
-            apply_power_wish(away, minimised_now);
+            galaxy::host::hold_high_resolution_timer(!minimised_now && !covered);
+            apply_power_wish(covered, minimised_now);
         }
         const bool minimised = galaxy::render::host_window::is_minimized();
+        // Out of sight, no mod hears or sees the player unless they allowed it (M-16).
+        galaxy::luma_capture::set_window_hidden(minimised, galaxy::get_runtime_settings().capture_while_hidden);
         if (minimised != gSuspended) {
             galaxy::render::set_window_hidden(minimised);
             {
@@ -10052,6 +11022,7 @@ int main(int argc, char** argv) {
         if (galaxy::render::quit_requested()) {
             break;
         }
+        publish_sound_profile();
         if (!first_frame && gSubmissions.load(std::memory_order_relaxed) != 0u) {
             first_frame = true;
             boot_mark("first game frame");
@@ -10089,9 +11060,9 @@ int main(int argc, char** argv) {
 #if defined(NEBULA_HOST_NATIVE_APPLE)
                 const std::string language = galaxy::host_text_language();
                 const std::string body =
-                    std::string(galaxy::crash::translated("The start is taking longer than it should, or has stopped. You can wait, or close the window and start Nebula again. The log says where it stopped.", language)) +
+                    std::string(galaxy::crash::translated("Startup is taking longer than expected or has stalled. You can wait, or close the window and restart Nebula. See the log for details.", language)) +
                     "\n\n" + text;
-                galaxy::apple::show_stalled_start(std::string(galaxy::crash::translated("Nebula has not shown a picture yet", language)).c_str(),
+                galaxy::apple::show_stalled_start(std::string(galaxy::crash::translated("Nebula has not rendered a frame yet", language)).c_str(),
                                                   body.c_str());
 #endif
             }
@@ -10116,25 +11087,63 @@ int main(int argc, char** argv) {
         } else if (rebuild_since == Clock::time_point{}) {
             rebuild_since = Clock::now();
         }
-        if (frames != stall_frames || frames == 0u || gSuspended || (rebuilding && Clock::now() - rebuild_since < kRebuild)) {
-            stall_frames = frames;
-            stall_since = Clock::now();
-        } else if (watch_stalls && !stall_dumped && gCrashing.load() == 0 && Clock::now() - stall_since >= kStall) {
+        const auto tick = Clock::now();
+        const bool slept = tick - last_tick >= kAsleep;
+        last_tick = tick;
+        const bool held = start_held();
+        const std::uint32_t made = held ? start_made() : 0u;
+        // The hold's end is progress too: it and its last pipeline fall between two looks, and the wait then read as a stall.
+        const bool hold_moved = held ? made != stall_made : stall_held;
+        stall_made = made;
+        stall_held = held;
+#if defined(NEBULA_HOST_RENDERER)
+        const std::uint64_t prepared = galaxy::render::pipelines_prepared();
+#else
+        constexpr std::uint64_t prepared = 0u;
+#endif
+        const double still_s = stall_gap.tick(std::chrono::duration<double>(tick - watch_began).count(), frames, prepared,
+                                              gSuspended || slept || IsDebuggerPresent() ||
+                                                  (rebuilding && tick - rebuild_since < kRebuild) || hold_moved);
+        const auto limit = galaxy::luma_guard::mod_code_running() ? kGuardBackstop : held ? kStartStill : kStall;
+        if (!stall_dumped && gCrashing.load() == 0 && still_s >= std::chrono::duration<double>(limit).count()) {
             // A crash being written is no stall: its threads wait for the crash's dump.
             stall_dumped = true;
-            static wchar_t hang[1024];
-            DWORD hang_error = 0;
-            DWORD hang_snapshot = 0;
-            const galaxy::crash_watch::Result written = galaxy::crash_watch::write_dump(
-                GetCurrentThreadId(), nullptr,
-                MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpIgnoreInaccessibleMemory, hang,
-                sizeof(hang) / sizeof(hang[0]), &hang_error, &hang_snapshot, 30000u, L"nebula-hang");
-            char text[MAX_PATH + 160];
-            std::snprintf(text, sizeof(text), "the game made no frame for %lld s at frame %u: %s %ls (0x%08lX, snapshot 0x%08lX)",
-                          static_cast<long long>(kStall.count()), frames,
-                          written == galaxy::crash_watch::Result::kWritten ? "every thread's stack in" : "no stall dump",
-                          fs::path(hang).filename().c_str(), hang_error, hang_snapshot);
-            log_line("host:", text);
+            // Said now, with what the stall is now; the dump is the watcher's, on a thread of its own (StallDump), so
+            // this loop goes on (on Windows it is the window's: its messages stay answered while a dump takes long).
+            const char* const inside = gHostWait.load(std::memory_order_acquire);
+            std::snprintf(gStallDump.facts, sizeof(gStallDump.facts), "the game made no frame for %lld s at frame %u; it was inside: %s",
+                          static_cast<long long>(still_s), frames,
+                          inside != nullptr ? inside : "the game's own code, or a wait not named here");
+            log_line("host:", (std::string(gStallDump.facts) + "; every thread's stack is being written").c_str());
+            gStallDump.asked = tick;
+            gStallDump.frames_asked = frames;
+            gStallDump.state.store(StallDump::kWriting, std::memory_order_release);
+            std::thread([type = dump_type_for(false)] {
+#if defined(NEBULA_HOST_RENDERER)
+                // What led to it: the frame pipeline's last events (frame_timeline.h), before the dump, which takes long.
+                (void)galaxy::timeline::dump_rolling("the watchdog");
+#endif
+                gStallDump.written = galaxy::crash_watch::write_dump(GetCurrentThreadId(), nullptr, type, gStallDump.path,
+                                                                     std::size(gStallDump.path), &gStallDump.error,
+                                                                     &gStallDump.snapshot, StallDump::kWaitMs, L"nebula-hang");
+                gStallDump.answered = std::chrono::steady_clock::now();
+                gStallDump.state.store(StallDump::kAnswered, std::memory_order_release);
+            }).detach();
+        }
+        // The dump's answer: what it is and how long it took, and the game as it is now (it may have gone on meanwhile:
+        // the stall was still one). Then the report and the player's choice, as before the answer.
+        if (gStallDump.state.load(std::memory_order_acquire) == StallDump::kAnswered) {
+            gStallDump.state.store(StallDump::kTold, std::memory_order_relaxed);
+            log_line("host:", stall_dump_answer(gGameFrames.load(std::memory_order_relaxed)).c_str());
+            if (gCrashing.load() == 0) {
+                gather_crash_facts(galaxy::crash::Facts::Kind::Hang, gStallDump.facts);
+                report_crash_facts(gStallDump.written == galaxy::crash_watch::Result::kWritten ? gStallDump.path : nullptr, false);
+            }
+            if (crash_dialog_wanted()) hang_offer();
+        }
+        if (gHangRestart.load(std::memory_order_acquire)) {
+            log_line("host:", "the player chose to start again after the stall");
+            finish_and_exit(true);
         }
 #endif
 #if defined(NEBULA_HOST_RENDERER)
@@ -10174,6 +11183,9 @@ int main(int argc, char** argv) {
         }
     }
     log_line("host:", Clock::now() < end ? "the window was closed" : "time limit reached");
+#if defined(_WIN32)
+    finish_stall_dump();
+#endif
     // The mods' stops run on the game thread before the process ends, so a mod writes what it keeps in memory.
     galaxy::mods::quit_mods(kQuitModsWait);
     log_line("host:", ("3D scenes " + std::to_string(gSceneBegins.load(std::memory_order_relaxed))).c_str());

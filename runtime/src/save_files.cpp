@@ -5,6 +5,10 @@
 #include <atomic>
 #include <cstring>
 #include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 
@@ -38,30 +42,62 @@ SaveFolders save_folders(std::string_view code) {
     return {"/" + std::string(code)};
 }
 
+namespace {
+
+// What this process did to each save folder and file: the stale siblings of a crash cleaned once per folder (SV6),
+// and when each file's session backup was taken (SV4). Never destroyed: the save worker may use it at exit.
+struct Session {
+    std::mutex mutex;
+    std::set<std::filesystem::path> cleaned;
+    std::map<std::filesystem::path, std::chrono::steady_clock::time_point> backed_up;
+};
+
+Session& session() {
+    static Session* s = new Session;
+    return *s;
+}
+
+void clean_folder_once(const std::filesystem::path& folder) noexcept {
+    try {
+        Session& s = session();
+        {
+            const std::lock_guard<std::mutex> lock(s.mutex);
+            if (!s.cleaned.insert(folder).second) return;
+        }
+        (void)io::remove_stale_temporaries(folder);
+    } catch (...) {
+    }
+}
+
+}  // namespace
+
 Result read(const std::filesystem::path& folder, std::string_view name, void* buffer, std::uint32_t capacity,
             std::uint32_t* length) noexcept {
     try {
         if (!is_plain_name(name)) {
             return kFailed;
         }
+        clean_folder_once(folder);
         const std::filesystem::path path = folder / std::filesystem::path(name);
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(path, error)) {
-            return kNoFile;
+        const io::ReadResult there = io::look_at_file(path);
+        std::string bytes;
+        const io::ReadResult got = there == io::ReadResult::Found ? io::read_file(path, bytes) : there;
+        if (got != io::ReadResult::Found) {
+            return got == io::ReadResult::Held ? kHeld : kNoFile;
         }
-        const std::uintmax_t size = std::filesystem::file_size(path, error);
-        if (error || size > UINT32_MAX) {
+        if (bytes.size() > UINT32_MAX) {
             return kFailed;
         }
         if (length != nullptr) {
-            *length = static_cast<std::uint32_t>(size);
+            *length = static_cast<std::uint32_t>(bytes.size());
         }
-        if (size > capacity) {
+        if (bytes.size() > capacity) {
             return kTooLarge;
         }
-        std::ifstream in(path, std::ios::binary);
-        in.read(static_cast<char*>(buffer), static_cast<std::streamsize>(size));
-        return in && static_cast<std::uintmax_t>(in.gcount()) == size ? kDone : kFailed;
+        if (!bytes.empty()) {
+            std::memcpy(buffer, bytes.data(), bytes.size());
+        }
+        return kDone;
     } catch (...) {
         return kFailed;
     }
@@ -102,7 +138,94 @@ void keep_other_format(const std::filesystem::path& path, std::string_view conte
     }
 }
 
+// A whole copy, written as a save is (atomic_file.h): a reader of `to` sees the old copy or the new, never a part.
+bool copy_atomically(const std::filesystem::path& from, const std::filesystem::path& to) noexcept {
+    std::string bytes;
+    return io::read_file(from, bytes) == io::ReadResult::Found && io::write_file_atomically(to, bytes);
+}
+
+std::uint32_t crc32(const unsigned char* bytes, std::size_t size) {
+    std::uint32_t value = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < size; ++i) {
+        value ^= bytes[i];
+        for (int bit = 0; bit < 8; ++bit) value = (value >> 1) ^ (0xEDB88320u & (0u - (value & 1u)));
+    }
+    return ~value;
+}
+
+// Whether the Nebula.sav at `path`, about to be written over by `contents`, is one the game would refuse as damaged: its tag, its
+// length or the CRC in its header (SaveDataHandler.cpp: tag, format, CRC of all after the header, count). A file that cannot be read,
+// one of a later format, and the other files written here (they have no check) are not called damaged.
+bool is_damaged_save(const std::filesystem::path& path, std::string_view contents) noexcept {
+    constexpr std::string_view kTag = "NBSV";
+    constexpr std::size_t kHeader = 16;
+    std::string had;
+    if (contents.size() < kHeader || !contents.starts_with(kTag) || io::read_file(path, had) != io::ReadResult::Found) return false;
+    if (had.size() < kHeader || !had.starts_with(kTag)) return true;
+    const auto* const bytes = reinterpret_cast<const unsigned char*>(had.data());
+    if (little_u32(bytes + 4) > little_u32(reinterpret_cast<const unsigned char*>(contents.data()) + 4)) return false;
+    return little_u32(bytes + 8) != crc32(bytes + kHeader, had.size() - kHeader);
+}
+
+// SV4: the backups are spaced in time, so they guard against a mistake as well as a damaged file. <name>.1 is the
+// file as it was before this session's first write over it (taken again after a day in a session that long);
+// <name>.2 is <name>.1 again once that is a day newer than it, so it holds a file from a day or more before.
+// A damaged save is no backup: it goes to <name>.damaged, where its files can still be looked for, and <name>.1 stays the newest whole
+// one for this session.
+void keep_backups(const std::filesystem::path& path, std::string_view contents) noexcept {
+    try {
+        Session& s = session();
+        const auto now = std::chrono::steady_clock::now();
+        const std::lock_guard<std::mutex> lock(s.mutex);
+        const auto taken = s.backed_up.find(path);
+        if (taken != s.backed_up.end() && now - taken->second < kSessionBackupRefresh) return;
+        std::filesystem::path first = path;
+        first += ".1";
+        std::error_code error;
+        if (is_damaged_save(path, contents)) {
+            std::filesystem::path damaged = path;
+            damaged += ".damaged";
+            const bool kept = copy_atomically(path, damaged);
+            std::cerr << "[saves] " << path.filename().string() << " is damaged: " << (kept ? "kept as " : "it could not be kept as ")
+                      << damaged.filename().string() << ", and the backups stay\n";
+            if (kept && std::filesystem::is_regular_file(first, error)) s.backed_up[path] = now;
+            return;
+        }
+        std::filesystem::path second = path;
+        second += ".2";
+        if (std::filesystem::is_regular_file(first, error)) {
+            std::error_code first_error, second_error;
+            const auto first_time = std::filesystem::last_write_time(first, first_error);
+            const bool has_second = std::filesystem::is_regular_file(second, second_error);
+            const auto second_time = has_second ? std::filesystem::last_write_time(second, second_error)
+                                                : std::filesystem::file_time_type{};
+            if ((!has_second || (!first_error && !second_error && first_time - second_time >= kDayBackupSpacing)) &&
+                !copy_atomically(first, second)) {
+                std::cerr << "[saves] the day backup of " << path.filename().string() << " could not be written\n";
+            }
+        }
+        if (copy_atomically(path, first)) {
+            s.backed_up[path] = now;
+        } else {
+            // Not marked taken: the next write tries again.
+            std::cerr << "[saves] the session backup of " << path.filename().string() << " could not be written\n";
+        }
+    } catch (...) {
+    }
+}
+
 }  // namespace
+
+namespace detail {
+
+void forget_session_backups_for_tests() noexcept {
+    Session& s = session();
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    s.backed_up.clear();
+    s.cleaned.clear();
+}
+
+}  // namespace detail
 
 Result write(const std::filesystem::path& folder, std::string_view name, const void* data, std::uint32_t size,
              Backups backups) noexcept {
@@ -110,22 +233,24 @@ Result write(const std::filesystem::path& folder, std::string_view name, const v
         if (!is_plain_name(name)) {
             return kFailed;
         }
+        clean_folder_once(folder);
         const std::string_view contents(static_cast<const char*>(data), size);
         const std::filesystem::path path = folder / std::filesystem::path(name);
-        // The last two saves stay beside it, for a player whose newest file is damaged.
+        // A file that cannot be read now is not written over: what it holds is not known and no backup of it can be taken.
+        std::string had;
+        const io::ReadResult there = io::look_at_file(path);
+        if (there == io::ReadResult::Held || (there == io::ReadResult::Found && io::read_file(path, had) == io::ReadResult::Held)) {
+            return kFailed;
+        }
         std::error_code error;
         if (backups == Backups::kKeep && std::filesystem::is_regular_file(path, error)) {
             keep_other_format(path, contents);
-            std::filesystem::path first = path;
-            first += ".1";
-            std::filesystem::path second = path;
-            second += ".2";
-            if (std::filesystem::is_regular_file(first, error)) {
-                std::filesystem::rename(first, second, error);
-            }
-            std::filesystem::copy_file(path, first, std::filesystem::copy_options::overwrite_existing, error);
+            keep_backups(path, contents);
         }
-        return io::write_file_atomically(path, contents) ? kDone : kFailed;
+        // A player's save may be a link into a folder that is synchronised: the file it names is written, and the link stays. A mod's
+        // file (no backups) is never followed out of its folder.
+        const std::filesystem::path at = backups == Backups::kKeep ? io::linked_file(path) : path;
+        return !at.empty() && io::write_file_atomically(at, contents) ? kDone : kFailed;
     } catch (...) {
         return kFailed;
     }

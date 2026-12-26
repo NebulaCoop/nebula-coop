@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // diag_report.h: the report's schema, the log tail's stripping, the one HTTPS POST and the host modes.
 #include "galaxy/diag_report.h"
@@ -6,6 +7,7 @@
 #include "galaxy/diag_endpoint.h"
 #include "galaxy/strict_json.h"
 #include "galaxy/platform_paths.h"
+#include "galaxy/render/render_config.h"
 
 #include <algorithm>
 #include <cctype>
@@ -62,25 +64,43 @@ Rule integer() {
                    : std::string("not a whole number");
     };
 }
+// A whole number from `least` to `most`.
+Rule whole(double least, double most) {
+    return [least, most](const Value& v) {
+        if (v.type != Value::Number || !v.integer) return std::string("not a whole number");
+        return v.number >= least && v.number <= most ? std::string() : std::string("out of its range");
+    };
+}
 Rule number() {
     return [](const Value& v) { return v.type == Value::Number ? std::string() : std::string("not a number"); };
+}
+// A number from 0 to 1.
+Rule share() {
+    return [](const Value& v) {
+        return v.type == Value::Number && v.number >= 0.0 && v.number <= 1.0 ? std::string() : std::string("not a share");
+    };
 }
 Rule boolean() {
     return [](const Value& v) { return v.type == Value::Bool ? std::string() : std::string("not true or false"); };
 }
-// Printable ASCII; quotes and backslashes only where `quotes` (log lines).
+// Printable ASCII; quotes and backslashes only where `quotes` (log lines): text_error.
 Rule text(std::size_t max, bool quotes = false) {
     return [max, quotes](const Value& v) {
         if (v.type != Value::String) return std::string("not a text");
-        if (v.text.size() > max) return std::string("text too long");
-        for (const char c : v.text) {
-            if (!quotes && (c == '"' || c == '\\')) return std::string("a quote in a text");
-        }
-        return std::string();
+        return text_error(v.text, max, quotes);
     };
 }
 Rule one_of(std::initializer_list<const char*> names) {
     std::vector<std::string> allowed(names.begin(), names.end());
+    return [allowed](const Value& v) {
+        if (v.type == Value::String && std::find(allowed.begin(), allowed.end(), v.text) != allowed.end()) return std::string();
+        return std::string("not one of the known values");
+    };
+}
+// One of a setting's names, from the table its file and the benchmark write it from.
+template <std::size_t N>
+Rule named(const char* const (&names)[N]) {
+    std::vector<std::string> allowed(std::begin(names), std::end(names));
     return [allowed](const Value& v) {
         if (v.type == Value::String && std::find(allowed.begin(), allowed.end(), v.text) != allowed.end()) return std::string();
         return std::string("not one of the known values");
@@ -107,6 +127,14 @@ Rule list(Rule item, std::size_t max) {
         return std::string();
     };
 }
+// A list of `count` entries, or of none where `or_none`.
+Rule exactly(std::size_t count, Rule item, bool or_none = false) {
+    const Rule each = list(std::move(item), count);
+    return [count, or_none, each](const Value& v) {
+        if (std::string error = each(v); !error.empty()) return error;
+        return v.items.size() == count || (or_none && v.items.empty()) ? std::string() : std::string("not its number of entries");
+    };
+}
 // An object whose keys are names (pass names, probe cases): short printable keys, each value by `item`.
 Rule names_to(Rule item, std::size_t max) {
     const Rule key_rule = text(48);
@@ -131,6 +159,7 @@ std::vector<Field> with(std::vector<Field> a, const std::vector<Field>& b) {
 
 const Rule& benchmark_schema() {
     static const Rule schema = [] {
+        // A field a result does not have is one its version of the benchmark did not write: the reader knows nothing of it.
         const Rule n = nullable(number());
         const Rule settings = object({{"internal_height", integer()}, {"aspect_mode", integer()}, {"upscaler", integer()},
                                       {"msaa_samples", integer()}, {"aa", integer()}, {"smaa_quality", integer()},
@@ -138,7 +167,36 @@ const Rule& benchmark_schema() {
                                       {"enhanced_lighting", boolean()}, {"per_pixel_lighting", boolean()},
                                       {"bloom", integer()}, {"vsync_interval", integer()}, {"max_fps", n},
                                       {"frame_generation", integer()},
-                                      {"display_mode", integer()}});
+                                      {"display_mode", integer()},
+                                      {"look", named(render::kLookNames)},
+                                      {"render_scale", whole(0.0, render::kRenderScaleMax)},
+                                      {"upscaler_chosen", named(render::kUpscalerNames)},
+                                      {"temporal_quality", whole(0.0, 100.0)},
+                                      {"spatial_quality", whole(0.0, 100.0)},
+                                      {"dynamic_resolution", boolean()},
+                                      {"hdr", boolean()},
+                                      {"anisotropic_filtering", whole(0.0, 16.0)},
+                                      {"curved_surfaces", boolean()},
+                                      {"sharpness", whole(0.0, 100.0)},
+                                      {"present_mode", named(render::kPresentModeNames)},
+                                      {"reflex", named(render::kReflexNames)},
+                                      {"rt_preset", named(render::kRtPresetNames)},
+                                      {"rt_levels", exactly(render::kRtParts, whole(0.0, render::kRtPartLevels - 1u))},
+                                      {"rt_denoiser", named(render::kRtDenoiserNames)}});
+        // What ran (benchmark.cpp write_observed), null where no picture told.
+        const Rule observed = nullable(object(
+            {{"scene_size", exactly(2u, whole(1.0, 65535.0), true)},
+             {"dynamic_resolution", boolean()},
+             {"resolution_share", nullable(object({{"lowest", share()}, {"highest", share()}, {"average", share()}}))},
+             {"msaa_samples", whole(0.0, 64.0)},
+             {"upscaler", one_of({"none", "FSR 1", "FSR 3.1", "DLSS", "XeSS", "SGSR 2", "MetalFX"})},
+             {"ray_tracing", boolean()},
+             {"denoiser", one_of({"none", "built-in", "ray reconstruction", "metalfx denoised"})},
+             {"frame_generation", boolean()},
+             {"hdr", boolean()},
+             {"waits_for_refresh", boolean()}}));
+        const Rule simulation = named(bench::kSimulationNames);
+        const Rule basis = named(bench::kLimiterBasisNames);
         const Rule spread = nullable(object({{"average", n}, {"p99", n}, {"worst", n}}));
         const Rule limiter = one_of({"gpu", "render thread", "game thread", "display", "game frames", "waiting"});
         // benchmark_stats.h: average FPS, the 10%, 1% and 0.1% lows, the frame-time percentiles and the stutters.
@@ -155,7 +213,8 @@ const Rule& benchmark_schema() {
         };
         // benchmark.h RenderPart: the render thread's time by part.
         const Rule part_name = one_of({"frame wait", "acquire", "submit", "present", "resource free", "texture create",
-                                       "texture upload", "texture free", "upload wait", "ring resize"});
+                                       "texture upload", "texture free", "upload wait", "ring resize", "pacing sleep",
+                                       "game wait"});
         const auto parts_to = [part_name](Rule item) {
             return [part_name, item](const Value& v) {
                 if (v.type != Value::Object) return std::string("not an object");
@@ -173,22 +232,56 @@ const Rule& benchmark_schema() {
                                         {"cause", one_of({"pipeline built", "disc read", "texture made", "gpu",
                                                           "render thread", "game thread", "waiting"})},
                                         {"render_parts", parts_to(number())}});
+        // benchmark.h scene_measures_json and cold_compile_json: where the frame went, the twelve buckets
+        // (render/gpu_pass_times.h FrameBucket), the compute queue, the memory, and the start's pipelines.
+        const Rule measures = object({
+            {"missed_pictures", integer()},
+            {"missed_steps", integer()},
+            {"frame_breakdown", object({{"frame_ms", n}, {"cpu_submit_ms", n}, {"gpu_active_ms", n}, {"gpu_wait_ms", n},
+                                        {"present_wait_ms", n}, {"swapchain_acquire_ms", n}, {"pacing_sleep_ms", n},
+                                        {"game_wait_ms", n}, {"other_calls_ms", n}, {"render_work_ms", n},
+                                        {"unexplained_ms", n}, {"explained", boolean()}})},
+            {"gpu_buckets_ms", nullable(object({{"async_simulation", n}, {"visibility", n}, {"top_level", n}, {"surface", n},
+                                                {"world_cache", n}, {"direct_light", n}, {"paths", n}, {"water", n},
+                                                {"volume", n}, {"finish", n}, {"denoise", n}, {"post", n}, {"untimed", n},
+                                                {"frame", n}, {"async", n}}))},
+            {"async_overlap", nullable(object({{"graphics_ms", n}, {"async_ms", n}, {"hidden_ms", n}, {"exposed_ms", n},
+                                               {"frame_ms", n}, {"efficiency", n}}))},
+            {"memory", object({{"dedicated_peak_mb", n}, {"transient_heap_mb", n}, {"transient_unaliased_mb", n},
+                               {"transient_saved_mb", n}})},
+            {"whole", boolean()},
+            {"faults", list(text(160, true), 16)},
+        });
+        const Rule cold_compile = object({
+            {"measured", boolean()}, {"pipelines", integer()}, {"cached", integer()}, {"left_out", integer()},
+            {"tracer_pipelines", integer()}, {"max_pipeline_ms", n}, {"max_pipeline", text(160)},
+            {"total_cold_compile_ms", n}, {"threads_ms", n}, {"most_pipeline_ms", n}, {"most_total_ms", n},
+            {"pipeline_ok", boolean()}, {"total_ok", boolean()}, {"pass", boolean()},
+            {"over", list(object({{"name", text(160)}, {"ms", n}}), 32)},
+        });
         const Rule scene = object(with(
             {{"stage", text(64)},
              {"scenario", integer()},
              {"grand_stars", integer()},
              {"settings_held", boolean()},
+             {"settings_moved", boolean()},
+             {"observed", observed},
              {"output", list(integer(), 2)},
              {"output_moved", boolean()},
              {"pixels", n},
              {"load", object({{"ms", n}, {"read_mb", n}, {"pipelines", integer()}, {"textures", integer()}})},
              {"limiter", limiter},
+             {"frame_limited", boolean()},
+             {"limiter_basis", basis},
+             {"simulation", simulation},
              {"gpu_ms", spread},
              {"gpu_passes", names_to(object({{"average", n}, {"p99", n}, {"share", n}}), 32)},
              {"cpu_ms", object({{"game", spread}, {"render", spread}, {"audio", n}})},
              {"work", object({{"draw_items", n}, {"texture_uploads", integer()}, {"texture_mb", n},
                               {"pipelines_built", integer()}, {"read_mb", n}})},
              {"render_parts", parts_to(object({{"average", n}, {"p99", n}, {"worst", n}}))},
+             {"tracer_passes", names_to(object({{"average", n}, {"worst", n}}), 72)},
+             {"measures", measures},
              {"gpu_memory_peak_mb", integer()},
              {"process_peak_mb", integer()},
              {"process_mb", integer()},
@@ -197,7 +290,8 @@ const Rule& benchmark_schema() {
         const Rule run = object({
             {"part", one_of({"yours"})},
             {"measured_with", settings},
-            {"summary", object(with({{"limiter", limiter}, {"display_limited", boolean()}}, frames))},
+            {"summary", object(with({{"limiter", limiter}, {"frame_limited", boolean()}, {"limiter_basis", basis},
+                                     {"simulation", simulation}, {"display_limited", boolean()}}, frames))},
             {"scenes", list(scene, 16)},
         });
         const Rule probe_run = object({{"case", text(48)}, {"settings_held", boolean()}, {"pixels", n},
@@ -219,8 +313,10 @@ const Rule& benchmark_schema() {
                                {"ram_mb", integer()}, {"os", text(96)}, {"output", list(integer(), 2)},
                                {"refresh_hz", n}})},
             {"mods_loaded", boolean()},
+            {"test_mode", named(bench::kTestModeNames)},
             {"settings", settings},
-            {"limits", list(text(256), 8)},
+            {"cold_compile", cold_compile},
+            {"limits", list(text(256), 16)},
             {"runs", list(run, 2)},
             {"probe", object({{"stage", text(64)},
                               {"runs", list(probe_run, 16)},
@@ -237,6 +333,8 @@ const Rule& benchmark_schema() {
                                                         {"recommended", integer()}}),
                                                 16)}}))},
             {"summary", object({{"verdict", one_of({"fits", "cpu_bound", "below_target", "none"})},
+                                {"one_configuration", boolean()}, {"simulation", simulation},
+                                {"frame_limited", boolean()}, {"limiter_basis", basis},
                                 {"average_fps", n}, {"low_10_fps", n}, {"low_1_fps", n}, {"game_steps_per_s", n},
                                 {"game_steps_low_1_per_s", n}, {"spare_percent", n},
                                 {"limiter", limiter}, {"worst_stage", text(64)}})},
@@ -336,13 +434,23 @@ std::string environment(const char* name) {
 #endif
 }
 
-// The names a log can hold that identify the player or the machine (strip_log_line).
+// The names a log can hold that identify the player or the machine (strip_log_line), Nebula's own folders and the home
+// folder first: a folder is taken out whole before a name inside it is.
 std::vector<std::string> identifying_names() {
     std::vector<std::string> names;
     const auto add = [&names](std::string name) {
         while (!name.empty() && (name.back() == '/' || name.back() == '\\')) name.pop_back();
         if (name.size() >= 2u && std::find(names.begin(), names.end(), name) == names.end()) names.push_back(name);
     };
+    const LaunchArgs& launched = launch_args();
+    for (const std::filesystem::path& folder : {launched.settings, launched.data, launched.crash_dumps, nebula_data_directory(),
+                                                program_directory()}) {
+        const std::u8string name = folder.u8string();
+        if (name.size() >= 4u) add(std::string(name.begin(), name.end()));  // a drive alone is no name
+    }
+    for (const char* variable : {"USERPROFILE", "HOME"}) {
+        if (const std::string home = environment(variable); home.size() >= 4u) add(home);
+    }
     for (const char* variable : {"USERNAME", "USER", "LOGNAME", "COMPUTERNAME", "HOSTNAME"}) {
         add(environment(variable));
     }
@@ -383,10 +491,26 @@ bool build_key(Key& key) { return key_from_hex(kPublicKey, key); }
 
 constexpr char kContentType[] = "application/x-nebula-report";
 
-SendResult answered(long status, std::size_t bytes) {
-    if (status >= 200 && status < 300) return {kOk, "sent: " + std::to_string(bytes) + " bytes", status};
+}  // namespace
+
+// The report server takes a report with 204 and no body (tools/telemetry/worker/worker.mjs answer(204)). A proxy may
+// make that a 200 with no body. A 200 with a body is someone else's answer: a hotel's or an airport's sign-in page (a
+// captive portal) answers every request with its own HTML, so the report never left the network.
+SendResult answered(long status, std::size_t bytes, long long answer_bytes) {
+    if (status == 204 || (status == 200 && answer_bytes == 0)) {
+        return {kOk, "sent: " + std::to_string(bytes) + " bytes", status};
+    }
+    if (status >= 200 && status < 300) {
+        return {kNetwork,
+                "not sent: the network answered in the server's place (HTTP " + std::to_string(status) +
+                    (answer_bytes > 0 ? ", a page of " + std::to_string(answer_bytes) + " bytes" : std::string()) +
+                    "), perhaps a sign-in page: sign in to the network, then send again",
+                status};
+    }
     return {kRefused, "the server refused the report (HTTP " + std::to_string(status) + ")", status};
 }
+
+namespace {
 
 [[maybe_unused]] bool loopback_http(std::string_view url) { return url.rfind("http://127.0.0.1:", 0) == 0 || url.rfind("http://127.0.0.1/", 0) == 0; }
 
@@ -453,7 +577,13 @@ SendResult post(std::string_view url, const Bytes& body, bool allow_http) {
                              &status, &size, WINHTTP_NO_HEADER_INDEX)) {
         return {kNetwork, "no status in the answer"};
     }
-    return answered(static_cast<long>(status), body.size());
+    // The answer's body, counted (64 KiB at most read): the server's has none (answered).
+    long long answer_bytes = 0;
+    char sink[4096];
+    for (DWORD got = 0; answer_bytes < 65536; answer_bytes += got) {
+        if (!WinHttpReadData(request.h, sink, sizeof(sink), &got) || got == 0u) break;
+    }
+    return answered(static_cast<long>(status), body.size(), answer_bytes);
 }
 #elif defined(__ANDROID__)
 // The platform's own HTTPS stack (java.net.HttpURLConnection) through JNI: its TLS and trust store.
@@ -554,14 +684,19 @@ SendResult post(std::string_view url, const Bytes& body, bool allow_http) {
         const bool written = call(stream, stream_class, "write", "([B)V", bytes);
         const bool closed = call(stream, stream_class, "close", "()V");
         jint status = 0;
+        jlong answer_bytes = -1;  // the answer's Content-Length: -1 when it gave none
         if (written && closed) {
             if (const jmethodID code = method(http_class, "getResponseCode", "()I"); code != nullptr) {
                 status = env->CallIntMethod(connection, code);
                 if (failed()) status = 0;
             }
+            if (const jmethodID length = status > 0 ? method(http_class, "getContentLengthLong", "()J") : nullptr; length != nullptr) {
+                answer_bytes = env->CallLongMethod(connection, length);
+                if (failed()) answer_bytes = -1;
+            }
         }
         call(connection, http_class, "disconnect", "()V");
-        if (status > 0) result = answered(status, body.size());
+        if (status > 0) result = answered(status, body.size(), static_cast<long long>(answer_bytes));
     } while (false);
     // Ended without an answer at some other call: why, when Java said.
     if (result.exit == kNetwork && result.line == "no answer" && !problem.empty()) result.line += " (" + problem + ")";
@@ -576,7 +711,7 @@ SendResult post(std::string_view url, const Bytes& body, bool allow_http) {
     std::string problem;
     const int status = update::detail::platform_transport().post(std::string(url), kContentType, body, 10000, problem);
     if (status <= 0) return {kNetwork, problem.empty() ? std::string("no answer") : "no answer (" + problem + ")"};
-    return answered(status, body.size());
+    return answered(status, body.size(), -1);  // the transport gives no body: only the server's 204 counts
 }
 #else
 SendResult post(std::string_view, const Bytes&, bool) { return {kNetwork, "no HTTPS client in this build"}; }
@@ -629,6 +764,16 @@ bool key_from_hex(std::string_view text, Key& key) {
     return any != 0u;
 }
 
+std::string text_error(std::string_view text, std::size_t max, bool quotes) {
+    if (text.size() > max) return "text too long";
+    for (const char c : text) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte < 0x20u || byte > 0x7Eu) return "a byte outside printable ASCII in a text";
+        if (!quotes && (c == '"' || c == '\\')) return "a quote in a text";
+    }
+    return std::string();
+}
+
 std::string schema_error(std::string_view benchmark_json) {
     return validate(benchmark_json, benchmark_schema(), kEnvelopeMax);
 }
@@ -656,10 +801,66 @@ std::string make_report(std::string_view benchmark_json, const std::vector<std::
     return out;
 }
 
-// User and computer names are replaced first, anywhere, in any case, by <user> (so a name with a space inside a path
-// leaves the path one token). Then a token (a run between spaces, quotes, brackets, commas, semicolons, '=' and '|')
+namespace {
+
+bool hex_digit(char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; }
+
+// An IPv6 address: groups of one to four hex digits split by ':', with "::" for a run of zero groups or all eight
+// groups; its last 32 bits may be dotted (::ffff:192.0.2.1), and a zone may follow '%' (fe80::1%eth0). A time
+// (12:34:56) has neither "::" nor eight groups.
+bool ipv6_address(std::string_view token) {
+    if (const std::size_t zone = token.find('%'); zone != std::string_view::npos) token = token.substr(0, zone);
+    if (std::count(token.begin(), token.end(), ':') < 2) return false;
+    std::size_t groups = 0u;
+    // The dotted last 32 bits count as two groups.
+    if (const std::size_t last = token.rfind(':'); std::count(token.begin() + static_cast<std::ptrdiff_t>(last), token.end(), '.') == 3) {
+        const std::string_view dotted = token.substr(last + 1u);
+        if (dotted.size() < 7u ||
+            !std::all_of(dotted.begin(), dotted.end(), [](char c) { return c == '.' || std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
+            return false;
+        }
+        groups = 2u;
+        token = token.substr(0, last + 1u);
+        if (token.size() >= 2u && token.substr(token.size() - 2u) == "::") {
+            // "::ffff:" kept whole below; a single ':' before the dotted part is a separator.
+        } else {
+            token.remove_suffix(1u);
+        }
+    }
+    const std::size_t gap = token.find("::");
+    if (gap != std::string_view::npos && token.find("::", gap + 1u) != std::string_view::npos) return false;
+    // Each side of the gap (or the whole): groups of one to four hex digits split by single colons.
+    const auto side = [&groups](std::string_view part) {
+        if (part.empty()) return true;
+        for (std::size_t at = 0u;;) {
+            const std::size_t end = std::min(part.find(':', at), part.size());
+            const std::string_view group = part.substr(at, end - at);
+            if (group.empty() || group.size() > 4u || !std::all_of(group.begin(), group.end(), hex_digit)) return false;
+            ++groups;
+            if (end == part.size()) return true;
+            at = end + 1u;
+        }
+    };
+    if (gap == std::string_view::npos) return side(token) && groups == 8u;
+    return side(token.substr(0, gap)) && side(token.substr(gap + 2u)) && groups < 8u;
+}
+
+// A hardware (MAC) address: six pairs of hex digits split by one kind of separator, ':' or '-'.
+bool hardware_address(std::string_view token) {
+    if (token.size() != 17u || (token[2] != ':' && token[2] != '-')) return false;
+    for (std::size_t i = 0; i < token.size(); ++i) {
+        if (i % 3u == 2u ? token[i] != token[2] : !hex_digit(token[i])) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+// Known folders are replaced first, whole, by <path>, then user and computer names by <user>: anywhere, in any case (so a
+// name with a space inside a path leaves the path one token). Then a token (a run between spaces, quotes, brackets, commas, semicolons, '=' and '|')
 // becomes <path> when it holds a backslash, or a slash and any letter, or starts with '~' or a drive letter and
-// colon; <email> when it holds '@' with a dot after it; <address> when it is four dot-separated numbers. Characters
+// colon; <email> when it holds '@' with a dot after it; <address> when it is four dot-separated numbers, an IPv6
+// address or a hardware (MAC) address. Characters
 // outside printable ASCII become '?' first; the line is cut at 200 bytes last.
 std::string strip_log_line(std::string_view line, const std::vector<std::string>& names) {
     // A name outside ASCII (UTF-8) is matched byte for byte after the same mapping to '?'.
@@ -671,20 +872,63 @@ std::string strip_log_line(std::string_view line, const std::vector<std::string>
         return out;
     };
     std::string text = printable(line);
-    std::string folded = lower(text);
+    const auto compared = [](std::string in) {  // any case, either kind of slash
+        in = lower(std::move(in));
+        std::replace(in.begin(), in.end(), '\\', '/');
+        return in;
+    };
+    std::string folded = compared(text);
     for (const std::string& name : names) {
-        const std::string needle = lower(printable(name));
+        const std::string needle = compared(printable(name));
         if (needle.size() < 2u) continue;
+        const char* const put = needle.find('/') != std::string::npos ? "<path>" : "<user>";
         for (std::size_t at = folded.find(needle); at != std::string::npos; at = folded.find(needle, at + 6u)) {
-            text.replace(at, needle.size(), "<user>");
-            folded.replace(at, needle.size(), "<user>");
+            text.replace(at, needle.size(), put);
+            folded.replace(at, needle.size(), put);
         }
     }
     const auto delimiter = [](char c) { return c != '\0' && std::strchr(" \t\"'`()[]{},;=|", c) != nullptr; };
+    // A folder's name may hold spaces, so a path's last part seen is not its end: words after a path are its own while its
+    // quotes are open, or while a later word before the next absolute path still holds a separator. Such words are dropped.
+    const auto absolute = [](std::string_view token) {
+        return token.starts_with("<path>") || token.front() == '/' || token.front() == '\\' || token.front() == '~' || token.find("://") != std::string_view::npos ||
+               (token.size() >= 2u && std::isalpha(static_cast<unsigned char>(token[0])) && token[1] == ':');
+    };
+    const auto path_goes_on = [&](std::size_t from) {
+        for (std::size_t at = from; at < text.size();) {
+            if (delimiter(text[at])) {
+                if (text[at] != ' ') return false;
+                ++at;
+                continue;
+            }
+            std::size_t end = at;
+            while (end < text.size() && !delimiter(text[end])) ++end;
+            const std::string_view token(text.data() + at, end - at);
+            if (absolute(token)) return false;
+            if (token.find('\\') != std::string_view::npos) return true;
+            if (token.find('/') != std::string_view::npos &&
+                std::any_of(token.begin(), token.end(), [](char c) { return std::isalpha(static_cast<unsigned char>(c)) != 0; })) {
+                return true;
+            }
+            at = end;
+        }
+        return false;
+    };
     std::string out;
     std::size_t i = 0;
+    char quote = '\0';       // the quote mark open now
+    bool in_path = false;    // an absolute path began, and only spaces came since
     while (i < text.size()) {
         if (delimiter(text[i])) {
+            if (text[i] == '"' || (quote == '\0' ? text[i] == '\'' && (i == 0u || delimiter(text[i - 1u])) : text[i] == quote)) {
+                quote = quote == '\0' ? text[i] : quote == text[i] ? '\0' : quote;
+                in_path = false;
+            } else if (text[i] != ' ' && quote == '\0') {
+                in_path = false;
+            } else if (text[i] != ' ' && in_path) {
+                ++i;  // a mark inside a quoted folder's name
+                continue;
+            }
             out.push_back(text[i++]);
             continue;
         }
@@ -700,14 +944,22 @@ std::string strip_log_line(std::string_view line, const std::vector<std::string>
         const bool email = at != std::string_view::npos && token.find('.', at) != std::string_view::npos;
         const bool address = std::count(token.begin(), token.end(), '.') == 3 &&
                              std::all_of(token.begin(), token.end(), [](char c) { return c == '.' || std::isdigit(static_cast<unsigned char>(c)); });
-        if (path) {
+        const bool network_address = address || ipv6_address(token) || hardware_address(token);
+        if (!path && in_path && (quote != '\0' || path_goes_on(end))) {
+            // One space is left between what stands around it.
+            if (!out.empty() && out.back() == ' ') out.pop_back();
+        } else if (path) {
+            in_path = in_path || absolute(token);
             out += "<path>";
-        } else if (email) {
-            out += "<email>";
-        } else if (address) {
-            out += "<address>";
         } else {
-            out.append(token);
+            in_path = false;
+            if (email) {
+                out += "<email>";
+            } else if (network_address) {
+                out += "<address>";
+            } else {
+                out.append(token);
+            }
         }
         i = end;
     }

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The on-screen controls on an iPhone or iPad (ios_touch.h), as Android's TouchControlsView lays them out, takes the
 // fingers and arranges them; places are in points here (Android's dp), the window's pixels at the host.
@@ -171,6 +172,10 @@ void save_layout(NSString* key, const Layout& layout) {
     CAShapeLayer* _stickKnob;
     CAShapeLayer* _ringOuter;
     CAShapeLayer* _ringInner;
+
+    // What VoiceOver is told (accessibleRefresh): an element a control on screen, and what they were made from.
+    NSArray<UIAccessibilityElement*>* _accessible;
+    std::uint64_t _accessibleSignature;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -258,26 +263,10 @@ static CGFloat on_screen(CGFloat at, CGFloat radius, CGFloat size) {
     return std::max(radius, std::min(size - radius, at));
 }
 
-- (void)layoutControls {
+// Every control at its own place for this screen, u points to the unit.
+- (void)placeAtSize:(CGFloat)u {
     const CGFloat width = self.bounds.size.width;
     const CGFloat height = self.bounds.size.height;
-    if (width <= 0 || height <= 0) {
-        return;
-    }
-    NSString* const key = layout_key(width, height);
-    if (![key isEqualToString:_layoutKey]) {
-        if (_arranging && _layoutKey != nil) {
-            save_layout(_layoutKey, _layout);
-        }
-        _layoutKey = key;
-        _layout = load_layout(key);
-        _selected = -1;
-        _layoutLoaded = true;
-    } else {
-        _layoutLoaded = false;
-    }
-    _scale = std::isnan(_layout.size) ? [self startingSize] : _layout.size;
-    const CGFloat u = _scale;
     const UIEdgeInsets safe = self.safeAreaInsets;
     const CGFloat left = safe.left + 20;
     const CGFloat right = width - safe.right - 20;
@@ -321,6 +310,47 @@ static CGFloat on_screen(CGFloat at, CGFloat radius, CGFloat size) {
     _stickRestY = bottom - _stickRadius;
     _dpadX = left + _dpadRadius;
     _dpadY = height > width ? _stickRestY - _stickRadius - _dpadRadius - 28 * u : top + _dpadRadius + 8 * u;
+}
+
+- (BOOL)placesOverlap {
+    for (int i = 0; i < kItems; ++i) {
+        for (int j = i + 1; j < kItems; ++j) {
+            if (!_layout.moved(i) && !_layout.moved(j) &&
+                std::hypot([self itemX:i] - [self itemX:j], [self itemY:i] - [self itemY:j]) < [self itemRadius:i] + [self itemRadius:j]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+- (void)layoutControls {
+    const CGFloat width = self.bounds.size.width;
+    const CGFloat height = self.bounds.size.height;
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    NSString* const key = layout_key(width, height);
+    if (![key isEqualToString:_layoutKey]) {
+        if (_arranging && _layoutKey != nil) {
+            save_layout(_layoutKey, _layout);
+        }
+        _layoutKey = key;
+        _layout = load_layout(key);
+        _selected = -1;
+        _layoutLoaded = true;
+    } else {
+        _layoutLoaded = false;
+    }
+    // The size asked for, or as near it as the controls at their own places stand clear of each other (two the player put
+    // on each other are theirs): on a small phone the largest sizes had C over 2, or upright B and Z over the stick.
+    _scale = std::isnan(_layout.size) ? [self startingSize] : _layout.size;
+    [self placeAtSize:_scale];
+    while (_scale > kSizeMin && [self placesOverlap]) {
+        _scale = std::max<CGFloat>(kSizeMin, _scale - 0.02);
+        [self placeAtSize:_scale];
+    }
+    const CGFloat u = _scale;
     _stickZoneRight = width * 0.46;
     _stickZoneTop = _dpadY + _dpadRadius + 12 * u;
 
@@ -363,12 +393,15 @@ static CGFloat on_screen(CGFloat at, CGFloat radius, CGFloat size) {
     const CGFloat width = self.bounds.size.width;
     const CGFloat height = self.bounds.size.height;
     if (corner && width > 0 && height > 0) {
-        // 8 canvas units clear of the game's own buttons.
+        // 8 canvas units clear of the game's own buttons. A unit of the layouts' square canvas (MR::getLayoutCanvasWidth):
+        // narrower than 16:9 the canvas is 16:9's 810.67 units across the screen's width (it grows taller), from 16:9 up
+        // it is 456 down the screen's height (it grows wider).
         const CGFloat aspect = width / height;
-        const CGFloat unit = aspect < 4.0 / 3.0 ? width / 608.0 : height / 456.0;
+        const CGFloat unit = aspect < 16.0 / 9.0 ? width / (608.0 * 4.0 / 3.0) : height / 456.0;
         const CGFloat gap = 8.0 * unit;
-        // The file card spans a screen narrower than 16:9 at the top: HOME goes under its foot.
-        if (home.x - home.radius < width / 2.0 + 286.0 * unit) {
+        // The file card (FileInfo: 286 of the layout's authored units either side, each 4/3 of a canvas unit across, its
+        // foot 110 under the canvas's top) spans a screen narrower than 16:9 at the top: HOME goes under its foot.
+        if (home.x - home.radius < width / 2.0 + 286.0 * (4.0 / 3.0) * unit) {
             home.y = std::max(home.y, 110.0 * unit + gap + home.radius);
         }
         // The save select's Quit and Settings hold the top corners: HOME goes under them.
@@ -608,13 +641,19 @@ static CGFloat on_screen(CGFloat at, CGFloat radius, CGFloat size) {
 }
 
 - (void)up:(UITouch*)touch {
+    [self up:touch cancelled:NO];
+}
+
+// A finger lifted, or taken back by the system (a call, a system gesture): a cancelled one on the picture is no tap
+// (action 3, ios_touch_pointer).
+- (void)up:(UITouch*)touch cancelled:(BOOL)cancelled {
     NSNumber* const target = [_targets objectForKey:touch];
     if (target == nil) {
         return;
     }
     [_targets removeObjectForKey:touch];
     if (target.intValue == kTargetPointer) {
-        [self pointer:2 touch:touch];
+        [self pointer:(cancelled ? 3 : 2) touch:touch];
         return;
     }
     [_bits removeObjectForKey:touch];
@@ -835,7 +874,13 @@ static CGFloat on_screen(CGFloat at, CGFloat radius, CGFloat size) {
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    [self touchesEnded:touches withEvent:event];
+    for (UITouch* touch in touches) {
+        if (touch == _dragTouch) {
+            _dragTouch = nil;
+        } else {
+            [self up:touch cancelled:YES];
+        }
+    }
 }
 
 // ---- drawing (TouchControlsView.onDraw): Core Animation layers -------------------------------------------------------
@@ -1068,6 +1113,88 @@ static UIBezierPath* home_path(CGFloat r) {
         _ringInner.strokeColor = [UIColor colorWithWhite:1.0 alpha:(_dragTouch != nil ? 255.0 : 210.0) / 255.0].CGColor;
     }
     [CATransaction commit];
+    [self accessibleRefresh];
+}
+
+// What VoiceOver is told (C-35). The controls are layers, so each one shown is an element of this view, by its place in
+// a saved layout (the ten buttons, kItemStick, kItemDpad): its name in the player's language (Localizable.strings,
+// tools/package_text.py --touch: the rows TalkBack reads on Android), its circle, and, while playing, direct
+// interaction: VoiceOver hands a finger on it to the view as a touch, so the stick and the buttons play as they do
+// without it. Arranging leaves them plain elements: VoiceOver's own gestures move between them.
+- (bool)accessibleShown:(int)item {
+    if (item < 0 || item >= kItems || (!_arranging && !_shown)) {
+        return false;
+    }
+    return _arranging || !_pointerScreen || item == kHomeButton;
+}
+
+- (NSString*)accessibleName:(int)item {
+    if (item == kItemStick) {
+        return NSLocalizedString(@"TouchStick", nil);
+    }
+    if (item == kItemDpad) {
+        return NSLocalizedString(@"TouchDpad", nil);
+    }
+    const Button& button = _buttons[item];
+    switch (button.bit) {
+    case kShake:
+        return NSLocalizedString(@"TouchShake", nil);
+    case kMinus:
+        return NSLocalizedString(@"TouchMinus", nil);
+    case kPlus:
+        return NSLocalizedString(@"TouchPlus", nil);
+    case kHome:
+        return NSLocalizedString(@"TouchHome", nil);
+    default:
+        return [NSString stringWithFormat:NSLocalizedString(@"TouchButton", nil), @(button.label)];
+    }
+}
+
+- (void)accessibleRefresh {
+    std::uint64_t signature = _arranging ? 1u : 0u;
+    for (int i = 0; i < kItems; ++i) {
+        if ([self accessibleShown:i]) {
+            signature = signature * 1000003u + static_cast<std::uint64_t>(i) * 7919u
+                + static_cast<std::uint64_t>(std::lround([self itemX:i])) * 31u
+                + static_cast<std::uint64_t>(std::lround([self itemY:i])) * 17u
+                + static_cast<std::uint64_t>(std::lround([self itemRadius:i]));
+        }
+    }
+    if (_accessible != nil && signature == _accessibleSignature) {
+        return;
+    }
+    _accessibleSignature = signature;
+    NSMutableArray<UIAccessibilityElement*>* elements = [NSMutableArray array];
+    for (int i = 0; i < kItems; ++i) {
+        if (![self accessibleShown:i]) {
+            continue;
+        }
+        UIAccessibilityElement* const element = [[UIAccessibilityElement alloc] initWithAccessibilityContainer:self];
+        const CGFloat x = [self itemX:i], y = [self itemY:i], drawn = [self itemRadius:i];
+        // 44 points across at least, as the small buttons of the corners are drawn under it: a finger beside one takes it
+        // already, to 1.25 of its radius.
+        const CGFloat r = std::max(drawn, std::min<CGFloat>(22.0, drawn * 1.25));
+        element.accessibilityLabel = [self accessibleName:i];
+        element.accessibilityFrameInContainerSpace = CGRectMake(x - r, y - r, 2 * r, 2 * r);
+        element.accessibilityTraits = (i < kButtons ? UIAccessibilityTraitButton : UIAccessibilityTraitNone)
+            | (_arranging ? UIAccessibilityTraitNone : UIAccessibilityTraitAllowsDirectInteraction);
+        [elements addObject:element];
+    }
+    _accessible = elements;
+    if (UIAccessibilityIsVoiceOverRunning()) {
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, nil);
+    }
+}
+
+- (BOOL)isAccessibilityElement {
+    return NO;
+}
+
+- (NSArray*)accessibilityElements {
+    if (_accessible == nil) {
+        [self accessibleRefresh];
+    }
+    return _accessible;
 }
 
 @end

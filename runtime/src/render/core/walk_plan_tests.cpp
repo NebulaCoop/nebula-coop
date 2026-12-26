@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The draw walker's plans (render/core/walk_plan.h) over made-up lists: which target runs are drawn first and which scene
 // depth clears wait for the next pass. No GPU: a lookup gives each pipeline's state word and
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -43,7 +45,11 @@ const std::uint32_t pipeline_states[] = {kNoDepth, kDepthTest, kDepthWrite, kSte
 const std::vector<std::vector<std::uint32_t>> tables = {{}, {kTargetA}, {kTargetB}, {5u, kTargetC}, {7u}};
 
 struct Lookup {
-    std::uint32_t state(std::uint32_t pipeline) const { return pipeline_states[pipeline]; }
+    std::uint32_t state(std::uint32_t pipeline) const {
+        const bool held = pipeline < std::size(pipeline_states);
+        check(held, "a draw names a pipeline the test has");
+        return held ? pipeline_states[pipeline] : kNoDepth;
+    }
     template <class Fn>
     void textures(std::uint32_t table, Fn&& fn) const {
         for (const std::uint32_t texture : tables[table]) {
@@ -138,9 +144,9 @@ struct Planned {
     }
 };
 
-Planned plan_of(List& l) {
+Planned plan_of(List& l, bool bloom_off = false) {
     Planned out;
-    out.dropped = plan_frame(keyed(l), out.runs);
+    out.dropped = plan_frame(keyed(l), out.runs, bloom_off);
     return out;
 }
 
@@ -811,6 +817,92 @@ void test_empty_bloom() {
         s.pass(NEBULA_PASS_BLOOM_SIMPLE);           // 1
         s.pass(NEBULA_PASS_SHOW);                   // 2
         check(plan_of(s).dropped == 0u, "a simple bloom after a hold: kept");
+    }
+    // A traced picture that leaves out all a bloom would take leaves the bloom out too (bloom_left_out: a dive in Beach Bowl); one object it
+    // shows, nothing at all, another ending or a clear between keeps it.
+    {
+        List l;
+        l.draw({{2u, 0u}}, NEBULA_LAYER_SCENE);     // 0: items 0
+        l.pass(NEBULA_PASS_BLOOM_HOLD);             // 1
+        l.draw({{1u, 0u}}, NEBULA_LAYER_SCENE);     // 2: a sea's bloom
+        l.draw({{3u, 0u}}, NEBULA_LAYER_SCENE);     // 3: another
+        l.pass(NEBULA_PASS_BLOOM_NORMAL);           // 4
+        const NebulaFrameList list = keyed(l);
+        const std::uint32_t first = list.passes[2].first_item, second = list.passes[3].first_item;
+        check(first != second && bloom_left_out(list, 1u, [&](std::uint32_t i) { return i == first || i == second; }), "all left out: no bloom");
+        check(!bloom_left_out(list, 1u, [&](std::uint32_t i) { return i == first; }), "one of them shown: the bloom stays");
+        check(!bloom_left_out(list, 0u, [](std::uint32_t) { return true; }) && !bloom_left_out(list, 4u, [](std::uint32_t) { return true; }), "asked at the hold alone");
+        List none;
+        none.pass(NEBULA_PASS_BLOOM_HOLD);
+        none.pass(NEBULA_PASS_BLOOM_NORMAL);
+        check(!bloom_left_out(keyed(none), 0u, [](std::uint32_t) { return true; }), "nothing drawn: the plan's to drop (empty_bloom)");
+        List cleared;
+        cleared.pass(NEBULA_PASS_BLOOM_HOLD);
+        cleared.draw({{1u, 0u}}, NEBULA_LAYER_SCENE);
+        cleared.pass(NEBULA_PASS_DRAW, NEBULA_LAYER_SCENE).load = 1u;
+        cleared.pass(NEBULA_PASS_BLOOM_NORMAL);
+        check(!bloom_left_out(keyed(cleared), 0u, [](std::uint32_t) { return true; }), "a clear between: the bloom stays");
+    }
+    // The frame taken for a draw that fills it whole (the camera's filter under water): with that draw left out, the frame stays. Traded
+    // all the same, a picture shown 5 drawn frames before stood there (Beach Bowl: each crossing of the water's face jumped by as many).
+    {
+        List l;
+        l.draw({{2u, 0u}}, NEBULA_LAYER_SCENE);              // 0
+        l.pass(NEBULA_PASS_TAKE_FRAME).target = kTargetB;    // 1
+        l.pass(NEBULA_PASS_DRAW);                            // 2: draws nothing
+        l.draw({{1u, 2u}});                                  // 3: the filter, reads the picture taken
+        l.draw({{3u, 0u}});                                  // 4: the next thing on the screen
+        const NebulaFrameList list = keyed(l);
+        const std::uint32_t filter = list.passes[3].first_item;
+        const auto filter_hidden = [&](std::uint32_t i) { return i == filter; };
+        check(frame_take(list, 1u, filter_hidden) == FrameTake::Leave, "the draw that fills it left out: the frame stays");
+        check(frame_take(list, 1u, [](std::uint32_t) { return false; }) == FrameTake::Trade, "drawn: the pictures trade places");
+        check(frame_take(list, 1u, [&](std::uint32_t i) { return i == filter + 1u; }) == FrameTake::Trade, "a later draw left out: they trade");
+        List read;
+        read.pass(NEBULA_PASS_TAKE_FRAME).target = kTargetB;
+        read.draw({{1u, 2u}});
+        read.draw({{3u, 2u}});
+        check(frame_take(keyed(read), 0u, [](std::uint32_t i) { return i == 0u; }) == FrameTake::Copy, "read by a later pass too: a copy, and the frame stays");
+        List again;
+        again.pass(NEBULA_PASS_TAKE_FRAME).target = kTargetB;
+        again.draw({{1u, 2u}});
+        again.pass(NEBULA_PASS_TAKE_FRAME).target = kTargetB;
+        again.draw({{3u, 2u}});
+        check(frame_take(keyed(again), 0u, [](std::uint32_t i) { return i == 0u; }) == FrameTake::Leave, "taken again before it is read: the first is for nothing");
+        List last;
+        last.pass(NEBULA_PASS_TAKE_FRAME).target = kTargetB;
+        check(frame_take(keyed(last), 0u, [](std::uint32_t) { return true; }) == FrameTake::Trade, "nothing drawn after it: as the game said");
+    }
+    // The bloom at 0 %: gone with its objects, and a simple one too; what is drawn around it and after it stays.
+    {
+        List l;
+        l.draw({{2u, 0u}}, NEBULA_LAYER_SCENE);     // 0
+        l.pass(NEBULA_PASS_BLOOM_HOLD);             // 1
+        l.draw({{1u, 0u}}, NEBULA_LAYER_SCENE);     // 2: a bloom object
+        l.pass(NEBULA_PASS_DRAW, NEBULA_LAYER_SCENE);  // 3: no items
+        l.draw({{3u, 0u}}, NEBULA_LAYER_SCENE);     // 4: another
+        l.pass(NEBULA_PASS_BLOOM_NORMAL);           // 5
+        l.draw({{2u, 0u}}, NEBULA_LAYER_SCENE);     // 6
+        l.pass(NEBULA_PASS_BLOOM_SIMPLE);           // 7
+        l.draw({{0u, 0u}});                         // 8
+        l.pass(NEBULA_PASS_SHOW);                   // 9
+        const Planned off = plan_of(l, true);
+        check(off.dropped == 6u && off.firsts() == Firsts({0u, 6u, 8u, 9u}), "the bloom at 0 %: both blooms dropped, with the objects of the first");
+        const Planned on = plan_of(l);
+        check(on.dropped == 0u && on.firsts().size() == 10u, "the bloom on: all of it drawn");
+    }
+    for (const bool start : {false, true}) {
+        List l;
+        l.pass(NEBULA_PASS_BLOOM_HOLD);             // 0
+        l.draw({{1u, 0u}}, NEBULA_LAYER_SCENE);     // 1
+        if (start) {
+            l.pass(NEBULA_PASS_DRAW, NEBULA_LAYER_SCENE).load = 1u;  // 2: a start that clears
+        } else {
+            l.pass(NEBULA_PASS_NATIVE);             // 2
+        }
+        l.pass(NEBULA_PASS_BLOOM_NORMAL);           // 3
+        l.pass(NEBULA_PASS_SHOW);                   // 4
+        check(plan_of(l, true).dropped == 0u, "the bloom at 0 %, a native call or a clear between: the bloom stays");
     }
 }
 

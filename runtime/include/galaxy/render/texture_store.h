@@ -2,7 +2,7 @@
 
 // TextureStore: textures by id. A service copies an image's levels into mapped staging memory on the calling thread
 // and queues the work; the render thread applies the queue at the first walk of the list submitted after it.
-// Replacements (texture packs, the game's larger paintings, movies) take an id's place in `handle`.
+// Replacements (texture packs, movies) take an id's place in `handle`.
 
 #include "galaxy/platform_time.h"
 #include "galaxy/windows_api.h"
@@ -56,6 +56,10 @@ void expand_record_level(std::uint8_t layout, const std::uint8_t* texels, std::u
 inline constexpr double kAuthoredLevelsChange = 8.0;
 [[nodiscard]] bool authored_levels(std::uint8_t layout, const std::uint8_t* texels, std::uint32_t width,
                                    std::uint32_t height, std::uint32_t levels);
+// Whether an image (a record's image_id) is a picture of lava whose levels were drawn by hand: red with yellow veins at the
+// first, one flat yellow at the last, so that the level a draw reads is the lava's colour. The game draws every lava of
+// its models with one of four, and which models those are no other data says: Freezeflame's volcano calls its lava "Red_v".
+[[nodiscard]] bool lava_picture(std::uint64_t image_id) noexcept;
 // How many times authored_levels has run in this process (texture_pack_tests: a restage runs it no more).
 [[nodiscard]] std::uint64_t authored_judgements() noexcept;
 }  // namespace detail
@@ -67,7 +71,8 @@ struct TextureHandle {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t mip_levels = 1;
-    // Levels below the first were made by the cook, not the game's: a draw keeps to the first (draw_walker).
+    // Levels below the first were made by the cook, not the game's: what a draw reads of them is the look's
+    // (core::take_made_levels).
     bool generated_mips = false;
     // A replacement: width/height stay the game texture's, the resource is larger by 2^(lod_shift / 16) and
     // samplers shift their LOD range by that much.
@@ -75,6 +80,8 @@ struct TextureHandle {
     bool lod_arbitrary = false;  // its levels pair with the game's by index (make_sampler_key)
     // The game's own levels were drawn by hand (detail::authored_levels): a draw shows the level the game showed.
     bool authored_levels = false;
+    // Such levels of a picture of lava (detail::lava_picture), a replacement's too.
+    bool lava = false;
 };
 
 class TextureStore {
@@ -84,7 +91,7 @@ public:
     [[nodiscard]] static constexpr bool is_target(std::uint32_t id) noexcept { return (id & kTargetBit) != 0u; }
 
     struct Ops;
-    // The operations change an image some draw may show (an update, a built-in painting, one made again smaller or whole):
+    // The operations change an image some draw may show (an update, one made again smaller or whole):
     // a list drawn with them is no repeat of the one before (render_core.cpp list_still_run). Null: none.
     [[nodiscard]] static bool updates_images(const Ops* ops) noexcept;
 
@@ -97,14 +104,20 @@ public:
     [[nodiscard]] std::uint32_t register_image(const NebulaTextureImage& image);
     void update_image(std::uint32_t id, const void* bytes, std::uint32_t size);
     void free_image(std::uint32_t id);
+    // Any thread. A registered image's mean colour, each texel weighted by its alpha (R << 24 | G << 16 | B << 8 | A,
+    // A the mean alpha), from its smallest level of at most kMeanTexels texels, worked out at the first ask and kept
+    // until its bytes change; 0 for an id with no image, a target, or one too large to read at once (the tracer's
+    // particle lamps: rt_effect_lamps, the colour a sprite gives its light).
+    [[nodiscard]] std::uint32_t mean_colour(std::uint32_t id);
+    static constexpr std::uint32_t kMeanTexels = 4096u;
     [[nodiscard]] std::uint32_t new_target();
-    // `record`, the game's larger painting of texture `id` (an RGBA8 record), shown unless a pack names it; null: that one
-    // goes. Staged before this returns, no copy kept: a device restart drops every painting and counts in
-    // built_ins_lost, and the game hands them again. A record of another kind is ignored.
-    void set_built_in(std::uint32_t id, const void* record);
-    [[nodiscard]] std::uint32_t built_ins_lost() const noexcept {
-        return built_ins_lost_.load(std::memory_order_acquire);
-    }
+    // Render thread, each frame after begin_frame and once before the first picture: whether the look samples the levels
+    // the cook made (Enhanced and Ray Traced; Original reads the first alone: core::take_made_levels). A picture staged
+    // from then on has them or not by it, and one made the other way is made again while it draws as it is, at most
+    // kFollowPerFrame pictures or kFollowBytesPerFrame a frame, so a change of look holds no frame up.
+    void follow_made_levels(bool wanted);
+    static constexpr std::uint64_t kFollowBytesPerFrame = 8ull << 20u;
+    static constexpr std::uint32_t kFollowPerFrame = 32u;
     // What was queued since the last call: the render thread applies it when the list after it first walks.
     [[nodiscard]] std::shared_ptr<Ops> take_ops();
 
@@ -141,6 +154,8 @@ public:
         std::uint32_t resident = 0, reduced = 0;  // ids with a texture, ids whose top levels are left out now
         std::uint64_t resident_bytes = 0, reduced_bytes = 0;  // what the textures hold; what the reduced ones leave out
         std::uint64_t reductions = 0, freed_bytes = 0, restores = 0;  // since the start
+        // Ids whose record's lower levels the cook made, and of them those whose lower levels are on the GPU now.
+        std::uint32_t made = 0, made_held = 0;
     };
     [[nodiscard]] BudgetStats budget_stats() const;
     // The bytes of the staging chunks that exist now (in use, kept for frames in flight, or spare), any thread.
@@ -178,6 +193,20 @@ public:
     void set_replacements_hurried(bool hurried) noexcept { replacements_hurried_.store(hurried, std::memory_order_relaxed); }
     [[nodiscard]] TexturePacks::Stats texture_pack_stats() const noexcept { return packs_.stats(); }
     [[nodiscard]] std::uint64_t texture_pack_live_reload() const noexcept { return packs_.live_reload(); }
+    // What the packs replace, for the tracer's cooked micromaps (core/rt_glue.cpp): 0 with no pack on, kPackPending while
+    // the index for the newest settings is built (every map may be replaced), else the live index's generation (then
+    // texture_pack_replaces answers exactly). A change of key decides every cooked micromap again.
+    static constexpr std::uint64_t kPackPending = ~std::uint64_t{0};
+    [[nodiscard]] std::uint64_t texture_pack_replace_key() const noexcept {
+        switch (packs_.replacing()) {
+        case TexturePacks::Replacing::Off: return 0u;
+        case TexturePacks::Replacing::Pending: return kPackPending;
+        case TexturePacks::Replacing::Live: break;
+        }
+        return packs_.live_generation();
+    }
+    // Whether the live packs replace the game's map of this name hash (a record's name_hash).
+    [[nodiscard]] bool texture_pack_replaces(std::uint64_t name_hash) const noexcept { return packs_.find(name_hash) != TexturePacks::kNone; }
 
     // The movie: `frame`'s planes as textures NEBULA_TEXTURE_MOVIE_Y, _U and _V until the next call; null: none.
     void set_movie_override(const MovieFrameMark& mark, const MovieFrame* frame);
@@ -207,14 +236,16 @@ private:
         bool named = false;
     };
     struct Op {
-        enum class Kind : std::uint8_t { Create, Update, Free, FreeTarget, BuiltIn };
+        enum class Kind : std::uint8_t { Create, Update, Free, FreeTarget };
         Kind kind = Kind::Create;
         std::uint32_t id = 0u;
         Staged staged;
         PackName name;
         bool generated = false;
         bool authored = false;  // the record's levels drawn by hand: its cook's bit, or detail::authored_levels
-        // `trimmed`: a record's first level alone, its generated levels left out (a draw reads the first level only).
+        bool lava = false;      // and its image a picture of lava (detail::lava_picture)
+        // `trimmed`: a record's first level alone, its generated levels left out (the look reads the first level only:
+        // follow_made_levels).
         // `full_levels`: the levels the image has.
         bool trimmed = false;
         std::uint32_t full_levels = 1u;
@@ -232,7 +263,6 @@ private:
         PackName name;
         std::uint32_t pack_slot = TexturePacks::kNone;
         bool pack_waiting = false;
-        TextureReplacement built_in;
         // The frame a walk last named it, the bytes its own texture holds, and what the budget made of it: the top levels left
         // out of its own texture (`dropped`; own.width and own.height stay the game's), the levels and bytes it has whole.
         std::uint64_t named = 0u;
@@ -281,16 +311,18 @@ private:
     // `registered`: the image's source as registered, whose answer on levels drawn by hand stands (a restage judges nothing).
     bool stage_image(Op& op, const void* bytes, std::uint32_t size, std::uint32_t width, std::uint32_t height,
                      std::uint8_t format, std::uint32_t drop = 0u, const Source* registered = nullptr, bool defer = false);
-    // A BuiltIn op for `id` staged from `record` (checked, the store's copy); null: its painting goes.
-    void queue_built_in(std::uint32_t id, const NebulaTexture* record);
     void create_entry(Op& op);
     // `once`: the texture's levels are written once (a new id), so it may be a direct-write texture; an id that is updated
     // keeps a texture the GPU copies into.
     void make_own(Entry& entry, const Op& op, bool once);
     void update_entry(Op& op);
     void resize_entry(Op& op);
+    // Whether `entry`'s own texture holds the cook's levels otherwise than follow_made_levels last said. A reduced one
+    // holds what is below its top and is judged again when it comes back whole.
+    [[nodiscard]] bool made_levels_differ(const Entry& entry) const noexcept;
+    // An applied texture that differs (staged before the look changed): a later follow_made_levels comes to it.
+    void follow_again(std::uint32_t id, const Entry& entry) noexcept;
     void free_entry(std::uint32_t id);
-    void apply_built_in(Op& op);
     void dump_base_level(const Staged& staged, const PackName& name);
     void keep(ChunkRef chunk);
     void look_up(std::uint32_t id, Entry& entry);
@@ -307,11 +339,12 @@ private:
     std::uint32_t next_image_ = 1u, next_target_ = 1u;
     std::unordered_map<std::uint32_t, LinearImage> linear_images_;
     std::unordered_map<std::uint32_t, Source> sources_;
+    std::unordered_map<std::uint32_t, std::uint32_t> means_;  // mean_colour's answers, by id
     // register_image's stages that the load workers write, by id, until applied, freed or updated.
     std::unordered_map<std::uint32_t, std::shared_ptr<Pending>> pending_;
-    std::unordered_set<std::uint32_t> built_ins_;  // the ids shown with a painting (set_built_in)
-    std::atomic<std::uint32_t> built_ins_lost_{0u};  // the device restarts that dropped any
-    std::vector<ResizeRequest> resize_requests_;  // the budget's: staged by the next take_ops
+    std::vector<ResizeRequest> resize_requests_;  // the budget's and follow_made_levels': staged by the next take_ops
+    // follow_made_levels' last word, for the calling threads' staging.
+    std::atomic<bool> made_levels_{false};
     DeviceGate* gate_ = nullptr;
     ChunkRef arena_chunk_;
     std::uint64_t arena_used_ = 0u;
@@ -331,6 +364,11 @@ private:
     std::uint64_t restore_room_ = 0u;
     std::uint64_t restore_demand_ = 0u;  // bytes walks wanted whole this frame with no room: the next enforce_budget makes room
     std::uint64_t reduce_after_frame_ = 0u;
+    // follow_made_levels: what it was last told, the next id it looks at (past the last: none left), and whether the
+    // memory in use stood over 90 % of the budget at the last enforce_budget (no level is added then). (Render thread.)
+    bool made_wanted_ = false;
+    std::uint32_t follow_at_ = ~0u;
+    bool near_budget_ = false;
     // Out of video memory (make_own made a texture smaller than asked): nothing is made whole again before this frame, and
     // the next enforce_budget reduces what nothing names. The refusals since the start.
     std::uint64_t refused_until_frame_ = 0u;
@@ -369,6 +407,7 @@ private:
         gpu::TextureRef texture;
         std::uint32_t srv_index = ~0u;
         std::uint32_t width = 0u, height = 0u;
+        bool hdr10 = false;
         bool uploaded = false;
     };
     static constexpr unsigned kMovieRing = 4u;  // frames a plane's texture rests before it is written again

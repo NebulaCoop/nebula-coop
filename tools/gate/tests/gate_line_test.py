@@ -20,10 +20,10 @@ Table P, the PC's check is the pair against the kept base (package B13, part B; 
                                    limit: owed and one line in tool-faults.tsv; the base's side could not and the candidate's can: owed, the
                                    base moves to the candidate unjudged, the line saying which renderer's side ended how; a base side that
                                    refused for a store version: owed, a TOOL line, the base stays (never moved for a store difference)
-  pair_renderers                   d3d12 always; d3d11 and vulkan when the plan runs them
+  pair_renderers                   d3d12 and d3d12-rt always; d3d11 and vulkan when the plan runs them
   base_follows_the_move            judged: the base becomes the candidate and the old folder goes; owed: it stays; rebase: it moves; a plan
                                    without the check leaves it
-  anchor_part                      --also speed/anchor: all three renderers against the anchor; worse fails; not runnable: owed, replaced after
+  anchor_part                      --also speed/anchor: every run kind against the anchor; worse fails; not runnable: owed, replaced after
                                    the move with the last ratios in anchor-history.tsv; refused for a store version: owed, the anchor stays
 Where the checks sit (B14 part 3: the PC's last checks do not wait for the tablet):
   pc_measure_starts_beside_the_tablets_lane   tour/tablet-pc, then the pair, one at a time, start when the PC's own lanes and the Android build
@@ -312,6 +312,8 @@ class Gates:
 
     # --- a landing's run ----------------------------------------------------------------------------------------------
 
+    more = ()        # more of the command line
+
     def argv(self, tablet="T", also=(), extra=()):
         argv = ["--main", "--move", "--scope", "x", "--work", str(self.work), "--live", str(self.live), "--board", "", "--status", "",
                 "--build-root", str(self.build), "--paks", "", "--pak", "X", "--discs", str(self.t / "discs"), "--wait", "0",
@@ -320,7 +322,7 @@ class Gates:
             argv += ["--tablet", tablet]
         if also:
             argv += ["--also", ",".join(also)]
-        return argv + list(extra)
+        return argv + list(extra) + list(self.more)
 
     def plan(self, *paths):
         return scope.plan_for(list(paths), TABLE)
@@ -559,14 +561,15 @@ class Pair(unittest.TestCase):
         class G:
             def __init__(self, selected):
                 self.selected = selected
-        every = ["d3d12", "d3d11", "vulkan"]
+        every = ["d3d12", "d3d12-rt", "d3d11", "vulkan"]
         self.assertEqual(gate.pair_renderers(G(None)), every, "a full run")
-        self.assertEqual(gate.pair_renderers(G(set())), ["d3d12"], "d3d12 always")
-        self.assertEqual(gate.pair_renderers(G({"tour/d3d11", "engine/d3d12"})), ["d3d12", "d3d11"])
-        self.assertEqual(gate.pair_renderers(G({"engine/vulkan"})), ["d3d12", "vulkan"])
-        self.assertEqual(gate.pair_renderers(G({"start/vulkan", "pictures/tour/d3d11"})), ["d3d12"], "a start or a picture is no play")
+        self.assertEqual(gate.pair_renderers(G(set())), ["d3d12", "d3d12-rt"], "d3d12 always, without and with ray tracing")
+        self.assertEqual(gate.pair_renderers(G({"tour/d3d11", "engine/d3d12"})), ["d3d12", "d3d12-rt", "d3d11"])
+        self.assertEqual(gate.pair_renderers(G({"engine/vulkan"})), ["d3d12", "d3d12-rt", "vulkan"])
+        self.assertEqual(gate.pair_renderers(G({"start/vulkan", "pictures/tour/d3d11"})), ["d3d12", "d3d12-rt"], "a start or a picture is no play")
         # engine1 and tour1 run d3d12 only; engine3 and the group pictures the three
-        for paths, want in ((NATIVE, "d3d12"), (ENGINE_ONLY, "d3d12,d3d11,vulkan"), (("tests/replays/x.tsv",), "d3d12,d3d11,vulkan")):
+        every_run = "d3d12,d3d12-rt,d3d11,vulkan"
+        for paths, want in ((NATIVE, "d3d12,d3d12-rt"), (ENGINE_ONLY, every_run), (("tests/replays/x.tsv",), every_run)):
             g, w = self.go(plan=paths)
             runs = [c for c in w.runs() if c["run"] == "pair"][0]["args"]
             self.assertEqual(runs[runs.index("--runs") + 1], want, paths)
@@ -642,7 +645,7 @@ class Pair(unittest.TestCase):
         mine = [a for a in calls if a[a.index("--name") + 1] == "speed/anchor"][0]
         anchor = speedbase.read("anchor", w.speed)
         self.assertEqual((mine[mine.index("--runs") + 1], mine[mine.index("--base") + 1], mine[mine.index("--base-commit") + 1]),
-                         ("d3d12,d3d11,vulkan", str(anchor.bins), "a" * 40))
+                         ("d3d12,d3d12-rt,d3d11,vulkan", str(anchor.bins), "a" * 40))
         self.assertEqual(mine[mine.index("--work") + 1], str(g.work / "speed-anchor"))
         order = [r["check"] for r in g.results]
         self.assertLess(order.index("speed/anchor"), order.index(PC), "before the landing's own pair")
@@ -674,7 +677,8 @@ class Pair(unittest.TestCase):
         why = "the base side ended with exit 1: measure-pair d3d12 harness-error the game x.pak is of store version 37; this tree's is 40"
         said = []
         with Gates(self) as w:
-            w.measure({"pair": {"states": {r: "tool" for r in ("d3d12", "d3d11", "vulkan")}, "reasons": {r: why for r in ("d3d12", "d3d11", "vulkan")}},
+            w.measure({"pair": {"states": {r: "tool" for r in ("d3d12", "d3d12-rt", "d3d11", "vulkan")},
+                                "reasons": {r: why for r in ("d3d12", "d3d12-rt", "d3d11", "vulkan")}},
                        "pair-probe": {"ok": True}})
             g, args = w.land(w.plan(*ENGINE_ONLY), ["speed/anchor"])
             row = w.row(g, "speed/anchor")
@@ -700,19 +704,21 @@ class Pair(unittest.TestCase):
         last = json.loads((w.speed / speedbase.ANCHOR_LAST).read_text(encoding="utf-8"))
         self.assertEqual((last["anchor"], last["judged at"]), ("a" * 40, "c" * 40))
         self.assertEqual(last["ratios"]["d3d12"], {"cpu_work_ms": 1.01, "render_ms": 1.01})
-        self.assertEqual(set(last["ratios"]), {"d3d12", "d3d11", "vulkan"})
+        self.assertEqual(set(last["ratios"]), {"d3d12", "d3d12-rt", "d3d11", "vulkan"})
         self.assertEqual(speedbase.read("anchor", w.speed).commit, "a" * 40)
         self.assertIn("speed anchor aaaaaaaaa: the ratios of ccccccccc are kept", said)
         # the anchor can no longer run the route: owed, replaced by the candidate after the move, the history keeping the last ratios
         with Gates(self) as w2:
             speedbase.note_anchor_ratios({"d3d12": {"cpu_work_ms": 1.05}}, "a" * 40, "9" * 40, w2.speed)
-            w2.measure({"pair": {"states": {"d3d12": "tool", "d3d11": "tool", "vulkan": "tool"},
-                                 "reasons": {r: "the base side ended with exit 1" for r in ("d3d12", "d3d11", "vulkan")}}, "pair-probe": {"ok": True}})
+            w2.measure({"pair": {"states": {"d3d12": "tool", "d3d12-rt": "tool", "d3d11": "tool", "vulkan": "tool"},
+                                 "reasons": {r: "the base side ended with exit 1" for r in ("d3d12", "d3d12-rt", "d3d11", "vulkan")}},
+                        "pair-probe": {"ok": True}})
             g2, args = w2.land(w2.plan(*ENGINE_ONLY), ["speed/anchor"])
             row = w2.row(g2, "speed/anchor")
             self.assertEqual((row["state"], g2.speed["speed/anchor"]), ("owed", "rebase"), row["detail"])
             self.assertEqual(row["detail"], "the anchor %s cannot run this route any more (d3d11: the base side ended with exit 1; d3d12: the base "
-                                            "side ended with exit 1; vulkan: the base side ended with exit 1): the anchor moves to %s unjudged" % (
+                                            "side ended with exit 1; d3d12-rt: the base side ended with exit 1; vulkan: the base side ended "
+                                            "with exit 1): the anchor moves to %s unjudged" % (
                                                 "a" * 9, g2.commit[:9]))
             g2.args.pak, g2.bin = str(w2.pak), str(w2.bins)
             with contextlib.redirect_stdout(io.StringIO()):
@@ -920,10 +926,19 @@ class Where(unittest.TestCase):
         self.assertLess(order.index(PC), order.index("description/self"), "their rows come after the PC's lanes and the tail")
         self.assertEqual(w.row(g, "harness/self")["state"], "pass")
         self.assertEqual(w.row(g, "description/self")["state"], "pass")
-        # M-033: harness/self never beside a pace or speed measure: it starts after every other check of the run has ended.
+        # harness/self is the run's first check to begin, beside the build.
         own = w.span("harness/self")
-        self.assertGreaterEqual(own[0], max(e for n, b, e in w.times if n != "harness/self"), w.times)
-        self.assertGreaterEqual(own[0], w.span(gate.PACE_PC_CHECK)[1])
+        self.assertLess(own[0], min(b for n, b, e in w.times if n.startswith(("engine/", "tour/", "unit/"))), w.times)
+
+    def test_no_measure_begins_beside_harness_self(self):
+        # M-033 (the owner's order of 11-29): never beside a pace or speed measure, on the PC or the tablet, however long it takes.
+        g, w, _ = self.run_plan(WITH_TABLET + ("tools/gate/x.py",), slow={"harness/self": 4.0, "tour/d3d12": 0.1, "tablet/prepare": 0.1})
+        over = w.span("harness/self")[1]
+        self.assertLess(w.span("tour/d3d12")[0], over, "the lanes go on beside it")
+        for c in w.runs():
+            self.assertGreaterEqual(c["start"], over, c["run"])
+        self.assertGreaterEqual(w.span(gate.PACE_PC_CHECK)[0], over)
+        self.assertEqual([r["check"] for r in g.results].count("harness/self"), 1)
 
     def test_the_self_tests_are_a_lane_of_their_own_and_rust_stays_in_the_cpu_lane(self):
         with Gates(self) as w:
@@ -936,11 +951,12 @@ class Where(unittest.TestCase):
             self.assertEqual([n for n in seen if n in ("rust", "harness/self", "description/self")], ["rust"], seen)
             seen.clear()
             gate.cpu_lane(g, ("RMGE01",))()
-            self.assertEqual([n for n in seen if n in ("rust", "harness/self", "description/self")], ["rust", "harness/self", "description/self"])
+            self.assertEqual([n for n in seen if n in ("rust", "harness/self", "description/self")], ["rust", "description/self"],
+                             "harness/self is the run's first lane (harness_first), in no other")
             seen.clear()
             lane = gate.self_lane(g)
             lane()
-            self.assertEqual((seen, lane.part, lane.copies), (["harness/self", "description/self"], "self", 0))
+            self.assertEqual((seen, lane.part), (["description/self"], "self"))
             self.assertTrue(gate.PAIR_WAITS_FOR_SELF is False)
 
     def test_the_pair_waits_for_the_android_build(self):
@@ -964,7 +980,10 @@ class Where(unittest.TestCase):
         self.assertEqual(w.row(g, PC)["state"], "pass")
 
     def test_pc_measure_is_skipped_when_a_check_failed(self):
-        g, w, _ = self.run_plan(NATIVE, setup=lambda w: w.fail.add("tour/d3d12"))
+        def fails(w):
+            w.fail.add("tour/d3d12")
+            w.more = ("--all-failures",)
+        g, w, _ = self.run_plan(NATIVE, setup=fails)
         self.assertIsNone(w.row(g, PC), "no row")
         self.assertEqual([c["run"] for c in w.runs()], ["tablet"], "the PC's measure was not started; the tablet's ran in its lane before")
         self.assertEqual(g.verdict, "fail")
@@ -1049,7 +1068,7 @@ class Where(unittest.TestCase):
         by = {c["run"]: c["args"] for c in w.runs()}
         pc, tablet = by["pair"], by["tablet"]
         base = speedbase.read("base", w.speed)
-        for a, want in ((pc, [("--runs", "d3d12"), ("--pending", str(g.work / "measure-pc.tsv")), ("--work", str(g.work / "measure-pc")),
+        for a, want in ((pc, [("--runs", "d3d12,d3d12-rt"), ("--pending", str(g.work / "measure-pc.tsv")), ("--work", str(g.work / "measure-pc")),
                               ("--base", str(base.bins)), ("--cand", g.bin), ("--base-pak", str(base.pak)), ("--cand-pak", "X"),
                               ("--base-commit", "b" * 40), ("--cand-commit", g.commit), ("--name", PC)]),
                         (tablet, [("--runs", "tablet"), ("--device", "T"), ("--device-lock", str(w.t / "tablet.lock")),
@@ -1253,8 +1272,16 @@ class Also(unittest.TestCase):
         self.assertEqual(w.row(g, "tour-asan/d3d12")["state"], "pass")
 
     def test_the_sanitizer_build_runs_the_games_unit_tests_as_a_check_of_its_own(self):
-        # A unit test that fails on the sanitizer build is a fail of unit/game-asan alone; the tour is still played.
+        # A unit test that fails on the sanitizer build is a fail of unit/game-asan alone; the tour is still played when every failure is
+        # asked for, and else says that it was not run.
         g, w = self.run_also(["sanitizer/tour"], setup=lambda w: w.fail.add("unit/game-asan"))
+        self.assertEqual((w.row(g, "unit/game-asan")["state"], w.row(g, "tour-asan/d3d12")["state"], g.verdict), ("fail", "env", "fail"))
+        self.assertIn("not run: the run stops: unit/game-asan failed", w.row(g, "tour-asan/d3d12")["detail"])
+
+        def fails(w):
+            w.fail.add("unit/game-asan")
+            w.more = ("--all-failures",)
+        g, w = self.run_also(["sanitizer/tour"], setup=fails)
         self.assertEqual(w.row(g, "unit/game-asan")["state"], "fail")
         self.assertEqual(w.row(g, "build/windows-asan")["state"], "pass")
         self.assertEqual(w.row(g, "tour-asan/d3d12")["state"], "pass")
@@ -1272,7 +1299,7 @@ class Also(unittest.TestCase):
 
         def fake_run(command, log, **kw):
             calls.append([str(c) for c in command])
-            pathlib.Path(log).write_text("100% tests passed, 0 tests failed out of 12\n", encoding="utf-8")
+            pathlib.Path(log).write_text(gate.ctest_said(gate.tests_of("unit/game")), encoding="utf-8")
             return 0
         with Gates(self) as w, unittest.mock.patch.object(gate, "run", fake_run):
             args = gate.parser().parse_args(w.argv())

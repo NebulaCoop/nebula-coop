@@ -6,6 +6,7 @@
 // SDL_hidapi_ps4.c and SDL_hidapi_ps5.c (see docs/using-nebula/keyboard-and-controller-controls.md); this
 // file is an independent implementation.
 
+#include "galaxy/pad_battery.h"
 #include "galaxy/switch_controller.h"
 
 #include <array>
@@ -100,6 +101,9 @@ struct SensorClock {
                                  const ImuCal& cal, SensorClock& clock, switch_hid::DecodedState& out,
                                  const Capabilities& caps = {}) noexcept;
 
+// The battery a full input report names (pad_battery.h); unknown from a Bluetooth DualShock 4's short one.
+[[nodiscard]] PadBattery report_battery(Model model, Transport transport, std::span<const std::uint8_t> report) noexcept;
+
 // CRC-32 (reflected 0xEDB88320) of `seed` followed by `data`: the Bluetooth
 // report check. Input reports use seed 0xA1, output reports 0xA2.
 [[nodiscard]] std::uint32_t report_crc(std::uint8_t seed, std::span<const std::uint8_t> data) noexcept;
@@ -131,6 +135,18 @@ struct Effects {
 // `out` is too small). The caller writes the handle's full output length.
 std::size_t build_output_report(Model model, Transport transport, const Effects& effects,
                                 std::span<std::uint8_t> out) noexcept;
+
+// The same for a pad as it is (`caps`). Sony's own take each effect by its flag; a licensed DualShock 4 takes SDL's one
+// report whatever the link, the USB one with every flag set (SDL_hidapi_ps4.c), with a check at its end over Bluetooth:
+// `effects` names its motors and its light together.
+std::size_t build_pad_report(Model model, Transport transport, const Capabilities& caps, const Effects& effects,
+                             std::span<std::uint8_t> out) noexcept;
+
+// How a pad is connected. Windows names Bluetooth in the device's path (`bluetooth_path`); Sony's own pads also show it by
+// the length of the reports their handle reads (`input_bytes`, 0: unknown): 64 over USB, 78 or more over Bluetooth.
+[[nodiscard]] Transport transport_of(std::uint16_t vendor, bool bluetooth_path, std::size_t input_bytes) noexcept;
+// A report only a Bluetooth link carries: its id (0x11 to 0x19, 0x31) and its check right.
+[[nodiscard]] bool is_bluetooth_report(Model model, std::span<const std::uint8_t> report) noexcept;
 
 // Firmware version of a DualSense from feature report 0x20 (0 if unknown).
 [[nodiscard]] std::uint16_t dualsense_firmware(std::span<const std::uint8_t> feature) noexcept;

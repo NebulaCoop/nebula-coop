@@ -6,6 +6,7 @@
 #include "Game/System/NebulaFrameClock.hpp"
 #include "Game/Render/GameTexture.hpp"
 #include "Game/Render/IndexPatterns.hpp"
+#include "Game/Render/FrameList.hpp"
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/System/Arenas.hpp"
 #include "Game/System/NebulaArena.hpp"
@@ -136,6 +137,7 @@ void SiteMaterial::setColor(u32 at, u8 r, u8 g, u8 b, u8 a) {
 
 void TypedDraw::clearFields() {
     mNormalsScaled = false;
+    mReach = false;
     mJointsOf = nullptr;
     mJoints = nullptr;
     mFlags = 0;
@@ -376,7 +378,7 @@ u32 TypedDraw::block() {
         block.model = mJointsOf != nullptr ? mJointsOf->mGpuModel : 0;
         block.slot = Frame::objectSlot();
         block.generation = Frame::objectGeneration();
-        block.flags = static_cast< u32 >(mEye ? NEBULA_BLOCK_EYE_SPACE : 0);
+        block.flags = static_cast< u32 >((mEye ? NEBULA_BLOCK_EYE_SPACE : 0) | (mReach ? NEBULA_BLOCK_REACH : 0));
         block.camera = mEye ? static_cast< u32 >(NEBULA_NONE32) : mCamera;
         block.calc_mode = mEye ? 1 : 0;
         block.normals_from = NEBULA_NONE32;
@@ -709,7 +711,7 @@ void SiteMeshData::send() {
 }
 
 SiteStateData::SiteStateData()
-    : mId(0), mBeforeId(0), mMotionId(0), mStride(0), mVertices(nullptr), mVertexCount(0), mVertexRoom(0), mIndices(nullptr), mIndexCount(0), mIndexRoom(0),
+    : mId(0), mBeforeId(0), mMotionId(0), mChangedIn(0), mStride(0), mVertices(nullptr), mVertexCount(0), mVertexRoom(0), mIndices(nullptr), mIndexCount(0), mIndexRoom(0),
       mSentVertices(nullptr), mSentVertexBytes(0), mSentVertexRoom(0), mSentIndices(nullptr), mSentIndexCount(0), mSentIndexRoom(0) {
 }
 
@@ -791,6 +793,7 @@ void SiteStateData::send() {
     }
     mBeforeId = mId;
     mMotionId = mId;
+    mChangedIn = Frame::number();
     mId = 0;
     if (mIndexCount == 0) {
         mSentVertexBytes = 0;
@@ -826,7 +829,8 @@ void SiteStateData::drawData(TypedDraw& rDraw, const NebulaLayoutInput* pInputs,
         return;
     }
     const u32 count = indexCount < mSentIndexCount - firstIndex ? indexCount : mSentIndexCount - firstIndex;
-    const u32 motion = (flags & cStill) != 0u ? 0u : mMotionId;
+    // Drawn again in a later step without a new hand-over (a thing that stopped writing its shape), it has not moved.
+    const u32 motion = (flags & cStill) != 0u || mChangedIn != Frame::number() ? 0u : mMotionId;
     rDraw.drawSiteMesh(mId, count, mStride, pInputs, inputCount, NEBULA_ITEM_ONE_MATRIX | (flags & ~cStill), firstIndex, motion);
 }
 

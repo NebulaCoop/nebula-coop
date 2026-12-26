@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # The C++ library the Apple builds link: LLVM's libc++ and libc++abi as one static,
 # hermetic archive for one platform and architecture, built with the same clang that builds Nebula. The system's
@@ -67,6 +68,8 @@ ninja=${NINJA:-ninja}
     -DCMAKE_C_COMPILER_TARGET="$triple" \
     -DCMAKE_CXX_COMPILER_TARGET="$triple" \
     -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+    "-DCMAKE_C_FLAGS=-ffile-prefix-map=$src=llvm" \
+    "-DCMAKE_CXX_FLAGS=-ffile-prefix-map=$src=llvm" \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
     -DLLVM_INCLUDE_TESTS=OFF \

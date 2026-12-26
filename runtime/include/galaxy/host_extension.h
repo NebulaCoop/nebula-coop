@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The host's extensions (nebula_host_extension.h, --extension): attached at start, before any other thread, and asked at
 // fixed points. Without one each question is a load and a branch.
@@ -27,6 +28,10 @@ void frame(const NebulaExtensionFrame& frame) noexcept;
 
 // Game thread, at each sample: the controls the extensions hold, together. False when none gives controls.
 [[nodiscard]] bool controls(const NebulaExtensionFrame& frame, NebulaExtensionControls& controls) noexcept;
+// Game thread, at each sample: the controllers and the mouse the first extension that gives them gives. False when none.
+[[nodiscard]] bool devices(const NebulaExtensionFrame& frame, NebulaExtensionDevices& devices) noexcept;
+// Game thread: the motor of the controller `number` of `devices`.
+void pad_motor(std::uint32_t number, std::uint8_t strength) noexcept;
 // Game thread, at each sample: player 1's motor strength now, given to the extensions that take it when it changes.
 void motor(std::uint8_t strength) noexcept;
 
@@ -56,6 +61,8 @@ void ending(bool again) noexcept;
 // The extensions' latency of a read ahead (asset_read_async), in game steps (0: none).
 [[nodiscard]] std::uint32_t read_ahead_delay_steps() noexcept;
 [[nodiscard]] std::uint32_t save_write_delay_us() noexcept;
+// Whether the extensions make the game's file `name` unreadable (NebulaHostExtension.unreadable_files); any thread.
+[[nodiscard]] bool unreadable(const char* name) noexcept;
 // Nonzero: the worker threads an extension asks for, plus one (NebulaHostExtension.worker_threads).
 [[nodiscard]] std::uint32_t worker_threads() noexcept;
 // Nonzero: an extension asks for G5's switch on, every actor running (NebulaHostExtension.run_all).

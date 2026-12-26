@@ -19,6 +19,7 @@
 #include "Game/Util/PlacementUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
 #include "Game/Util/MathUtil.hpp"
+#include "Game/Util/MotionSignal.hpp"
 #include "Game/Util/MtxUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/PlayerUtil.hpp"
@@ -41,7 +42,6 @@ namespace {
     const f32 sPointIntervalLine = 100.0f;
     const f32 sDotPointCreateHigh = 0.998f;
     const f32 sDotPointCreateLow = 0.99f;
-    const f32 sFloatToShortShift = 32768.0f;
     const f32 sDefaultRadius = 500.0f;
     const f32 sDotUpdateAxis = 0.99f;
     const f32 sTexRateU0 = 0.05f;
@@ -55,6 +55,25 @@ namespace {
     const f32 sTexSpeedU1 = -0.0015f;
     const f32 sTexSpeedV1 = -0.005f;
     const f32 sTexSpeedV2 = -0.005f;
+    // 1024 repeats: below 2^10 a float holds a scroll to 2^-14 of a repeat (a sixteenth of a texel of a 1024 map), and a
+    // step of 0.001 keeps its rate within 3%.
+    const f32 cScrollBound = 1024.0f;
+    // T1/T2 (audit 01 2.5; audit 03 W3): a visual scroll or angle is a running sum, never wrapped, so the renderer's
+    // pictures between two game steps never sweep back across a repeat. It is kept within `bound`, a whole number of
+    // repeats chosen so the value stays exact to far under a texel (scrolls) or inside the range the shaders' sine and
+    // cosine are specified over (angles). Taking `bound` off is exact (Sterbenz: the value is within [bound, 2 bound])
+    // and shows the same texels and the same angle; `rRebased` is set on that step, so the owner can start a new motion
+    // life and the step is shown at its own value, never blended across the jump. No gameplay value reads these sums.
+    void advanceVisualSum(f32& rValue, f32 step, f32 bound, bool& rRebased) {
+        rValue += step;
+        if (rValue >= bound) {
+            rValue -= bound;
+            rRebased = true;
+        } else if (rValue <= -bound) {
+            rValue += bound;
+            rRebased = true;
+        }
+    }
     const f32 sIndirectScale = 0.2f;
     const f32 sClippingRadiusOffset = 100.0f;
     const f32 sDistanceToLow = 10000.0f;
@@ -126,7 +145,7 @@ void WaterRoadModelInfo::initPoints(WaterRoad* pRoad) {
     f32 loopInterval = MR::toRadian(360.0f / mNumLoopPoints);
 
     mPoints = new Vec3f[mNumPoints];
-    mNormals = new Vec3s[mNumPoints];
+    mNormals = new Vec3f[mNumPoints];
     mRailCoords = new f32[mNumPoints];
 
     MR::moveCoordToStartPos(pRoad);
@@ -155,7 +174,7 @@ void WaterRoadModelInfo::initPoints(WaterRoad* pRoad) {
             pos.scale(pRoad->mRadius);
             pos.add(MR::getRailPos(pRoad));
             mPoints[pointIdx].set(pos);
-            mNormals[pointIdx].set((s32)(side.x * ::sFloatToShortShift), (s32)(side.y * ::sFloatToShortShift), (s32)(side.z * ::sFloatToShortShift));
+            mNormals[pointIdx].set(side * 2.0f);  // the length the water's light is set for
             pointIdx++;
             loopRot.mult(side, side);
         }
@@ -183,14 +202,14 @@ void WaterRoadModelInfo::writeMesh(SiteMesh< T >& rMesh) {
     rMesh.init(2 * mNumLinePoints * mNumLoopPoints);
     const auto vertex = [this](u16 at, f32 s0, f32 t0, f32 s1, f32 t1, f32 s2, f32 t2) {
         const Vec3f& rPlace = mPoints[at];
-        const Vec3s& rNormal = mNormals[at];
+        const Vec3f& rNormal = mNormals[at];
         T out;
         out.x = rPlace.x;
         out.y = rPlace.y;
         out.z = rPlace.z;
-        out.nx = rNormal.x / 16384.0f;
-        out.ny = rNormal.y / 16384.0f;
-        out.nz = rNormal.z / 16384.0f;
+        out.nx = rNormal.x;
+        out.ny = rNormal.y;
+        out.nz = rNormal.z;
         out.s0 = s0;
         out.t0 = t0;
         out.s1 = s1;
@@ -295,12 +314,12 @@ void WaterRoadModelInfo::drawDirect(const WaterRoad* pRoad) const {
             const Vec3f& pointA = mPoints[calcPointIndex(lineIdx, loopIdx)];
             const Vec3f& pointB = mPoints[calcPointIndex(lineIdx, nextLoopIdx)];
 
-            const Vec3s& normA = mNormals[calcPointIndex(lineIdx, loopIdx)];
-            const Vec3s& normB = mNormals[calcPointIndex(lineIdx, nextLoopIdx)];
+            const Vec3f& normA = mNormals[calcPointIndex(lineIdx, loopIdx)];
+            const Vec3f& normB = mNormals[calcPointIndex(lineIdx, nextLoopIdx)];
 
-            *vtx++ = {pointA.x, pointA.y, pointA.z, normA.x / 16384.0f, normA.y / 16384.0f, normA.z / 16384.0f, texU0A, texV0, texU1A, texV1, texU2A, texV2};
+            *vtx++ = {pointA.x, pointA.y, pointA.z, normA.x, normA.y, normA.z, texU0A, texV0, texU1A, texV1, texU2A, texV2};
 
-            *vtx++ = {pointB.x, pointB.y, pointB.z, normB.x / 16384.0f, normB.y / 16384.0f, normB.z / 16384.0f, texU0B, texV0, texU1B, texV1, texU2B, texV2};
+            *vtx++ = {pointB.x, pointB.y, pointB.z, normB.x, normB.y, normB.z, texU0B, texV0, texU1B, texV1, texU2B, texV2};
         }
 
         if (pointNum < mNumLinePoints) {
@@ -315,31 +334,24 @@ void WaterRoadModelInfo::drawDirect(const WaterRoad* pRoad) const {
             const Vec3f& prevB = mPoints[calcPointIndex(pointNum - 1, nextLoopIdx)];
             const Vec3f& currB = mPoints[calcPointIndex(pointNum, nextLoopIdx)];
 
-            const Vec3s& prevNormA = mNormals[calcPointIndex(pointNum - 1, loopIdx)];
-            const Vec3s& currNormA = mNormals[currAIdx];
-            const Vec3s& prevNormB = mNormals[calcPointIndex(pointNum - 1, nextLoopIdx)];
-            const Vec3s& currNormB = mNormals[calcPointIndex(pointNum, nextLoopIdx)];
+            const Vec3f& prevNormA = mNormals[calcPointIndex(pointNum - 1, loopIdx)];
+            const Vec3f& currNormA = mNormals[currAIdx];
+            const Vec3f& prevNormB = mNormals[calcPointIndex(pointNum - 1, nextLoopIdx)];
+            const Vec3f& currNormB = mNormals[calcPointIndex(pointNum, nextLoopIdx)];
 
             Vec3f vA = prevA * (1.0f - t) + currA * t;
             Vec3f vB = prevB * (1.0f - t) + currB * t;
 
-            Vec3s nA;
-            nA.x = (s32)(prevNormA.x * (1.0f - t) + currNormA.x * t);
-            nA.y = (s32)(prevNormA.y * (1.0f - t) + currNormA.y * t);
-            nA.z = (s32)(prevNormA.z * (1.0f - t) + currNormA.z * t);
-
-            Vec3s nB;
-            nB.x = (s32)(prevNormB.x * (1.0f - t) + currNormB.x * t);
-            nB.y = (s32)(prevNormB.y * (1.0f - t) + currNormB.y * t);
-            nB.z = (s32)(prevNormB.z * (1.0f - t) + currNormB.z * t);
+            const Vec3f nA = prevNormA * (1.0f - t) + currNormA * t;
+            const Vec3f nB = prevNormB * (1.0f - t) + currNormB * t;
 
             f32 texV0 = MR::getRailCoord(pRoad) * ::sTexRateV0;
             f32 texV1 = MR::getRailCoord(pRoad) * ::sTexRateV1;
             f32 texV2 = MR::getRailCoord(pRoad) * ::sTexRateV2;
 
-            *vtx++ = {vA.x, vA.y, vA.z, nA.x / 16384.0f, nA.y / 16384.0f, nA.z / 16384.0f, texU0A, texV0, texU1A, texV1, texU2A, texV2};
+            *vtx++ = {vA.x, vA.y, vA.z, nA.x, nA.y, nA.z, texU0A, texV0, texU1A, texV1, texU2A, texV2};
 
-            *vtx++ = {vB.x, vB.y, vB.z, nB.x / 16384.0f, nB.y / 16384.0f, nB.z / 16384.0f, texU0B, texV0, texU1B, texV1, texU2B, texV2};
+            *vtx++ = {vB.x, vB.y, vB.z, nB.x, nB.y, nB.z, texU0B, texV0, texU1B, texV1, texU2B, texV2};
         }
 
         texU0A = texU0B;
@@ -621,12 +633,16 @@ void WaterRoad::movement() {
 
     LiveActor::movement();
 
-    mTexUV0.x = MR::repeat(mTexUV0.x + ::sTexSpeedU0, 0.0f, 1.0f);
-    mTexUV0.y = MR::repeat(mTexUV0.y + ::sTexSpeedV0, 0.0f, 1.0f);
-    mTexUV1.x = MR::repeat(mTexUV1.x + ::sTexSpeedU1, 0.0f, 1.0f);
-    mTexUV1.y = MR::repeat(mTexUV1.y + ::sTexSpeedV1, 0.0f, 1.0f);
-    mTexUV2.x = MR::repeat(mTexUV2.x + ::sTexSpeedU2, 0.0f, 1.0f);
-    mTexUV2.y = MR::repeat(mTexUV2.y + ::sTexSpeedV2, 0.0f, 1.0f);
+    bool rebased = false;
+    advanceVisualSum(mTexUV0.x, ::sTexSpeedU0, ::cScrollBound, rebased);
+    advanceVisualSum(mTexUV0.y, ::sTexSpeedV0, ::cScrollBound, rebased);
+    advanceVisualSum(mTexUV1.x, ::sTexSpeedU1, ::cScrollBound, rebased);
+    advanceVisualSum(mTexUV1.y, ::sTexSpeedV1, ::cScrollBound, rebased);
+    advanceVisualSum(mTexUV2.x, ::sTexSpeedU2, ::cScrollBound, rebased);
+    advanceVisualSum(mTexUV2.y, ::sTexSpeedV2, ::cScrollBound, rebased);
+    if (rebased) {
+        MotionSignal::newLife(this);
+    }
 
     MR::calcNearestRailPos(&mCamRailNearestPos, this, MR::getCamPos());
     MR::startSoundObjectLevel(mSoundObj, "SE_AT_LV_WATER_ROAD");

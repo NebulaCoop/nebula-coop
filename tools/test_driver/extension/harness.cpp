@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The proof harness's host half (harness.h; docs/modding/how-tos/testing-a-mod.md).
 //
@@ -21,14 +22,26 @@
 //   cond fact <key> <op> <within|-> <JSON>   the step above waits for this fact (its newest value) to hold
 //   cond log <regular expression>            ... or for a log line that matches (the rest of the line)
 //   timeout <frames>                         an `after` step's wait, from the frame the steps before it have all run
+//   step menu <ms> do <hex>        a step in the settings menu (runtime/include/galaxy/ui/menu_steps.h; hex of its UTF-8),
+//                                  asked once a game frame until it is done, after every step before it, for at most <ms>
+//                                  (1 to 10000) of wall time. It needs no frame 0: a menu that holds the game's start is
+//                                  answered by these (but the step that opens the menu, which the start would close).
+//                                  A timed step written after one waits until it is done
+//   step menu <ms> fact            the same wait for the cond fact lines below it
 // Actions: hold <BUTTON+BUTTON> <frames> | stick <x> <y> <frames> | shake <frames> | pointer <x> <y> <frames> |
-// key <name> | picture <name> | wait | end | game <line for the game half: call, read, stage>.
+// controller <number> plug <xbox|nintendo|playstation> | controller <number> unplug | controller <number> play
+// <BUTTON+BUTTON or -> <left x> <left y> <right x> <right y> <left trigger> <right trigger> <frames> | mouse plug |
+// mouse unplug | mouse play <x> <y> <LEFT+RIGHT or -> <frames> | key <name> | picture <name> | wait | end | game <line for the game half: call, read, stage>.
+//
+// A plan with a `controller` or `mouse` step plays its own controllers (1 to 4) and mouse in place of the machine's
+// (NebulaHostExtension.devices), none of them attached before its plug; player 2's motor is the fact input.motor2
+// {"controller", "strength"} at each change. A mouse stays where it last was.
 //
 // Facts go to <out>/facts.jsonl: {"frame": <test clock, -1 before frame 0>, "key": ..., "value": <JSON>}. Besides the
 // game half's and the mods' (a log line "[mod <id>] fact <key> <JSON>" is the fact "mod.<id>.<key>", the key
 // [a-z0-9_]+ and not `loaded`; another is harness.bad_fact): mod.<id>.loaded from
 // the host's mods lines; picture.<name> when a picture is kept; harness.clock {"game_frame"} when frame 0 is fixed;
-// harness.end {"frame"} at the end step; harness.stop {"verdict", "reason"} when setup or a step failed. The runner
+// menu.step {"step", "did", "ms"} as each menu step is done; harness.end {"frame"} at the end step; harness.stop {"verdict", "reason"} when setup or a step failed. The runner
 // decides every verdict from these files.
 #include "harness.h"
 #include "heap_callers.h"
@@ -57,6 +70,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <span>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -379,8 +393,8 @@ std::string json_string(std::string_view text) {
 
 // --- The plan ------------------------------------------------------------------------------------------------------
 
-enum class Action { Hold, Stick, Shake, Pointer, Look, Key, Text, Settings, SettingsRow, Picture, Wait, End, Game, TakeOut,
-                    Reload, Forget, Window, LoseDevice };
+enum class Action { Controller, Mouse, Hold, Stick, Shake, Pointer, Look, Key, Text, Settings, SettingsRow, Picture, Wait, End, Game, TakeOut,
+                    Reload, Forget, Window, LoseDevice, Menu, MenuFact };
 
 struct Cond {
     bool log = false;
@@ -402,6 +416,8 @@ struct Step {
     float x = 0.0f, y = 0.0f;
     std::uint32_t key = 0u;
     std::uint32_t width = 0u, height = 0u;  // window's
+    enum class Device { Plug, Unplug, Play } device = Device::Play;  // controller's and mouse's
+    NebulaExtensionPad pad{};                // controller's: its number and, with plug, its kind; with play, what is held
     std::int64_t frames = 0;
     std::vector<Cond> conds;
     std::int64_t timeout = 600;
@@ -413,6 +429,10 @@ struct Step {
     std::uint64_t writes_before = 0u;  // take_out: takeout.<id>'s writes when the step ran
     std::int64_t wait_from = 0;        // take_out: the frame the step ran
     std::optional<std::int64_t> armed;  // an after step: the frame its wait began
+    // A menu step: its longest wait, and when the steps before it were done.
+    std::chrono::milliseconds limit{0};
+    std::optional<std::chrono::steady_clock::time_point> menu_from;
+    [[nodiscard]] bool in_menu() const { return action == Action::Menu || action == Action::MenuFact; }
 };
 
 struct Input {
@@ -420,6 +440,14 @@ struct Input {
     std::uint32_t buttons;
     bool shake, stick, pointer, look;
     float x, y;
+};
+
+// What a controller or the mouse (number 0) holds for its frames.
+struct Played {
+    std::int64_t start, frames;
+    NebulaExtensionPad pad;
+    float x, y;
+    std::uint32_t mouse_buttons;
 };
 
 struct Picture {
@@ -445,6 +473,8 @@ struct State {
     std::uint32_t paths_new = 0u;                     // the groups it puts on the new path (RenderPath::Group bits)
     bool title_seen = false;
     bool setup_finished = false;  // "setup done" answered
+    // Since when the menu has been up before frame 0 with no step left to answer it.
+    std::optional<std::chrono::steady_clock::time_point> held_from;
     std::string out;
     std::ofstream facts;
     std::vector<std::string> setup;
@@ -459,6 +489,12 @@ struct State {
     std::size_t given_step = 0u;         // its step, 0 for setup or a frame line
     bool given_frame_line = false;
     std::vector<Input> inputs;
+    // The plan's own controllers (in the order they were plugged in) and mouse, and what they hold.
+    bool plays_devices = false;
+    std::vector<NebulaExtensionPad> pads;
+    bool mouse = false;
+    float mouse_x = 0.0f, mouse_y = 0.0f;
+    std::vector<Played> played;
     std::deque<Picture> pictures;
     std::string picture_file;
     std::map<std::string, std::string> latest;  // each fact's newest value, as JSON text
@@ -467,6 +503,7 @@ struct State {
     // The log lines since a step last ran (cleared there, kept to 4096): an after step armed later matches its log
     // conditions against them, so a line its step before wrote (a take-out's mod saying it went) is not missed.
     std::deque<std::string> since_step;
+    std::size_t log_lines = 0u;  // every line since_step was given
     std::vector<std::regex*> log_watch;
     bool finished = false;
     // The end step's frame while a picture it follows is still to be taken by a present (picture_path ends the run).
@@ -478,6 +515,19 @@ struct State {
 
 std::recursive_mutex g_lock;
 LumaHarness g_service{};
+
+// The host asked for something by a thread that holds g_lock (frame), which gives it up for the call and has it back
+// after. The host may wait there for another of its threads (a key, a window's size: 2 s at most) or take a lock of its
+// own (the settings menu's), while that other thread, or the one that holds that lock, writes a log line, which waits for
+// g_lock (log_line): each waited for the other, for 2 s or for good (consent/6402b-escape, 12-20).
+template <class Call>
+auto ask_host(Call&& call) {
+    struct GivenUp {
+        GivenUp() { g_lock.unlock(); }
+        ~GivenUp() { g_lock.lock(); }
+    } given_up;
+    return call();
+}
 
 std::int64_t test_frame() {
     return g.base ? static_cast<std::int64_t>(g.game_frame) - static_cast<std::int64_t>(*g.base) : -1;
@@ -577,17 +627,65 @@ std::uint32_t button(const std::string& name) {
     return 0u;
 }
 
+// A controller's buttons by place, "A+B" style; a mouse's by side. `-`: none. False: a name that is none of them.
+bool held_buttons(const std::string& names, bool mouse, std::uint32_t& buttons) {
+    static constexpr std::pair<std::string_view, std::uint32_t> kPad[] = {
+        {"UP", NEBULA_EXT_PAD_UP},       {"DOWN", NEBULA_EXT_PAD_DOWN},   {"LEFT", NEBULA_EXT_PAD_LEFT},
+        {"RIGHT", NEBULA_EXT_PAD_RIGHT}, {"START", NEBULA_EXT_PAD_START}, {"BACK", NEBULA_EXT_PAD_BACK},
+        {"LS", NEBULA_EXT_PAD_LEFT_STICK}, {"RS", NEBULA_EXT_PAD_RIGHT_STICK},
+        {"LB", NEBULA_EXT_PAD_LEFT_SHOULDER}, {"RB", NEBULA_EXT_PAD_RIGHT_SHOULDER}, {"HOME", NEBULA_EXT_PAD_HOME},
+        {"SOUTH", NEBULA_EXT_PAD_SOUTH}, {"EAST", NEBULA_EXT_PAD_EAST},   {"WEST", NEBULA_EXT_PAD_WEST},
+        {"NORTH", NEBULA_EXT_PAD_NORTH}};
+    static constexpr std::pair<std::string_view, std::uint32_t> kMouse[] = {{"LEFT", 1u}, {"RIGHT", 2u}, {"MIDDLE", 4u}};
+    buttons = 0u;
+    if (names == "-") {
+        return true;
+    }
+    std::stringstream in(names);
+    std::string name;
+    while (std::getline(in, name, '+')) {
+        const std::span<const std::pair<std::string_view, std::uint32_t>> known =
+            mouse ? std::span<const std::pair<std::string_view, std::uint32_t>>(kMouse) : kPad;
+        const auto found = std::find_if(known.begin(), known.end(), [&](const auto& entry) { return entry.first == name; });
+        if (found == known.end()) {
+            return false;
+        }
+        buttons |= found->second;
+    }
+    return buttons != 0u;
+}
+
 std::uint32_t menu_key(const std::string& name) {
     static constexpr std::pair<std::string_view, std::uint32_t> kKeys[] = {
         {"up", NEBULA_EXT_KEY_UP},       {"down", NEBULA_EXT_KEY_DOWN},   {"left", NEBULA_EXT_KEY_LEFT},
         {"right", NEBULA_EXT_KEY_RIGHT}, {"enter", NEBULA_EXT_KEY_ENTER}, {"esc", NEBULA_EXT_KEY_ESCAPE},
-        {"tab", NEBULA_EXT_KEY_TAB},     {"space", NEBULA_EXT_KEY_SPACE}, {"backspace", NEBULA_EXT_KEY_BACKSPACE}};
+        {"tab", NEBULA_EXT_KEY_TAB},     {"space", NEBULA_EXT_KEY_SPACE}, {"backspace", NEBULA_EXT_KEY_BACKSPACE},
+        {"home", NEBULA_EXT_KEY_HOME}};
     for (const auto& [n, key] : kKeys) {
         if (n == name) {
             return key;
         }
     }
     return 0u;
+}
+
+// A step in the settings menu: the longest a plan may let one wait, and how long an open menu may hold the game's start
+// with no step to answer it.
+constexpr std::int64_t kMenuLimitMs = 10000;
+
+// The hex of non-empty UTF-8 without a NUL, as the runner writes text (a line splits at spaces).
+bool from_hex(const std::string& hex, std::string& text) {
+    const auto nibble = [](char c) -> int {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+    };
+    text.clear();
+    bool good = !hex.empty() && hex.size() % 2u == 0u;
+    for (std::size_t i = 0; good && i < hex.size(); i += 2u) {
+        const int hi = nibble(hex[i]), lo = nibble(hex[i + 1u]);
+        good = hi >= 0 && lo >= 0 && (hi != 0 || lo != 0);
+        text.push_back(static_cast<char>(hi * 16 + lo));
+    }
+    return good;
 }
 
 // One line of the plan into the state; false and why when it is not a line this host half reads.
@@ -682,6 +780,25 @@ bool read_line(const std::string& line, std::string& why) {
         g.setup.push_back(line);
         return true;
     }
+    if (w[0] == "step" && w.size() >= 4u && w[1] == "menu") {
+        Step s;
+        s.number = g.steps.size() + 1u;
+        if (!number(w[2], value) || value < 1.0 || value > static_cast<double>(kMenuLimitMs) || value != std::floor(value)) {
+            why = "step " + std::to_string(s.number) + ": a menu step waits 1 to " + std::to_string(kMenuLimitMs) + " ms";
+            return false;
+        }
+        s.limit = std::chrono::milliseconds(static_cast<std::int64_t>(value));
+        if (w[3] == "do" && w.size() == 5u && from_hex(w[4], s.text)) {
+            s.action = Action::Menu;
+        } else if (w[3] == "fact" && w.size() == 4u) {
+            s.action = Action::MenuFact;
+        } else {
+            why = "step " + std::to_string(s.number) + ": a menu step is `menu <ms> do <hex>` or `menu <ms> fact`";
+            return false;
+        }
+        g.steps.push_back(std::move(s));
+        return true;
+    }
     if (w[0] == "step" && w.size() >= 3u) {
         Step s;
         s.number = g.steps.size() + 1u;
@@ -722,6 +839,52 @@ bool read_line(const std::string& line, std::string& why) {
             s.x = static_cast<float>(x);
             s.y = static_cast<float>(y);
             s.frames = frames_at(2u);
+        } else if (a == "controller" && args.size() >= 2u && number(args[0], value) && value >= 1.0 && value <= 4.0 &&
+                   value == std::floor(value)) {
+            s.action = Action::Controller;
+            s.pad.number = static_cast<std::uint32_t>(value);
+            float* const axes[] = {&s.pad.left_x, &s.pad.left_y, &s.pad.right_x, &s.pad.right_y, &s.pad.left_trigger,
+                                   &s.pad.right_trigger};
+            bool good = false;
+            if (args[1] == "plug" && args.size() == 3u) {
+                s.device = Step::Device::Plug;
+                good = args[2] == "xbox" || args[2] == "nintendo" || args[2] == "playstation";
+                s.pad.kind = args[2] == "nintendo" ? NEBULA_EXT_PAD_NINTENDO
+                             : args[2] == "playstation" ? NEBULA_EXT_PAD_PLAYSTATION : NEBULA_EXT_PAD_XBOX;
+            } else if (args[1] == "unplug" && args.size() == 2u) {
+                s.device = Step::Device::Unplug;
+                good = true;
+            } else if (args[1] == "play" && args.size() == 10u) {
+                good = held_buttons(args[2], false, s.pad.buttons);
+                for (std::size_t i = 0; i < 6u && good; ++i) {
+                    good = number(args[3u + i], value) && value >= (i < 4u ? -1.0 : 0.0) && value <= 1.0;
+                    *axes[i] = static_cast<float>(value);
+                }
+                s.frames = frames_at(9u);
+                good = good && s.frames != 0;
+            }
+            if (!good) {
+                why = "step " + std::to_string(s.number) + ": not a controller step: " + s.text;
+                return false;
+            }
+            g.plays_devices = true;
+        } else if (a == "mouse" && !args.empty()) {
+            s.action = Action::Mouse;
+            bool good = args.size() == 1u && (args[0] == "plug" || args[0] == "unplug");
+            s.device = args[0] == "plug" ? Step::Device::Plug : args[0] == "unplug" ? Step::Device::Unplug : Step::Device::Play;
+            double y = 0.0;
+            if (args.size() == 5u && args[0] == "play") {
+                good = number(args[1], value) && number(args[2], y) && held_buttons(args[3], true, s.key);
+                s.x = static_cast<float>(value);
+                s.y = static_cast<float>(y);
+                s.frames = frames_at(4u);
+                good = good && s.frames != 0;
+            }
+            if (!good) {
+                why = "step " + std::to_string(s.number) + ": not a mouse step: " + s.text;
+                return false;
+            }
+            g.plays_devices = true;
         } else if (a == "shake" && args.size() == 1u) {
             s.action = Action::Shake;
             s.frames = frames_at(0u);
@@ -735,17 +898,7 @@ bool read_line(const std::string& line, std::string& why) {
         } else if ((a == "text" || a == "settings_row") && args.size() == 1u) {
             // The runner writes the text (a settings row's label) as hex of its UTF-8 (a line splits at spaces).
             s.action = a == "text" ? Action::Text : Action::SettingsRow;
-            s.text.clear();
-            const std::string& hex = args[0];
-            const auto nibble = [](char c) -> int {
-                return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-            };
-            bool good = !hex.empty() && hex.size() % 2u == 0u;
-            for (std::size_t i = 0; good && i < hex.size(); i += 2u) {
-                const int hi = nibble(hex[i]), lo = nibble(hex[i + 1u]);
-                good = hi >= 0 && lo >= 0 && (hi != 0 || lo != 0);
-                s.text.push_back(static_cast<char>(hi * 16 + lo));
-            }
+            const bool good = from_hex(args[0], s.text);
             if (!good) {
                 why = "step " + std::to_string(s.number) + ": " + a + " takes the hex of non-empty UTF-8";
                 return false;
@@ -808,8 +961,12 @@ bool read_line(const std::string& line, std::string& why) {
         g.steps.push_back(std::move(s));
         return true;
     }
-    if ((w[0] == "cond" || w[0] == "timeout") && !g.steps.empty() && !g.steps.back().at) {
+    if ((w[0] == "cond" || w[0] == "timeout") && !g.steps.empty() && !g.steps.back().at && g.steps.back().action != Action::Menu) {
         Step& s = g.steps.back();
+        if (s.action == Action::MenuFact && (w[0] == "timeout" || w.size() < 2u || w[1] != "fact")) {
+            why = "step " + std::to_string(s.number) + ": a menu step waits for facts, for its own time";
+            return false;
+        }
         if (w[0] == "timeout") {
             if (w.size() != 2u || !number(w[1], value) || value < 1.0 || value != std::floor(value)) {
                 why = "step " + std::to_string(s.number) + ": timeout is a whole number of frames";
@@ -956,6 +1113,38 @@ void run_step(Step& s, std::int64_t now) {
     g.since_step.clear();
     switch (s.action) {
     case Action::Hold: g.inputs.push_back({now, s.frames, s.buttons, false, false, false, false, 0.0f, 0.0f}); break;
+    case Action::Controller: {
+        // Plugged in by number, the newest last; a number already in is plugged in again, as its newest.
+        const auto there = std::find_if(g.pads.begin(), g.pads.end(), [&](const NebulaExtensionPad& p) { return p.number == s.pad.number; });
+        if (s.device == Step::Device::Play) {
+            if (there == g.pads.end()) {
+                finish("harness-error", "step " + std::to_string(s.number) + ": controller " + std::to_string(s.pad.number) + " is not plugged in");
+                return;
+            }
+            g.played.push_back({now, s.frames, s.pad, 0.0f, 0.0f, 0u});
+            break;
+        }
+        if (there != g.pads.end()) {
+            g.pads.erase(there);
+        }
+        std::erase_if(g.played, [&](const Played& p) { return p.pad.number == s.pad.number; });
+        if (s.device == Step::Device::Plug) {
+            g.pads.push_back(s.pad);
+        }
+        break;
+    }
+    case Action::Mouse:
+        if (s.device == Step::Device::Play) {
+            if (!g.mouse) {
+                finish("harness-error", "step " + std::to_string(s.number) + ": no mouse is plugged in");
+                return;
+            }
+            g.played.push_back({now, s.frames, {}, s.x * 2.0f - 1.0f, s.y * 2.0f - 1.0f, s.key});
+            break;
+        }
+        g.mouse = s.device == Step::Device::Plug;
+        std::erase_if(g.played, [](const Played& p) { return p.pad.number == 0u; });
+        break;
     case Action::Shake: g.inputs.push_back({now, s.frames, 0u, true, false, false, false, 0.0f, 0.0f}); break;
     case Action::Stick: g.inputs.push_back({now, s.frames, 0u, false, true, false, false, s.x, s.y}); break;
     // The plan's pointer is in 0..1 of the screen; the host's in -1..1.
@@ -967,21 +1156,21 @@ void run_step(Step& s, std::int64_t now) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host takes no menu keys");
             return;
         }
-        g.host->menu_key(g.host->host, s.key);
+        ask_host([&] { g.host->menu_key(g.host->host, s.key); });
         break;
     case Action::Window:
         if (g.host == nullptr || g.host->resize_window == nullptr) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host cannot size its window");
             return;
         }
-        g.host->resize_window(g.host->host, s.width, s.height);
+        ask_host([&] { g.host->resize_window(g.host->host, s.width, s.height); });
         break;
     case Action::LoseDevice:
         if (g.host == nullptr || g.host->lose_gpu_device == nullptr) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host cannot lose its graphics device");
             return;
         }
-        g.host->lose_gpu_device(g.host->host);
+        ask_host([&] { g.host->lose_gpu_device(g.host->host); });
         break;
     case Action::Text:
         if (g.host == nullptr || g.host->size < offsetof(NebulaHostForExtension, type_text) + sizeof(g.host->type_text) ||
@@ -989,7 +1178,7 @@ void run_step(Step& s, std::int64_t now) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host has no text entry");
             return;
         }
-        g.host->type_text(g.host->host, s.text.c_str());
+        ask_host([&] { g.host->type_text(g.host->host, s.text.c_str()); });
         break;
     case Action::Settings:
         if (g.host == nullptr || g.host->size < offsetof(NebulaHostForExtension, open_settings) + sizeof(g.host->open_settings) ||
@@ -997,7 +1186,7 @@ void run_step(Step& s, std::int64_t now) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host cannot open its Settings");
             return;
         }
-        g.host->open_settings(g.host->host, s.key);
+        ask_host([&] { g.host->open_settings(g.host->host, s.key); });
         break;
     case Action::SettingsRow:
         if (g.host == nullptr ||
@@ -1006,12 +1195,14 @@ void run_step(Step& s, std::int64_t now) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host cannot choose a Settings row");
             return;
         }
-        if (g.host->choose_settings_row(g.host->host, s.text.c_str()) == 0u) {
+        if (ask_host([&] { return g.host->choose_settings_row(g.host->host, s.text.c_str()); }) == 0u) {
             finish("fail", "step " + std::to_string(s.number) + ": the open Settings page has no row " + s.text);
             return;
         }
         break;
     case Action::Picture: g.pictures.push_back({g.game_frame, s.text}); break;
+    case Action::Menu:
+    case Action::MenuFact: return;  // run_menu_step's
     case Action::Wait: break;
     case Action::End:
         // A picture asked before the end and not yet taken (the render thread draws behind the game) is the run's
@@ -1034,7 +1225,7 @@ void run_step(Step& s, std::int64_t now) {
         }
         const auto seen = g.writes.find("takeout." + s.mod);
         s.writes_before = seen != g.writes.end() ? seen->second : 0u;
-        g.host->take_out_mod(g.host->host, s.mod.c_str());
+        ask_host([&] { g.host->take_out_mod(g.host->host, s.mod.c_str()); });
         if (s.wait_fact) {
             s.waiting = true;
             s.wait_from = now;
@@ -1050,7 +1241,7 @@ void run_step(Step& s, std::int64_t now) {
         }
         const auto seen = g.writes.find("reload." + s.mod);
         s.writes_before = seen != g.writes.end() ? seen->second : 0u;
-        g.host->reload_mod(g.host->host, s.mod.c_str());
+        ask_host([&] { g.host->reload_mod(g.host->host, s.mod.c_str()); });
         if (s.wait_fact) {
             s.waiting = true;
             s.wait_from = now;
@@ -1064,7 +1255,7 @@ void run_step(Step& s, std::int64_t now) {
             finish("harness-error", "step " + std::to_string(s.number) + ": this host cannot forget a mod");
             return;
         }
-        g.host->forget_mod(g.host->host, s.mod.c_str());
+        ask_host([&] { g.host->forget_mod(g.host->host, s.mod.c_str()); });
         break;
     }
     s.done = true;
@@ -1244,8 +1435,8 @@ bool start(const NebulaHostForExtension* host, const std::string& plan, void (*l
         if (g.bare && s.action == Action::Game) {
             why = "a bare plan has a game step";
         }
-        if (!s.at && s.conds.empty()) {
-            why = "step " + std::to_string(s.number) + " is an after step with no cond";
+        if (!s.at && s.conds.empty() && s.action != Action::Menu) {
+            why = "step " + std::to_string(s.number) + (s.in_menu() ? " waits for no fact" : " is an after step with no cond");
         }
     }
     if (why.empty() && ends != 1u) {
@@ -1328,6 +1519,75 @@ static void sample_memory() {
     }
 }
 
+// What the menu shows, for a reason; asks the host for nothing else.
+static std::string menu_shown(const char* step = "shown", std::uint32_t* result = nullptr) {
+    if (g.host == nullptr || g.host->size < offsetof(NebulaHostForExtension, menu_step) + sizeof(g.host->menu_step) ||
+        g.host->menu_step == nullptr) {
+        if (result != nullptr) *result = 2u;
+        return "this host takes no steps in its settings menu";
+    }
+    std::vector<char> shown(8192u, '\0');
+    const std::uint32_t done =
+        ask_host([&] { return g.host->menu_step(g.host->host, step, shown.data(), static_cast<std::uint32_t>(shown.size())); });
+    if (result != nullptr) *result = done;
+    return shown.data();
+}
+
+// A menu step asked for this frame: done, or its time is up and the run ends there with what the menu shows.
+static void run_menu_step(Step& s) {
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (!s.menu_from) s.menu_from = now;
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - *s.menu_from);
+    std::string did, shown;
+    bool done = false;
+    const std::size_t lines_before = g.log_lines;
+    if (s.action == Action::Menu) {
+        did = s.text;
+        std::replace(did.begin(), did.end(), '\t', ' ');
+        std::uint32_t result = 0u;
+        shown = menu_shown(s.text.c_str(), &result);
+        if (result == 2u) {
+            finish("harness-error", "step " + std::to_string(s.number) + ": " + shown);
+            return;
+        }
+        done = result == 1u;
+    } else {
+        for (const Cond& c : s.conds) did += (did.empty() ? "" : "; ") + c.source;
+        done = std::all_of(s.conds.begin(), s.conds.end(), [](const Cond& c) { return holds(c); });
+        if (!done) shown = menu_shown();
+    }
+    if (g.finished) {
+        return;  // ended by another thread while the host was asked
+    }
+    if (done) {
+        s.done = true;
+        // The lines written while the host did it are the next step's to wait for.
+        const std::size_t newer = std::min(g.log_lines - lines_before, g.since_step.size());
+        g.since_step.erase(g.since_step.begin(), g.since_step.end() - static_cast<std::ptrdiff_t>(newer));
+        write_fact("menu.step", "{\"step\":" + std::to_string(s.number) + ",\"did\":" + json_string(did) + ",\"ms\":" +
+                                    std::to_string(waited.count()) + "}");
+    } else if (waited >= s.limit) {
+        finish("fail", "step " + std::to_string(s.number) + " (" + did + ") was not done in " + std::to_string(s.limit.count()) +
+                           " ms: " + shown);
+    }
+}
+
+// Frame 0 waits for the title screen, and the start waits under an open menu for the player's answer. With no step left
+// to give it, the run would stand there until its limit: it ends after 10 s and says what the menu shows.
+static void watch_held_start() {
+    const bool open = g.host != nullptr && g.host->menu_open != nullptr &&
+                      ask_host([&] { return g.host->menu_open(g.host->host); }) != NEBULA_EXT_MENU_NONE;
+    if (!open || g.title_seen) {
+        g.held_from.reset();
+        return;
+    }
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (!g.held_from) g.held_from = now;
+    if (now - *g.held_from >= std::chrono::milliseconds(kMenuLimitMs)) {
+        finish("fail", "the settings menu has held the game's start for 10 s and no menu step answers it: " + menu_shown());
+    }
+}
+
 void frame(std::uint64_t game_frames) {
     std::lock_guard<std::recursive_mutex> hold(g_lock);
     if (!g.on || g.finished) {
@@ -1338,15 +1598,34 @@ void frame(std::uint64_t game_frames) {
         set_base(game_frames);
     }
     if (!g.base) {
+        // Only the menu's steps run here, those the plan begins with. One that opens the menu waits for frame 0: the game
+        // closes a menu asked for while it starts.
+        const auto next = std::find_if(g.steps.begin(), g.steps.end(), [](const Step& s) { return !s.done; });
+        if (next != g.steps.end() && next->in_menu() && next->text.rfind("menu\t", 0u) != 0u) {
+            g.held_from.reset();
+            run_menu_step(*next);
+        } else {
+            watch_held_start();
+        }
         return;
     }
     const std::int64_t now = test_frame();
     sample_memory();
     bool before_done = true;      // every step written before this one has run
     bool game_waiting = false;    // a game step written before this one is not answered yet
+    bool menu_waiting = false;    // a menu step written before this one is not done yet
     for (Step& s : g.steps) {
         if (g.finished) {
             return;
+        }
+        if (s.in_menu()) {
+            // One a frame: the game draws what a step changed before the next one looks at it.
+            if (!s.done) {
+                if (before_done) run_menu_step(s);
+                menu_waiting = true;
+            }
+            before_done = before_done && s.done && !menu_waiting;
+            continue;
         }
         if (s.waiting && (s.action == Action::TakeOut || s.action == Action::Reload)) {
             // G-RL4: the next step runs once the mod's library is closed (takeout.<id> written), or its reload ended
@@ -1367,7 +1646,7 @@ void frame(std::uint64_t game_frames) {
             if (s.at) {
                 // A take-out waits for the game steps written before it: the mod does what they ask before it goes,
                 // and is out before the next frame's events (reload.md 2; 2114, 2234 at one frame).
-                if (*s.at <= now && ((s.action != Action::TakeOut && s.action != Action::Reload) || !game_waiting)) {
+                if (*s.at <= now && !menu_waiting && ((s.action != Action::TakeOut && s.action != Action::Reload) || !game_waiting)) {
                     run_step(s, now);
                 }
             } else if (before_done) {
@@ -1447,6 +1726,56 @@ void controls(std::uint64_t game_frames, NebulaExtensionControls* out) {
     }
 }
 
+std::uint32_t devices(std::uint64_t game_frames, NebulaExtensionDevices* out) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (!g.on || !g.plays_devices || out == nullptr) {
+        return 0u;
+    }
+    *out = {};
+    out->has_mouse = g.mouse ? 1u : 0u;
+    for (const NebulaExtensionPad& pad : g.pads) {
+        if (out->pad_count < 4u) {
+            out->pads[out->pad_count++] = pad;
+        }
+    }
+    const std::int64_t now = g.base ? static_cast<std::int64_t>(game_frames) - static_cast<std::int64_t>(*g.base) : -1;
+    const auto further = [](float a, float b) { return std::fabs(b) > std::fabs(a) ? b : a; };
+    for (const Played& p : g.played) {
+        if (now < p.start || now - p.start >= p.frames) {
+            continue;
+        }
+        if (p.pad.number == 0u) {
+            g.mouse_x = p.x;
+            g.mouse_y = p.y;
+            out->mouse_buttons |= p.mouse_buttons;
+            continue;
+        }
+        for (std::uint32_t i = 0; i < out->pad_count; ++i) {
+            NebulaExtensionPad& pad = out->pads[i];
+            if (pad.number != p.pad.number) {
+                continue;
+            }
+            pad.buttons |= p.pad.buttons;
+            pad.left_x = further(pad.left_x, p.pad.left_x);
+            pad.left_y = further(pad.left_y, p.pad.left_y);
+            pad.right_x = further(pad.right_x, p.pad.right_x);
+            pad.right_y = further(pad.right_y, p.pad.right_y);
+            pad.left_trigger = further(pad.left_trigger, p.pad.left_trigger);
+            pad.right_trigger = further(pad.right_trigger, p.pad.right_trigger);
+        }
+    }
+    out->mouse_x = g.mouse_x;
+    out->mouse_y = g.mouse_y;
+    return 1u;
+}
+
+void pad_motor(std::uint32_t controller, std::uint8_t strength) {
+    std::lock_guard<std::recursive_mutex> hold(g_lock);
+    if (g.on && !g.finished) {
+        write_fact("input.motor2", "{\"controller\":" + std::to_string(controller) + ",\"strength\":" + std::to_string(strength) + "}");
+    }
+}
+
 std::uint32_t render_paths(std::uint64_t, std::uint32_t* new_groups) {
     std::lock_guard<std::recursive_mutex> hold(g_lock);
     *new_groups = g.on ? g.paths_new : 0u;
@@ -1486,6 +1815,7 @@ void log_line(const char* tag, const char* line) {
     const std::string text = std::string(tag) + " " + line;
     g.last_log = text;
     g.since_step.push_back(text);
+    ++g.log_lines;
     if (g.since_step.size() > 4096u) {
         g.since_step.pop_front();
     }

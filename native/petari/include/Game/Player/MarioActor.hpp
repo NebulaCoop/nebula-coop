@@ -45,7 +45,30 @@ class XanimeResourceTable;
 class XjointTransform;
 struct StateListHolder;
 struct ResTIMG;
-struct SmokeEffectEntry;
+
+// The camera as this player last saw it (updateCameraInfo).
+struct GameCameraSeen {
+    bool modView;    // the last update read a mod's view (the game's own camera from luma::draw::view::gameCamera)
+    bool statedCut;  // the last update saw a cut draw.view said
+    u32 cuts;        // draw.view's cuts seen
+    Vec3f zdir;      // the game's own camera at the last two updates
+    Vec3f prevZdir;
+    Vec3f pos;
+};
+
+// A common effect as this player plays it (MarioEffect.cpp's table holds what is the same for all).
+struct SmokeEffectState {
+    MultiEmitter* mEmitter;
+    u16 mInterval;
+    u16 mTimer;  // frames left of a timed one
+    u8 mMaterial;
+};
+
+// And a material effect.
+struct MaterialEffectState {
+    const char* mCurrent;
+    MultiEmitter* mEmitter;
+};
 class MatrixControl;
 
 // What CameraTargetObj::isCameraStateOn asks the player.
@@ -75,6 +98,15 @@ namespace MR {
     // of his hand while a mod hides his body, then the body shown. The checks that failed (0: none), 0xffffffff
     // without a player.
     u32 checkModHiddenCarry();
+    // The mirrored body (tests/engine/player-mirror-draw, ticket 96): called while Mario plays a mirrored animation (a wall
+    // slide, a wall cling, the left air punch), his body is mirrored (ModelFlag_Mirrored), its joints stay in the world (calc
+    // mode 0, in the model and in the pose drawn) and its first joint is where he is. The checks that failed (0: none),
+    // 0xffffffff without a player.
+    u32 checkPlayerMirrorDraw();
+    // How far the look at a target has moved one of the player's joints along its own x (tests/engine/look-shoulders):
+    // MarioAnimator::setHoming lifts ShoulderR for a target on his right, ShoulderL for one on his left. -1 without a
+    // player.
+    f32 getPlayerJointOffset(const char* pJoint);
 }  // namespace MR
 
 // MarioActor::mModHidden's bits (player.set_drawn; luma_player.h LUMA_PLAYER_DRAWN_*).
@@ -262,6 +294,9 @@ public:
     void playEffectSRT(const char*, f32, const Vec3f&, const Vec3f&);
     void emitEffectWaterColumn(const Vec3f&, const Vec3f&);
     void endRush(const RushEndInfo*);
+    bool tellRide(HitSensor* pRide, u32 msg);
+    s32 getClingingKarikariNum() const;
+    void removeClingingKarikari();
     void stopSpinTicoEffect(bool);
     void stopEffectForce(const char*);
     void initBlackHoleOut();  // void ?
@@ -447,6 +482,7 @@ public:
     void showBeeFur();
     void showMorphParts();
     bool drawDarkMask() const;
+    void makeDarkMaskTexture();
 
     // Defined in MarioActorMatrix
     void initActionMatrix();
@@ -844,6 +880,7 @@ public:
     GameTexture* mBlurTexture; // the full-screen blur's target
     GameTexture* mMaskTextures[2];  // the mask's two buffers
     GameTexture* mWallShadeTexture;  // the wall shade's level: every texel the mask's mean opacity (updateRandomTexture)
+    GameTexture* mDarkMaskTexture;  // the dark mask's tile: blue-noise ranks as alphas (DarkMask), made once
     u16 mMaskIndex;  // the mask texture drawn (0 or 1)
     MarioNullBck* mNullAnimation;
     bool mAnimationFrozen;  // animation changes are ignored (game over, press, freeze, talk, demo)
@@ -859,8 +896,8 @@ public:
         unsigned mBeeWind : 1;
     } mEffectFlags;  // the level effects playing
     u16 mCommonEffectCount;  // the common effects
-    u16 mSmokeEntryCount;  // entries in mSmokeEntries
-    SmokeEffectEntry** mSmokeEntries;  // the smoke effects by material
+    SmokeEffectState* mSmokeStates;  // one for each common effect
+    MaterialEffectState* mMaterialStates;  // one for each material effect
     MR::NameIndex mMaterialEffects;  // a material effect's name to its index in cMaterialEffectTable
     ModelObj* mWaterColumn;  // the water column model
     Vec3f mWaterSurfacePos;  // the water surface effects' point (playEffectRTW)
@@ -918,6 +955,7 @@ public:
     Vec3f mCamDirX;
     Vec3f mCamDirY;
     Vec3f mCamDirZ;
+    GameCameraSeen mCameraSeen;
     Vec3f mPrevCamDirZ;  // last frame's camera z (Mario's front fix)
     const Nerve* mWaitNextNerve;  // the nerve exeWait goes to when mWaitTimer ends
     u16 mWaitTimer;  // frames left of exeWait

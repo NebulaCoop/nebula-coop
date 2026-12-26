@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // A fatal signal's report in the log (sdl_host.h, install_crash_log) on Linux, Android, macOS and iOS: the signal, the
 // address it names, the thread, the registers that locate the fault, the stack as raw addresses (the faulting pc, the
@@ -234,7 +235,13 @@ void put_modules() noexcept {
             row[used] = '\0';
             // "start-end perms offset dev inode path": the executable mappings that name a file.
             const char* perms = std::strchr(row, ' ');
-            if (perms != nullptr && perms[3] == 'x' && std::strchr(row, '/') != nullptr) line.text("[crash] map ").text(row).put();
+            // Without its folder, which can name the player (the Mac's list has none either).
+            char* const path = std::strchr(row, '/');
+            if (perms != nullptr && perms[3] == 'x' && path != nullptr) {
+                const char* const file = std::strrchr(row, '/') + 1;
+                std::memmove(path, file, std::strlen(file) + 1u);
+                line.text("[crash] map ").text(row).put();
+            }
             used = 0;
         }
     }

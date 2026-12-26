@@ -325,6 +325,7 @@ fn required_extensions(root: &Value) -> Result<()> {
 pub fn to_collision(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<u8>, Vec<u8>)> {
     let document = Document::parse(bytes, folder)?;
     let root = &document.root;
+    required_extensions(root)?;
     let nodes = root["nodes"].as_array().map(Vec::as_slice).unwrap_or_default();
     let materials = root["materials"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut triangles = Vec::new();
@@ -336,14 +337,17 @@ pub fn to_collision(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<u8>, Vec
             continue;
         };
         let mesh_number = place(mesh).unwrap_or(usize::MAX);
-        for primitive in root["meshes"][mesh_number]["primitives"].as_array().map(Vec::as_slice).unwrap_or_default() {
-            if primitive["mode"].as_u64().unwrap_or(4) != 4 {
-                continue;
+        // Under a mirroring node the corners run the other way (as the drawn model's, below): left so, a floor faced down.
+        let mirrored = determinant(&matrix) < 0.0;
+        for (p, primitive) in root["meshes"][mesh_number]["primitives"].as_array().map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
+            let mode = primitive["mode"].as_u64().unwrap_or(4);
+            if mode <= 3 {
+                return Err(refuse("Cook.Model.NotTriangles", &[("mesh", named(&root["meshes"][mesh_number], mesh_number)), ("mode", mode.to_string())]));
             }
             let positions = primitive["attributes"]["POSITION"].as_u64().ok_or_else(|| refuse("Cook.Model.NoPositions", &[("mesh", mesh.to_string())]))?;
             let positions = document.floats(positions as usize, 3)?;
             let count = positions.len() / 3;
-            let indices = document.indices(primitive, count)?;
+            let indices = triangles_of(mode, &document.indices(primitive, count)?, &format!("/meshes/{mesh_number}/primitives/{p}/mode"))?;
             let material = primitive["material"].as_u64().unwrap_or(0);
             let attribute = u16::try_from(material).map_err(|_| refuse("Cook.Collision.Attribute", &[("found", material.to_string()), ("max", u16::MAX.to_string())]))?;
             let corner = |index: u32| -> Result<[f32; 3]> {
@@ -354,7 +358,8 @@ pub fn to_collision(bytes: &[u8], folder: Option<&Path>) -> Result<(Vec<u8>, Vec
                 Ok(transform(&matrix, p, 1.0).map(|v| v * UNITS_PER_METRE))
             };
             for triple in indices.chunks_exact(3) {
-                triangles.push(super::kcl::Triangle { corners: [corner(triple[0])?, corner(triple[1])?, corner(triple[2])?], attribute });
+                let (b, c) = if mirrored { (2, 1) } else { (1, 2) };
+                triangles.push(super::kcl::Triangle { corners: [corner(triple[0])?, corner(triple[b])?, corner(triple[c])?], attribute });
             }
         }
     }
@@ -385,7 +390,7 @@ const MAX_IMAGE_SIDE: u32 = 16384;
 pub fn decode_image(bytes: &[u8], image: &str) -> Result<(u32, u32, Vec<u8>)> {
     let unreadable = || refuse("Cook.Image.Unreadable", &[("image", image.to_string())]);
     let (width, height, rgba) = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        decode_jpeg(bytes).map_err(|_| unreadable())?
+        decode_jpeg(bytes).map_err(|e| if super::refuse::refusal_of(&e).is_some() { e } else { unreadable() })?
     } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         decode_png(bytes, image).map_err(|e| if super::refuse::refusal_of(&e).is_some() { e } else { unreadable() })?
     } else {
@@ -401,6 +406,11 @@ fn image_side(image: &str, width: u32, height: u32) -> anyhow::Error {
     refuse("Cook.Image.Side", &[("image", image.to_string()), ("width", width.to_string()), ("height", height.to_string()), ("max", MAX_IMAGE_SIDE.to_string())])
 }
 
+/// One picture's pixels as RGBA, charged to the mod's budget.
+fn pixels_taken(width: u32, height: u32) -> Result<()> {
+    super::budget::bytes(u64::from(width) * u64::from(height) * 4)
+}
+
 fn decode_png(bytes: &[u8], image: &str) -> Result<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA);
@@ -410,13 +420,19 @@ fn decode_png(bytes: &[u8], image: &str) -> Result<(u32, u32, Vec<u8>)> {
     if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
         return Err(image_side(image, width, height));
     }
+    // A small file may hold a large picture: what its pixels take is charged before they are made (C-45).
+    pixels_taken(width, height)?;
     let size = reader.output_buffer_size().context("the PNG is too big")?;
     let mut pixels = vec![0u8; size];
     let info = reader.next_frame(&mut pixels).context("the PNG can't be read")?;
-    let mut rgba = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+    let mut rgba = Vec::new();
     match info.color_type {
-        png::ColorType::Rgba => rgba.extend_from_slice(&pixels[..info.buffer_size()]),
+        png::ColorType::Rgba => {
+            pixels.truncate(info.buffer_size());
+            rgba = pixels;
+        }
         png::ColorType::GrayscaleAlpha => {
+            rgba.reserve_exact(info.width as usize * info.height as usize * 4);
             for p in pixels[..info.buffer_size()].chunks_exact(2) {
                 rgba.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
             }
@@ -431,6 +447,9 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA).set_max_width(MAX_IMAGE_SIDE as usize).set_max_height(MAX_IMAGE_SIDE as usize);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder.decode_headers().map_err(|e| anyhow::anyhow!("the JPEG can't be read: {e:?}"))?;
+    let (width, height) = decoder.dimensions().context("the JPEG can't be read")?;
+    pixels_taken(u32::try_from(width)?, u32::try_from(height)?)?;
     let rgba = decoder.decode().map_err(|e| anyhow::anyhow!("the JPEG can't be read: {e:?}"))?;
     let info = decoder.info().context("the JPEG can't be read")?;
     let (width, height) = (u32::from(info.width), u32::from(info.height));
@@ -747,6 +766,8 @@ struct SourceMaterial {
     glow: Option<Glow>,
     /// Its hand-written shader (surface_shader.rs): the source, its values here, each texture's image.
     shader: Option<(super::surface_shader::Source, super::surface_shader::Use, Vec<usize>)>,
+    /// Its `extras.nebula.ray` (surface_shader::material_ray): what a ray takes of it beyond the cook's reading.
+    ray: super::model_ir::RayRows,
 }
 
 /// A glTF material's glow on the raster (SourceMaterial glow): constant colour 1, and the emissive map (image, set).
@@ -1462,7 +1483,6 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
     // Materials.
     let (moved, swapped) = animated_materials(root);
     let mut materials: Vec<SourceMaterial> = Vec::new();
-    let mut ray_data = false;
     for (i, material) in root["materials"].as_array().map(Vec::as_slice).unwrap_or_default().iter().enumerate() {
         let material_name = named(material, i);
         let pbr = &material["pbrMetallicRoughness"];
@@ -1485,11 +1505,8 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
             }
             other => return Err(refuse("Cook.Shader.Name", &[("material", material_name.clone()), ("name", other.to_string())])),
         };
-        // The shelved ray tracing's rows, here or in its shader.json: not read, said once for the file.
-        if !ray_data && (!nebula["ray"].is_null() || shader.as_ref().is_some_and(|(source, _, _)| source.ray)) {
-            ray_data = true;
-            super::refuse::note("Cook.RayData", &[]);
-        }
+        let ray = super::surface_shader::material_ray(&nebula["ray"])
+            .map_err(|key| refuse("Cook.Material.Ray", &[("material", material_name.clone()), ("key", format!("/materials/{i}/extras/nebula/ray{key}"))]))?;
         let image = match pbr["baseColorTexture"]["index"].as_u64() {
             Some(t) => Some(image_of_texture(t)?),
             None => None,
@@ -1542,6 +1559,7 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
             lit,
             pbr_maps,
             shader,
+            ray,
         });
     }
     let default_material = materials.len();
@@ -1557,6 +1575,7 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
         pbr_maps: [None; 5],
         glow: None,
         shader: None,
+        ray: Default::default(),
     });
     // A lit record for each material when the file has any material (materials.md); a mesh with none has glTF's default.
     let has_materials = root["materials"].as_array().is_some_and(|m| !m.is_empty());
@@ -2015,8 +2034,12 @@ fn ir_for(bytes: &[u8], folder: Option<&Path>, game: Option<&GameModel>, hidden:
                     uv: [0, 1].map(|k| coordinate_present.get(k).copied().unwrap_or(false)),
                     reads: shader.reads,
                     emission,
+                    ray: shader.ray.clone(),
                 });
             }
+            // What a ray takes of it: its own `ray` over its shader's.
+            let no_rows = super::model_ir::RayRows::default();
+            made.ray = source.ray.over(source.shader.as_ref().map_or(&no_rows, |(shader, _, _)| &shader.ray));
             // Its base texture's transform: texture matrix 0 on its first coordinates.
             if let Some(t) = source.transform {
                 let [sx, sy, rotation, tx, ty] = texture_transform(&t, &source.name)?;
@@ -2435,7 +2458,35 @@ pub fn to_files_for(bytes: &[u8], folder: Option<&Path>, stem: &str, game: Optio
     if let Some(table) = params_table(&ir)? {
         files.push((format!("{stem}.params"), table));
     }
+    if let Some(table) = ray_hit_table(&ir)? {
+        files.push((format!("{stem}.rayhit"), table));
+    }
     Ok((model, files, facts))
+}
+
+/// The most materials with a surface shader a model has: the tracer numbers its `.rayhit` rows in a byte.
+pub const MOST_SHADER_MATERIALS: usize = 255;
+
+/// `<model>.rayhit` (materials.md section 3.4, layer 3; the tracer reads it): a row for each material with a surface
+/// shader: material (its name; a name met twice keeps its first row) and text (its ray-hit form,
+/// programs::ray_hit_form). None without one; more than MOST_SHADER_MATERIALS rows refuse the model.
+pub fn ray_hit_table(ir: &ModelIr) -> Result<Option<Vec<u8>>> {
+    let mut rows: Vec<Value> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for m in &ir.materials {
+        let Some(sf) = &m.surface else { continue };
+        if seen.insert(m.name.clone()) {
+            rows.push(serde_json::json!({ "material": m.name, "text": super::programs::ray_hit_form(sf) }));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if rows.len() > MOST_SHADER_MATERIALS {
+        return Err(refuse("Cook.Shader.Materials", &[("count", rows.len().to_string()), ("max", MOST_SHADER_MATERIALS.to_string())]));
+    }
+    let json = serde_json::json!({ "columns": { "material": "string", "text": "string" }, "rows": rows });
+    Ok(Some(super::table::TableIr::from_json(json.to_string().as_bytes())?.to_ntbl()))
 }
 
 
@@ -2603,6 +2654,7 @@ fn standing_material(name: String, images: Vec<(usize, u8)>, transform: Option<[
         pbr_maps: [None; 5],
         glow: None,
         shader: None,
+        ray: Default::default(),
     }
 }
 

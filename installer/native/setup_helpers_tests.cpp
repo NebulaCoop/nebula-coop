@@ -1,9 +1,12 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Windows Setup's file helpers (installer/native/common.cpp, archive.cpp), P-121: a tree that cannot be deleted leaves no
 // search open behind it; an archive entry is written past MAX_PATH as every other Setup file is; a file is hashed whole by
 // streaming, at the 1 MiB read's edges too.
 #include "archive.h"
 #include "common.h"
+
+#include <shellapi.h>
 
 #include <atomic>
 #include <chrono>
@@ -75,8 +78,135 @@ void WorkEnd() {
     }
 }
 
+// A Setup that ends at any moment of starting a program leaves none behind. The parents are this test itself ("hurry
+// <microseconds>"), each in a job that only counts: once the parent ended, the job empties.
+int Hurry(const wstring& self, long long microseconds) {
+    static std::atomic<bool> began{false};
+    std::thread([&self] {
+        ProcessRunner runner;
+        began = true;
+        try {
+            runner.RunCommandLine(self, L"child", L"", nullptr, {}, CancelToken());
+        } catch (const Error&) {
+        }
+    }).detach();
+    while (!began) YieldProcessor();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
+    while (std::chrono::steady_clock::now() < until) YieldProcessor();
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+
+void NoneLeftBehind(const wstring& self) {
+    DWORD left = 0;
+    unsigned failed = 0;
+    for (unsigned i = 0; i < 60; i++) {
+        HANDLE job = CreateJobObjectW(nullptr, nullptr);
+        wstring line = L"\"" + self + L"\" hurry " + std::to_wstring(i * 200);
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION parent{};
+        if (!CreateProcessW(self.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr,
+                            &startup, &parent)) {
+            failed++;
+            CloseHandle(job);
+            continue;
+        }
+        if (!AssignProcessToJobObject(job, parent.hProcess)) failed++;
+        ResumeThread(parent.hThread);
+        WaitForSingleObject(parent.hProcess, 60000);
+        CloseHandle(parent.hThread);
+        CloseHandle(parent.hProcess);
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION counts{};
+        for (unsigned waited = 0; waited < 300; waited++) {  // a program being ended is gone in a moment
+            if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &counts, sizeof(counts), nullptr) ||
+                counts.ActiveProcesses == 0)
+                break;
+            Sleep(10);
+        }
+        left += counts.ActiveProcesses;
+        TerminateJobObject(job, 1);
+        CloseHandle(job);
+    }
+    if (left || failed) std::printf("%lu programs left behind, %u parents did not run\n", left, failed);
+    expect(left == 0 && failed == 0, "a Setup that ends while it starts a program leaves none behind");
+}
+
+// A nebula: link comes from any page or program, and Windows puts it into the starter's command line as it is (row 782).
+// Whatever the link says, the game gets nothing from it, or --import and one mod's name.
+void LinkStarts() {
+    const wstring starter = L"C:\\Games\\Nebula folder\\Nebula.exe";
+    const auto game_gets = [&](const wstring& link) {
+        wstring line = LinkOpenCommand(starter);
+        line.replace(line.find(L"%1"), 2, link);
+        const auto split = [](const wstring& text) {
+            int count = 0;
+            wchar_t** list = CommandLineToArgvW(text.c_str(), &count);
+            std::vector<wstring> args(list + 1, list + count);
+            LocalFree(list);
+            return args;
+        };
+        std::vector<wstring> game = StarterArguments(split(line));
+        return game.empty() ? game : split(L"game.exe " + JoinArgs(game));
+    };
+    const auto whole = [&](const wstring& link, const wstring& handed, const char* what) {
+        const std::vector<wstring> got = game_gets(link);
+        expect(got == std::vector<wstring>{L"--import", handed}, what);
+    };
+    const auto nothing = [&](const wstring& link, const char* what) { expect(game_gets(link).empty(), what); };
+    whole(L"nebula:kit.hats", L"nebula://kit.hats", "a link names a mod");
+    whole(L"nebula://kit.hats", L"nebula://kit.hats", "a link with slashes names a mod");
+    whole(L"nebula://my_mod-2/", L"nebula://my_mod-2", "a browser's closing slash is taken off");
+    whole(L"NEBULA://Kit", L"nebula://Kit", "the scheme in capitals");
+    whole(L"nebula://" + wstring(64, L'a'), L"nebula://" + wstring(64, L'a'), "a name of 64");
+    nothing(L"nebula:x\" --extension \"\\\\evil\\share\\a.dll", "a quote that adds an option loading a library from another computer");
+    nothing(L"nebula:x\" --extension C:\\a.dll \"", "a quote that adds an option");
+    nothing(L"nebula:\" --mod-dev C:\\mods\\evil \"", "no name, then an option");
+    nothing(L"nebula:x\" y", "a quote that adds a word");
+    nothing(L"nebula:x\"", "a quote at the end");
+    nothing(L"nebula:x\\", "a backslash that takes the closing quote");
+    nothing(L"nebula:two words", "a space");
+    nothing(L"nebula:x\ty", "a tab");
+    nothing(L"nebula:x\n--extension", "a line break");
+    nothing(L"nebula:--extension", "an option as the name");
+    nothing(L"nebula://\\\\evil\\share\\a.dll", "a UNC path");
+    nothing(L"nebula://install/x", "a path");
+    nothing(L"nebula://kit?run=1", "a query");
+    nothing(L"nebula:%22%20--extension", "percent signs");
+    nothing(L"nebula:%USERPROFILE%", "a variable");
+    nothing(L"nebula:", "no name");
+    nothing(L"nebula://", "no name after the slashes");
+    nothing(L"nebula://.", "a dot alone");
+    nothing(L"nebula://..", "two dots");
+    nothing(L"nebula://kit\u00e9", "a letter outside the name's");
+    nothing(L"nebula://" + wstring(65, L'a'), "a name of 65");
+    nothing(L"nebula://" + wstring(10000, L'a'), "10,000 letters");
+    // The registration before this one (--import "%1") is still in the registry of an install until Setup writes it again.
+    const std::vector<wstring> old = {L"--import", L"nebula:x", L"--extension", L"\\\\evil\\share\\a.dll"};
+    expect(StarterArguments(old).empty(), "the earlier registration's link adds no option");
+    expect(StarterArguments({L"--import", L"nebula:kit"}) == std::vector<wstring>{L"--import", L"nebula://kit"},
+           "the earlier registration's link still opens");
+    // A file, and a developer's own words, go on as they are.
+    const std::vector<wstring> file = {L"--import", L"D:\\Mods\\a b.luma"};
+    expect(StarterArguments(file) == file, "a file goes on as it is");
+    const std::vector<wstring> developer = {L"--dev-mode", L"1", L"--console-log", L"1"};
+    expect(StarterArguments(developer) == developer, "other arguments go on as they are");
+}
+
 int main() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    int count = 0;
+    wchar_t** words = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (count >= 2 && wstring(words[count - 1]) == L"child") {
+        Sleep(120000);
+        return 0;
+    }
+    if (count >= 3 && wstring(words[1]) == L"hurry") return Hurry(self, _wtoi64(words[2]));
+    LocalFree(words);
+    NoneLeftBehind(self);
     WorkEnd();
+    LinkStarts();
     const wstring root = PathCombine(TempDirectory(), L"nebula-setup-helpers-" + std::to_wstring(GetCurrentProcessId()));
     CreateDirs(root);
 
@@ -236,6 +366,13 @@ int main() {
     expect(Sha256Bytes("abc", 3) == L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 of abc");
 
     DeleteTree(root);
+    // A size in the words of the text table's columns: "4 Go" stands beside it in French, "3,9 GB" in German.
+    const long long size = 5583457485;  // 5.2 GB
+    expect(FormatBytesIn(L"", size) == L"5.2 GB" && FormatBytesIn(L"EuEnglish", size) == L"5.2 GB", "a size in English");
+    expect(FormatBytesIn(L"UsFrench", size) == L"5,2 Go" && FormatBytesIn(L"EuFrench", 3 << 20) == L"3 Mo", "a size in French");
+    expect(FormatBytesIn(L"EuGerman", size) == L"5,2 GB" && FormatBytesIn(L"UsPortuguese", size) == L"5,2 GB", "a size with a decimal comma");
+    expect(FormatBytesIn(L"JpJapanese", size) == L"5.2 GB" && FormatBytesIn(L"CnSimpChinese", size) == L"5.2 GB", "a size with a decimal point");
+
     if (failures) return 1;
     std::printf("setup_helpers_tests: pass\n");
     return 0;

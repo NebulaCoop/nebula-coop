@@ -1,3 +1,4 @@
+# SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # The Android app, from source to a signed APK:
 #   1. per ABI: the game modules (native/, libsmg_game.so and libsmg_game_plain.so), the SDL host with the Vulkan
@@ -105,6 +106,9 @@ New-Item -ItemType Directory -Force $Work | Out-Null
 # Plan 2.9: every platform's release items (permissions, usage texts, file and link associations) are in the tree.
 & $python (Join-Path $root "tools/check_platform_items.py") $root
 if ($LASTEXITCODE -ne 0) { throw "tools/check_platform_items.py: a platform item is missing" }
+# The SDL build holds the shared shading and the water the renderer links (platform/sdl/check_sdl_sources.py).
+& $python (Join-Path $root "platform/sdl/check_sdl_sources.py") $root
+if ($LASTEXITCODE -ne 0) { throw "platform/sdl/check_sdl_sources.py: a shared source is missing from platform/sdl/CMakeLists.txt" }
 
 # A step's output to a UTF-8 log; its errors shown and the build stopped when it fails. Tools write progress to
 # stderr, so stderr lines are output here, not errors.
@@ -244,6 +248,11 @@ if ($rowsModule) {
     Copy-Item -LiteralPath $placementFacts -Destination $assetLuma
 }
 
+# A work folder of an older build may still hold the fonts Nebula once made for its text: the game's text is drawn by the
+# disc's fonts alone, so none go into the app.
+$assetFonts = Join-Path $Work "assets/fonts"
+if (Test-Path -LiteralPath $assetFonts) { Remove-Item -Recurse -Force -LiteralPath $assetFonts }
+
 # The mods that come with the game (GameFiles.shippedMods unpacks them, the game installs them).
 $assetMods = Join-Path $Work "assets/mods"
 if (Test-Path -LiteralPath $assetMods) { Remove-Item -Recurse -Force -LiteralPath $assetMods }
@@ -258,12 +267,16 @@ if ($NoMods) {
     Write-Warning "No -ShippedMods: the app carries no LumaKit."
 }
 
-# The license texts the About screen opens (assets/licenses; the list is app/src/main/kotlin/.../Licenses.kt).
+# The license texts the About screen opens (assets/licenses; the list is app/src/main/kotlin/.../Licenses.kt). NOTICES.md
+# is the notices as every package carries them (tools/package_notices.py): with the texts under third_party/ they name.
 $licenses = Join-Path $Work "assets/licenses"
 New-Item -ItemType Directory -Force $licenses | Out-Null
+$notices = Join-Path $Work "notices"
+& $python -X utf8 -I (Join-Path $root "tools/package_notices.py") $notices
+if ($LASTEXITCODE -ne 0) { throw "tools/package_notices.py failed ($LASTEXITCODE)" }
 $texts = [ordered]@{
-    "GPL-3.0.txt" = @("$root/LICENSE")
-    "NOTICES.md" = @("$root/THIRD-PARTY-NOTICES.md")
+    "GPL-3.0.txt" = @("$root/NOTICE", "$root/LICENSE")
+    "NOTICES.md" = @("$notices/THIRD-PARTY-NOTICES.md")
     "Petari.txt" = @("$root/native/petari/LICENSE")
     "SDL.txt" = @("$Deps/SDL3-3.4.18/LICENSE.txt")
     "glslang.txt" = @("$Deps/glslang-src/LICENSE.txt")

@@ -3,6 +3,7 @@
 #include "galaxy/loss_report.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -10,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <new>
+#include <span>
 #include <vector>
 
 // A sanitizer that tracks memory brings its own operator new and delete: a second definition does not link (TSan's
@@ -27,7 +30,7 @@
 #define NEBULA_SANITIZER_OWNS_NEW 0
 #endif
 
-// Every allocation this program makes is counted (test_pull_in_pieces: the device's thread makes none).
+// Every allocation this program makes is counted (end_frame makes none after the first frame).
 std::atomic<std::uint64_t> g_allocations{0u};
 
 #if !NEBULA_SANITIZER_OWNS_NEW
@@ -66,6 +69,8 @@ bool near(double a, double b, double tolerance) {
 }
 
 constexpr double kPi = 3.14159265358979323846;
+// The console's mix, sample for sample: the tests of its laws choose it.
+constexpr galaxy::audio::DspSettings kAuthored{galaxy::audio::DspProfile::Authored, galaxy::audio::SpaceChoice::Auto, false};
 
 // The game's side: 64 voices, 4 effect lines, a sound memory of big-endian waves.
 struct Game {
@@ -106,6 +111,51 @@ std::vector<float> run(AudioMixer& mixer, std::uint32_t subframes, float gain = 
     return {out.begin(), out.end()};
 }
 
+// Two mixers on one thread (a capture's beside the game's): the frame end_frame returns is the mixer's own, valid until
+// that mixer's next call, and once the first frame is made a game frame allocates nothing in end_frame.
+void test_frames_are_the_mixers_own() {
+    Game up;
+    Game down;
+    for (std::uint32_t i = 0; i < 4096u; ++i) {
+        up.put16(i * 2u, 8192);
+        down.put16(i * 2u, -8192);
+    }
+    up.pcm16(0u, 0u, 4096u, NEBULA_AUDIO_BUS_LEFT, 32767, true);
+    down.pcm16(0u, 0u, 4096u, NEBULA_AUDIO_BUS_LEFT, 32767, true);
+    AudioMixer first(48000u);
+    AudioMixer second(48000u);
+    up.attach(first);
+    down.attach(second);
+    for (std::uint32_t i = 0; i < 4u; ++i) {
+        first.mix(1.0f);
+    }
+    const std::span<const float> first_frame = first.end_frame();
+    const std::vector<float> first_kept(first_frame.begin(), first_frame.end());
+    for (std::uint32_t i = 0; i < 4u; ++i) {
+        second.mix(1.0f);
+    }
+    const std::span<const float> second_frame = second.end_frame();
+    for (std::uint32_t i = 0; i < 4u; ++i) {
+        second.mix(1.0f);  // the second mixer's next frame, built while the first one's is still being read
+    }
+    expect(first_frame.size() == 4u * 120u * 2u && first_kept[2u * 200u] > 0.0f && second_frame[2u * 200u] < 0.0f &&
+               std::equal(first_frame.begin(), first_frame.end(), first_kept.begin()),
+           "each mixer's frame is its own until its next end_frame, whatever the other mixer on the thread does",
+           first_frame[2u * 200u]);
+    (void)second.end_frame();
+    std::uint64_t allocated = 0u;
+    for (std::uint32_t frame = 0; frame < 8u; ++frame) {
+        for (std::uint32_t i = 0; i < 4u; ++i) {
+            first.mix(1.0f);
+        }
+        const std::uint64_t before = g_allocations.load(std::memory_order_relaxed);
+        (void)first.end_frame();
+        allocated += g_allocations.load(std::memory_order_relaxed) - before;
+    }
+    expect(NEBULA_SANITIZER_OWNS_NEW || allocated == 0u, "end_frame allocates nothing after the first frame",
+           static_cast<double>(allocated));
+}
+
 void test_subframe_lengths() {
     Game game;
     AudioMixer mixer48(48000u);
@@ -142,6 +192,7 @@ void test_ramp() {
     NebulaVoice& v = game.pcm16(0u, 0u, 4096u, NEBULA_AUDIO_BUS_LEFT, 0);
     AudioMixer mixer(48000u);
     game.attach(mixer);
+    mixer.set_dsp(kAuthored);
     (void)run(mixer, 2u);
     v.sends[0].target = 0.25f;
     const std::vector<float> out = run(mixer, 1u);
@@ -152,21 +203,47 @@ void test_ramp() {
     expect(v.sends[0].current == 0.25f, "current = target after the subframe", v.sends[0].current);
 }
 
-// The interpolation kernel keeps the response the game's sound was made with: at a sample position the weights
-// are about (0.096, 0.802, 0.104, -0.001), and every phase sums to one.
+// The interpolation kernel: at a sample position its weights are even about that sample, every phase sums to one, and
+// between two phases the weights are the straight line from one to the other (the nearest phase alone is off by up to half
+// a phase, which a pure tone shows as noise).
 void test_kernel() {
     const galaxy::audio::InterpolationKernel kernel(4u, 0.753, 7.05, 64u);
-    const float* w = kernel.weights(0.0);
-    expect(near(w[0], 0.0955, 0.002) && near(w[1], 0.8022, 0.002) && near(w[2], 0.1037, 0.002) &&
-               near(w[3], -0.0010, 0.002),
+    const auto weights = [&kernel](double f) {
+        const galaxy::audio::InterpolationKernel::Phase p = kernel.phase(f);
+        std::array<float, 4> w{};
+        for (std::size_t k = 0; k < 4u; ++k) {
+            w[k] = p.from[k] + (p.to[k] - p.from[k]) * p.part;
+        }
+        return w;
+    };
+    const std::array<float, 4> w = weights(0.0);
+    expect(near(w[0], w[2], 1e-6) && near(w[0], 0.0998, 0.002) && near(w[1], 0.8024, 0.004) && near(w[3], 0.0, 0.002),
            "kernel at fraction 0", w[1]);
-    const float* below = kernel.weights(31.5 / 64.0);
-    const float* above = kernel.weights(32.5 / 64.0);
+    const std::array<float, 4> below = weights(31.0 / 64.0);
+    const std::array<float, 4> above = weights(33.0 / 64.0);
     expect(near(below[0], above[3], 1e-6) && near(below[1], above[2], 1e-6), "kernel symmetric about one half",
            below[1] - above[2]);
     for (double f = 0.0; f < 1.0; f += 0.01) {
-        const float* p = kernel.weights(f);
+        const std::array<float, 4> p = weights(f);
         expect(near(p[0] + p[1] + p[2] + p[3], 1.0, 1e-5), "kernel unity gain", f);
+    }
+    // A quarter of the way between two phases.
+    const std::array<float, 4> a = weights(10.0 / 64.0), b = weights(11.0 / 64.0), part = weights(10.25 / 64.0);
+    expect(near(part[1], a[1] + 0.25 * (b[1] - a[1]), 1e-6) && a[1] != b[1], "kernel on the line between two phases", part[1]);
+    // The voices' kernels read a pure tone 80 dB over what they add to it, at every place between two samples.
+    for (const double hz : {1000.0, 6000.0, 11000.0}) {
+        std::vector<float> tone(4096u);
+        for (std::size_t i = 0; i < tone.size(); ++i) {
+            tone[i] = static_cast<float>(std::sin(2.0 * kPi * hz * static_cast<double>(i) / 32000.0));
+        }
+        const galaxy::audio::InterpolationKernel& voice = galaxy::audio::voice_kernel(1.0);
+        double most = 0.0;
+        for (double place = 100.0; place < 3900.0; place += 0.6180339887) {
+            const double whole = std::floor(place);
+            const float read = voice.read(&tone[static_cast<std::size_t>(whole) - (voice.taps() / 2u - 1u)], place - whole);
+            most = std::max(most, std::fabs(read - std::sin(2.0 * kPi * hz * place / 32000.0)));
+        }
+        expect(most < 1e-4, "the voices' kernel is within 80 dB of the tone", most);
     }
 }
 
@@ -196,6 +273,54 @@ void test_resampled_sine() {
     expect(near(amplitude, expected, expected * 0.01), "1 kHz amplitude", amplitude);
     const double tone_energy = amplitude * amplitude / 2.0 * count;
     expect(energy - tone_energy < tone_energy * 1e-3, "no other content", (energy - tone_energy) / tone_energy);
+}
+
+// GH/84, 89, 93: the output device changes rate under a playing voice (a headset plugged in, the default device moved:
+// audio_device_wasapi.cpp reopens and calls set_rate) 48 -> 44.1 -> 32 -> 48 kHz. After each change the 1 kHz tone of a
+// looping 32 kHz voice is again 1 kHz at its level, no sample is past its peak or not finite, and from the second frame
+// on no step between samples is larger than the tone's own (no screech, no stuck or doubled reading of the wave).
+void test_rate_change_mid_voice() {
+    Game game;
+    for (std::uint32_t i = 0; i < 1024u; ++i) {  // 32 whole cycles
+        game.put16(i * 2u, static_cast<std::int16_t>(std::lround(16384.0 * std::sin(2.0 * kPi * 1000.0 * i / 32000.0))));
+    }
+    NebulaVoice& v = game.pcm16(0u, 0u, 1024u, NEBULA_AUDIO_BUS_LEFT, 32767, true);
+    v.loop_start = 0u;
+    AudioMixer mixer(48000u);
+    game.attach(mixer);
+    const double peak = 0.5 * 32767.0 / 65536.0;
+    for (const std::uint32_t rate : {48000u, 44100u, 32000u, 48000u}) {
+        mixer.set_rate(rate);
+        std::vector<float> left;
+        bool finite = true;
+        double most = 0.0;
+        double most_step = 0.0;
+        for (std::uint32_t frame = 0; frame < 20u; ++frame) {
+            const std::vector<float> out = run(mixer, 16u);
+            for (std::size_t i = 0; i < out.size(); i += 2u) {
+                finite = finite && std::isfinite(out[i]) && std::isfinite(out[i + 1u]);
+                most = std::max(most, static_cast<double>(std::abs(out[i])));
+                if (frame >= 1u && !left.empty()) {
+                    most_step = std::max(most_step, static_cast<double>(std::abs(out[i] - left.back())));
+                }
+                left.push_back(out[i]);
+            }
+        }
+        expect(finite, "a rate change: every sample finite", rate);
+        expect(most < peak * 1.02, "a rate change: no sample past the tone's peak", most);
+        const double tone_step = peak * 2.0 * kPi * 1000.0 / rate;
+        expect(most_step < tone_step * 1.05, "a rate change: no step larger than the tone's own", most_step / tone_step);
+        double re = 0.0, im = 0.0;
+        const std::size_t from = rate / 10u;  // past the first frames
+        const std::size_t count = rate / 10u;  // 100 whole cycles
+        for (std::size_t i = from; i < from + count; ++i) {
+            re += left[i] * std::cos(2.0 * kPi * 1000.0 * static_cast<double>(i) / rate);
+            im += left[i] * std::sin(2.0 * kPi * 1000.0 * static_cast<double>(i) / rate);
+        }
+        const double amplitude = 2.0 * std::sqrt(re * re + im * im) / static_cast<double>(count);
+        expect(near(amplitude, peak, peak * 0.01), "a rate change: the tone at 1 kHz and its level", amplitude);
+        expect(v.finished == 0u && v.active == 1u, "a rate change: the looping voice plays on", v.finished);
+    }
 }
 
 void test_pcm_loop() {
@@ -229,6 +354,7 @@ void test_effect_delay() {
     e.generation = 1u;
     AudioMixer mixer(48000u);
     game.attach(mixer);
+    mixer.set_dsp(kAuthored);
     const std::vector<float> out = run(mixer, 12u);
     double first = 0.0;
     double second = 0.0;
@@ -262,6 +388,7 @@ void test_panner() {
     v.panner_target = 0.25f;
     AudioMixer mixer(48000u);
     game.attach(mixer);
+    mixer.set_dsp(kAuthored);
     std::vector<float> out = run(mixer, 2u);
     const double gain = std::sin(kPi * 127.0 / 256.0) * std::sin(kPi * 127.0 / 256.0);
     expect(near(out[2u * 200u], 0.5 * gain * 16384.0 / 65536.0, 1e-4), "pan left: left", out[2u * 200u]);
@@ -290,6 +417,7 @@ void test_placed_surround() {
     v.panner_target = 0.25f;
     AudioMixer mixer(48000u);
     game.attach(mixer);
+    mixer.set_dsp(kAuthored);
     mixer.set_layout(true, true);
     for (int i = 0; i < 3; ++i) {
         mixer.mix(1.0f);
@@ -303,13 +431,285 @@ void test_placed_surround() {
         expect(near(front[2u * at], 0.0, 1e-6), "rear voice: left silent", front[2u * at]);
         expect(near(front[2u * at + 1u], 0.0, 1e-6), "rear voice: right silent", front[2u * at + 1u]);
         expect(near(rear[3u * at], 0.0, 1e-6), "rear voice: center silent", rear[3u * at]);
-        expect(near(rear[3u * at + 1u], level, 2e-4), "rear voice: rear left from the first samples", rear[3u * at + 1u]);
+        // The sinc kernel rings for half its taps after a sound's first sample.
+        expect(near(rear[3u * at + 1u], level, at < 100u ? 2e-3 : 2e-4), "rear voice: rear left from the first samples", rear[3u * at + 1u]);
         expect(near(rear[3u * at + 2u], 0.0, 1e-6), "rear voice: rear right silent", rear[3u * at + 2u]);
     }
     mixer.set_layout(false, false);
     mixer.mix(1.0f);
     (void)mixer.end_frame();
     expect(mixer.surround().empty(), "matrix again: nothing apart", static_cast<double>(mixer.surround().size()));
+}
+
+// The Authored profile is the old mix sample for sample; a space or headphones chosen under it change
+// nothing.
+void test_dsp_authored_null() {
+    const auto make = [](bool touched) {
+        Game game;
+        for (std::uint32_t i = 0; i < 8192u; ++i) {
+            game.put16(i * 2u, static_cast<std::int16_t>(12000.0 * std::sin(2.0 * kPi * 440.0 * i / 32000.0)));
+        }
+        game.pcm16(0u, 0u, 8192u, NEBULA_AUDIO_BUS_EFFECT0, 30000);
+        NebulaVoice& v = game.pcm16(1u, 0u, 8192u, NEBULA_AUDIO_BUS_NONE, 0);
+        v.panner = 1u;
+        v.pan = 0.3f;
+        v.rear = 0.6f;
+        v.panner_volume = 0.3f;
+        v.panner_target = 0.3f;
+        NebulaEffectLine& e = game.effects[0];
+        e.filter = 1u;
+        e.subframes = 20u;
+        e.bus_a = NEBULA_AUDIO_BUS_LEFT;
+        e.volume_a = 0.4f;
+        e.fir[7] = 0.6f;
+        e.generation = 1u;
+        AudioMixer mixer(48000u);
+        game.attach(mixer);
+        mixer.set_dsp(touched ? galaxy::audio::DspSettings{galaxy::audio::DspProfile::Authored, galaxy::audio::SpaceChoice::Cave, true}
+                              : kAuthored);
+        return run(mixer, 200u);
+    };
+    expect(AudioMixer(48000u).dsp().profile == galaxy::audio::DspProfile::Native, "the default profile is Native");
+    expect(make(false) == make(true), "Authored: a space or headphones chosen leave every sample as it was");
+}
+
+// The Native profile: echo-line sends go through the network, not the authored lines; a sound dies away and stays finite.
+void test_dsp_native_reverb() {
+    const auto tail = [](float loop_gain, galaxy::audio::DspProfile profile) {
+        Game game;
+        for (std::uint32_t i = 0; i < 8192u; ++i) {
+            game.put16(i * 2u, i < 1600u ? static_cast<std::int16_t>(16000.0 * std::sin(2.0 * kPi * 500.0 * i / 32000.0)) : 0);
+        }
+        game.pcm16(0u, 0u, 8192u, NEBULA_AUDIO_BUS_EFFECT0, 32767);
+        NebulaEffectLine& e = game.effects[0];
+        e.filter = 1u;
+        e.subframes = 40u;  // 100 ms
+        e.bus_a = NEBULA_AUDIO_BUS_LEFT;
+        e.bus_b = NEBULA_AUDIO_BUS_RIGHT;
+        e.volume_a = 0.5f;
+        e.volume_b = 0.5f;
+        e.fir[7] = loop_gain;
+        e.generation = 1u;
+        AudioMixer mixer(48000u);
+        game.attach(mixer);
+        mixer.set_dsp({profile, galaxy::audio::SpaceChoice::Auto, false});
+        std::vector<float> all;
+        for (int f = 0; f < 60; ++f) {  // 60 frames of 20 subframes: 3 s
+            const std::vector<float> out = run(mixer, 20u);
+            all.insert(all.end(), out.begin(), out.end());
+        }
+        return all;
+    };
+    const auto energy = [](const std::vector<float>& x, double from_s, double to_s) {
+        double s = 0.0;
+        for (std::size_t i = static_cast<std::size_t>(from_s * 48000.0) * 2u; i < static_cast<std::size_t>(to_s * 48000.0) * 2u; ++i) {
+            s += static_cast<double>(x[i]) * x[i];
+        }
+        return s;
+    };
+    const std::vector<float> ringing = tail(0.9f, galaxy::audio::DspProfile::Native);
+    const std::vector<float> dry = tail(0.2f, galaxy::audio::DspProfile::Native);
+    expect(std::all_of(ringing.begin(), ringing.end(), [](float v) { return std::isfinite(v); }), "Native: every sample finite");
+    expect(energy(ringing, 0.1, 0.4) > 0.0, "Native: the echo-line send sounds through the network");
+    expect(energy(ringing, 1.5, 2.0) > energy(dry, 1.5, 2.0) * 100.0,
+           "Native, Auto: a line ringing at 0.9 makes a far longer space than one at 0.2 (the space from the game's lines)",
+           energy(ringing, 1.5, 2.0) / std::max(energy(dry, 1.5, 2.0), 1e-30));
+    expect(energy(dry, 2.5, 3.0) < energy(dry, 0.1, 0.4) * 1e-6, "Native: a short space dies away");
+    // The authored line's discrete echo at 100 ms is not there: Authored rings the line, Native does not.
+    const std::vector<float> authored = tail(0.9f, galaxy::audio::DspProfile::Authored);
+    expect(energy(authored, 2.5, 3.0) > 0.0 && ringing != authored, "the two profiles differ");
+}
+
+// The Native profile on each form: a voice panned hard into the rear left.
+void test_dsp_native_forms() {
+    const auto rear_left = [](galaxy::audio::DspSettings dsp, bool placed, std::span<const float>* apart_out,
+                              std::span<const float>* low_out, AudioMixer& mixer, Game& game) {
+        for (std::uint32_t i = 0; i < 8192u; ++i) {
+            game.put16(i * 2u, 16384);
+        }
+        NebulaVoice& v = game.pcm16(0u, 0u, 8192u, NEBULA_AUDIO_BUS_NONE, 0);
+        v.panner = 1u;
+        v.pan = 0.0f;
+        v.rear = 1.0f;
+        v.panner_volume = 0.25f;
+        v.panner_target = 0.25f;
+        game.attach(mixer);
+        mixer.set_layout(placed, placed);
+        mixer.set_dsp(dsp);
+        std::vector<float> out;
+        for (int f = 0; f < 3; ++f) out = run(mixer, 20u);
+        *apart_out = mixer.surround();
+        *low_out = mixer.low_frequency();
+        return out;
+    };
+    const double level = 0.5 * 16384.0 / 65536.0;
+    std::span<const float> apart, low;
+    {
+        Game game;
+        AudioMixer mixer(48000u);
+        const std::vector<float> out = rear_left({galaxy::audio::DspProfile::Native, galaxy::audio::SpaceChoice::Auto, false}, false, &apart, &low, mixer, game);
+        expect(near(out[2u * 400u], level * 0.70710678, 2e-4), "Native, two speakers: the rear left folds to the left at -3 dB (BS.775)",
+               out[2u * 400u]);
+        expect(near(out[2u * 400u + 1u], 0.0, 1e-6), "Native, two speakers: nothing on the right", out[2u * 400u + 1u]);
+        expect(apart.empty() && low.empty(), "Native, two speakers: nothing apart");
+        expect(mixer.placed() == false, "the device's form is still two channels");
+    }
+    {
+        Game game;
+        AudioMixer mixer(48000u);
+        const std::vector<float> out = rear_left({galaxy::audio::DspProfile::Native, galaxy::audio::SpaceChoice::Auto, true}, false, &apart, &low, mixer, game);
+        // A steady level from 110 degrees left: both ears hear it at DC (the head shadows only the highs), each at
+        // 1 / sqrt 2.
+        expect(near(out[2u * 400u], level * 0.70710678, 2e-3) && near(out[2u * 400u + 1u], level * 0.70710678, 2e-3),
+               "Native, headphones: a steady rear-left level reaches both ears at -3 dB", out[2u * 400u + 1u]);
+    }
+    {
+        Game game;
+        AudioMixer mixer(48000u);
+        const std::vector<float> out = rear_left({galaxy::audio::DspProfile::Native, galaxy::audio::SpaceChoice::Auto, false}, true, &apart, &low, mixer, game);
+        expect(apart.size() == out.size() / 2u * 3u && low.size() == out.size() / 2u, "Native, placed: three buses apart and the subwoofer feed");
+        expect(near(apart[3u * 400u + 1u], level, 2e-4) && near(out[2u * 400u], 0.0, 1e-6), "Native, placed: the rear left as it is");
+        expect(near(low[400u], level * 0.31622777, 2e-3), "Native, placed: the subwoofer takes the lows at -10 dB", low[400u]);
+    }
+}
+
+// The Native profile's volumes: one line from the last target to the new one over the whole subframe, every sample a step
+// of it (the authored ramp stops at 65/80 and holds: 400 corners a second on a moving envelope).
+void test_native_ramp() {
+    Game game;
+    for (std::uint32_t i = 0; i < 4096u; ++i) {
+        game.put16(i * 2u, 16384);
+    }
+    NebulaVoice& v = game.pcm16(0u, 0u, 4096u, NEBULA_AUDIO_BUS_LEFT, 0);
+    AudioMixer mixer(48000u);
+    game.attach(mixer);
+    (void)run(mixer, 2u);
+    v.sends[0].target = 0.2f;
+    const std::vector<float> up = run(mixer, 1u);
+    v.sends[0].target = 0.4f;
+    const std::vector<float> on = run(mixer, 1u);
+    double most = 0.0;
+    for (std::size_t i = 0; i < 120u; ++i) {
+        most = std::max(most, std::fabs(up[2u * i] - 0.5 * 0.2 * static_cast<double>(i + 1u) / 120.0));
+        most = std::max(most, std::fabs(on[2u * i] - 0.5 * (0.2 + 0.2 * static_cast<double>(i + 1u) / 120.0)));
+    }
+    expect(most < 1e-4, "Native: a volume moves in one straight line, sample by sample", most);
+}
+
+// A 2637 Hz square in the Native profile has no tones but its own (16 dB less of them than the authored one).
+void test_native_oscillator() {
+    const auto images = [](const galaxy::audio::DspSettings& dsp) {
+        Game game;
+        NebulaVoice& v = game.voices[0];
+        v = {};
+        v.active = 1u;
+        v.starting = 1u;
+        v.rate = 2637.0f;
+        v.format = NEBULA_AUDIO_OSCILLATOR;
+        v.oscillator = NEBULA_AUDIO_SQUARE;
+        v.sends[0] = {NEBULA_AUDIO_BUS_LEFT, 0.5f, 0.5f};
+        AudioMixer mixer(48000u);
+        game.attach(mixer);
+        mixer.set_dsp(dsp);
+        const std::vector<float> out = run(mixer, 400u);
+        double sum = 0.0;
+        for (int k = 19; k < 120; k += 2) {
+            double at = std::fmod(k * 2637.0, 48000.0);
+            at = std::min(at, 48000.0 - at);
+            if (at > 8000.0) continue;
+            double re = 0.0, im = 0.0;
+            for (std::size_t i = 0; i < 48000u; ++i) {
+                const double w = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i) / 48000.0);
+                re += w * out[i * 2u] * std::cos(2.0 * kPi * at * static_cast<double>(i) / 48000.0);
+                im += w * out[i * 2u] * std::sin(2.0 * kPi * at * static_cast<double>(i) / 48000.0);
+            }
+            sum += re * re + im * im;
+        }
+        return std::sqrt(sum);
+    };
+    const double native = images({}), plain = images(kAuthored);
+    expect(native * 6.3 < plain, "Native: a square's folded images are 16 dB down", plain / native);
+}
+
+// A voice with a place, on headphones in the Native profile: it is heard from there, above and below told apart, further
+// away duller, behind a wall quieter and duller; and nothing of it goes through the five virtual speakers.
+void test_native_place() {
+    const auto play = [](std::array<float, 3> place, float occlusion, double hz, bool headphones = true, bool has_place = true) {
+        Game game;
+        for (std::uint32_t i = 0; i < 16000u; ++i) {
+            game.put16(i * 2u, static_cast<std::int16_t>(std::lround(8000.0 * std::sin(2.0 * kPi * hz * i / 32000.0))));
+        }
+        NebulaVoice& v = game.pcm16(0u, 0u, 16000u, NEBULA_AUDIO_BUS_NONE, 0);
+        v.panner = NEBULA_VOICE_PLACED;
+        v.pan = 0.5f;
+        v.panner_volume = 0.25f;
+        v.panner_target = 0.25f;
+        v.has_place = has_place ? 1u : 0u;
+        std::copy(place.begin(), place.end(), v.place);
+        v.occlusion = occlusion;
+        AudioMixer mixer(48000u);
+        game.attach(mixer);
+        mixer.set_dsp({galaxy::audio::DspProfile::Native, galaxy::audio::SpaceChoice::Auto, headphones});
+        const std::vector<float> out = run(mixer, 100u);
+        double l = 0.0, r = 0.0;
+        for (std::size_t i = 4800u; i < 12000u; ++i) {
+            l += static_cast<double>(out[i * 2u]) * out[i * 2u];
+            r += static_cast<double>(out[i * 2u + 1u]) * out[i * 2u + 1u];
+        }
+        return std::pair{std::sqrt(l), std::sqrt(r)};
+    };
+    const auto decibels = [](double a, double b) { return 20.0 * std::log10(a / b); };
+    const auto right = play({3.0f, 0.0f, 0.0f}, 0.0f, 6000.0);
+    const auto left = play({-3.0f, 0.0f, 0.0f}, 0.0f, 6000.0);
+    expect(decibels(right.second, right.first) > 10.0, "a sound at the right is louder in the right ear", decibels(right.second, right.first));
+    expect(near(right.second, left.first, 1e-4) && near(right.first, left.second, 1e-4), "and at the left in the left ear");
+    double apart = 0.0;
+    for (const double hz : {6000.0, 7000.0, 8000.0, 9000.0, 10000.0}) {
+        apart = std::max(apart, std::fabs(decibels(play({0.0f, 2.0f, -2.0f}, 0.0f, hz).first, play({0.0f, -2.0f, -2.0f}, 0.0f, hz).first)));
+    }
+    expect(apart > 4.0, "a sound above and one below are told apart", apart);
+    const auto close = play({0.0f, 0.0f, -2.0f}, 0.0f, 8000.0), far = play({0.0f, 0.0f, -80.0f}, 0.0f, 8000.0);
+    expect(decibels(close.first, far.first) > 5.0 && decibels(close.first, far.first) < 11.0, "the air dulls a sound 80 m away",
+           decibels(close.first, far.first));
+    const auto hidden = play({0.0f, 0.0f, -2.0f}, 1.0f, 4000.0), clear = play({0.0f, 0.0f, -2.0f}, 0.0f, 4000.0);
+    expect(decibels(clear.first, hidden.first) > 15.0, "a wall between takes the highs", decibels(clear.first, hidden.first));
+    const auto low_hidden = play({0.0f, 0.0f, -2.0f}, 1.0f, 100.0), low_clear = play({0.0f, 0.0f, -2.0f}, 0.0f, 100.0);
+    expect(near(decibels(low_clear.first, low_hidden.first), 8.0, 0.5), "and 8 dB of the lows", decibels(low_clear.first, low_hidden.first));
+    // On speakers the same voice goes to the buses by its pan, with the air and the wall still taken off.
+    const auto front = play({0.0f, 0.0f, -2.0f}, 0.0f, 1000.0, false), plain = play({0.0f, 0.0f, -2.0f}, 0.0f, 1000.0, false, false);
+    expect(near(decibels(front.first, plain.first), 0.0, 0.2), "on speakers a sound nearby is as it was", decibels(front.first, plain.first));
+    expect(decibels(front.first, play({0.0f, 0.0f, -2.0f}, 1.0f, 4000.0, false).first) > 12.0, "and one behind a wall is not");
+}
+
+// A place that jumps is glided to: no click.
+void test_native_place_glides() {
+    Game game;
+    for (std::uint32_t i = 0; i < 64000u; ++i) {
+        game.put16(i * 2u, static_cast<std::int16_t>(std::lround(8000.0 * std::sin(2.0 * kPi * 400.0 * i / 32000.0))));
+    }
+    NebulaVoice& v = game.pcm16(0u, 0u, 64000u, NEBULA_AUDIO_BUS_NONE, 0);
+    v.panner = NEBULA_VOICE_PLACED;
+    v.panner_volume = 0.25f;
+    v.panner_target = 0.25f;
+    v.has_place = 1u;
+    v.place[0] = 3.0f;
+    v.place[2] = -1.0f;
+    AudioMixer mixer(48000u);
+    game.attach(mixer);
+    mixer.set_dsp({galaxy::audio::DspProfile::Native, galaxy::audio::SpaceChoice::Auto, true});
+    const auto most_step = [](const std::vector<float>& x) {
+        double most = 0.0;
+        for (std::size_t i = 2u; i < x.size(); i += 2u) {
+            most = std::max(most, static_cast<double>(std::fabs(x[i] - x[i - 2u])));
+        }
+        return most;
+    };
+    (void)run(mixer, 100u);
+    const double near_right = most_step(run(mixer, 100u));
+    v.place[0] = -3.0f;
+    const double moving = most_step(run(mixer, 60u));
+    const double near_left = most_step(run(mixer, 100u));
+    expect(moving <= std::max(near_right, near_left) * 1.25, "a place that jumps makes no click", moving / std::max(near_right, near_left));
 }
 
 // FIR {1 at 8 samples back}: a delay of 8 samples at 32 kHz, 12 at 48 kHz.
@@ -325,6 +725,7 @@ void test_fir_delay() {
     (void)plain;
     AudioMixer mixer(48000u);
     game.attach(mixer);
+    mixer.set_dsp(kAuthored);
     const std::vector<float> out = run(mixer, 7u);
     std::size_t rise_left = 0;
     std::size_t rise_right = 0;
@@ -358,6 +759,120 @@ void test_iir() {
         high = std::max(high, std::fabs(static_cast<double>(out[i * 2u + 1u])));
     }
     expect(high < 0.25 * 0.5, "IIR lowers the top", high);
+}
+
+// A filter whose output is not a number starts again from silence, the mix stays finite and the restart is counted (the
+// player's log says the count, GitHub 123).
+void test_iir_restart_counted() {
+    Game game;
+    for (std::uint32_t i = 0; i < 4096u; ++i) {
+        game.put16(i * 2u, 16384);
+    }
+    NebulaVoice& v = game.pcm16(0u, 0u, 4096u, NEBULA_AUDIO_BUS_LEFT, 32767);
+    v.iir_on = 1u;
+    v.iir[0] = std::numeric_limits<float>::quiet_NaN();
+    AudioMixer mixer(48000u);
+    game.attach(mixer);
+    const std::vector<float> out = run(mixer, 2u);
+    expect(mixer.filter_restarts() > 0u, "a filter that gave no number is counted", static_cast<double>(mixer.filter_restarts()));
+    expect(std::all_of(out.begin(), out.end(), [](float x) { return std::isfinite(x); }), "and the mix stays finite");
+}
+
+// AD3: a voice's IIR switched on (the underwater filter coming in), changed and switched off moves from the old filter
+// to the new over 64 samples, both running: the output bends no more at the switch than the tone does on its own (its
+// second difference stays under 1.5 times the steady sound's). A change asked during a fade (8 kHz: a subframe is 20
+// samples) waits for it, and the filter asked last is the one that plays. AD2: the filter's output stays float past full
+// scale (the console's saturated at 16 bits; the output's limiter keeps the sum in range).
+void test_iir_switch_fades() {
+    const auto tone_game = [](Game& game) {
+        for (std::uint32_t i = 0; i < 32768u; ++i) {
+            game.put16(i * 2u, static_cast<std::int16_t>(std::lround(12000.0 * std::sin(2.0 * kPi * 1500.0 * i / 32000.0))));
+        }
+        return &game.pcm16(0u, 0u, 32768u, NEBULA_AUDIO_BUS_LEFT, 32767);
+    };
+    for (const std::uint32_t rate : {48000u, 8000u}) {
+        Game game;
+        NebulaVoice& v = *tone_game(game);
+        AudioMixer mixer(rate);
+        game.attach(mixer);
+        std::vector<float> left;
+        std::vector<std::size_t> switches;
+        // Off, the underwater filter on, a darker one, a darker one again during that fade (8 kHz), off again.
+        const auto set = [&](bool on, float c0, float c2) {
+            v.iir_on = on ? 1u : 0u;
+            v.iir[0] = c0;
+            v.iir[1] = 0.0f;
+            v.iir[2] = c2;
+            v.iir[3] = 0.0f;
+            switches.push_back(left.size());
+        };
+        for (std::uint32_t s = 0; s < 160u; ++s) {
+            if (s == 40u) set(true, 0.25f, 0.75f);
+            if (s == 80u) set(true, 0.1f, 0.9f);
+            if (s == 81u) set(true, 0.05f, 0.95f);
+            if (s == 120u) set(false, 0.0f, 0.0f);
+            mixer.mix(1.0f);
+            const std::span<const float> out = mixer.end_frame();
+            for (std::size_t i = 0; i < out.size(); i += 2u) {
+                left.push_back(out[i]);
+            }
+        }
+        const auto bend = [&](std::size_t from, std::size_t to) {
+            double most = 0.0;
+            for (std::size_t i = std::max<std::size_t>(from, 2u); i < to; ++i) {
+                most = std::max(most, std::fabs(static_cast<double>(left[i]) - 2.0 * left[i - 1u] + left[i - 2u]));
+            }
+            return most;
+        };
+        const std::size_t sub = rate / 400u;
+        // The steady sound's bend: the unfiltered tone (the most it bends) well clear of any switch.
+        const double steady = bend(10u * sub, 38u * sub);
+        double worst = 0.0;
+        for (const std::size_t at : switches) {
+            worst = std::max(worst, bend(at - 2u, at + 3u * 64u));
+        }
+        expect(worst <= 1.5 * steady, rate == 48000u ? "AD3: no step at an IIR switch (48 kHz)" : "AD3: no step at an IIR switch (8 kHz)",
+               worst / steady);
+        // The filter asked last plays: well after the switches at 80 and 81, the level of the 0.05/0.95 filter on from
+        // the start (and not the 0.1/0.9 one's, which is far louder at 1.5 kHz).
+        const auto level_of = [&](const std::vector<float>& samples) {
+            double level = 0.0;
+            for (std::size_t i = 100u * sub; i < 118u * sub; ++i) {
+                level = std::max(level, std::fabs(static_cast<double>(samples[i])));
+            }
+            return level;
+        };
+        Game alone_game;
+        NebulaVoice& alone = *tone_game(alone_game);
+        alone.iir_on = 1u;
+        alone.iir[0] = 0.05f;
+        alone.iir[2] = 0.95f;
+        AudioMixer alone_mixer(rate);
+        alone_game.attach(alone_mixer);
+        std::vector<float> reference;
+        for (std::uint32_t s = 0; s < 120u; ++s) {
+            alone_mixer.mix(1.0f);
+            const std::span<const float> out = alone_mixer.end_frame();
+            for (std::size_t i = 0; i < out.size(); i += 2u) {
+                reference.push_back(out[i]);
+            }
+        }
+        const double ratio = level_of(left) / level_of(reference);
+        expect(near(ratio, 1.0, 0.02), "AD3: the filter asked last is the one that plays", ratio);
+    }
+    // AD2: a filter with a DC gain of 1.6 on a full-scale wave: the voice's output past 1, not held at 32767/32768.
+    Game game;
+    for (std::uint32_t i = 0; i < 4096u; ++i) {
+        game.put16(i * 2u, 32767);
+    }
+    NebulaVoice& v = game.pcm16(0u, 0u, 4096u, NEBULA_AUDIO_BUS_LEFT, 32767);
+    v.iir_on = 1u;
+    v.iir[0] = 0.8f;
+    v.iir[2] = 0.5f;
+    AudioMixer mixer(48000u);
+    game.attach(mixer);
+    const std::vector<float> out = run(mixer, 7u);
+    expect(out[2u * 700u] > 0.75f, "AD2: the IIR's output stays float past full scale", out[2u * 700u]);
 }
 
 // Oscillators: `rate` is the frequency.
@@ -654,8 +1169,99 @@ void test_stream_above_output() {
     expect(rms < 0.25 * 0.01, "a tone above the output's Nyquist is held under 1% (-40 dB)", rms);
 }
 
-// The disc's movies (32 kHz) give the samples they gave before the movie's rate was read (the 32 kHz path of 11-29, kept
-// here as written there): at every output rate, below the movie's too, at full gain.
+// AU5: the movie's kernels are made with the output's rate, never at a movie's start on the device's thread: a 96 kHz,
+// an 88.2 kHz and a 90 kHz movie (between two standard rates) at a 48 kHz output make none. The 90 kHz one takes the
+// 96 kHz kernel (a lower cutoff), so its 30 kHz tone (folding to 18 kHz if it passed) stays out too. A change of the
+// output's rate makes them anew, once.
+void test_stream_kernels_made_at_open() {
+    Game game;
+    AudioMixer mixer(48000u);
+    game.attach(mixer);
+    const std::uint64_t at_open = mixer.stats().stream_kernels_made;
+    expect(at_open == 6u, "AU5: one kernel for each standard rate above 48 kHz", static_cast<double>(at_open));
+    for (const std::uint32_t movie_rate : {96000u, 88200u, 90000u}) {
+        MovieSignal signal{movie_rate, [movie_rate](std::uint64_t i) {
+                               return static_cast<std::int16_t>(
+                                   std::lround(8192.0 * std::sin(2.0 * kPi * 30000.0 * static_cast<double>(i) / movie_rate)));
+                           }};
+        galaxy::audio::MovieAudio& movie = mixer.movie();
+        movie.open(false, movie_rate);
+        std::vector<float> left;
+        for (std::size_t f = 0; f < 60u; ++f) {
+            signal.feed(movie);
+            for (std::uint32_t s = 0; s < frame_subframes(f); ++s) {
+                mixer.mix(1.0f);
+            }
+            const std::span<const float> out = mixer.end_frame();
+            for (std::size_t i = 0; i < out.size(); i += 2u) {
+                left.push_back(out[i]);
+            }
+        }
+        double energy = 0.0;
+        for (std::size_t i = 4800u; i < left.size(); ++i) {
+            energy += static_cast<double>(left[i]) * left[i];
+        }
+        const double rms = std::sqrt(energy / static_cast<double>(left.size() - 4800u));
+        expect(rms < 0.25 * 0.01, "AU5: a tone above the output's Nyquist held under -40 dB", rms);
+        expect(mixer.stats().stream_kernels_made == at_open, "AU5: no kernel made at the movie's start",
+               static_cast<double>(mixer.stats().stream_kernels_made));
+        movie.close();
+        (void)mixer.end_frame();
+    }
+    mixer.set_rate(44100u);
+    expect(mixer.stats().stream_kernels_made == at_open + 7u, "AU5: a new output rate makes its own, once",
+           static_cast<double>(mixer.stats().stream_kernels_made - at_open));
+    mixer.set_rate(44100u);
+    expect(mixer.stats().stream_kernels_made == at_open + 7u, "AU5: the same rate again makes none",
+           static_cast<double>(mixer.stats().stream_kernels_made - at_open));
+}
+
+// AU6: the shared voice kernels read a 12 kHz tone of a 48 kHz sound a fraction between its samples within -50 dB of the
+// tone itself (a straight line between two samples misses by more than -20 dB); a loop of whole cycles read across its
+// seam through the taps (loop end, then loop start) is the tone unbroken; the mixer and the mods' sounds share one set.
+void test_shared_voice_kernels() {
+    using galaxy::audio::kernel_read;
+    using galaxy::audio::voice_kernel;
+    const auto tone = [](double at) { return static_cast<float>(0.5 * std::sin(2.0 * kPi * 12000.0 * at / 48000.0)); };
+    std::vector<float> sound(4800u);
+    for (std::size_t i = 0; i < sound.size(); ++i) {
+        sound[i] = tone(static_cast<double>(i));
+    }
+    const auto at = [&sound](std::int64_t j) {
+        return j < 0 || j >= static_cast<std::int64_t>(sound.size()) ? 0.0f : sound[static_cast<std::size_t>(j)];
+    };
+    double most_sinc = 0.0;
+    double most_line = 0.0;
+    for (double place = 100.37; place < 4700.0; place += 1.0) {
+        const double truth = tone(place);
+        const double read = kernel_read(voice_kernel(1.0), place, at);
+        most_sinc = std::max(most_sinc, std::abs(read - truth));
+        const auto whole = static_cast<std::size_t>(place);
+        const double t = place - static_cast<double>(whole);
+        most_line = std::max(most_line, std::abs(sound[whole] + (sound[whole + 1u] - sound[whole]) * t - truth));
+    }
+    expect(most_sinc < 0.5 * 0.00316, "AU6: the sinc read within -50 dB of the tone", most_sinc);
+    expect(most_line > 0.5 * 0.1, "AU6: (a straight line misses by more than -20 dB)", most_line);
+    // A loop of 400 samples (100 whole cycles) from 1000: read on past its end, the taps take its start.
+    const auto looped = [&sound](std::int64_t j) {
+        if (j >= 1400) {
+            j = 1000 + (j - 1000) % 400;
+        }
+        return sound[static_cast<std::size_t>(j)];
+    };
+    double most_seam = 0.0;
+    for (double place = 1390.25; place < 1410.0; place += 0.5) {
+        const double read = kernel_read(voice_kernel(1.0), place, looped);
+        most_seam = std::max(most_seam, std::abs(read - static_cast<double>(tone(place))));
+    }
+    expect(most_seam < 0.5 * 0.00316, "AU6: a loop's seam is the tone unbroken", most_seam);
+    expect(&voice_kernel(1.0) == &voice_kernel(1.02) && &voice_kernel(1.0) != &voice_kernel(1.5) &&
+               voice_kernel(3.0).taps() == galaxy::audio::kVoiceKernelTaps,
+           "AU6: one set of kernels, chosen by the step");
+}
+
+// The disc's movies (32 kHz): every output is the sum over the taps of the movie's samples round its place, as written here
+// the long way, at every output rate, below the movie's too, at full gain.
 void test_stream_32k_as_before() {
     const auto value = [](std::uint64_t i) {
         const double t = static_cast<double>(i) / 32000.0;
@@ -693,12 +1299,12 @@ void test_stream_32k_as_before() {
             for (std::size_t j = 0; j < outputs; ++j) {
                 const double at = origin + static_cast<double>(j) * step;
                 const auto whole = static_cast<std::size_t>(at);
-                const float* w = kernel.weights(at - static_cast<double>(whole));
+                const galaxy::audio::InterpolationKernel::Phase p = kernel.phase(at - static_cast<double>(whole));
                 const std::size_t lead = taps / 2u - 1u;
                 const std::size_t first = whole >= lead ? whole - lead : 0u;
                 float l = 0.0f;
                 for (std::size_t k = 0; k < taps; ++k) {
-                    l += w[k] * x[(first + k) * 2u];
+                    l += (p.from[k] + (p.to[k] - p.from[k]) * p.part) * x[(first + k) * 2u];
                 }
                 if (left[at_out++] != 0.0f + l) {
                     ++differ;
@@ -797,6 +1403,7 @@ void test_fir_longest() {
     filtered.fir[0] = 32767.0f / 32768.0f;
     AudioMixer mixer(192000u);
     game.attach(mixer);
+    mixer.set_dsp(kAuthored);
     const std::vector<float> out = run(mixer, 8u);
     std::size_t rise_left = 0;
     std::size_t rise_right = 0;
@@ -807,6 +1414,12 @@ void test_fir_longest() {
     expect(rise_left != 0u && rise_right == rise_left + 186u, "the longest FIR at 192 kHz: 186 samples late",
            static_cast<double>(rise_right) - static_cast<double>(rise_left));
 }
+
+// A device of any rate gets sound at one the mixer takes: its own, else a whole division of it.
+static_assert(galaxy::host::stream_rate(44100u) == 44100u && galaxy::host::stream_rate(192000u) == 192000u);
+static_assert(galaxy::host::stream_rate(384000u) == 192000u && galaxy::host::stream_rate(352800u) == 176400u &&
+              galaxy::host::stream_rate(768000u) == 192000u);
+static_assert(galaxy::host::stream_rate(0u) == 48000u);
 
 // No device: the clock gives the rate's frames each second whatever the steps' grain (44.1 kHz in 5 ms steps is 220.5
 // frames a step), and a stall starts it over with no burst (P-286).
@@ -844,7 +1457,8 @@ void test_pull_clock() {
 }
 
 // The Windows fill (P-072): two periods from the start; a late wake raises it a period and two quiet minutes lower it
-// again; an under-run raises the floor for good; never past four periods or the buffer.
+// again; an under-run raises the floor, which comes down a period after each ten quiet minutes (AU3); never past four
+// periods or the buffer, never below two.
 void test_fill_policy() {
     using galaxy::host::FillPolicy;
     constexpr std::int64_t kMs = 1'000'000;
@@ -875,20 +1489,50 @@ void test_fill_policy() {
     now += 10 * kMs;
     expect(fill.wake(now, 0u) == FillPolicy::Change::Raised && fill.periods() == 3u && fill.underruns() == 1u,
            "an under-run raises and is counted", static_cast<double>(fill.underruns()));
-    (void)steady(900 * 1000 * kMs);
-    expect(fill.periods() == 3u && fill.floor_periods() == 3u, "a level once needed is kept", fill.periods());
+    (void)steady(590 * 1000 * kMs);
+    expect(fill.periods() == 3u && fill.floor_periods() == 3u, "a level once needed is kept through ten quiet minutes",
+           fill.periods());
+    (void)steady(20 * 1000 * kMs);
+    expect(fill.periods() == 2u && fill.floor_periods() == 2u, "AU3: past ten quiet minutes the floor and the fill come down",
+           fill.periods());
+    // Planted: the floor raised again, then trouble within its ten minutes: the quiet starts again from the trouble.
+    now += 10 * kMs;
+    expect(fill.wake(now, 0u) == FillPolicy::Change::Raised && fill.floor_periods() == 3u, "an under-run raises it again",
+           fill.floor_periods());
+    (void)steady(400 * 1000 * kMs);
+    now += 16 * kMs;  // a late wake: trouble
+    (void)fill.wake(now, 480u);
+    (void)steady(400 * 1000 * kMs);
+    expect(fill.floor_periods() == 3u, "AU3: trouble within the ten minutes keeps the floor", fill.floor_periods());
+    (void)steady(210 * 1000 * kMs);
+    expect(fill.floor_periods() == 2u && fill.periods() == 2u, "AU3: ten quiet minutes after the last trouble it comes down",
+           fill.periods());
+    now += 10 * kMs;
+    (void)fill.wake(now, 0u);  // at two: the floor is three again
+    (void)steady(130 * 1000 * kMs);
     // A slow render raises above the floor; the quiet takes it back to the floor, no lower.
     expect(fill.rendered(now, now + 8 * kMs) == FillPolicy::Change::Raised && fill.periods() == 4u,
            "a render over three quarters of a period raises", fill.periods());
     now += 10 * kMs;
     expect(fill.wake(now, 0u) == FillPolicy::Change::None && fill.periods() == 4u, "never past four periods", fill.periods());
-    (void)steady(900 * 1000 * kMs);
-    expect(fill.periods() == 4u, "the floor rose with the under-run at four", fill.periods());
+    (void)steady(590 * 1000 * kMs);
+    expect(fill.periods() == 4u && fill.floor_periods() == 4u, "the floor rose with the under-run at four", fill.periods());
     // A stream opened again keeps the session's floor; a small buffer caps the fill at the whole periods it holds and
     // asks for a larger one.
     fill.open(480u, 1000u, 48000u);
     expect(fill.periods() == 4u && fill.fill() == 960u && fill.wants_bigger_buffer(),
            "reopened: the floor kept, the buffer's whole periods the most", fill.fill());
+    // AU3: the larger buffer's stream starts the floor's quiet again; each ten quiet minutes take a period off, to two.
+    fill.open(480u, 4800u, 48000u);
+    fill.started(now);
+    (void)steady(590 * 1000 * kMs);
+    expect(fill.periods() == 4u, "AU3: reopened: the floor kept for ten quiet minutes", fill.periods());
+    (void)steady(20 * 1000 * kMs);
+    expect(fill.periods() == 3u && fill.floor_periods() == 3u, "AU3: then a period off", fill.periods());
+    (void)steady(600 * 1000 * kMs);
+    expect(fill.periods() == 2u && fill.floor_periods() == 2u, "AU3: and another", fill.periods());
+    (void)steady(1200 * 1000 * kMs);
+    expect(fill.periods() == 2u && fill.floor_periods() == 2u, "AU3: never below two", fill.periods());
     FillPolicy fresh;
     fresh.open(480u, 4800u, 48000u);
     expect(fresh.fill() == 960u && fresh.underruns() == 0u, "a new session starts at two periods", fresh.fill());
@@ -985,6 +1629,69 @@ void test_fill_low_latency_buffer() {
     (void)kMs;
 }
 
+// GH/84, 89, 93: a low-latency stream of 128-frame periods (2.7 ms at 48 kHz) under a game whose sound frame comes 15 ms
+// late ten times a second (a slow machine's stage entry, the game thread behind other windows). Four periods, the most
+// there was, are 10.7 ms: every late frame emptied the device and the sound faded in again from silence (GainRamp), a
+// buzz for as long as it lasted, and the buffer was never made larger. The fill is a time as well as periods: it grows
+// past the 128-frame stream's buffer, the stream is opened again with the 40 ms buffer as the device does, and no late
+// frame empties it after. A 10 ms stream keeps two periods to start, four at most, one a step.
+void test_fill_covers_slow_frames() {
+    using galaxy::host::FillPolicy;
+    constexpr std::uint32_t kRate = 48000u;
+    constexpr std::int64_t kMs = 1'000'000;
+    FillPolicy fill;
+    std::uint32_t period = 128u, buffer = 512u;
+    fill.open(period, buffer, kRate);
+    expect(fill.start_periods() == 4u && fill.fill() == 512u, "2.7 ms periods: 10.7 ms to start, not 5.3", fill.fill());
+    expect(fill.most_periods() == 15u && fill.step() == 2u, "2.7 ms periods: 40 ms at most, 5 ms a step", fill.most_periods());
+    std::int64_t now = 0;
+    fill.started(now);
+    std::uint32_t padding = fill.fill();
+    bool reopened = false;
+    std::uint64_t empty_first = 0u, empty_last = 0u;
+    std::int64_t next_stall = 100 * kMs;
+    const auto frames_in = [](std::int64_t ns) { return static_cast<std::uint32_t>(ns * kRate / 1'000'000'000); };
+    while (now < 60'000 * kMs) {
+        const std::int64_t period_ns = static_cast<std::int64_t>(period) * 1'000'000'000 / kRate;
+        std::int64_t step = period_ns;
+        if (now >= next_stall) {
+            step = 15 * kMs;  // the thread wakes 15 ms on
+            next_stall += 100 * kMs;
+        }
+        now += step;
+        const std::uint32_t drained = frames_in(step);
+        padding = padding > drained ? padding - drained : 0u;
+        if (padding == 0u) {
+            (now < 30'000 * kMs ? empty_first : empty_last) += 1u;
+        }
+        (void)fill.wake(now, padding);
+        if (!reopened && fill.wants_bigger_buffer()) {
+            // audio_device_wasapi.cpp needs_larger_buffer(): the plain stream, 10 ms periods in a 40 ms buffer.
+            reopened = true;
+            period = 480u;
+            buffer = 1920u;
+            fill.open(period, buffer, kRate);
+            fill.started(now);
+            padding = 0u;
+        }
+        padding = std::max(padding, fill.fill());
+        expect(fill.fill() % period == 0u && fill.fill() <= buffer, "whole periods inside the buffer", fill.fill());
+    }
+    expect(reopened, "the 2.7 ms stream asks for the larger buffer", fill.periods());
+    expect(empty_first <= 2u, "at most the first late frames empty the device", static_cast<double>(empty_first));
+    expect(empty_last == 0u, "then no late frame empties it", static_cast<double>(empty_last));
+    expect(fill.fill() >= frames_in(15 * kMs), "the fill covers the late frame", fill.fill());
+    // The 10 ms stream as it was.
+    FillPolicy ten;
+    ten.open(480u, 1920u, kRate);
+    expect(ten.start_periods() == 2u && ten.most_periods() == 4u && ten.step() == 1u && ten.fill() == 960u,
+           "10 ms periods: two to start, four at most, one a step", ten.fill());
+    FillPolicy cd;
+    cd.open(448u, 1792u, 44100u);
+    expect(cd.start_periods() == 2u && cd.most_periods() == 4u && cd.step() == 1u, "44.1 kHz 10.2 ms periods: the same",
+           cd.most_periods());
+}
+
 // The gain ramp: from silence to full in 5 ms with no step, full untouched, down to nothing and silent after.
 void test_gain_ramp() {
     galaxy::host::GainRamp ramp;
@@ -1010,52 +1717,24 @@ void test_gain_ramp() {
            "ramp: falls to nothing in 240 frames and stays", ones[120u * 2u]);
 }
 
-// A device's request is made in pieces no larger than the buffer made before it, with no allocation, the same samples
-// as one render of the whole, and the queue read before each piece (P-037, P-071).
-void test_pull_in_pieces() {
-    std::vector<float> whole(10000u * 2u);
-    std::uint32_t made = 0u;
-    const auto render = [&made](float* out, std::uint32_t frames) {
-        for (std::uint32_t i = 0; i < frames; ++i, ++made) {
-            out[i * 2u] = static_cast<float>(made);
-            out[i * 2u + 1u] = -static_cast<float>(made);
-        }
-    };
-    render(whole.data(), 10000u);
-    std::vector<float> scratch(256u * 2u);
-    std::vector<float> got;
-    got.reserve(whole.size());
-    made = 0u;
-    std::uint32_t befores = 0u;
-    const std::uint64_t allocations = g_allocations.load(std::memory_order_relaxed);
-    galaxy::host::pull_in_pieces(
-        10000u, 2u, scratch.data(), 256u, [&befores] { ++befores; }, render,
-        [&got](const float* out, std::size_t samples) { got.insert(got.end(), out, out + samples); });
-#if NEBULA_SANITIZER_OWNS_NEW
-    (void)allocations;
-    std::printf("pieces: allocations not counted (a sanitizer owns operator new)\n");
-#else
-    const std::uint64_t during = g_allocations.load(std::memory_order_relaxed) - allocations;
-    expect(during == 0u, "pieces: nothing allocated", static_cast<double>(during));
-#endif
-    expect(got == whole, "pieces: the samples of one render", static_cast<double>(got.size()));
-    expect(befores == (10000u + 255u) / 256u, "pieces: the queue read before each", befores);
-}
-
 }  // namespace
 
 int main() {
+    test_frames_are_the_mixers_own();
     test_subframe_lengths();
     test_gain_chain();
     test_ramp();
     test_kernel();
     test_resampled_sine();
+    test_rate_change_mid_voice();
     test_pcm_loop();
     test_effect_delay();
     test_panner();
     test_placed_surround();
     test_fir_delay();
     test_iir();
+    test_iir_restart_counted();
+    test_iir_switch_fades();
     test_square();
     test_categories();
     test_movie_record();
@@ -1064,6 +1743,8 @@ int main() {
     test_stream();
     test_stream_rates();
     test_stream_above_output();
+    test_stream_kernels_made_at_open();
+    test_shared_voice_kernels();
     test_stream_32k_as_before();
     test_movie_fade_steps();
     test_forced_stop();
@@ -1072,8 +1753,15 @@ int main() {
     test_pull_clock();
     test_fill_policy();
     test_fill_low_latency_buffer();
+    test_fill_covers_slow_frames();
     test_gain_ramp();
-    test_pull_in_pieces();
+    test_dsp_authored_null();
+    test_dsp_native_reverb();
+    test_dsp_native_forms();
+    test_native_ramp();
+    test_native_oscillator();
+    test_native_place();
+    test_native_place_glides();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

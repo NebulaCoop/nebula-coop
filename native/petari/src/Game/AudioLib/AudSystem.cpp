@@ -26,6 +26,8 @@
 #include "Game/Sound/SoundEngine.hpp"
 #include "Game/Sound/SoundManager.hpp"
 #include "Game/Sound/SoundSystem.hpp"
+#include "Game/Scene/SceneObjHolder.hpp"
+#include "Game/Util/MapUtil.hpp"
 #include <nebula_geometry.hpp>
 #include "Game/System/AssetFolder.hpp"
 #include "Game/System/LumaGameSound.hpp"
@@ -105,6 +107,15 @@ AudSystem::AudSystem(SoundArchive* pSoundArchive, AssetFolder* pChordArchive, As
     getSeqMgr().setSeqDataMgr(pSoundArchive);
 
     setAudience(&mAudience);
+    // The scene's collision hides what is behind it. A scene without any (the title, a movie) hides nothing.
+    mAudience.setBlocked([](const Vec3f& rFrom, const Vec3f& rTo) {
+        if (!MR::isExistSceneObj(SceneObj_CollisionDirector)) {
+            return false;
+        }
+        Vec3f way;
+        way.sub(rTo, rFrom);
+        return MR::isExistMapCollision(rFrom, way);
+    });
 
     // Every sound's start reads the table.
     if (mSoundArchive->getSoundTable() == nullptr) {
@@ -165,6 +176,8 @@ void AudSystem::frameWork() {
     mBgmMgr.movement();
     mRhythmMeSystem->update();
     mRemixMgr->update();
+    mAudience.beginFrame();
+    updateOutputMode();  // the player's speakers or the device may have changed; sent on a change only
     SoundManager::calc();
     mixOut();
     mSoundObjHolder->update();
@@ -364,8 +377,11 @@ void AudSystem::preProcessToReset() {
     mIsResetReady = true;
 }
 
+// `time` in game steps (60 a second): the reset's fade in sound ticks (400 a second), rounded to the nearest (AU4).
+// 7 ticks a step (the old count) made every fade 5% longer than the picture's of the same steps: the sound ended a
+// few steps after the screen at a scene change. 30 steps are 200 ticks, as the picture's half second.
 void AudSystem::resetAudio(u32 time, bool stopClock) {
-    mReseter.start(time * SoundEngine::cTicksPerStep, stopClock);
+    mReseter.start((time * SoundEngine::cTicksPerSecond + 30u) / 60u, stopClock);
     mStopClock = stopClock;
     mIsReset = true;
 }

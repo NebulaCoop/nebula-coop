@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // nebula_run_sibling (run_sibling_win32.h, P-273): a child that runs to its end gives its code; a child that cannot be put
 // in the job or resumed is ended before it runs, and one that cannot be waited for or whose code cannot be read is ended
@@ -9,6 +10,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <string>
 
 namespace {
@@ -26,6 +28,7 @@ void check(bool ok, const char* what) {
 constexpr wchar_t kStarted[] = L"NEBULA_SIBLING_TEST_STARTED";
 constexpr wchar_t kStay[] = L"NEBULA_SIBLING_TEST_STAY";
 constexpr unsigned long kChildCode = 7u;
+constexpr unsigned long kAddedCode = 9u;
 
 std::wstring variable(const wchar_t* name) {
     wchar_t value[1024];
@@ -43,7 +46,8 @@ int run_child(const std::wstring& started) {
         CloseHandle(file);
     }
     if (!variable(kStay).empty()) Sleep(120000u);
-    return static_cast<int>(kChildCode);
+    // What the parent added to the command line reached the child.
+    return static_cast<int>(std::wcsstr(GetCommandLineW(), L"--added-for-the-child") != nullptr ? kAddedCode : kChildCode);
 }
 
 std::wstring sStarted;  // the file this run's child writes
@@ -84,6 +88,13 @@ unsigned long refuse_wait_running(void*, unsigned long) {
 int refuse_exit_code(void*, unsigned long*) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
+}
+// Set where the child was in the job before it was put there: no moment leaves it outside.
+bool sMadeInJob = false;
+int seen_assign(void* job, void* process) {
+    BOOL in_job = FALSE;
+    sMadeInJob = IsProcessInJob(process, job, &in_job) && in_job;
+    return AssignProcessToJobObject(job, process);
 }
 int kernel_assign(void* job, void* process) {
     return AssignProcessToJobObject(job, process);
@@ -139,6 +150,10 @@ int main() {
     const Run whole = run(self, nullptr, false);
     check(whole.result == TRUE && whole.code == kChildCode && started(), "a child that runs to its end gives its code");
 
+    const NebulaSiblingCalls seen = {seen_assign, kernel_resume, kernel_wait, kernel_exit_code};
+    const Run made = run(self, &seen, false);
+    check(made.result == TRUE && made.code == kChildCode && sMadeInJob, "the child is made in the job, not put there after");
+
     const NebulaSiblingCalls assign = {refuse_assign, kernel_resume, kernel_wait, kernel_exit_code};
     const Run held = run(self, &assign, false);
     check(held.result == FALSE && held.error == ERROR_ACCESS_DENIED && held.code == 12345u,
@@ -159,6 +174,11 @@ int main() {
     const Run unread = run(self, &code, false);
     check(unread.result == FALSE && unread.error == ERROR_INVALID_HANDLE && unread.code == 12345u,
           "a code that cannot be read: false, no made-up code");
+
+    DeleteFileW(sStarted.c_str());
+    unsigned long added = 0u;
+    check(nebula_run_sibling_adding(self, L" --added-for-the-child \"a b\"", &added) == TRUE && added == kAddedCode,
+          "what is added to the command line reaches the child");
 
     DeleteFileW(sStarted.c_str());
     if (sFailures != 0) return 1;

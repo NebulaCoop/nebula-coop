@@ -34,7 +34,8 @@ if(NOT WIN32 AND NOT ANDROID)
     galaxy_test(galaxy_crash_log_tests SOURCES "${galaxy_root}/platform/sdl/crash_log_tests.cpp"
         "${galaxy_root}/platform/sdl/crash_log.cpp")
 endif()
-# The SDL host's waits (galaxy/host_wait.h, P-281): the event pump's block a wake ends, the display clock's sleep.
+# The SDL host's waits (galaxy/host_wait.h, P-281): the event pump's block a wake ends, the display clock's sleep. A
+# scene's load that waits for its pipelines (galaxy/load_wait.h).
 galaxy_test(galaxy_host_wait_tests SOURCES ${rt}/host_wait_tests.cpp)
 # The game's own frame rates by the step rate (galaxy/game_step.h own_frame_rate; Android's vote and display mode).
 galaxy_test(galaxy_game_step_tests SOURCES ${rt}/game_step_tests.cpp)
@@ -60,6 +61,11 @@ galaxy_test(galaxy_perf_hint_tests SOURCES ${rt}/perf_hint_tests.cpp ${rt}/perf_
 galaxy_test(galaxy_work_cpu_tests SOURCES ${rt}/work_cpu_tests.cpp ${rt}/perf_hint.cpp)
 # The frame timeline (--diagnostics timeline): its clock, threads and file on every platform.
 galaxy_test(galaxy_frame_timeline_tests SOURCES ${rt}/frame_timeline_tests.cpp)
+# One game per settings folder, and what a second start hands to the running one (one_game.h): real processes by fork, so
+# Linux and the Mac (one_game_posix.cpp is both's; until 12-18 the Mac ran no test of it). Windows has its own in the host.
+if(NOT WIN32 AND NOT ANDROID)
+    galaxy_test(galaxy_one_game_tests SOURCES ${rt}/one_game_tests.cpp ${rt}/one_game_posix.cpp LIBS galaxy_atomic_file)
+endif()
 # A frame thread's work as wall time between its marks (P-069), on every platform.
 galaxy_test(galaxy_busy_window_tests SOURCES ${rt}/busy_window_tests.cpp)
 
@@ -70,6 +76,9 @@ galaxy_test(galaxy_save_files_tests SOURCES ${rt}/save_files_tests.cpp LIBS gala
 galaxy_test(galaxy_bounded_call_tests SOURCES ${rt}/bounded_call_tests.cpp)
 galaxy_test(galaxy_save_format_tests SOURCES ${rt}/save_format_tests.cpp)
 target_include_directories(galaxy_save_format_tests PRIVATE "${galaxy_root}/native/petari/include")
+# The player's flat copy behind a wall (Game/Render/SilhouetteNear.hpp, header only): his soles stand before the floor.
+galaxy_test(galaxy_silhouette_near_tests SOURCES ${rt}/silhouette_near_tests.cpp)
+target_include_directories(galaxy_silhouette_near_tests PRIVATE "${galaxy_root}/native/petari/include")
 galaxy_test(galaxy_launch_args_tests SOURCES ${rt}/launch_args_tests.cpp)
 # The host's reading of the game's message text (native/host/message_text.h, header only): a tag skipped by its length,
 # never past the text's end (P-275).
@@ -128,6 +137,14 @@ galaxy_test(galaxy_key_event_tests SOURCES ${rt}/input/key_event_tests.cpp LIBS 
 galaxy_test(galaxy_raw_mouse_tests SOURCES ${rt}/input/raw_mouse_tests.cpp)
 galaxy_test(galaxy_mouse_look_hold_tests SOURCES ${rt}/input/mouse_look_hold_tests.cpp)
 galaxy_test(galaxy_rumble_route_tests SOURCES ${rt}/input/rumble_route_tests.cpp ${rt}/input/rumble_route.cpp)
+# A sound output the system refuses or takes away: the clock pulls meanwhile and it is tried again (kept_output.h).
+galaxy_test(galaxy_kept_output_tests SOURCES ${rt}/kept_output_tests.cpp)
+# The attached controllers read again at once when one comes or goes, else once a second (device_presence.h).
+galaxy_test(galaxy_device_presence_tests SOURCES ${rt}/input/device_presence_tests.cpp)
+# A stick's inner and outer dead zones and response curve, and the trigger threshold's range (stick_shape.h).
+galaxy_test(galaxy_stick_shape_tests SOURCES ${rt}/input/stick_shape_tests.cpp LIBS galaxy_native_input)
+# Each player's light: the player colours in co-star mode, the neutral otherwise (haptics_bus.h).
+galaxy_test(galaxy_haptics_bus_tests SOURCES ${rt}/input/haptics_bus_tests.cpp)
 galaxy_test(galaxy_wiimote_motion_tests SOURCES ${rt}/input/wiimote_motion_tests.cpp ${rt}/input/wiimote_motion.cpp)
 galaxy_test(galaxy_wiimote_motion_pointer_tests SOURCES ${rt}/input/wiimote_motion_pointer_tests.cpp
     LIBS galaxy_native_input)
@@ -137,15 +154,44 @@ galaxy_test(galaxy_pad_controller_tests SOURCES ${rt}/pad_controller_tests.cpp
 galaxy_test(galaxy_native_input_tests SOURCES ${rt}/native_input_tests.cpp LIBS galaxy_native_input)
 galaxy_test(galaxy_wiimote_speaker_tests SOURCES ${rt}/wiimote_speaker_tests.cpp LIBS galaxy_native_input)
 galaxy_test(galaxy_wiimote_setup_tests SOURCES ${rt}/wiimote_setup_tests.cpp LIBS galaxy_native_input)
+galaxy_test(galaxy_wiimote_hid_tests SOURCES ${rt}/wiimote_hid_tests.cpp LIBS galaxy_native_input)
+galaxy_test(galaxy_switch_controller_tests SOURCES ${rt}/switch_controller_tests.cpp LIBS galaxy_native_input)
+# What waits to be written to a HID controller: refused, replaced, lost and sent again (hid_output_queue.h, GH/101).
+galaxy_test(galaxy_hid_output_queue_tests SOURCES ${rt}/hid_output_queue_tests.cpp LIBS galaxy_native_input)
+# A controller that sends 1000 reports a second: none of its presses lost, and on Windows the worker that reads it leaves the sound
+# device alone (the real worker, over a pipe, beside the real output, silent).
+if(WIN32)
+    galaxy_test(galaxy_controller_hid_tests SOURCES ${rt}/controller_hid_tests.cpp ${rt}/controller_hid.cpp ${rt}/switch2_ble_win.cpp
+        ${rt}/input/rumble_route.cpp ${rt}/audio_device_wasapi.cpp
+        LIBS galaxy_runtime_settings galaxy_native_input galaxy_audio_mixer cfgmgr32 hid ole32 setupapi windowsapp winusb Xinput9_1_0)
+else()
+    galaxy_test(galaxy_controller_hid_tests SOURCES ${rt}/controller_hid_tests.cpp LIBS galaxy_native_input)
+endif()
+galaxy_test(galaxy_co_star_tests SOURCES ${rt}/input/co_star_tests.cpp ${rt}/input/co_star.cpp
+    LIBS galaxy_runtime_settings galaxy_native_input)
 galaxy_test(galaxy_host_pointer_events_tests SOURCES ${rt}/host_pointer_events_tests.cpp
     LIBS galaxy_host_pointer_events)
 
 # Sound, movies and timing.
 galaxy_test(galaxy_audio_mixer_tests SOURCES ${rt}/audio_mixer_tests.cpp LIBS galaxy_audio_mixer)
 galaxy_test(galaxy_speaker_law_tests SOURCES ${rt}/speaker_law_tests.cpp LIBS galaxy_audio_mixer)
+# GH/84: the sound made ahead of a device that may ask for 64 frames at a time (ahead_output.h): stalls, bursts, drift.
+galaxy_test(galaxy_ahead_output_tests SOURCES ${rt}/ahead_output_tests.cpp)
+# The game's output ends while its device still asks for sound: every call reaches the device it runs on (native_audio.cpp).
+galaxy_test(galaxy_native_audio_tests SOURCES ${rt}/native_audio_tests.cpp ${rt}/native_audio.cpp LIBS galaxy_audio_mixer)
+# AD2/AU7: the output's true-peak limiter (audio_limiter.h): under -1 dBTP, never clipped.
+galaxy_test(galaxy_audio_limiter_tests SOURCES ${rt}/audio_limiter_tests.cpp)
+if(WIN32)
+    # AU1: a stuck driver's open of the sound endpoint is bounded; the clock pulls meanwhile (audio_device_wasapi.cpp).
+    galaxy_test(galaxy_audio_device_tests SOURCES ${rt}/audio_device_tests.cpp ${rt}/audio_device_wasapi.cpp
+        LIBS galaxy_audio_mixer ole32)
+endif()
 galaxy_test(galaxy_movie_video_tests SOURCES ${rt}/movie_video_tests.cpp ${rt}/movie_video.cpp)
 galaxy_test(galaxy_power_policy_tests SOURCES ${rt}/power_policy_tests.cpp)
 galaxy_test(galaxy_frame_phase_tests SOURCES ${rt}/frame_phase_tests.cpp ${rt}/frame_phase.cpp)
+# What the game tells the ray tracer (native/petari/include/Game/Util/RtSignals.h): the game side's record rules (RtRecord.hpp, the
+# code the game module runs) and the bridge that finds the module's export and reads it whole, against a stand-in module.
+galaxy_test(galaxy_rt_game_bridge_tests SOURCES ${rt}/rt_game_bridge_tests.cpp ${rt}/rt_game_bridge.cpp LIBS ${CMAKE_DL_LIBS})
 galaxy_test(galaxy_precise_wait_tests SOURCES ${rt}/precise_wait_tests.cpp)
 
 # Mods.
@@ -191,16 +237,49 @@ galaxy_test(galaxy_background_writers_tests SOURCES ${rt}/ui/background_writers_
 galaxy_test(galaxy_home_menu_model_tests SOURCES ${rt}/home_menu_model_tests.cpp)
 galaxy_test(galaxy_launcher_model_tests SOURCES ${rt}/ui/launcher_model_tests.cpp)
 galaxy_test(galaxy_settings_lock_tests SOURCES ${rt}/ui/settings_lock_tests.cpp)
+galaxy_test(galaxy_settings_diff_tests SOURCES ${rt}/ui/settings_diff_tests.cpp)
 galaxy_test(galaxy_resolution_fit_tests SOURCES ${render_src}/resolution_fit_tests.cpp)
 galaxy_test(galaxy_benchmark_recommend_tests SOURCES ${rt}/benchmark_recommend_tests.cpp ${rt}/benchmark_recommend.cpp
     ${rt}/strict_json.cpp)
 galaxy_test(galaxy_benchmark_stats_tests SOURCES ${rt}/benchmark_stats_tests.cpp ${rt}/benchmark_stats.cpp ${rt}/strict_json.cpp)
+# The run panel's line and bars, and two results side by side.
+galaxy_test(galaxy_benchmark_live_tests SOURCES ${rt}/benchmark_live_tests.cpp)
+# Where the run panel's pieces go and where its graph lands (the game's NebulaRunPanel.hpp and NebulaRunGraph.hpp).
+galaxy_test(galaxy_benchmark_panel_tests SOURCES ${rt}/ui/benchmark_panel_tests.cpp)
+target_include_directories(galaxy_benchmark_panel_tests PRIVATE "${galaxy_root}/native/include" "${galaxy_root}/native/petari/include")
+target_compile_definitions(galaxy_benchmark_panel_tests PRIVATE NEBULA_GAME_SCREEN="${galaxy_root}/native/petari")
+galaxy_test(galaxy_benchmark_compare_tests SOURCES ${rt}/benchmark_compare_tests.cpp ${rt}/benchmark_compare.cpp
+    ${rt}/benchmark_results.cpp ${rt}/benchmark_stats.cpp ${rt}/strict_json.cpp ${rt}/atomic_file.cpp)
+target_compile_definitions(galaxy_benchmark_compare_tests PRIVATE
+    NEBULA_BENCHMARK_FIXTURE="${galaxy_root}/tools/telemetry/testdata/benchmark.json"
+    NEBULA_BENCHMARK_PLAYED_FIXTURE="${galaxy_root}/tools/telemetry/testdata/benchmark_played.json")
+if(WIN32)
+    target_link_libraries(galaxy_benchmark_compare_tests PRIVATE shell32)
+endif()
+# The benchmark's measures (benchmark.h, render/gpu_pass_times.h) and the faults planted for each of their checks.
+galaxy_test(galaxy_benchmark_tests SOURCES ${rt}/benchmark_tests.cpp ${rt}/benchmark_stats.cpp ${rt}/strict_json.cpp
+    ${render_src}/gpu_pass_times.cpp)
+# Whether the device is online, as its system says, for the menu's Send to developer.
+galaxy_test(galaxy_connectivity_tests SOURCES ${rt}/connectivity_tests.cpp ${rt}/connectivity.cpp)
+if(APPLE)
+    target_link_libraries(galaxy_connectivity_tests PRIVATE "-framework Network")
+endif()
 galaxy_test(galaxy_diag_report_tests SOURCES ${rt}/diag_report_tests.cpp ${rt}/diag_report.cpp ${rt}/diag_seal.cpp ${rt}/strict_json.cpp
-    LIBS nebula_archive nebula_bssl_crypto)
+    ${render_src}/gpu_pass_times.cpp LIBS nebula_archive nebula_bssl_crypto)
 target_compile_definitions(galaxy_diag_report_tests PRIVATE
-    NEBULA_BENCHMARK_FIXTURE="${galaxy_root}/tools/telemetry/testdata/benchmark.json")
+    NEBULA_BENCHMARK_FIXTURE="${galaxy_root}/tools/telemetry/testdata/benchmark.json"
+    NEBULA_BENCHMARK_PLAYED_FIXTURE="${galaxy_root}/tools/telemetry/testdata/benchmark_played.json")
 galaxy_test(galaxy_settings_model_tests SOURCES ${rt}/ui/settings_model_tests.cpp ${rt}/ui/settings_model.cpp)
 galaxy_test(galaxy_settings_save_model_tests SOURCES ${rt}/ui/settings_save_model_tests.cpp ${rt}/ui/settings_save_model.cpp)
+galaxy_test(galaxy_settings_access_page_tests SOURCES ${rt}/ui/settings_access_page_tests.cpp
+    ${rt}/ui/settings_access_page.cpp ${rt}/ui/settings_model.cpp)
+# The display's safe area inside the picture, and a controller's battery from its reports (both header-only).
+galaxy_test(galaxy_safe_area_tests SOURCES ${rt}/ui/safe_area_tests.cpp)
+galaxy_test(galaxy_pad_battery_tests SOURCES ${rt}/pad_battery_tests.cpp)
+# The accessibility settings' colour filter and spin button (both header-only), and the filter's numbers in the shader.
+galaxy_test(galaxy_colour_assist_tests SOURCES ${rt}/render/colour_assist_tests.cpp
+    ARGS ${galaxy_root}/runtime/src/render/post_process.hlsl)
+galaxy_test(galaxy_spin_hold_tests SOURCES ${rt}/input/spin_hold_tests.cpp)
 galaxy_test(galaxy_settings_general_page_tests SOURCES ${rt}/ui/settings_general_page_tests.cpp
     ${rt}/ui/settings_general_page.cpp ${rt}/ui/settings_model.cpp)
 galaxy_test(galaxy_settings_display_page_tests SOURCES ${rt}/ui/settings_display_page_tests.cpp
@@ -212,7 +291,8 @@ galaxy_test(galaxy_settings_system_page_tests SOURCES ${rt}/ui/settings_system_p
 galaxy_test(galaxy_renderer_choice_tests SOURCES ${render_src}/renderer_choice_tests.cpp ${render_src}/renderer_choice.cpp)
 galaxy_test(galaxy_apple_gpu_features_tests SOURCES ${render_src}/apple_gpu_features_tests.cpp)
 galaxy_test(galaxy_settings_benchmark_page_tests SOURCES ${rt}/ui/settings_benchmark_page_tests.cpp
-    ${rt}/ui/settings_benchmark_page.cpp ${rt}/benchmark_results.cpp ${rt}/benchmark_stats.cpp ${rt}/strict_json.cpp)
+    ${rt}/ui/settings_benchmark_page.cpp ${rt}/benchmark_compare.cpp ${rt}/benchmark_results.cpp ${rt}/benchmark_stats.cpp
+    ${rt}/strict_json.cpp ${rt}/atomic_file.cpp)
 if(WIN32)
     # The crash watcher (native/host/crash_watch.cpp): the test program is its own watcher process.
     galaxy_test(galaxy_crash_watch_tests SOURCES "${galaxy_root}/native/host/crash_watch.cpp"
@@ -232,6 +312,31 @@ galaxy_test(galaxy_touch_overlay_tests SOURCES ${render_src}/touch_overlay_tests
 # When each picture between two game frames is shown, on simulated displays (I-016).
 galaxy_test(galaxy_frame_schedule_tests SOURCES ${render_src}/frame_schedule_tests.cpp ${render_src}/frame_schedule.cpp
             ${render_src}/present_slots.cpp ${rt}/frame_phase.cpp)
+# The fade's blue-noise tile in its shader is the header's (materials/fade_pattern.hlsl, read as text).
+target_compile_definitions(galaxy_frame_schedule_tests PRIVATE
+    GALAXY_RENDER_SOURCES="${galaxy_root}/runtime/src/render/"
+    GALAXY_FADE_PATTERN_HLSL="${galaxy_root}/runtime/src/render/materials/fade_pattern.hlsl")
+# HDR10 with frame generation on the three renderers (W4), read from their sources.
+galaxy_test(galaxy_hdr_frame_generation_tests SOURCES ${render_src}/hdr_frame_generation_tests.cpp)
+target_compile_definitions(galaxy_hdr_frame_generation_tests PRIVATE
+    GALAXY_RENDERER_D3D12_CPP="${galaxy_root}/runtime/src/render/renderer_d3d12.cpp"
+    GALAXY_RENDERER_VK_CPP="${galaxy_root}/runtime/src/render/vk/renderer_vk.cpp"
+    GALAXY_RENDERER_VK_FRAME_CPP="${galaxy_root}/runtime/src/render/vk/renderer_vk_frame.cpp"
+    GALAXY_RENDERER_MTL_MM="${galaxy_root}/runtime/src/render/mtl/renderer_mtl.mm"
+    GALAXY_FSR_GENERATION_CORE_INL="${galaxy_root}/runtime/src/render/fsr_frame_generation_core.inl"
+    GALAXY_FSR_GENERATION_VK_CPP="${galaxy_root}/runtime/src/render/vk/fsr_frame_generation_vk.cpp")
+# AMD's frame generation across a cut, against AMD's headers and none of its libraries.
+set(ffx_headers "")
+if(TARGET nebula_fidelityfx)
+    get_target_property(ffx_headers nebula_fidelityfx INTERFACE_SYSTEM_INCLUDE_DIRECTORIES)
+endif()
+if(ffx_headers)
+    galaxy_test(galaxy_fsr_generation_tests SOURCES ${render_src}/fsr_generation_tests.cpp)
+    target_include_directories(galaxy_fsr_generation_tests SYSTEM PRIVATE ${ffx_headers})
+    target_compile_definitions(galaxy_fsr_generation_tests PRIVATE
+        GALAXY_RENDERER_D3D12_CPP="${galaxy_root}/runtime/src/render/renderer_d3d12.cpp"
+        GALAXY_FSR_GENERATION_VK_CPP="${galaxy_root}/runtime/src/render/vk/fsr_frame_generation_vk.cpp")
+endif()
 # The GPU's time by pass, one copy for the four renderers (P-022).
 galaxy_test(galaxy_gpu_pass_times_tests SOURCES ${render_src}/gpu_pass_times_tests.cpp ${render_src}/gpu_pass_times.cpp)
 # The temporal upscaler's hold on generated frames ends (header-only).
@@ -253,6 +358,9 @@ target_compile_definitions(galaxy_walk_plan_tests PRIVATE WALK_PLAN_FIXTURES="${
 # Texture lists that live as long as their table (texture_lists.h, header-only; FRAME-MODEL 2.10).
 galaxy_test(galaxy_texture_lists_tests SOURCES ${render_src}/core/texture_lists_tests.cpp)
 target_include_directories(galaxy_texture_lists_tests PRIVATE "${galaxy_root}/runtime/src")
+# The pictures without their dither in what the raster draws beside the traced picture (clean_pictures.h, header-only).
+galaxy_test(galaxy_clean_pictures_tests SOURCES ${render_src}/core/clean_pictures_tests.cpp)
+target_include_directories(galaxy_clean_pictures_tests PRIVATE "${galaxy_root}/runtime/src")
 # What a renderer gives up while frames in flight read it, destroyed after its slot's fence (retire_ring.h, header-only).
 galaxy_test(galaxy_retire_ring_tests SOURCES ${render_src}/core/retire_ring_tests.cpp)
 target_include_directories(galaxy_retire_ring_tests PRIVATE "${galaxy_root}/runtime/src")
@@ -261,6 +369,9 @@ target_include_directories(galaxy_retire_ring_tests PRIVATE "${galaxy_root}/runt
 galaxy_test(galaxy_material_block_tests SOURCES ${render_src}/core/material_block_tests.cpp ${render_src}/frame_interpolation.cpp
     ${render_src}/affine.cpp)
 target_include_directories(galaxy_material_block_tests PRIVATE "${galaxy_root}/runtime/src" "${galaxy_root}/native/include")
+# The walker builds every sampler through take_made_levels and keys its caches by the look (draw_walker.cpp, read as text).
+target_compile_definitions(galaxy_material_block_tests PRIVATE
+    GALAXY_DRAW_WALKER_CPP="${galaxy_root}/runtime/src/render/core/draw_walker.cpp")
 galaxy_test(galaxy_model_sections_tests SOURCES ${render_src}/core/model_sections_tests.cpp)
 target_include_directories(galaxy_model_sections_tests PRIVATE "${galaxy_root}/native/include")
 # A frame list let go of with release and taken back with acquire (nebula_frame_list.h, P-005): two threads, here so
@@ -275,7 +386,76 @@ galaxy_test(galaxy_ffx_memory_type_tests SOURCES ${render_src}/vk/ffx_memory_typ
 # Set 0's constant buffers on Vulkan: one no draw named since a reset is the renderer's stand-in, never null.
 galaxy_test(galaxy_constants_standin_tests SOURCES ${render_src}/core/constants_standin_tests.cpp)
 # The dynamic state of each part of a graphics pipeline library: a fading draw's stencil reference is the fragment part's.
+# A stop that goes on without a pipeline worker the driver holds (render/core/pipeline_crew.h).
+galaxy_test(galaxy_pipeline_crew_tests SOURCES ${render_src}/core/pipeline_crew_tests.cpp)
 galaxy_test(galaxy_pipeline_part_state_tests SOURCES ${render_src}/core/pipeline_part_state_tests.cpp)
 # The pipeline cache files' headers (header-only; both backends' caches).
 galaxy_test(galaxy_pipeline_cache_file_tests SOURCES ${render_src}/core/pipeline_cache_file_tests.cpp)
 target_include_directories(galaxy_pipeline_cache_file_tests PRIVATE "${galaxy_root}/runtime/src")
+
+# The core frame model's contract: World Snapshot, Picture Request, the shot and its reset once per shot (F3, F5,
+# galaxy/render/frame_snapshot.h).
+galaxy_test(galaxy_frame_snapshot_tests SOURCES ${render_src}/frame_snapshot_tests.cpp ${render_src}/frame_snapshot.cpp
+    ${render_src}/frame_interpolation.cpp ${render_src}/affine.cpp)
+# F5 in the walk: the upscaler's and the tracer's histories reset once a shot, never on each 240 Hz picture of a cut's
+# step (render/core/temporal_continuity.h), and the walker resets only on that word (draw_walker.cpp, read as text).
+galaxy_test(galaxy_temporal_continuity_tests SOURCES ${render_src}/core/temporal_continuity_tests.cpp
+    ${render_src}/frame_snapshot.cpp ${render_src}/frame_interpolation.cpp ${render_src}/affine.cpp)
+target_include_directories(galaxy_temporal_continuity_tests PRIVATE "${galaxy_root}/runtime/src")
+target_compile_definitions(galaxy_temporal_continuity_tests PRIVATE
+    GALAXY_DRAW_WALKER_CPP="${galaxy_root}/runtime/src/render/core/draw_walker.cpp")
+# Which Streamline plugins a start loads: DLSS Frame Generation and its swap chain proxy only when it is chosen
+# (render/streamline_plugins.h).
+galaxy_test(galaxy_streamline_plugins_tests SOURCES ${render_src}/streamline_plugins_tests.cpp)
+# Which upscaler and denoiser drew the last frames, as the settings name them (render/upscaler_status.h).
+galaxy_test(galaxy_upscaler_status_tests SOURCES ${render_src}/upscaler_status_tests.cpp)
+# Streamline's end while the game's thread and the settings still call its plugins (render/streamline_teardown.h).
+galaxy_test(galaxy_streamline_teardown_tests SOURCES ${render_src}/streamline_teardown_tests.cpp)
+target_compile_definitions(galaxy_streamline_teardown_tests PRIVATE
+    GALAXY_STREAMLINE_D3D12_CPP="${galaxy_root}/runtime/src/render/streamline_bridge.cpp"
+    GALAXY_STREAMLINE_VK_CPP="${galaxy_root}/runtime/src/render/vk/streamline_vk.cpp")
+# What DLSS is told of the camera, frame to frame, and how long its images hold (render/streamline_common.h; Windows' headers).
+if(WIN32)
+    galaxy_test(galaxy_streamline_constants_tests SOURCES ${render_src}/streamline_constants_tests.cpp)
+    target_include_directories(galaxy_streamline_constants_tests PRIVATE "${galaxy_root}/third_party/streamline/include")
+    target_compile_definitions(galaxy_streamline_constants_tests PRIVATE
+        GALAXY_STREAMLINE_D3D12_CPP="${galaxy_root}/runtime/src/render/streamline_bridge.cpp"
+        GALAXY_STREAMLINE_VK_CPP="${galaxy_root}/runtime/src/render/vk/streamline_vk.cpp")
+endif()
+# Direct3D 12's present choices: the swap queue follows ALLOW_TEARING (PW2) and the presents' proof keeps the game's
+# steps (PW1), as Vulkan's do (renderer_d3d12.h and .cpp, read as text).
+galaxy_test(galaxy_present_choice_tests SOURCES ${render_src}/core/present_choice_tests.cpp)
+target_compile_definitions(galaxy_present_choice_tests PRIVATE
+    GALAXY_RENDERER_D3D12_H="${galaxy_root}/runtime/include/galaxy/render/renderer_d3d12.h"
+    GALAXY_RENDERER_D3D12_CPP="${galaxy_root}/runtime/src/render/renderer_d3d12.cpp")
+# AD1/AD4/AD5/AD6/AD7: the native sound path's signal processing (galaxy/audio_dsp.h), through the output's limiter.
+galaxy_test(galaxy_audio_dsp_tests SOURCES ${rt}/audio_dsp_tests.cpp ${rt}/audio_dsp.cpp)
+# The mixer's Native profile runs the DSP (audio_dsp.cpp): its tests take the source until galaxy_audio_mixer lists it
+# (cmake/runtime_libs.cmake, the integration patch W2-AD-build-lists); a library member already defined is never pulled.
+target_sources(galaxy_audio_mixer_tests PRIVATE ${rt}/audio_dsp.cpp)
+target_sources(galaxy_speaker_law_tests PRIVATE ${rt}/audio_dsp.cpp)
+# MV1-MV5: a movie's colour, upscale and blue-noise quantization, and the frame each picture shows against the sound (galaxy/render/movie_upscale.h).
+galaxy_test(galaxy_movie_upscale_tests SOURCES ${render_src}/movie_upscale_tests.cpp ${render_src}/movie_upscale.cpp)
+
+# What the written materials draw, from their own files on Windows' software device (material_shader_harness.h).
+if(WIN32)
+    galaxy_test(galaxy_material_shader_tests SOURCES ${render_src}/material_shader_tests.cpp ${render_src}/movie_upscale.cpp)
+    target_compile_definitions(galaxy_material_shader_tests PRIVATE
+        GALAXY_MATERIALS_DIR="${galaxy_root}/runtime/src/render/materials")
+    target_link_libraries(galaxy_material_shader_tests PRIVATE d3d11 d3dcompiler)
+endif()
+
+# RtEmitterList::bin, the emitters' screen tiles (audit 05 section 4.3): the sort it replaced as the reference on random
+# scenes and edges, no allocation once warm, and the Observatory's load under 0.3 ms. Timed, so it runs alone.
+galaxy_test(galaxy_rt_emitters_tests SOURCES ${render_src}/core/rt_emitters_tests.cpp ${render_src}/core/rt_emitters.cpp)
+target_include_directories(galaxy_rt_emitters_tests PRIVATE "${galaxy_root}/runtime/src")
+set_tests_properties(galaxy_rt_emitters_tests PROPERTIES RUN_SERIAL TRUE)
+
+# pairing.cpp reads the scene camera's cut with classify_camera_step (F3, galaxy/render/frame_snapshot.h): the pairing
+# test, defined in CMakeLists.txt after this file is read, links the snapshot's code too.
+function(galaxy_core_pairing_snapshot)
+    if(TARGET galaxy_core_pairing_tests)
+        target_sources(galaxy_core_pairing_tests PRIVATE ${render_src}/frame_snapshot.cpp)
+    endif()
+endfunction()
+cmake_language(DEFER CALL galaxy_core_pairing_snapshot)

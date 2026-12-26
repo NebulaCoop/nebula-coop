@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Step 3's engine on the render thread (material_block.h, FRAME-MODEL 2.11, R3.2d's proof 1): a form's block from its
 // registered rows (CBLK) and CROW with a set of sources equals the rows each row's source gives for the same values (the
@@ -12,11 +13,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
 
 namespace {
 
 using namespace galaxy::render::core;
+using galaxy::render::TexWrap;
+using galaxy::render::TextureSampler;
 
 int failures = 0;
 
@@ -496,12 +502,157 @@ void fog_range_as_the_game() {
 
 }  // namespace
 
+// Enhanced and Ray Traced sample the cook's made levels; Original keeps to the first (the console's draws). The disc held
+// one level of such a picture, so the game's own sampler for it reads the first only: every sampler builder asks
+// take_made_levels with the look, and a sampler table built in one look is stale in the other.
+void made_levels_follow_the_look() {
+    // The sampler the importer writes for the 6,713 model maps whose levels it made: linear, the first level only.
+    const auto games = [](TexWrap s, TexWrap t) {
+        TextureSampler mode;
+        mode.wrap_s = s;
+        mode.wrap_t = t;
+        mode.min_linear = mode.mag_linear = true;
+        mode.anisotropy = 1u;
+        return mode;
+    };
+    const auto taken = [&](TextureSampler mode, bool generated, bool native) {
+        take_made_levels(mode, generated, native);
+        return mode;
+    };
+    const TextureSampler ground = games(TexWrap::Repeat, TexWrap::Repeat);
+    for (const TextureSampler& tiling : {ground, games(TexWrap::Mirror, TexWrap::Repeat), games(TexWrap::Mirror, TexWrap::Mirror)}) {
+        const TextureSampler read = taken(tiling, true, true);
+        check(read.mip == 2u && read.min_lod == 0.0f && read.max_lod >= 16.0f,
+              "Enhanced and Ray Traced read a tiling map's made levels, between levels");
+        check(read.wrap_s == tiling.wrap_s && read.wrap_t == tiling.wrap_t && read.min_linear && read.mag_linear,
+              "its wraps and filters stay the game's");
+        check(taken(tiling, true, false) == tiling, "Original: the game's sampler, the first level only");
+    }
+    // Levels the game asked of a map that has only made ones: Original keeps to the first.
+    TextureSampler asked = ground;
+    asked.mip = 2u;
+    asked.max_lod = 4.0f;
+    check(taken(asked, true, false).max_lod == 0.0f, "Original: a record with made levels keeps to its first level");
+    // Held at an edge (eyes, toon ramps, highlights, decals) or point-sampled: the first level in every look.
+    for (const TextureSampler& held : {games(TexWrap::Clamp, TexWrap::Clamp), games(TexWrap::Repeat, TexWrap::Clamp),
+                                       games(TexWrap::Clamp, TexWrap::Mirror)}) {
+        check(taken(held, true, true) == held, "a map held at an edge stays on its first level");
+    }
+    TextureSampler point = ground;
+    point.min_linear = false;
+    check(taken(point, true, true) == point, "a point-sampled map stays on its first level");
+    check(taken(ground, false, true) == ground && taken(ground, false, false) == ground,
+          "levels the game authored are sampled as its sampler asks, in every look");
+    // Original, Enhanced, Ray Traced (with and without the enhanced lighting under it is one), at two generations: all keys differ.
+    const std::uint32_t keys[] = {sampler_generation_in(7u, false, false), sampler_generation_in(7u, true, false), sampler_generation_in(7u, true, true),
+                                  sampler_generation_in(8u, false, false), sampler_generation_in(8u, true, false), sampler_generation_in(8u, true, true)};
+    for (std::size_t a = 0; a < std::size(keys); ++a) {
+        for (std::size_t b = 0; b < a; ++b) {
+            check(keys[a] != keys[b], "a look change makes the sampler tables stale, and a generation change too");
+        }
+    }
+#ifdef GALAXY_DRAW_WALKER_CPP
+    std::ifstream file(GALAXY_DRAW_WALKER_CPP, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    check(!text.empty(), "draw_walker.cpp is read");
+    const auto count_of = [&text](const char* what) {
+        std::size_t count = 0, at = 0;
+        while ((at = text.find(what, at)) != std::string::npos) {
+            ++count;
+            ++at;
+        }
+        return count;
+    };
+    // The walker's sampler builders: the tables a draw binds, and the list the draws and the tracer read.
+    check(count_of("TextureSampler mode;") >= 2u &&
+              count_of("take_made_levels(mode, handle.generated_mips, native_look);") == count_of("TextureSampler mode;"),
+          "every sampler builder asks take_made_levels with the look");
+    check(count_of("handle.generated_mips") == count_of("take_made_levels(mode, handle.generated_mips, native_look);"),
+          "no sampler judges made levels by itself");
+    check(count_of("sampler_generation_in(renderer_.sampler_generation(), native_look, traced)") == 2u,
+          "both caches key their samplers by the look");
+#endif
+}
+
+// The console's negative level bias (its sharpening for 480 lines) is the Original look's alone: Enhanced and Ray Traced
+// take none below 0, so no map is read finer than the pixel's footprint and shimmers as the camera moves. Every sampler
+// the walker builds, and the tracer's own reads (rt_glue.cpp rt_map_bias), take the game's bias through game_lod_bias.
+void the_consoles_sharpening_is_the_originals_alone() {
+    check(game_lod_bias(-1.5f, false, false) == -1.5f && game_lod_bias(0.75f, false, false) == 0.75f, "Original keeps the game's bias");
+    check(game_lod_bias(-1.5f, true, false) == 0.0f && game_lod_bias(-0.01f, true, false) == 0.0f, "Enhanced and Ray Traced take none below 0");
+    check(game_lod_bias(0.75f, true, false) == 0.75f && game_lod_bias(0.0f, true, false) == 0.0f, "a bias of 0 or more is the game's in every look");
+    check(game_lod_bias(-1.3f, true, true) == -1.3f && game_lod_bias(-1.3f, false, true) == -1.3f, "levels that are the picture keep the game's bias in every look");
+    // Which levels are: a sky's drawn by hand in every look, a lava's while nothing is traced, and no other map's (water's waves).
+    struct Map {
+        bool lod_arbitrary, authored_levels, lava;
+    };
+    for (unsigned n = 0; n < 32u; ++n) {
+        const Map map{(n & 1u) != 0u, (n & 2u) != 0u, (n & 4u) != 0u};
+        const bool sky = (n & 8u) != 0u, traced = (n & 16u) != 0u;
+        const bool by_hand = map.lod_arbitrary || map.authored_levels;
+        check(levels_are_the_picture(map, sky, traced) == (by_hand && (sky || (map.lava && !traced))), "a sky's and, untraced, a lava's hand-drawn levels are the picture");
+    }
+    constexpr Map lava{false, true, true}, waves{false, true, false}, rock{false, false, false};
+    check(game_lod_bias(-1.3f, true, levels_are_the_picture(lava, false, false)) == -1.3f, "the Enhanced look reads a lava at the level the game showed");
+    check(game_lod_bias(-1.3f, true, levels_are_the_picture(lava, false, true)) == 0.0f, "ray tracing's draws read it as they did");
+    check(game_lod_bias(-1.0f, true, levels_are_the_picture(waves, false, false)) == 0.0f && game_lod_bias(-1.0f, true, levels_are_the_picture(rock, false, false)) == 0.0f,
+          "water's waves and every other map keep the look they have");
+#ifdef GALAXY_DRAW_WALKER_CPP
+    std::ifstream file(GALAXY_DRAW_WALKER_CPP, std::ios::binary);
+    const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    check(!text.empty(), "draw_walker.cpp is read");
+    const auto count_of = [&](const char* needle) {
+        std::size_t n = 0;
+        for (std::size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1u)) {
+            ++n;
+        }
+        return n;
+    };
+    const std::size_t builders = count_of("TextureSampler mode;");
+    check(builders >= 2u && count_of("mode.lod_bias = game_lod_bias(t.lod_bias, native_look, levels_are_the_picture(handle, sky_only, traced));") == builders &&
+              count_of("mode.lod_bias =") == builders,
+          "each of the walker's sampler builders takes the game's bias through game_lod_bias, none as it is");
+    // Which draw asks is told before the samplers are (TextureTable::name), at both of the walk's binds.
+    const char* const named = "registries_.table(item.textures).name(item);\n                walk_";
+    check(count_of(named) == 2u && count_of("tables(item.textures,") == 2u, "each draw names itself to its table before it is walked");
+#endif
+}
+
+// A draw on a part that is switched off: no hue but the steel's own, its brightness kept; its coordinates and its fog as they were; the
+// half of it that is on again as the game has it.
+void a_part_switched_off_has_no_colour() {
+    const NebulaModelRowSource sources[5] = {{.source = NEBULA_SOURCE_REGISTER}, {.source = NEBULA_SOURCE_CONSTANT},
+                                             {.source = NEBULA_SOURCE_MATERIAL_COLOR}, {.source = NEBULA_SOURCE_COORD}, {.source = NEBULA_SOURCE_FOG_COLOR}};
+    const float gold[4] = {0.4f, 0.36f, 0.08f, 0.7f};
+    float rows[5][4], half[5][4], on[5][4];
+    for (auto* all : {rows, half, on}) {
+        for (unsigned k = 0; k < 5u; ++k) {
+            std::memcpy(all[k], gold, sizeof(gold));
+        }
+    }
+    slate_rows(sources, 5u, 1.0f, rows);
+    slate_rows(sources, 5u, 0.5f, half);
+    slate_rows(sources, 5u, 0.0f, on);
+    slate_rows(nullptr, 5u, 1.0f, on);
+    const float grey = 0.2126f * gold[0] + 0.7152f * gold[1] + 0.0722f * gold[2];
+    for (unsigned k = 0; k < 3u; ++k) {
+        check(rows[k][2] > rows[k][1] && rows[k][1] > rows[k][0] && rows[k][2] < 1.3f * rows[k][0], "off: a cool grey");
+        check(std::fabs(rows[k][1] - grey) < 1e-6f && rows[k][3] == gold[3], "off: as bright as it was, its alpha its own");
+        check(std::fabs(half[k][0] - 0.5f * (gold[0] + rows[k][0])) < 1e-6f, "half on: half way back to its colour");
+    }
+    check(std::memcmp(rows[3], gold, sizeof(gold)) == 0 && std::memcmp(rows[4], gold, sizeof(gold)) == 0, "its coordinates and its fog stay");
+    check(std::memcmp(on[0], gold, sizeof(gold)) == 0, "on: the game's colours, to the bit");
+}
+
 int main() {
+    made_levels_follow_the_look();
+    the_consoles_sharpening_is_the_originals_alone();
     block_equals_fill_and_edits();
     mix_equals_todays();
     versions_and_forgetting();
     eye_rows_turn_as_the_game();
     fog_range_as_the_game();
+    a_part_switched_off_has_no_colour();
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

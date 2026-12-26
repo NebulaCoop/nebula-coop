@@ -1,8 +1,12 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // d3d11::Context (d3d11/d3d11_context.h): the device, the frame fence, textures, upload memory and its address space; and
 // the gpu:: functions gpu_types.h declares for every back end.
+#include "galaxy/render/dxgi_blocks.h"
+#include "galaxy/render/gpu_wait.h"
 #include "galaxy/render/d3d11/d3d11_context.h"
 
+#include "galaxy/benchmark.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/renderer_common.h"
@@ -455,6 +459,9 @@ unsigned Context::report_messages() noexcept {
 
 std::uint64_t Context::signal() {
     const std::uint64_t value = ++submitted_;
+    // The fence's signal hands the frame over: the runtime holds the thread there until its own thread has taken the commands
+    // (0.09 ms of a 0.8 ms frame on an RTX 5090); the flush after it finds nothing left.
+    const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Submit);
     if (fence_ != nullptr) {
         ComPtr<ID3D11DeviceContext4> context4;
         if (SUCCEEDED(immediate_.As(&context4))) {
@@ -500,7 +507,10 @@ bool Context::wait(std::uint64_t value) {
             return false;
         }
         // In slices: a removed device never signals, so each expiry asks whether it is still there.
-        for (;;) {
+        for (std::uint32_t waited_ms = 0u;; waited_ms += kWaitSliceMs) {
+            if (waited_ms >= kGpuLostAfterMs) {
+                throw std::runtime_error("device lost: the GPU never finished a frame's work");
+            }
             const DWORD waited = WaitForSingleObject(fence_event_, kWaitSliceMs);
             if (waited == WAIT_OBJECT_0) {
                 break;
@@ -515,6 +525,7 @@ bool Context::wait(std::uint64_t value) {
         (void)completed_value();
         return true;
     }
+    const auto lost_after = std::chrono::steady_clock::now() + std::chrono::milliseconds(kGpuLostAfterMs);
     while (completed_ < value) {
         BOOL done = FALSE;
         const HRESULT hr =
@@ -524,6 +535,8 @@ bool Context::wait(std::uint64_t value) {
         }
         if (hr == S_OK && done != FALSE) {
             ++completed_;
+        } else if (std::chrono::steady_clock::now() >= lost_after) {
+            throw std::runtime_error("device lost: the GPU never finished a frame's work");
         } else {
             // A short sleep between reads: the thread gives its core up instead of turning on it.
             std::this_thread::sleep_for(std::chrono::microseconds(kQuerySleepUs));
@@ -619,14 +632,14 @@ std::shared_ptr<Texture> Context::create_texture(std::uint32_t width, std::uint3
     texture->samples = desc.SampleDesc.Count;
     // The allocation's size as the levels' bytes (Direct3D 11 does not report it).
     std::uint64_t bytes = 0u;
-    const bool blocks = format == DXGI_FORMAT_BC1_UNORM;
+    const std::uint32_t block = dxgi_block_bytes(format);
     const std::uint32_t texel = format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? 8u
                                 : format == DXGI_FORMAT_R8_UNORM                                                       ? 1u
                                 : format == DXGI_FORMAT_R8G8_UNORM                                                     ? 2u
                                                                                                                        : 4u;
     for (std::uint32_t level = 0; level < desc.MipLevels; ++level) {
         const std::uint64_t w = std::max(1u, width >> level), h = std::max(1u, height >> level);
-        bytes += blocks ? (w + 3u) / 4u * ((h + 3u) / 4u) * 8u : w * h * texel;
+        bytes += block != 0u ? (w + 3u) / 4u * ((h + 3u) / 4u) * block : w * h * texel;
     }
     texture->allocation_bytes = bytes * desc.SampleDesc.Count;
     return texture;

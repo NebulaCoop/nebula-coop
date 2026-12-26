@@ -6,19 +6,30 @@
 pub mod archive;
 pub mod audio_data;
 pub mod budget;
+pub mod celestial;
+pub mod census_invariants;
+pub mod materials_table;
+pub mod art_split;
 pub mod beside;
 pub mod block_forms;
+pub mod debake;
+pub mod debake_map;
 pub mod distance;
 pub mod dol;
 pub mod ghost;
+pub mod glow_face;
 pub mod gltf;
 pub mod modern_audio;
 pub mod formats;
 pub mod flac;
+pub mod fluid_bodies;
+pub mod fluid_pack;
 pub mod fur;
 pub mod material;
+pub mod hit_record;
 pub mod material_marks;
 pub mod kcl;
+pub mod lava_picture;
 pub mod layout_anim;
 pub mod layout_json;
 pub mod layout_patch;
@@ -42,19 +53,32 @@ pub mod mesh_order;
 pub mod model_ir;
 pub mod limits;
 pub mod model_write;
+pub mod card_trim;
+pub mod omm_bake;
+pub mod opacity_symbolic;
+pub mod pn_aen;
+pub mod thin_geom;
+pub mod rt_data;
+pub mod rt_census;
+pub mod rt_marks;
+pub mod rt_measure;
 pub mod pipeline_list;
 pub mod native_data;
 pub mod effects;
 pub mod overlay;
 pub mod overlay_patches;
+pub mod pack_tables;
 pub mod pack_texture;
 pub mod particle_json;
 pub mod particles;
+pub mod pbr_pack;
+pub mod place_light;
 pub mod placement_args;
 pub mod clip_events;
 pub mod font_cook;
 pub mod ui_layout;
 pub mod shader_loops;
+pub mod sky_hdr;
 pub mod sound;
 pub mod movie_cook;
 pub mod sound_effect;
@@ -69,9 +93,11 @@ pub mod surface_shader;
 pub mod table_columns;
 pub mod texture;
 pub mod thp;
+pub mod undither;
+mod workers;
 
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -91,6 +117,12 @@ pub struct Stats {
     /// The disc's collision models cooked and proved (kcl::proof), and the octree leaves the proof walked.
     pub collision_models: u64,
     pub octree_leaves: u64,
+    /// What the files cooked put in the surfaces' section (place_surfaces).
+    pub gathered: pbr_pack::Gathered,
+    /// Why the store has no surfaces' section (place_surfaces); None: it has one, or nothing asked for it.
+    pub surfaces: Option<String>,
+    /// Stage files the disc does not carry (a trimmed or damaged copy): their places have no water or sky.
+    pub lacking: BTreeSet<String>,
 }
 
 impl Stats {
@@ -111,6 +143,9 @@ impl Stats {
         self.pipelines.merge(other.pipelines);
         self.collision_models += other.collision_models;
         self.octree_leaves += other.octree_leaves;
+        self.gathered.merge(other.gathered);
+        self.surfaces = self.surfaces.take().or(other.surfaces);
+        self.lacking.extend(other.lacking);
     }
 
     pub fn summary(&self) -> String {
@@ -146,6 +181,9 @@ impl Stats {
             message::proof::FILES.load(std::sync::atomic::Ordering::Relaxed),
             message::proof::READS.load(std::sync::atomic::Ordering::Relaxed)
         ));
+        if let Some(why) = &self.surfaces {
+            summary.push_str(&format!("; no surfaces' section: {why}"));
+        }
         summary
     }
 }
@@ -252,7 +290,10 @@ fn cook_entry_at(name: &str, bytes: Vec<u8>, depth: usize, stats: &mut Stats) ->
         bail!("{name}: archives inside archives more than {ARCHIVE_DEPTH_MAX} deep");
     }
     let mut items = Vec::new();
-    for member in archive::members(&bytes).with_context(|| format!("{name}: archive"))? {
+    let members = archive::members(&bytes).with_context(|| format!("{name}: archive"))?;
+    // What its texture-pattern clips swap, for its models' cutout states.
+    let _swaps = omm_bake::ArchiveSwaps::set(&members);
+    for member in members {
         let file = member.path.rsplit('/').next().unwrap_or(&member.path);
         if tool_leftover(file) {
             stats.left_out.push(LeftOut { path: format!("{name}/{file}"), why: TOOL_LEFTOVER });
@@ -305,6 +346,16 @@ fn place(pak: &mut File, at: &mut u64, path: &str, items: Vec<StoreItem>, stats:
         .collect())
 }
 
+/// The tables the surfaces' section is made by, while a disc's store is being cooked (write_cooked_pak).
+static SURFACE_TABLES: std::sync::RwLock<Option<std::sync::Arc<census_invariants::Tables>>> = std::sync::RwLock::new(None);
+
+fn surface_tables() -> Option<std::sync::Arc<census_invariants::Tables>> {
+    SURFACE_TABLES.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The endings of the models, motions, particles, layouts, fonts and messages that cook_file knows by their first bytes.
+pub const MUST_READ: [&str; 18] = ["bdl", "bmd", "bck", "bca", "btk", "bpk", "btp", "blk", "brk", "bva", "jpc", "tpl", "brlyt", "brlan", "brfnt", "bmg", "thp", "ast"];
+
 /// One file cooked: Some(new bytes), or None when it stays as it is. An archive is not one file (cook_entry).
 pub fn cook_file(name: &str, bytes: Vec<u8>, stats: &mut Stats) -> Result<Option<Vec<u8>>> {
     let mut changed = false;
@@ -317,13 +368,26 @@ pub fn cook_file(name: &str, bytes: Vec<u8>, stats: &mut Stats) -> Result<Option
     if archive::is_archive(&bytes) {
         bail!("{name} is an archive");
     }
+    if let Some(tables) = surface_tables() {
+        stats.gathered.file(name, &bytes, &tables);
+    }
     // A texture's name starts with its file's stem; the names table keeps the file too (texture::name_record).
     let _naming = texture::NamingFile::set(name);
     let stem = name.rsplit('/').next().unwrap_or(name);
     let stem = stem.split('.').next().unwrap_or(stem);
     let cooked = if native_data::is_model_file(&bytes) {
         let source = model_ir::Source::of(&bytes);
-        let ir = model_ir::read_file(&bytes, source, stats).with_context(|| format!("{name}: model"))?;
+        let mut ir = model_ir::read_file(&bytes, source, stats).with_context(|| format!("{name}: model"))?;
+        let hash = texture::xxh64(&bytes);
+        ir.surfaces = pbr_pack::model_key(&census_invariants::stem(name), hash);
+        ir.falls = fluid_bodies::fall_shapes(&census_invariants::stem(name), &ir);
+        // A material table draws on others' meshes, by its draws' own words.
+        if let Some(tables) = surface_tables().filter(|_| source != model_ir::Source::Table) {
+            if let Some((stops, wraps)) = stats.gathered.model(name, hash, &ir, &tables, &programs::written_or_unknown()) {
+                ir.stops = stops.into();
+                ir.wraps = wraps;
+            }
+        }
         Some(model_write::write(&ir, stem, &programs::written_or_unknown(), &mut stats.pipelines).with_context(|| format!("{name}: native model"))?)
     } else if native_data::is_animation_file(&bytes) {
         Some(clip::write(&clip::read(&bytes).with_context(|| format!("{name}: animation"))?))
@@ -388,6 +452,11 @@ pub fn cook_file(name: &str, bytes: Vec<u8>, stats: &mut Stats) -> Result<Option
         };
         Some(native_data::bti_host(&textured).with_context(|| format!("{name}: texture (host order)"))?)
     } else {
+        // The game reads these kinds in the cook's form alone and ends at any other: a mod's file of such a name with other bytes is refused here (C-08).
+        let ending = extension(name);
+        if refuse::from_a_mod() && MUST_READ.contains(&ending.as_str()) {
+            return Err(refuse::refuse("Cook.NotItsKind", &[("file", name.to_string()), ("ending", ending)]));
+        }
         None
     };
     if cooked.is_some() {
@@ -463,8 +532,106 @@ const ALIGN: u64 = 32;
 /// run time's one file (cook_c), so none meets another's half-written.
 pub static COOK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Ray tracing's tables, checked by their parser first: each stage's numbers (its water's clearness, above and under
+/// the surface, too) and the particle effects' light (rt_data.rs). A pack's rows are laid over them (overlay.rs).
+fn place_rt_tables(pak: &mut File, at: &mut u64, stats: &mut Stats) -> Result<Vec<store::Placed>> {
+    let mut placed = Vec::new();
+    for table in [rt_data::Table::Stages, rt_data::Table::Effects] {
+        let item = StoreItem { path: String::new(), order: 0, bytes: Some(table.shipped_bytes()?) };
+        placed.extend(place(pak, at, table.path(), vec![item], stats)?);
+    }
+    Ok(placed)
+}
+
+/// The largest side of a sky's face the cook draws: a quarter of the art's (sky_hdr.rs SIDE_MOST) on a computer, an eighth
+/// on any phone or tablet (an iPhone or an iPad as an Android one, C-04). The stages' records take their suns and each
+/// sky's mean light from it (pbr_pack.rs). Its texels are not stored: no renderer reads a sky's cube (A-002, C-02).
+const SKY_SIDE: usize = if cfg!(any(target_os = "android", target_os = "ios")) { sky_hdr::SIDE_MOST / 8 } else { sky_hdr::SIDE_MOST / 4 };
+
+/// The surfaces', the stages' and the skies' section (pbr_pack.rs). A sky's texels are stored nowhere: no renderer reads
+/// them (A-002, C-02); the traced picture takes a sky's mean light from the section. A disc whose surfaces the tables do not all name
+/// (another region's) has none, and why is told: the renderer then goes by each draw's own words.
+///
+/// `tell` takes the share done by now, and says whether the player lets it go on.
+fn place_surfaces(pak: &mut File, at: &mut u64, tell: &mut dyn FnMut(f64) -> bool, stats: &mut Stats) -> Result<Vec<store::Placed>> {
+    let tables = census_invariants::shipped()?;
+    let mut gathered = std::mem::take(&mut stats.gathered);
+    let item = |bytes: Vec<u8>| vec![StoreItem { path: String::new(), order: 0, bytes: Some(bytes) }];
+    let start = *at;
+    // Told through the skies' preparation and each sky's steps: the minutes they take move the bar.
+    let mut told = |share: f64| -> Result<()> { if tell(share) { Ok(()) } else { Err(anyhow::Error::new(Cancelled)) } };
+    // The finished colour pictures the section's records name (pbr_pack.rs Gathered::finish): placed with it or not at all.
+    let pictures = gathered.take_pictures();
+    match gathered.cook_told(&tables, SKY_SIDE, &mut |_| Ok(()), &mut told) {
+        Ok((pack, _)) => {
+            let mut placed = place(pak, at, pbr_pack::PATH, item(pack.to_bytes()), stats)?;
+            for (hash, record) in pictures {
+                placed.extend(place(pak, at, &pbr_pack::picture_path(hash), item(record), stats)?);
+            }
+            Ok(placed)
+        }
+        // A stop, or a disk that does not take it, ends the import.
+        Err(why) if why.is::<Cancelled>() || why.chain().any(|e| e.is::<std::io::Error>()) => Err(why),
+        Err(why) => {
+            // What was placed is given up: the next file goes over it.
+            *at = start;
+            stats.surfaces = Some(format!("{why:#}"));
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// The player stopped the import.
+#[derive(Debug)]
+struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the import was cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+/// The import's parts on its progress bar by the time each takes, in thousandths: the first reading of the models, the
+/// files, the stages' water; the skies take the rest. From one timed import kept to 12 threads (row 588, 2026-12-22).
+const PARTS: [u64; 3] = [240, 590, 5];
+
+/// What a file's cook is worth on the bar, in bytes: a film or a sound is all but written as it is, in about 1/170 of
+/// the time a byte of a model archive takes (the same timed import).
+fn work(file: &PakFile) -> u64 {
+    match extension(&file.path).as_str() {
+        "thp" | "ast" | "aw" => file.length / 170,
+        _ => file.length,
+    }
+}
+
+/// Where each part of the import ends on the progress bar, whose length is `total`.
+struct Bar {
+    first: u64,
+    files: u64,
+    water: u64,
+    total: u64,
+    work: u64,
+}
+
+impl Bar {
+    fn of(files: &[PakFile]) -> Self {
+        // Of the files' size, so that a bar shown in bytes (Android's) stays near the disc's own.
+        let bytes: u64 = files.iter().map(|f| f.length).sum();
+        let total = bytes + bytes / 8 + bytes / 2;
+        let part = |thousandths: u64| (u128::from(total) * u128::from(thousandths) / 1000) as u64;
+        let first = part(PARTS[0]);
+        let cooked = first + part(PARTS[1]);
+        Self { first, files: cooked, water: cooked + part(PARTS[2]), total, work: files.iter().map(work).sum::<u64>().max(1) }
+    }
+
+    /// Where the bar stands with `done` of the files' work done.
+    fn in_files(&self, done: u64) -> u64 {
+        self.first + (u128::from(done.min(self.work)) * u128::from(self.files - self.first) / u128::from(self.work)) as u64
+    }
+}
+
 /// Writes a cooked game.pak at `output` from a system area and a reader of the files' bytes. `progress(done, total)`
-/// reports the files' bytes read and returns false to stop.
+/// reports the files' bytes read and returns false to stop; it is asked while files are worked on too, with nothing more done.
 pub fn write_cooked_pak(
     system: &SystemArea,
     read: &mut dyn FnMut(&PakFile) -> Result<Vec<u8>>,
@@ -474,7 +641,15 @@ pub fn write_cooked_pak(
 ) -> Result<u64> {
     let _cook = COOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let files = pak_files(system.fst())?;
-    programs::prepare_written_files(&files, read)?;
+    // A disc without some of the stages' files is made all the same, without those stages' water and sky (row 588).
+    let lacked = fluid_pack::embed::lacked_stages(&files, &fluid_bodies::stage_names());
+    let bar = Bar::of(&files);
+    let total = bar.total;
+    if !progress(0, total) {
+        bail!("the import was cancelled");
+    }
+    // Never 0 again: that is the start.
+    programs::prepare_written_files(&files, read, &mut |share| progress(((share * bar.first as f64) as u64).max(1), total))?;
     // This cook's list, from none: each file's is merged into it as the file is written.
     stats.pipelines = pipeline_list::Pipelines::default();
     // Every named texture's row, for NebulaData/TextureNames.tsv; collecting ends with this cook, however it ends.
@@ -482,19 +657,26 @@ pub fn write_cooked_pak(
     impl Drop for Collecting {
         fn drop(&mut self) {
             *texture::NAMES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            hit_record::twins_clear();
+            *SURFACE_TABLES.write().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     let _collecting = Collecting;
+    *SURFACE_TABLES.write().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(census_invariants::shipped()?));
+    stats.gathered = pbr_pack::Gathered::default();
+    stats.gathered.lack(lacked.iter().map(|(stage, _)| stage.to_string()));
+    stats.lacking = lacked.into_iter().map(|(_, file)| file).collect();
     *texture::NAMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
-    let total: u64 = files.iter().map(|f| f.length).sum();
-    let mut pak = File::create(output).with_context(|| format!("{} cannot be created", output.display()))?;
+    let mut pak = store::create(output).with_context(|| format!("{} cannot be created", output.display()))?;
     pak.write_all(&[0u8; store::HEADER as usize])?;
     let mut at = store::HEADER.div_ceil(ALIGN) * ALIGN;
     let mut placed = Vec::with_capacity(files.len());
+    // The files' work done, counted as each file is cooked, in whatever order: one slow file does not hold the bar.
     let mut done = 0u64;
-    if !progress(0, total) {
-        bail!("the import was cancelled");
-    }
+    let mut count = |more: u64| {
+        done += more;
+        if progress(bar.in_files(done), total) { Ok(()) } else { Err(anyhow::Error::new(Cancelled)) }
+    };
     // AW files have no header: the audio archive's wave systems say where their waves lie.
     let mut waves = std::collections::BTreeMap::new();
     for file in files.iter().filter(|f| f.path.ends_with("AudioRes/SMR.szs")) {
@@ -522,76 +704,58 @@ pub fn write_cooked_pak(
         };
         Ok((items, hash))
     };
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
     // What is read and not yet written stays within this, the file being written next always let in.
     const IN_FLIGHT_BYTES: u64 = 256 << 20;
-    type Cooked = (usize, Result<(Vec<StoreItem>, u64)>, Stats);
-    let (job_tx, job_rx) = std::sync::mpsc::channel::<(usize, &PakFile, Vec<u8>)>();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<Cooked>();
-    let job_rx = std::sync::Mutex::new(job_rx);
-    let job_rx = &job_rx;
-    let cook_one = &cook_one;
-    std::thread::scope(|scope| -> Result<()> {
-        for _ in 0..workers {
-            let done_tx = done_tx.clone();
-            scope.spawn(move || loop {
-                let job = job_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok((index, file, bytes)) = job else { break };
-                let mut stats = Stats::default();
-                let _budget = budget::scope(budget::MOD_FILE);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cook_one(&file.path, bytes, &mut stats)))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("{} could not be cooked", file.path)));
-                if done_tx.send((index, result, stats)).is_err() {
-                    break;
-                }
-            });
-        }
-        drop(done_tx);
-        // Ends with the job sender dropped, however it ends: the workers then stop and the scope can end.
-        let job_tx = job_tx;
+    let cook_job = |(index, file, bytes): (usize, &PakFile, Vec<u8>)| {
+        let mut stats = Stats::default();
+        let _budget = budget::scope(budget::MOD_FILE);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cook_one(&file.path, bytes, &mut stats)))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("{} could not be cooked", file.path)));
+        (index, result, stats)
+    };
+    workers::run(cook_job, |jobs, cooked| {
         let mut ready: BTreeMap<usize, (Result<(Vec<StoreItem>, u64)>, Stats)> = BTreeMap::new();
         let (mut next_read, mut next_write, mut in_flight) = (0usize, 0usize, 0u64);
+        // The first to be dropped, however this ends: the workers stop before what is ready is given up.
+        let jobs = jobs;
         while next_write < order.len() {
             while next_read < order.len() && (next_read == next_write || in_flight < IN_FLIGHT_BYTES) {
                 let file = order[next_read];
                 if console_only(&file.path) {
                     let left_out = vec![LeftOut { path: file.path.clone(), why: CONSOLE_ONLY }];
                     ready.insert(next_read, (Ok((Vec::new(), 0)), Stats { left_out, ..Stats::default() }));
+                    count(work(file))?;
                 } else {
                     let bytes = read(file)?;
                     if bytes.len() as u64 != file.length {
                         bail!("{} is {} bytes, not the file table's {}", file.path, bytes.len(), file.length);
                     }
                     in_flight += file.length;
-                    job_tx.send((next_read, file, bytes)).map_err(|_| anyhow::anyhow!("the cook's workers stopped"))?;
+                    jobs.give((next_read, file, bytes))?;
                 }
                 next_read += 1;
                 // Each one cooked meanwhile is written as soon as its turn comes.
-                while let Ok((index, result, stats)) = done_rx.try_recv() {
+                while let Ok((index, result, stats)) = cooked.try_recv() {
                     ready.insert(index, (result, stats));
+                    count(work(order[index]))?;
                 }
                 if ready.contains_key(&next_write) {
                     break;
                 }
             }
             while !ready.contains_key(&next_write) {
-                let (index, result, stats) = done_rx.recv().map_err(|_| anyhow::anyhow!("the cook's workers stopped"))?;
+                let (index, result, stats) = workers::next(cooked, &mut || count(0))?;
                 ready.insert(index, (result, stats));
+                count(work(order[index]))?;
             }
             while let Some((result, file_stats)) = ready.remove(&next_write) {
                 let file = order[next_write];
                 stats.merge(file_stats);
-                if console_only(&file.path) {
-                    done += file.length;
-                } else {
+                if !console_only(&file.path) {
                     let (items, hash) = result?;
                     in_flight -= file.length;
                     disc_rows.push((file.path.clone(), file.length, hash));
                     placed.extend(place(&mut pak, &mut at, &file.path, items, stats)?.into_iter().map(|p| (file.node, p)));
-                    done += file.length;
-                    if !progress(done, total) {
-                        bail!("the import was cancelled");
-                    }
                 }
                 next_write += 1;
             }
@@ -606,8 +770,7 @@ pub fn write_cooked_pak(
     disc_rows.push(("sys/main.dol".to_string(), dol.len() as u64, texture::xxh64(dol)));
     let item = StoreItem { path: String::new(), order: 0, bytes: Some(disc_files_table(&disc_rows)) };
     placed.extend(place(&mut pak, &mut at, DISC_FILES_PATH, vec![item], stats)?);
-    let game_id = String::from_utf8_lossy(&system.bytes[..6]).into_owned();
-    let extra = dol::tables(dol, &game_id, stats)?;
+    let extra = dol::tables(dol, stats)?;
     for (name, items) in extra {
         placed.extend(place(&mut pak, &mut at, &format!("{}/{name}", dol::FOLDER), items, stats)?);
     }
@@ -621,6 +784,16 @@ pub fn write_cooked_pak(
     let mut rows = texture::NAMES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let item = StoreItem { path: String::new(), order: 0, bytes: Some(texture::names_table(&mut rows)) };
     placed.extend(place(&mut pak, &mut at, texture::NAMES_PATH, vec![item], stats)?);
+    placed.extend(place_rt_tables(&mut pak, &mut at, stats)?);
+    // The stages' fluids, some 100 s on one thread: stopped between stages when the player stops the import (C-03).
+    placed.extend(fluid_pack::embed::place_fluid_paks_told(&mut pak, &mut at, &files, read, stats, &mut |share| {
+        progress(bar.files + (share.clamp(0.0, 1.0) * (bar.water - bar.files) as f64) as u64, total)
+    })?);
+    let mut tell = |share: f64| progress(bar.water + (share.clamp(0.0, 1.0) * (total - bar.water) as f64) as u64, total);
+    placed.extend(place_surfaces(&mut pak, &mut at, &mut tell, stats)?);
+    if !progress(total, total) {
+        bail!("the import was cancelled");
+    }
     // Nebula's placeholder model, the object archive a mod's missing class draws (docs/modding/reference/lumascript/references.md
     // section 4).
     let item = StoreItem { path: PLACEHOLDER_MODEL.to_string(), order: 0, bytes: Some(placeholder_model()?) };
@@ -687,7 +860,7 @@ fn placeholder_source() -> Result<Vec<u8>> {
 }
 
 /// main.dol in a system area (its header's sections give its length).
-fn system_dol(system: &SystemArea) -> Result<&[u8]> {
+pub(crate) fn system_dol(system: &SystemArea) -> Result<&[u8]> {
     let start = (be32(&system.bytes, 0x420) as usize) << 2;
     let header = system.bytes.get(start..start + 0x100).context("main.dol lies past the system area")?;
     let mut end = 0x100usize;
@@ -765,6 +938,35 @@ pub fn cook_content(input: &Path, output: &Path, progress: &mut dyn FnMut(u64, u
 }
 
 #[cfg(test)]
+mod bar_tests {
+    use super::{work, Bar, PakFile};
+
+    #[test]
+    fn the_bar_only_grows_and_ends_at_the_total() {
+        let file = |path: &str, length: u64| PakFile { node: 0, path: path.to_string(), offset: 0, length };
+        // A film and a sound far larger than the models, as on the disc.
+        let files = [file("MovieData/A.thp", 1 << 30), file("ObjectData/B.arc", 4 << 20), file("AudioRes/C.ast", 200 << 20),
+                     file("ObjectData/D.arc", 9 << 20), file("Music/E.aw", 1 << 20), file("opening.bnr", 6 << 10)];
+        assert_eq!(work(&files[1]), files[1].length);
+        assert!(work(&files[0]) < files[0].length / 100 && work(&files[0]) > 0);
+        let bar = Bar::of(&files);
+        let bytes: u64 = files.iter().map(|f| f.length).sum();
+        assert_eq!(bar.total, bytes + bytes / 8 + bytes / 2);
+        assert!(0 < bar.first && bar.first < bar.files && bar.files < bar.water && bar.water < bar.total);
+        let (mut done, mut at) = (0, bar.in_files(0));
+        assert_eq!(at, bar.first);
+        for f in &files {
+            done += work(f);
+            assert!(bar.in_files(done) >= at, "{}", f.path);
+            at = bar.in_files(done);
+        }
+        assert_eq!(at, bar.files);
+        // The models, a hundredth of the disc here, take most of the files' part: not the films that are only copied.
+        assert!(bar.in_files(work(&files[1]) + work(&files[3])) - bar.first > (bar.files - bar.first) / 2);
+    }
+}
+
+#[cfg(test)]
 mod disc_record_tests {
     #[test]
     fn the_placeholder_sound_cooks_from_nebulas_data() {
@@ -775,6 +977,20 @@ mod disc_record_tests {
         assert_eq!((word(8), word(12), word(16), word(20), word(24)), (48_000, 1, 5_760, u32::MAX, 0));
         // The same bytes each time: every import cooks the same placeholder.
         assert_eq!(nsfx, super::placeholder_sound().unwrap());
+    }
+
+    /// A disc whose stages and skies the tables do not name (another region's) is packed without the surfaces' section,
+    /// and says why; what was placed for it is given up.
+    #[test]
+    fn a_disc_the_tables_do_not_know_has_no_surfaces() {
+        let path = std::env::temp_dir().join(format!("nebula-surfaces-{}.pak", std::process::id()));
+        let mut pak = std::fs::File::create(&path).unwrap();
+        let (mut at, mut stats) = (4096, super::Stats::default());
+        let placed = super::place_surfaces(&mut pak, &mut at, &mut |_| true, &mut stats).unwrap();
+        assert!(placed.is_empty() && at == 4096, "nothing placed, nothing kept");
+        assert!(stats.surfaces.as_ref().is_some_and(|why| !why.is_empty()) && stats.summary().contains("no surfaces' section"));
+        drop(pak);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

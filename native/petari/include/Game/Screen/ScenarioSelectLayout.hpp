@@ -43,6 +43,8 @@ public:
     void appearStar(s32, s32, int);
     void appearPage(s32);
     void tryChangePage();
+    s32 getStarPlaces(Vec2f*, s32*) const;
+    void offerStarsToMenuFocus();
     bool isAppearStarEndAll() const;
     bool tryCancel();
     void setPlayerLeft();
@@ -84,5 +86,6 @@ public:
     s32* mListState = nullptr;
     s32 mListNum = 0;
     s32 mListPage = 0;
-    bool mPageKeyHeld = false;
+    s32 mFocusStar = -1;  // the star the D-pad or stick had highlighted last frame
+    s32 mFadeOutStep = -1;  // the flight's step its fade to white began at; -1: it goes on
 };

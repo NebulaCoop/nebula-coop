@@ -10,8 +10,14 @@ each project contributed to.
 
 - Upstream: <https://code.videolan.org/videolan/dav1d>, version 1.5.1, in `third_party/dav1d` (its C sources and
   headers, its 8-bit x86-64 and aarch64 assembly and its checkasm test; built by `cmake/dav1d.cmake`). Decodes AV1
-  movies. `src/ext/x86/x86inc.asm`, which the x86-64 assembly is written with, is the x264 project's, under the
-  ISC license (below the BSD text).
+  movies. `third_party/dav1d/src/ext/x86/x86inc.asm`, which the x86-64 assembly is written with, is the x264
+  project's, under the ISC license (below the BSD text).
+- Changed by Nebula: two files of the checkasm test, each change marked with a `Nebula:` comment.
+  `third_party/dav1d/tests/checkasm/msac.c` builds its compare mask without a shift by the window's full width
+  (undefined in C), and `third_party/dav1d/tests/checkasm/refmvs.c` makes its temporal motion vectors in the range the
+  decoder stores (below 4096), where the old range overflowed the C reference. The decoder itself is unchanged.
+
+License: `third_party/dav1d/COPYING`.
 
 > Copyright © 2018-2019, VideoLAN and dav1d authors
 > All rights reserved.
@@ -109,13 +115,19 @@ The FSR 3 upscaler and its DX12 and Vulkan backends, built from <https://github.
 (tag `v1.1.4`, downloaded and checked by SHA-256 at configure time) and linked into the game. Copyright (c)
 2023-2024 Advanced Micro Devices, Inc. License: MIT, the SDK's `LICENSE.txt`.
 
-## libarchive 3.8.1, xz 5.8.1, zlib 1.3.1
+## libarchive 3.8.11, xz 5.8.5, zlib 1.4
 
-`third_party/archive/` holds the libraries the mod importer reads zip, 7z and rar archives with: libarchive (BSD-2-Clause,
+`third_party/archive/` holds the libraries the mod importer reads zip, 7z and rar archives with (versions, sources and
+SHA-256 of the release files in `third_party/vendor.tsv`): libarchive (BSD-2-Clause,
 `third_party/archive/libarchive/COPYING`), xz's liblzma (0BSD, `third_party/archive/xz/COPYING.0BSD`) and zlib (Zlib,
 `third_party/archive/zlib/LICENSE`). xz's shell scripts (`src/scripts`) are not included, so its `CMakeLists.txt`
-configures them only when they are built. libarchive's `contrib/` is not included either: on Android its headers
+configures them only when they are built. `third_party/archive/xz/COPYING.GPLv2`, `third_party/archive/xz/COPYING.GPLv3` and
+`third_party/archive/xz/COPYING.LGPLv2.1` are the terms of xz's scripts, build files and command line tools' `getopt`, as
+`third_party/archive/xz/COPYING` says; Nebula builds liblzma alone and none of them. libarchive's `contrib/` is not included either: on Android its headers
 include `android_lf.h`, which `cmake/android/android_lf.h` stands in for (64-bit ABIs only, where there is nothing to map).
+zlib's `contrib/` holds only its `CMakeLists.txt` (every contribution there is off unless asked for) and its README.
+`tests/fuzz/mod_import_fuzz/seed-*` are archives from libarchive's own test suite (`libarchive/test/*.uu`, same
+license), the fuzz target's starting inputs.
 
 ## SMAA (MIT)
 
@@ -125,8 +137,11 @@ Belen Masia, Fernando Navarro and Diego Gutierrez. License: `third_party/smaa/LI
 
 ## AMD FidelityFX Super Resolution 1.0 (MIT)
 
-`third_party/fidelityfx-fsr1/` holds the unmodified `ffx_a.h` and `ffx_fsr1.h` from
-<https://github.com/GPUOpen-Effects/FidelityFX-FSR>. Copyright (c) 2021 Advanced Micro Devices, Inc.
+`third_party/fidelityfx-fsr1/` holds `ffx_a.h` and `ffx_fsr1.h` from
+<https://github.com/GPUOpen-Effects/FidelityFX-FSR>. Copyright (c) 2021 Advanced Micro Devices, Inc. `ffx_fsr1.h` is
+unmodified. In `ffx_a.h` Nebula renamed the three half-precision cube root functions `AToThreeF1`, `AToThreeF2` and
+`AToThreeF3` to `AToThreeH1`, `AToThreeH2` and `AToThreeH3`, as the file's other half-precision functions are named:
+upstream gives them the names of the single-precision ones. Nothing else is changed.
 License: `third_party/fidelityfx-fsr1/LICENSE.txt`.
 
 ## Snapdragon Game Super Resolution 2 (BSD 3-clause)
@@ -137,11 +152,41 @@ Inc. License: `third_party/snapdragon-gsr/LICENSE.txt`.
 
 ## NVIDIA Streamline 2.14.1 headers (MIT)
 
-`third_party/streamline/include/` holds unmodified headers from
-<https://github.com/NVIDIA-RTX/Streamline> (tag v2.14.1). Copyright (c) 2022-2023 NVIDIA CORPORATION.
+`third_party/streamline/include/` holds headers from <https://github.com/NVIDIA-RTX/Streamline> (tag v2.14.1).
+Copyright (c) 2022-2023 NVIDIA CORPORATION. They are unmodified but for one line: `sl_helpers_vk.h` gains
+`#include <assert.h>`, for the `assert` calls it makes.
 License: `third_party/streamline/LICENSE.txt`. The Streamline and DLSS binaries are not part of
 Nebula: Setup or the settings download them from NVIDIA's release when the player asks for DLSS and
 accepts the NVIDIA RTX SDKs license.
+
+## Intel XeSS 3.0.2 headers (Intel Simplified Software License)
+
+`third_party/xess/include/` holds unmodified headers of the Intel(R) Xe Super Sampling (XeSS) SDK from
+<https://github.com/intel/xess> (tag v3.0.2). Copyright (C) 2025 Intel Corporation.
+License: `third_party/xess/LICENSE.txt`. The XeSS library (`libxess.dll`) is not part of Nebula: the settings download it
+from Intel's release when the player asks for XeSS, with Intel's license and its list of third-party programs beside it.
+
+## NVIDIA Real-Time Denoisers (NRD) 4.18.0 (NVIDIA RTX SDKs License)
+
+The built-in denoiser of the Ray Traced look is a plug-in, a library of its own that `tools/nrd_plugin/` builds from
+<https://github.com/NVIDIA-RTX/NRD> (tag v4.18.0). This software contains source code provided by NVIDIA Corporation.
+Copyright (c) 2022, NVIDIA CORPORATION. None of NRD's source, shaders or binaries is in Nebula's repository or in its
+packages. The plug-in's archive lies beside Nebula's packages on its own release page, <https://github.com/keepvaibin/nebula>,
+and holds NVIDIA's license (`NRD-LICENSE.txt`) and a notice (`NOTICE-NVIDIA.txt`).
+It also contains MathLib (MIT, <https://github.com/NVIDIA-RTX/MathLib>), ShaderMake (MIT,
+<https://github.com/NVIDIA-RTX/ShaderMake>) and, on macOS, sse2neon (MIT, <https://github.com/DLTcollab/sse2neon>); the
+notice in the archive holds their licenses.
+
+## Optional DLSS, XeSS and NRD libraries
+
+Nebula ships no NVIDIA or Intel binary. The Streamline and DLSS libraries and Intel's `libxess.dll` are optional
+plugins: Setup or the settings download them from NVIDIA's or Intel's own release only when the player asks for DLSS
+or XeSS and accepts that vendor's license. They are kept in Nebula's data folder (`vendor/`), and the runtime loads
+them while it runs only if they are there and carry their vendor's signature. The denoiser plug-in is downloaded from
+Nebula's release when the player asks for ray tracing or leaves it chosen in Setup or `install.sh`; it is kept in
+`plugins/nrd/` beside the program or in the data folder, and loaded only if its SHA-256 is the one Nebula names.
+Nothing in Nebula links against any of them, and without them those options are simply not offered. Each is covered by
+its vendor's license, not by Nebula's; [NOTICE](NOTICE) holds the additional permission for them.
 
 ## stb_image and stb_image_write (MIT or public domain)
 
@@ -158,13 +203,15 @@ Game Tools and Valve Software, Copyright 2010-2014 Rich Geldreich and Tenacious 
 
 ## bcdec (MIT or Unlicense)
 
-`third_party/bcdec/bcdec.h` (v0.98) from <https://github.com/iOrange/bcdec> decodes texture packs' BC1-BC5 and BC7
-DDS files. Copyright (c) 2022 Sergii Kudlai, used under the MIT alternative: `third_party/bcdec/LICENSE`.
+`third_party/bcdec/bcdec.h` from <https://github.com/iOrange/bcdec> decodes texture packs' BC1-BC5 and BC7 DDS
+files. Its first line says v0.97 and its version macros 0.98; it is unchanged since it was added on 2026-10-20 and is
+older than upstream's current file. Copyright (c) 2022 Sergii Kudlai, used under the MIT alternative:
+`third_party/bcdec/LICENSE`.
 
-## libwebp 1.5.0 decoder (BSD-3-Clause)
+## libwebp 1.6.0 decoder (BSD-3-Clause)
 
-`third_party/libwebp/` holds unmodified files of libwebp 1.5.0 from <https://chromium.googlesource.com/webm/libwebp>
-(tag v1.5.0): the decoder's sources as upstream's libwebpdecoder builds them (`src/dec`, the decoding parts of
+`third_party/libwebp/` holds unmodified files of libwebp 1.6.0 from <https://chromium.googlesource.com/webm/libwebp>
+(tag v1.6.0; release file and SHA-256 in `third_party/vendor.tsv`): the decoder's sources as upstream's libwebpdecoder builds them (`src/dec`, the decoding parts of
 `src/dsp` and `src/utils`) and the headers they include, built by `third_party/libwebp.cmake`. It reads mods' WebP
 icons, banners and pictures. Copyright (c) 2010, Google Inc. License: `third_party/libwebp/COPYING`; Google's patent
 grant: `third_party/libwebp/PATENTS`; authors: `third_party/libwebp/AUTHORS`.
@@ -198,6 +245,21 @@ grant: `third_party/libwebp/PATENTS`; authors: `third_party/libwebp/AUTHORS`.
 > THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 > (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 > OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## msdfgen's method (no code of it)
+
+The importer turns a mod's fonts' outlines into distance fields with three channels and a fourth for the true distance
+(`crates/nebula-import/src/cook/font_mtsdf.rs`). The method is Viktor Chlumsky's, published with
+<https://github.com/Chlumsky/msdfgen> (MIT) and in his thesis "Shape Decomposition for Multi-channel Distance Fields"
+(2015). The code is Nebula's own; nothing of msdfgen's is in it, so no licence of it applies, and the credit is given here.
+
+## KEMAR head-related measurements (no usage restrictions)
+
+The 3D sound's head responses (`runtime/src/audio/head_response_kemar.inc`) are made by `tools/dev/cook_head_response.py`
+from "HRTF Measurements of a KEMAR Dummy-Head Microphone" by Bill Gardner and Keith Martin, MIT Media Lab Perceptual
+Computing Technical Report 280, 1994 (<https://sound.media.mit.edu/resources/KEMAR.html>). The measurements are copyright
+1994 by the MIT Media Laboratory, and are provided free with no restrictions on use, provided the authors are cited when the
+data is used in research or commercial applications.
 
 ## DirectX Shader Compiler (NCSA and MIT; dxil.dll under Microsoft's terms)
 
@@ -262,7 +324,7 @@ Setup's game importer, `nebula-import.exe` (`crates/nebula-import`), reads disc 
 `nod` crate 1.4.4 by Luke Street (<https://github.com/encounter/nod>, MIT OR Apache-2.0). `nod`
 contains the Wii common keys needed to read a Wii disc partition.
 
-`nebula-import.exe` links 67 crates (`Cargo.lock`) under MIT, Apache-2.0, BSD-2-Clause,
+`nebula-import.exe` links 68 crates (`Cargo.lock`) under MIT, Apache-2.0, BSD-2-Clause,
 BSD-3-Clause, Zlib or 0BSD terms, and the C libraries zstd (BSD-3-Clause), liblzma (0BSD) and
 bzip2 (bzip2 license). Their license texts are in
 [docs/licenses/rust-dependencies.txt](docs/licenses/rust-dependencies.txt). The `nod` crate ships
@@ -303,7 +365,7 @@ game activity. Copyright (C) 1997-2026 Sam Lantinga. License: Zlib, its `LICENSE
   <https://github.com/Kotlin/kotlinx.coroutines>: Apache-2.0. Copyright JetBrains s.r.o. and
   Kotlin Programming Language contributors.
 - `libnebula_import.so` (`crates/nebula-import`, setup from the player's disc image) links `nod`
-  and 63 other crates; their license texts are in
+  and 64 other crates; their license texts are in
   [docs/licenses/rust-dependencies-android.txt](docs/licenses/rust-dependencies-android.txt)
   (`tools/rust_licenses.py`), which the app shows under Open source licenses.
 - libadrenotools, revision `8fae8ce254dfc1344527e05301e43f37dea2df80`, with liblinkernsbypass,
@@ -343,18 +405,24 @@ Nebula was developed under the name GalaxyRecomp. Revisions before the change to
 | Project | License | Adapted for | Nebula files |
 |---|---|---|---|
 | Aurora | MIT | THP movie decoding (parser, Huffman tables, IDCT) | `runtime/src/movie_video.cpp`, `runtime/include/galaxy/movie_video.h` |
-| Aurora | MIT | Blend and pipeline state canonicalization | `runtime/src/render/shader_keys.cpp` |
-| Aurora | MIT | Indirect texture stage sampling, indirect matrix scale decoding | `runtime/include/galaxy/render/texture_sampling.h`, `runtime/src/render/render_core.cpp` |
-| Aurora | MIT | Content-keyed texture cache | `runtime/src/render/texture_cache.cpp` |
+| Aurora | MIT | Content-keyed texture cache | `runtime/src/render/texture_store.cpp`, `runtime/include/galaxy/render/texture_store.h` |
 | Aurora | MIT | Presentation viewport, logical-to-physical viewport and scissor mapping | `runtime/include/galaxy/content_viewport.h`, `runtime/src/render/render_config.cpp`, `runtime/src/render/renderer_d3d12.cpp` |
 | Dusklight | CC0 1.0 | Layout fitting and pointer focus handling | `runtime/include/galaxy/content_viewport.h`, `runtime/include/galaxy/native_input.h`, `runtime/include/galaxy/host_pointer_events.h` |
-| Dusklight | CC0 1.0 | Widescreen camera and HUD scaling | `runtime/include/galaxy/experimental_ultrawide_aspect.h` |
+| Dusklight | CC0 1.0 | Widescreen camera and HUD scaling | `runtime/include/galaxy/display_aspect.h` |
 | Petari | CC0 1.0 | Audio engine behaviour and command formats for the native audio host | `native/petari/src/Game/Sound`, `runtime/include/galaxy/native_audio_bus.h` |
 
 GPL-2.0-or-later code is used under version 3 of the license in this GPL-3.0-only work.
 
 Design references, with no code copied: Dolphin's native-resolution bloom graphics mod for Super Mario Galaxy
 (low-resolution bloom copies) and Dolphin's scaled EFB copy filtering.
+
+## NebulaDisplay font (website)
+
+`website/public/fonts/NebulaDisplay.ttf` and `.woff2`, the website's lettering, are a Modified Version of
+[Mochiy Pop P One](https://github.com/fontdasu/Mochiypop) by FONTDASU.
+Copyright 2020 The MochiyPop Project Authors; modifications copyright 2026 keepvaibin. Licensed under the SIL
+Open Font License 1.1, not the GPL: `website/public/fonts/OFL-NebulaDisplay.txt`. It uses no Reserved Font Name.
+`website/scripts/build-display-font.py` builds it from the Mochiy Pop P One release.
 
 ## Nintendo content
 

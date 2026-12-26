@@ -1320,7 +1320,7 @@ void Mario::procJump(bool atStart) {
         jumpAcceleration *= 0.25f;
     }
 
-    const s32 clingNum = MR::getKarikariClingNum();
+    const s32 clingNum = mActor->getClingingKarikariNum();
     f32 clingScale = 1.0f;
     if (clingNum != 0) {
         clingScale = (2.0f + static_cast< f32 >(clingNum)) / 2.0f;
@@ -1760,7 +1760,7 @@ void Mario::procHipDrop() {
             startPadVib("最強");
             startCamVib(0);
             mDrawStates.hipDropLand = true;
-            MR::removeAllClingingKarikari();
+            mActor->removeClingingKarikari();
 
             if (mFloorCode == 0x1B || mFloorCode == 0x1C || mFloorCode == 9) {
                 mMovementStates.jumping = false;
@@ -2332,12 +2332,15 @@ void Mario::doLanding() {
         mJumpKind = 0xE;
     } else {
         const u32 landingType = mMovementStates.launchKind;
+        if (landingType != 0) {
+            // The kept move direction still points down the flight. While he stands he is turned to it as it lies on the
+            // ground under him, and a steep direction lies elsewhere on every triangle: on the seam of two that lean 3
+            // degrees apart he turned 4 degrees to and fro in every step. It is laid on the ground once, here.
+            calcShadowDir(mPrevMoveFrontVec, &mPrevMoveFrontVec);
+        }
+
         if (landingType == 2) {
             getPlayer()->mMovementStates.launchKind = 0;
-            // The scenario starter leaves the rail's pitch in the pose. The landing animation starts upright.
-            if (!MR::isNearZero(mAirGravityVec)) {
-                forceSetHeadVecKeepSide(-mAirGravityVec);
-            }
             stopWalk();
             playSound("重い着地");
             playSound("声ステージイン着地");

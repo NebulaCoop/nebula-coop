@@ -71,6 +71,9 @@ unsafe fn unchanged(address: *const c_void, compare: *const c_void, size: usize)
 }
 
 /// WaitOnAddress on Windows 7: TRUE when woken or the value differs, FALSE with ERROR_TIMEOUT when the time ran out.
+///
+/// # Safety
+/// As WaitOnAddress: `address` and `compare` point to `size` readable bytes (1, 2, 4 or 8), `address` aligned to them.
 pub unsafe extern "system" fn wait_on_address(
     address: *const c_void,
     compare: *const c_void,
@@ -89,6 +92,9 @@ pub unsafe extern "system" fn wait_on_address(
 }
 
 /// WakeByAddressAll on Windows 7.
+///
+/// # Safety
+/// None beyond WakeByAddressAll's: `address` is only hashed to a slot, never read.
 pub unsafe extern "system" fn wake_by_address_all(address: *const c_void) {
     let slot = slot(address);
     AcquireSRWLockExclusive(slot.lock.get());
@@ -97,12 +103,18 @@ pub unsafe extern "system" fn wake_by_address_all(address: *const c_void) {
 }
 
 /// WakeByAddressSingle on Windows 7: every waiter on the slot (see the file's comment).
+///
+/// # Safety
+/// As wake_by_address_all.
 pub unsafe extern "system" fn wake_by_address_single(address: *const c_void) {
     wake_by_address_all(address);
 }
 
 /// ProcessPrng on Windows 7. ProcessPrng always succeeds; a generator that fails ends the process rather than hand back
 /// bytes that are not random.
+///
+/// # Safety
+/// As ProcessPrng: `data` points to `length` writable bytes.
 pub unsafe extern "system" fn process_prng(data: *mut u8, length: usize) -> Bool {
     let mut done = 0usize;
     while done < length {
@@ -169,6 +181,10 @@ pub fn stand_in(library: &[u8], function: &[u8]) -> Option<*const c_void> {
 /// process), so the helper goes on to look each function up there and, not finding it, asks again for the function;
 /// that is answered with its stand-in. Anything else stays a failure (null: the helper raises its exception, as with no
 /// hook).
+///
+/// # Safety
+/// As a delayimp.h failure hook: `info` is null or points to the helper's DelayLoadInfo, whose library name, and
+/// function name when asked by name, are NUL-ended.
 pub unsafe extern "system" fn delay_load_failed(notice: u32, info: *mut DelayLoadInfo) -> *const c_void {
     if info.is_null() {
         return core::ptr::null();
@@ -228,16 +244,20 @@ mod tests {
         for round in 0..220 {
             let flag = Arc::new(AtomicU32::new(0));
             let ready = Arc::new(AtomicU32::new(0));
+            let woke_at = Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
             let waiter = {
                 let flag = flag.clone();
                 let ready = ready.clone();
+                let woke_at = woke_at.clone();
                 std::thread::spawn(move || {
                     let zero = 0u32;
                     ready.store(1, Ordering::Release);
                     while flag.load(Ordering::Acquire) == 0 {
-                        // Only a lost wake runs the five seconds out.
+                        // A lost wake runs the five seconds out after the waker is long done. On a full processor the
+                        // waker itself may come that late: then nothing was lost, and the wait goes on.
                         let woken = unsafe { wait_on_address(flag.as_ptr().cast(), (&zero as *const u32).cast(), 4, 5_000) };
-                        assert_eq!(woken, 1, "the wake was lost");
+                        let done_for = woke_at.get().map_or(std::time::Duration::ZERO, |at| at.elapsed());
+                        assert!(woken == 1 || done_for < std::time::Duration::from_secs(4), "the wake was lost");
                     }
                 })
             };
@@ -249,6 +269,7 @@ mod tests {
             }
             flag.store(1, Ordering::Release);
             unsafe { wake_by_address_single(flag.as_ptr().cast()) };
+            woke_at.set(std::time::Instant::now()).unwrap();
             waiter.join().unwrap();
         }
     }

@@ -7,7 +7,7 @@ contentType: reference
 
 ## About the capture services
 
-`audio.microphone` gives your mod a microphone's samples, and `capture.camera` gives it a camera's pictures. Each needs its permission, and the operating system may also ask the player. On platforms with no capture backend, the calls answer `LUMA_E_ABSENT`.
+`audio.microphone` gives your mod a microphone's samples, and `capture.camera` gives it a camera's pictures. Each needs its permission, and the operating system may also ask the player. On a build with no capture backend for its system, the calls answer `LUMA_E_ABSENT`, and the player is not asked for the permission: see [Permissions](../../concepts/permissions.md).
 
 The player grants each permission on the consent screen. The device opens on a thread of its own, so no call waits for it, and what it hears or sees arrives as events at the start of a frame. When your mod stops, its devices close the same frame. The game's own picture and mix need no permission: they come from `draw` and the audio tap.
 
@@ -17,6 +17,12 @@ The player grants each permission on the consent screen. The device opens on a t
 | `capture.camera` | 1.0 | `capture.camera` | `LUMA_SERVICE(slot, "capture.camera", "1.0")` | `use svc.capture.camera` |
 
 The header is `native/include/luma_capture.h`. In LumaScript, a service is called by the last part of its name, such as `microphone.` for `audio.microphone`. Each function below shows its LumaScript form first and its C form second. For how the forms are made, see [Calling services](calling-services.md). A C mod may import an earlier minor version when it calls only what that version has: each function says the version it needs when it is not 1.0.
+
+### What the player sees
+
+While a mod has a microphone or a camera open, a sign in the top left corner of the picture names the mod: "Voice Chat is using the microphone". No mod can draw over it. The **MODS** page shows the same line over its lists.
+
+While the game's window is minimized, or the app is in the background, the microphone and the camera are stopped: no `SAMPLES` or `FRAME` event comes. They go on by themselves when the window is back, and the handle stays open. The player can allow them to go on with **CAPTURE WHILE HIDDEN** in the settings.
 
 ## Limits and constants
 

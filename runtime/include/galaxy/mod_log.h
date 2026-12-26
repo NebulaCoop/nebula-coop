@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The mod log's host half (docs/modding/how-tos/reading-the-mod-log.md): the host tells the game module's log what it found about the mods (the
 // validator's findings, the loader's and the order's refusals, the cook's failures) as entries, in the played language
@@ -139,6 +140,10 @@ namespace check {
 // library did not load (M-162: the path skips none of the cook's checks). What the host installs as the renderers'
 // post check (galaxy::render::set_mod_post_checker).
 bool check_post_text(std::string_view text, std::string& why);
+
+// What the table at `path` in a layer's merge/ sets, a key a row: luma::set_table_reader's reader. Empty without the
+// importer's library, for what is none of the tables, and for one with a fault (the check at import says it).
+std::vector<std::string> table_rows(std::string_view path, std::string_view text);
 }  // namespace check
 
 // After add_not_started: the start's check's findings, each a VALIDATOR entry (Error or Note as the validator's).
@@ -205,8 +210,6 @@ struct PageMod {
                                     const std::vector<std::pair<std::string, std::string>>& values);
 // How many entries the log keeps (a walk, nothing copied).
 [[nodiscard]] std::uint32_t kept();
-// In a harness run, one row of the log page as the fact `modlog.page {"row", "label", "value"}`.
-void page_fact(std::uint32_t row, std::string_view label, std::string_view value);
 // In a harness run, a fact `key` with `json` as its value (the host's screens: consent 2.6); nothing otherwise.
 void fact(const std::string& key, const std::string& json);
 // Whether this run has the harness, so a screen builds its facts' JSON only then.

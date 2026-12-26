@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -55,7 +56,7 @@ struct DrawOp {
     };
     Kind kind = Kind::Draw;
     std::uint8_t slot = 0u;
-    std::uint32_t w[6]{};
+    std::uint32_t w[8]{};
     std::uint64_t a[4]{};
 };
 

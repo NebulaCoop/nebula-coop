@@ -1,4 +1,5 @@
 #include "setup_engine.h"
+#include "ownership.h"
 #include "release_channel.h"
 
 #include "text.h"
@@ -55,6 +56,15 @@ void Extract(const wstring& name, const wstring& path) {
     Archive()->ExtractTo(*entry, path, true);
 }
 
+unsigned long long TreeBytes(const wstring& prefix) {
+    std::lock_guard<std::mutex> guard(g_lock);
+    const std::string start = Narrow(prefix);
+    unsigned long long bytes = 0;
+    for (const auto& entry : Archive()->Entries())
+        if (!entry.directory && entry.name.compare(0, start.size(), start) == 0) bytes += entry.size;
+    return bytes;
+}
+
 size_t ExtractTree(const wstring& prefix, const wstring& folder, const CancelToken& cancel) {
     std::lock_guard<std::mutex> guard(g_lock);
     const std::string start = Narrow(prefix);
@@ -75,7 +85,7 @@ size_t ExtractTree(const wstring& prefix, const wstring& folder, const CancelTok
 // The order is release_channel.h's, which the unit tests run.
 int CompareVersions(const wstring& a, const wstring& b) { return CompareReleaseVersions(a, b); }
 
-bool IsBetaVersion(const wstring& version) { return IFind(version, L"-beta.") != wstring::npos; }
+bool IsBetaVersion(const wstring& version) { return IsPreRelease(version); }
 
 InstallMode ForPackage(const std::optional<wstring>& installedVersion, const wstring& packageVersion) {
     if (!installedVersion) return InstallMode::Install;
@@ -102,12 +112,119 @@ std::optional<InstalledInfo> InstalledInfo::Read(const InstallLayout& layout) {
     }
 }
 
+std::optional<wstring> InstallEngine::InstalledVersion(const InstallLayout& layout) {
+    if (const std::optional<InstalledInfo> current = InstalledInfo::Read(layout)) return current->Version;
+    std::optional<wstring> newest;
+    if (!DirExists(layout.Versions())) return newest;
+    for (const wstring& dir : ListDirs(layout.Versions(), false)) {
+        const wstring name = FileName(dir);
+        if (name.find(L".replaced-") != wstring::npos || !FileExists(PathCombine(dir, L"install.json"))) continue;
+        if (!newest || CompareReleaseVersions(name, *newest) > 0) newest = name;
+    }
+    return newest;
+}
+
+std::optional<wstring> InstallEngine::NewerInstalled(const InstallLayout& layout) {
+    std::optional<wstring> installed = InstalledVersion(layout);
+    if (installed && CompareReleaseVersions(*installed, build::kVersion) <= 0) installed.reset();
+    return installed;
+}
+
 const std::vector<wstring>& RunningPrograms() {
     static const std::vector<wstring> names = {L"Nebula",       L"Nebula-x86-64-v2", L"NebulaVk",       L"NebulaVk-x86-64-v2",
                                                L"NebulaD11",    L"NebulaD11-x86-64-v2", L"NebulaNative", L"NebulaRuntime",
                                                L"NebulaLauncher", L"NebulaSettings", L"nebula-import"};
     return names;
 }
+
+// ---- the ray tracing denoiser ------------------------------------------------------------------------------------
+
+namespace denoiser {
+namespace {
+const galaxy::NrdPackage* g_test = nullptr;
+constexpr DWORD kTimeoutMs = 3000;             // each step of the connection
+constexpr ULONGLONG kLongestMs = 60000;        // the whole download
+const wchar_t* const kFolder = L"plugins\\nrd";
+
+wstring FileIn(const wstring& folder, const galaxy::NrdFile& file) { return PathCombine(folder, Widen(file.name)); }
+
+bool Whole(const wstring& folder) {
+    for (const galaxy::NrdFile& file : Package().files) {
+        const wstring path = FileIn(folder, file);
+        if (!FileExists(path) || FileSize(path) != static_cast<long long>(file.size) || Sha256File(path) != Widen(file.sha256)) return false;
+    }
+    return true;
+}
+
+// The archive's bytes, their size and SHA-256 right; a Web error where they cannot be read.
+Bytes Download(const CancelToken& cancel) {
+    const galaxy::NrdPackage& package = Package();
+    const wstring url = Widen(package.url);
+    const ULONGLONG started = GetTickCount64();
+    HttpRequest request(url, L"GET", http::kSetupAgent, true, kTimeoutMs);
+    request.Send();
+    if (request.Status() != 200) http::FailStatus(url, request.Status());
+    Bytes bytes(static_cast<size_t>(package.size) + 1);    // one more: an archive that is longer is seen
+    size_t have = 0;
+    while (have < bytes.size()) {
+        cancel.ThrowIfCanceled();
+        if (GetTickCount64() - started > kLongestMs) Fail(ErrorKind::Web, L"The download took too long.");
+        const size_t read = request.Read(bytes.data() + have, bytes.size() - have);
+        if (read == 0) break;
+        have += read;
+    }
+    bytes.resize(have);
+    if (have != package.size || Sha256Bytes(bytes.data(), have) != Widen(package.sha256))
+        Fail(ErrorKind::InvalidData, L"The download does not match its checksum.");
+    return bytes;
+}
+}  // namespace
+
+const galaxy::NrdPackage& Package() { return g_test ? *g_test : galaxy::kNrdWin64; }
+void UseForTest(const galaxy::NrdPackage* package) { g_test = package; }
+bool Holds(const wstring& folder) { return FileExists(FileIn(PathCombine(folder, kFolder), Package().files[0])); }
+
+bool Put(const wstring& app, const std::vector<wstring>& folders, bool download, const CancelToken& cancel,
+         const std::function<void(const wstring&)>& log) {
+    const wstring target = PathCombine(app, kFolder);
+    try {
+        for (const wstring& folder : folders) {
+            const wstring from = PathCombine(folder, kFolder);
+            if (!Whole(from)) continue;
+            CreateDirs(target);
+            for (const galaxy::NrdFile& file : Package().files) CopyFileOrThrow(FileIn(from, file), FileIn(target, file), true);
+            if (!Whole(target)) Fail(ErrorKind::InvalidData, L"Its copy does not match its checksum.");
+            log(L"The ray tracing denoiser was kept from " + from);
+            return true;
+        }
+        if (!download) return false;
+        const Bytes archive = Download(cancel);
+        const auto zip = ZipReader::OpenMemory(archive.data(), archive.size());
+        CreateDirs(target);
+        for (const galaxy::NrdFile& file : Package().files) {
+            const ZipReader::Entry* entry = zip->Find(file.name);
+            if (!entry) Fail(ErrorKind::InvalidData, L"The download has no " + Widen(file.name) + L".");
+            const Bytes bytes = zip->Read(*entry, file.size);
+            WriteAllBytes(FileIn(target, file), bytes.data(), bytes.size());
+        }
+        if (!Whole(target)) Fail(ErrorKind::InvalidData, L"A file of the download does not match its checksum.");
+        log(L"The ray tracing denoiser (NVIDIA NRD) was downloaded.");
+        return true;
+    } catch (const std::exception& error) {
+        try {
+            if (DirExists(PathCombine(app, L"plugins"))) DeleteTree(PathCombine(app, L"plugins"));
+        } catch (const std::exception&) {
+            // What stays is not the plug-in: the game checks it before it loads it.
+        }
+        if (IsKind(error, ErrorKind::Canceled)) throw;
+        wstring why = ErrorText(error);
+        while (!why.empty() && why.back() == L'.') why.pop_back();
+        log(L"Skipped the ray tracing denoiser download (" + why + L"). You can download it later when enabling Ray Tracing.");
+        return false;
+    }
+}
+
+}  // namespace denoiser
 
 // ---- system checks -----------------------------------------------------------------------------------------------
 
@@ -156,7 +273,12 @@ wstring FileSystemName(const wstring& path) {
 
 }  // namespace
 
-std::vector<wstring> InstallEngine::CheckRequirements(const wstring& installRoot) {
+long long InstallEngine::RequiredFreeBytes(bool packs) {
+    constexpr long long kToSpare = 256LL << 20;  // kRoomNeeded has its own
+    return static_cast<long long>(payload::TreeBytes(L"app/")) + (packs ? build::kRoomNeeded : kToSpare);
+}
+
+std::vector<wstring> InstallEngine::CheckRequirements(const wstring& installRoot, bool packs) {
     std::vector<wstring> problems;
     if (!IsWindows7SP1OrGreater()) problems.push_back(Of(L"Nebula needs Windows 7 SP1 or later."));
     // The lowest CPU level the package is built for, x86-64-v2 (SSE4.2): without it the game would stop at its first
@@ -173,8 +295,8 @@ std::vector<wstring> InstallEngine::CheckRequirements(const wstring& installRoot
         wstring fs = FileSystemName(installRoot);
         if (!IEquals(fs, L"NTFS") && !IEquals(fs, L"ReFS") && !IEquals(fs, L"exFAT"))
             problems.push_back(Of(L"The install folder must be on an NTFS, ReFS or exFAT drive. This drive uses {0}.", {fs}));
-        long long free = FreeBytes(installRoot);
-        if (free < kRequiredFreeBytes) problems.push_back(Of(L"Setup needs {0} of free space. The drive has {1}.", {FormatBytes(kRequiredFreeBytes), FormatBytes(free)}));
+        const long long free = FreeBytes(installRoot), needed = RequiredFreeBytes(packs);
+        if (free < needed) problems.push_back(Of(L"Setup needs {0} of free space. The drive has {1}.", {text::Size(needed), text::Size(free)}));
     } catch (const std::exception& error) {
         problems.push_back(Of(L"Could not read the install folder: {0}", {ErrorText(error)}));
     }
@@ -194,13 +316,62 @@ long long InstallEngine::ContentFormatOf(const wstring& content) {
     }
 }
 
-long long InstallEngine::VersionContentFormat(const wstring& versionDir) {
-    try {
-        Json json = LoadJson(PathCombine(versionDir, L"install.json"));
-        return JLong(&json, L"contentFormatVersion");
-    } catch (const std::exception&) {
-        return -1;
+namespace {
+// The version a game.pak's store has: it starts with "NBSTORE\0" and the version. 0: not a store.
+unsigned StoreOf(const wstring& content) {
+    HANDLE file = CreateFileW(NativePath(PathCombine(content, L"game.pak")).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    uint8_t header[12] = {};
+    DWORD read = 0;
+    bool ok = ReadFile(file, header, sizeof(header), &read, nullptr) && read == sizeof(header);
+    CloseHandle(file);
+    if (!ok || memcmp(header, "NBSTORE\0", 8) != 0) return 0;
+    return unsigned(header[8]) | unsigned(header[9]) << 8 | unsigned(header[10]) << 16 | unsigned(header[11]) << 24;
+}
+
+// The store version a version's own importer makes, asked of the library that version installed (the file its install.json has the hash of).
+unsigned StoreOfVersionsLibrary(const wstring& versionDir, const Json& install) {
+    const wchar_t* const name = L"nebula_import.dll";
+    const wstring path = PathCombine(versionDir, name);
+    const std::optional<wstring> hash = JStr(JObj(&install, L"files"), name);
+    if (!hash || !FileExists(path) || !IEquals(*hash, Sha256File(path))) return 0;
+    DWORD mode = 0;
+    const BOOL set = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mode);
+    unsigned store = 0;
+    if (HMODULE library = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        using StoreVersion = uint32_t (*)();
+        if (const auto ask = reinterpret_cast<StoreVersion>(reinterpret_cast<void*>(GetProcAddress(library, "nebula_import_store_version")))) store = ask();
+        FreeLibrary(library);
     }
+    if (set) SetThreadErrorMode(mode, nullptr);
+    return store;
+}
+}  // namespace
+
+InstallEngine::ContentId InstallEngine::CurrentContent() { return {kContentFormatVersion, build::kStoreVersion}; }
+
+InstallEngine::ContentId InstallEngine::ContentIdOf(const wstring& content) {
+    const long long format = ContentFormatOf(content);
+    return {format, format > 0 ? StoreOf(content) : 0};
+}
+
+InstallEngine::ContentId InstallEngine::VersionReads(const wstring& versionDir) {
+    try {
+        const Json json = LoadJson(PathCombine(versionDir, L"install.json"));
+        const long long format = JLong(&json, L"contentFormatVersion");
+        if (format <= kCookableContentFormatVersion) return {format, 0};
+        const long long store = JLong(&json, L"storeVersion");
+        return {format, store > 0 ? unsigned(store) : StoreOfVersionsLibrary(versionDir, json)};
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+std::optional<wstring> InstallEngine::KeptContent(const InstallLayout& layout, const ContentId& id) {
+    if (!DirExists(layout.root)) return std::nullopt;
+    for (const wstring& dir : ListDirs(layout.root, false))
+        if (StartsWith(FileName(dir), InstallLayout::kKeptContentPrefix, true) && ContentIdOf(dir) == id) return dir;
+    return std::nullopt;
 }
 
 bool InstallEngine::HoldsRecompiledGame(const wstring& dir) {
@@ -214,44 +385,69 @@ namespace {
 
 using Engine = InstallEngine;
 
-// game.pak starts with "NBSTORE\0" and this build's store version.
-bool CurrentStoreValid(const wstring& content) {
-    HANDLE file = CreateFileW(PathCombine(content, L"game.pak").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    uint8_t header[12] = {};
-    DWORD read = 0;
-    bool ok = ReadFile(file, header, sizeof(header), &read, nullptr) && read == sizeof(header);
-    CloseHandle(file);
-    if (!ok || memcmp(header, "NBSTORE\0", 8) != 0) return false;
-    uint32_t version = uint32_t(header[8]) | uint32_t(header[9]) << 8 | uint32_t(header[10]) << 16 | uint32_t(header[11]) << 24;
-    return version == build::kStoreVersion;
-}
-
-bool ContentValid(const InstallLayout& layout) {
-    return Engine::ContentFormatOf(layout.Content()) == Engine::kContentFormatVersion && CurrentStoreValid(layout.Content());
-}
+bool ContentValid(const InstallLayout& layout) { return Engine::ContentIdOf(layout.Content()) == Engine::CurrentContent(); }
 
 // A packed game that opens: its marker says this format, its game.pak this build's store, and it is not an empty shell.
 bool StoreOpens(const wstring& content) {
     try {
-        return Engine::ContentFormatOf(content) == Engine::kContentFormatVersion && CurrentStoreValid(content) &&
-               FileSize(PathCombine(content, L"game.pak")) > (1LL << 20);
+        return Engine::ContentIdOf(content) == Engine::CurrentContent() && FileSize(PathCombine(content, L"game.pak")) > (1LL << 20);
     } catch (const std::exception&) {
         return false;
     }
 }
 
 // This version's content, set aside by a rollback; none when there is none.
-std::optional<wstring> KeptCurrentContent(const InstallLayout& layout) {
-    wstring kept = layout.KeptContent(Engine::kContentFormatVersion);
-    if (Engine::ContentFormatOf(kept) == Engine::kContentFormatVersion && CurrentStoreValid(kept)) return kept;
-    return std::nullopt;
+std::optional<wstring> KeptCurrentContent(const InstallLayout& layout) { return Engine::KeptContent(layout, Engine::CurrentContent()); }
+
+bool Packs(const InstallLayout& layout, const std::optional<wstring>& gameInput) {
+    return gameInput || (!ContentValid(layout) && !KeptCurrentContent(layout));
+}
+
+// A packed game Setup made: its named files, or the whole folder of a 1.x install's (format 1, the game's files as the disc has them).
+// True when the folder is gone; a file Setup does not know stays in it.
+bool RemovePacked(const wstring& content) {
+    if (!DirExists(content)) return true;
+    if (Engine::ContentFormatOf(content) == Engine::kCookableContentFormatVersion && !IsReparsePoint(content)) {
+        DeleteTree(content);
+        return true;
+    }
+    return owned::RemoveContent(content);
+}
+
+// A version folder: its listed files, or the whole folder of a recompiled one (1.x: it compiled its modules there, listed nowhere).
+bool RemoveVersionFolder(const wstring& dir) {
+    if (DirExists(dir) && Engine::HoldsRecompiledGame(dir) && !IsReparsePoint(dir)) {
+        DeleteTree(dir);
+        return true;
+    }
+    return owned::RemoveVersion(dir);
+}
+
+// Where a packed game that leaves `content` goes: named by what it is, and never over a folder that holds anything of the player's.
+wstring AsideFor(const InstallLayout& layout, const Engine::ContentId& id) {
+    const wstring base = id.format > 0 ? layout.KeptContent(id.format, id.store) : PathCombine(layout.root, L"content.kept");
+    if (!DirExists(base) && !FileExists(base)) return base;
+    // The same packed game, kept before: the one that leaves now replaces it.
+    if (id.format > 0 && Engine::ContentIdOf(base) == id && RemovePacked(base)) return base;
+    for (int n = 2;; n++) {
+        const wstring next = base + L"-" + Num(n);
+        if (!DirExists(next) && !FileExists(next)) return next;
+    }
+}
+
+// The versions and the content an install made here under 1.x, which compiled the game: its compiler and source are beside them.
+bool HoldsRecompiledVersion(const InstallLayout& layout) {
+    if (!DirExists(layout.Versions())) return false;
+    const std::vector<wstring> dirs = ListDirs(layout.Versions(), false);
+    return std::any_of(dirs.begin(), dirs.end(), [](const wstring& dir) { return Engine::HoldsRecompiledGame(dir); });
 }
 
 // The format-1 content to cook from: the installed one, or the one an earlier cook kept. None: the disc is needed.
 std::optional<wstring> CookSource(const InstallLayout& layout) {
-    for (const wstring& content : {layout.Content(), layout.KeptContent(Engine::kCookableContentFormatVersion)})
-        if (Engine::ContentFormatOf(content) == Engine::kCookableContentFormatVersion) return content;
+    if (Engine::ContentFormatOf(layout.Content()) == Engine::kCookableContentFormatVersion) return layout.Content();
+    if (!DirExists(layout.root)) return std::nullopt;
+    for (const wstring& dir : ListDirs(layout.root, false))
+        if (StartsWith(FileName(dir), InstallLayout::kKeptContentPrefix, true) && Engine::ContentFormatOf(dir) == Engine::kCookableContentFormatVersion) return dir;
     return std::nullopt;
 }
 
@@ -275,6 +471,8 @@ std::optional<wstring> RememberedSource(const InstallLayout& layout) {
 
 }  // namespace
 
+bool InstallEngine::PacksTheGame(const InstallLayout& layout, const std::optional<wstring>& gameInput) { return Packs(layout, gameInput); }
+
 bool InstallEngine::RetainedGameValid(const InstallLayout& layout) {
     return ContentValid(layout) || KeptCurrentContent(layout) || CookSource(layout) || RememberedSource(layout);
 }
@@ -288,7 +486,7 @@ namespace snapshot {
 namespace {
 constexpr long long kSmallFile = 1LL << 20;
 constexpr long long kModsBudget = 64LL << 20;
-constexpr size_t kKeptCopies = 2;
+constexpr size_t kKeptCopies = 3;
 
 wstring Folder() { return PathCombine(paths::DataRoot(), L"update-backup"); }
 
@@ -322,38 +520,65 @@ int CopyModsFiles(const wstring& mods, const wstring& target, const std::functio
     return copied;
 }
 
-void Prune(const wstring& keep, const std::function<void(const wstring&)>& log) {
-    struct Copy {
-        wstring path;
-        FILETIME created;
-    };
-    std::vector<Copy> copies;
+// The copies, newest first: the folders named for a version (a number first). A half copy and a folder of another name are none.
+std::vector<wstring> Copies() {
+    std::vector<std::pair<FILETIME, wstring>> found;
+    if (!DirExists(Folder())) return {};
     for (const wstring& dir : ListDirs(Folder(), false)) {
-        if (EndsWith(dir, L".partial")) continue;
+        const wstring name = FileName(dir);
+        if (name.empty() || name[0] < L'0' || name[0] > L'9' || EndsWith(dir, L".partial")) continue;
         WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (GetFileAttributesExW(dir.c_str(), GetFileExInfoStandard, &data)) copies.push_back({dir, data.ftCreationTime});
+        if (GetFileAttributesExW(dir.c_str(), GetFileExInfoStandard, &data)) found.push_back({data.ftCreationTime, dir});
     }
-    std::sort(copies.begin(), copies.end(), [](const Copy& a, const Copy& b) { return CompareFileTime(&a.created, &b.created) > 0; });
-    for (size_t i = kKeptCopies; i < copies.size(); i++) {
-        if (IEquals(FullPath(copies[i].path), FullPath(keep))) continue;
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return CompareFileTime(&a.first, &b.first) > 0; });
+    std::vector<wstring> copies;
+    for (const auto& [created, dir] : found) copies.push_back(dir);
+    return copies;
+}
+
+// Two folders hold the same files with the same bytes.
+bool SameFiles(const wstring& a, const wstring& b) {
+    const std::vector<wstring> first = ListFiles(a, true);
+    if (first.size() != ListFiles(b, true).size()) return false;
+    for (const wstring& file : first) {
+        const wstring other = b + file.substr(a.size());
+        if (!FileExists(other) || FileSize(file) != FileSize(other) || ReadAllBytes(file) != ReadAllBytes(other)) return false;
+    }
+    return true;
+}
+
+// The newest copies stay. A copy that holds what the one before it holds takes its place, so that copies of one state push no
+// others out. Says which are kept.
+void Prune(const wstring& newest, const std::function<void(const wstring&)>& log) {
+    const auto remove = [&log](const wstring& copy) {
         try {
-            DeleteTree(copies[i].path);
-            log(L"Removed the older copy " + copies[i].path);
+            DeleteTree(copy);
+            log(L"Removed the older copy " + copy);
         } catch (const std::exception& error) {
-            log(L"Could not remove " + copies[i].path + L": " + ErrorText(error));
+            log(L"Could not remove " + copy + L": " + ErrorText(error));
         }
+    };
+    std::vector<wstring> copies = Copies();
+    if (copies.size() > 1 && IEquals(FullPath(copies[0]), FullPath(newest)) && SameFiles(copies[1], copies[0])) {
+        remove(copies[1]);
+        copies = Copies();
     }
+    wstring kept;
+    for (size_t i = 0; i < copies.size(); i++) {
+        if (i >= kKeptCopies) remove(copies[i]);
+        else kept += (kept.empty() ? L"" : L", ") + FileName(copies[i]);
+    }
+    log(L"The copies kept in " + Folder() + L": " + kept);
 }
 }  // namespace
 
-void Take(const std::optional<wstring>& from, const std::function<void(const wstring&)>& log) {
+std::optional<wstring> Take(const std::optional<wstring>& from, const std::function<void(const wstring&)>& log) {
     wstring data = paths::DataRoot();
-    if (!from || from->empty() || !DirExists(data)) return;
-    wstring target = PathCombine(Folder(), SafeName(*from));
-    if (DirExists(target)) {
-        log(L"The saves and settings were copied aside before: " + target);
-        return;
-    }
+    if (!from || from->empty() || !DirExists(data)) return std::nullopt;
+    // One copy for each update, not one for each version: the version that ran and when.
+    const wstring stamped = PathCombine(Folder(), SafeName(*from) + L"_" + LocalStamp());
+    wstring target = stamped;
+    for (int n = 2; DirExists(target); n++) target = stamped + L"-" + Num(static_cast<long long>(n));
     wstring partial = target + L".partial";
     try {
         if (DirExists(partial)) DeleteTree(partial);
@@ -377,17 +602,19 @@ void Take(const std::optional<wstring>& from, const std::function<void(const wst
         copied += CopyModsFiles(PathCombine(data, L"mods"), PathCombine(partial, L"mods"), log);
         if (copied == 0) {
             DeleteTree(partial);
-            return;
+            return std::nullopt;
         }
         MoveDirectoryInPlace(partial, target);
         log(L"Copied the saves, settings and the mods' small files to " + target + L".");
         Prune(target, log);
+        return target;
     } catch (const std::exception& error) {
         log(L"Could not copy the saves and settings aside (the update goes on; they are not touched): " + ErrorText(error));
         try {
             if (DirExists(partial)) DeleteTree(partial);
         } catch (const std::exception&) {
         }
+        return std::nullopt;
     }
 }
 }  // namespace snapshot
@@ -443,12 +670,16 @@ struct InstallEngine::Impl {
     std::mutex logLock;
     ULONGLONG started = GetTickCount64();
     wstring staging;
+    static constexpr const wchar_t* kReplaced = L".replaced-";
     double stageBase = 0, stageWeight = 0;
     wstring stepText;
     InstallEngine& owner;
 
     Impl(InstallRequest r, Progress& p, CancelToken& c, InstallEngine& o)
         : request(std::move(r)), progress(p), cancel(c), layout(request.InstallRoot), owner(o) {
+        // Only into a folder that is Setup's or empty: what an update or uninstall later removes is then what Setup put there.
+        if (!paths::IsPortableRoot(layout.root) && !owned::MayInstallInto(layout))
+            Fail(ErrorKind::InvalidOperation, Of(L"{0} is not empty. Choose an empty folder.", {layout.root}));
         // A portable copy is marked first: its log and the copy of its saves go to its own data folder.
         if (request.Portable || paths::IsPortableRoot(layout.root)) {
             CreateDirs(layout.root);
@@ -495,23 +726,92 @@ struct InstallEngine::Impl {
         Log(L"Nebula Setup " + wstring(build::kVersion) + L" (" + build::kCommit + L"), " +
             (request.Mode == InstallMode::Install ? L"Install" : request.Mode == InstallMode::Update ? L"Update" : L"Repair"));
         Log(L"Install folder: " + layout.root);
+        // Before anything changes: an older Nebula over a newer one only when the player said yes to it.
+        if (const std::optional<wstring> newer = InstallEngine::NewerInstalled(layout); newer && !request.Older)
+            Fail(ErrorKind::InvalidOperation,
+                 Of(L"Nebula {0} is installed here. Nebula {1} is older and may not be able to read its saves and settings. Installation was canceled.",
+                    {*newer, build::kVersion}));
         CreateDirs(layout.root);
+        // The record that the folder is Setup's comes before anything else in it: an install ended here can be taken up or removed.
+        owned::WriteRecord(layout, owned::HasLegacyTools(layout) || HoldsRecompiledVersion(layout));
         CreateDirs(layout.Staging());
+        RecoverSwitch();
         CleanAbandonedStaging();
-        staging = PathCombine(layout.Staging(), UtcStamp(false) + L"-" + NewGuidN().substr(0, 8));
+        staging = PathCombine(layout.Staging(), StagingName());
         CreateDirs(staging);
         try {
             Install(InstalledInfo::Read(layout));
         } catch (const std::exception& error) {
             Log(L"FAILED: " + ErrorText(error));
-            TryDeleteTree(staging);
+            RecoverSwitch();
+            if (!DirExists(OldContent(staging))) TryDeleteTree(staging);
             throw;
         }
         TryDeleteTree(staging);
     }
 
+    // Where a switch puts the packed game it replaces until the new version is in place.
+    static wstring OldContent(const wstring& work) { return PathCombine(work, L"content-old"); }
+
+    // A switch that was ended half way (the PC lost power, Setup was stopped) or could not be undone: what it had moved aside goes back
+    // before anything else is done, so the installed version is whole again, also when this install then fails.
+    void RecoverSwitch() {
+        if (DirExists(layout.Versions())) {
+            for (const wstring& aside : ListDirs(layout.Versions(), false)) {
+                const size_t mark = aside.rfind(kReplaced);
+                if (mark == wstring::npos || mark <= layout.Versions().size() + 1) continue;
+                const wstring version = aside.substr(0, mark);
+                const auto whole = [](const wstring& dir) { return FileExists(PathCombine(dir, L"install.json")); };
+                try {
+                    if (whole(version)) {
+                        if (whole(aside)) RemoveOwned(aside, RemoveVersionFolder);
+                    } else if (whole(aside)) {
+                        // What is there is a copy that was not finished: into staging, where unfinished work is cleaned.
+                        if (DirExists(version)) MoveDirectoryInPlace(version, PathCombine(layout.Staging(), StagingName()));
+                        MoveDirectoryInPlace(aside, version);
+                        Log(L"An install was ended half way: put back " + version);
+                    }
+                } catch (const std::exception& error) {
+                    Log(L"Could not put back " + version + L": " + ErrorText(error));
+                }
+            }
+        }
+        for (const wstring& work : ListDirs(layout.Staging(), false)) {
+            const wstring old = OldContent(work);
+            if (!owned::IsStagingName(FileName(work)) || !DirExists(old)) continue;
+            try {
+                const auto current = InstalledInfo::Read(layout);
+                const ContentId reads = current ? VersionReads(layout.VersionDir(current->Version)) : ContentId();
+                const ContentId active = ContentIdOf(layout.Content()), was = ContentIdOf(old);
+                if (was.format > 0 && (active.format <= 0 || (active != reads && was == reads))) {
+                    if (DirExists(layout.Content())) MoveDirectoryInPlace(layout.Content(), AsideFor(layout, active));
+                    MoveDirectoryInPlace(old, layout.Content());
+                    Log(L"An install was ended half way: put the game files back in " + layout.Content());
+                } else {
+                    KeepReplacedContent(old);
+                }
+            } catch (const std::exception& error) {
+                Log(L"Could not put the game files back from " + old + L": " + ErrorText(error));
+            }
+        }
+    }
+
+    static wstring StagingName() { return UtcStamp(false) + L"-" + NewGuidN().substr(0, 8); }
+
+    // Removes what Setup made of `dir`; what it does not know stays, and is named in the log.
+    void RemoveOwned(const wstring& dir, bool (*remove)(const wstring&)) {
+        if (!DirExists(dir)) return;
+        try {
+            if (remove(dir)) Log(L"Removed " + dir);
+            else Log(L"Kept the files in " + dir + L" that Setup did not put there.");
+        } catch (const std::exception& error) {
+            Log(L"Could not remove " + dir + L": " + ErrorText(error));
+        }
+    }
+
     void CleanAbandonedStaging() {
         for (const wstring& dir : ListDirs(layout.Staging(), false)) {
+            if (!owned::IsStagingName(FileName(dir)) || DirExists(OldContent(dir))) continue;
             try {
                 DeleteTree(dir);
                 Log(L"Removed unfinished work: " + dir);
@@ -603,6 +903,21 @@ struct InstallEngine::Impl {
         }
     }
 
+    // The denoiser of the version installed now, else the one the game downloaded into the player's folder, else a download.
+    void PutDenoiser(const wstring& app, const std::optional<InstalledInfo>& current) {
+        std::vector<wstring> folders;
+        bool wanted = request.Denoiser;
+        if (current) {
+            folders.push_back(layout.VersionDir(current->Version));
+            wanted = wanted || denoiser::Holds(folders.back());
+        }
+        if (wanted) {
+            folders.push_back(paths::DataRoot());
+            Stage(0.90, 0.04, Of(L"Downloading the ray tracing denoiser"));
+        }
+        denoiser::Put(app, folders, wanted, cancel, [this](const wstring& line) { Log(line); });
+    }
+
     // Asks until nothing of Nebula runs from `folder`; unattended (or on Cancel) it fails.
     void WaitUntilClosed(const wstring& folder) {
         while (auto running = RunningFrom(folder, RunningPrograms())) {
@@ -680,6 +995,7 @@ struct InstallEngine::Impl {
             if (!FileExists(path) || FileSize(path) == 0) Fail(ErrorKind::InvalidData, L"The new version's " + wstring(name) + L" is missing or empty.");
         }
         WriteAllText(PathCombine(app, L"runtime-isa.txt"), kNativeIsa);
+        PutDenoiser(app, current);
         Json hashes = Json::Object();
         for (const wstring& path : ListFiles(app, true)) hashes.Set(TrimStart(path.substr(app.size()), L"\\"), Json::Str(Sha256File(path)));
         Json install = Json::Object();
@@ -689,6 +1005,7 @@ struct InstallEngine::Impl {
         install.Set(L"repository", Json::Str(build::kRepository));
         install.Set(L"game", Json::Str(L"native"));
         install.Set(L"contentFormatVersion", Json::Int(kContentFormatVersion));
+        install.Set(L"storeVersion", Json::Int(build::kStoreVersion));
         install.Set(L"runtimeIsa", Json::Str(kNativeIsa));
         install.Set(L"installedUtc", Json::Str(UtcNowIso()));
         install.Set(L"files", hashes);
@@ -721,16 +1038,17 @@ struct InstallEngine::Impl {
             marker.Set(L"formatVersion", Json::Int(kContentFormatVersion));
             marker.Set(L"createdUtc", Json::Str(UtcNowIso()));
             SaveJson(PathCombine(newContent, L"content.json"), marker);
-            if (!StoreOpens(newContent)) Fail(ErrorKind::InvalidData, Of(L"The game files could not be verified. Nothing was changed."));
+            if (!StoreOpens(newContent)) Fail(ErrorKind::InvalidData, Of(L"The game files could not be verified. Installation was canceled."));
         }
         CreateDirs(layout.Versions());
-        // The saves, the settings and the mods' small files stay where they are; a copy is taken once, before a new
-        // version can convert anything of them.
-        snapshot::Take(current ? std::optional<wstring>(current->Version) : std::nullopt, [this](const wstring& line) { Log(line); });
+        // The saves, the settings and the mods' small files stay where they are; a copy is taken before every update or repair,
+        // before the version put in can convert anything of them.
+        snapshot::Take(current ? std::optional<wstring>(current->Version) : InstallEngine::InstalledVersion(layout),
+                       [this](const wstring& line) { Log(line); });
         std::optional<wstring> previous;
         if (current) previous = current->Version != build::kVersion ? std::optional<wstring>(current->Version) : current->Previous;
-        const wstring replaced = versionDir + L".replaced-" + NewGuidN().substr(0, 8);
-        const wstring oldContent = PathCombine(staging, L"content-old");
+        const wstring replaced = versionDir + kReplaced + NewGuidN().substr(0, 8);
+        const wstring oldContent = OldContent(staging);
         Swap(app, versionDir, replaced, [this](const wstring& line) { Log(line); });
         bool contentSwapped = false;
         try {
@@ -749,7 +1067,7 @@ struct InstallEngine::Impl {
             UndoCommit(versionDir, replaced, contentSwapped, newContent, oldContent);
             throw;
         }
-        if (DirExists(replaced)) TryDeleteTree(replaced);
+        RemoveOwned(replaced, RemoveVersionFolder);
         if (swapContent) KeepReplacedContent(oldContent);
         // Nebula is installed from here on: what follows does not fail the install.
         PlaceStarter();
@@ -779,29 +1097,30 @@ struct InstallEngine::Impl {
         }
     }
 
-    // The content an update replaced, by its format, beside the new.
+    // The content an update replaced, named by what it is, beside the new; the same packed game made again needs no second copy.
     void KeepReplacedContent(const wstring& old) {
-        long long format = ContentFormatOf(old);
-        if (format <= 0 || format == kContentFormatVersion) return;
-        wstring kept = layout.KeptContent(format);
+        if (!DirExists(old)) return;
         try {
-            if (DirExists(kept)) DeleteTree(kept);
+            const ContentId id = ContentIdOf(old);
+            if ((id.format <= 0 || id == ContentIdOf(layout.Content())) && RemovePacked(old)) return;
+            // Still a packed game, or a folder that holds files Setup does not know: either leaves staging, which is cleaned.
+            const wstring kept = AsideFor(layout, ContentIdOf(old));
             MoveDirectoryInPlace(old, kept);
-            Log(L"Kept the previous content for rollback in " + kept);
+            Log(L"Kept the previous content in " + kept);
         } catch (const std::exception& error) {
             Log(L"Could not keep " + old + L": " + ErrorText(error));
         }
     }
 
-    // Of the kept content, format 1 (cooked from) and the format the previous version reads stay.
+    // Of the kept content, format 1 (cooked from) and what the previous version reads stay; all of that version's format where it
+    // does not say which store it reads.
     void PruneKeptContent(const std::optional<wstring>& previous) {
-        long long reads = previous ? VersionContentFormat(layout.VersionDir(*previous)) : -1;
+        const ContentId reads = previous ? VersionReads(layout.VersionDir(*previous)) : ContentId();
         for (const wstring& dir : ListDirs(layout.root, false)) {
-            wstring name = FileName(dir);
-            if (!StartsWith(name, InstallLayout::kKeptContentPrefix)) continue;
-            long long format = 0;
-            if (!ParseInt(name.substr(wcslen(InstallLayout::kKeptContentPrefix)), format) || format == kCookableContentFormatVersion || format == reads) continue;
-            TryDeleteTree(dir);
+            if (!StartsWith(FileName(dir), InstallLayout::kKeptContentPrefix, true)) continue;
+            const ContentId id = ContentIdOf(dir);
+            if (id.format == kCookableContentFormatVersion || (reads.Known() ? id == reads : id.format > 0 && id.format == reads.format)) continue;
+            RemoveOwned(dir, RemovePacked);
         }
     }
 
@@ -810,7 +1129,7 @@ struct InstallEngine::Impl {
         for (const wstring& dir : ListDirs(layout.Versions(), false)) {
             wstring name = FileName(dir);
             if (IEquals(name, build::kVersion) || (previous && IEquals(name, *previous))) continue;
-            TryDeleteTree(dir);
+            RemoveOwned(dir, RemoveVersionFolder);
         }
     }
 
@@ -823,12 +1142,14 @@ struct InstallEngine::Impl {
         for (const wstring& dir : ListDirs(layout.Versions(), false)) {
             wstring name = FileName(dir);
             if (IEquals(name, build::kVersion) || !HoldsRecompiledGame(dir)) continue;
-            TryDeleteTree(dir);
+            RemoveOwned(dir, RemoveVersionFolder);
             previousRemoved = previousRemoved || (previous && IEquals(name, *previous));
         }
-        TryDeleteTree(layout.Toolchains());
-        TryDeleteTree(layout.Sources());
-        TryDeleteTree(PathCombine(layout.root, L"game-inputs"));
+        if (owned::HasLegacyTools(layout)) {
+            for (const wstring& dir : layout.LegacyTools()) TryDeleteTree(dir);
+            const std::vector<wstring> dirs = layout.LegacyTools();
+            if (std::none_of(dirs.begin(), dirs.end(), DirExists)) owned::WriteRecord(layout, false);
+        }
         if (previousRemoved) {
             Json record = Json::Object();
             record.Set(L"version", Json::Str(build::kVersion));
@@ -882,6 +1203,10 @@ namespace {
 const wstring kUninstallKey = wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\") + paths::kProductName;
 const wstring kProductKey = wstring(L"Software\\") + paths::kProductName;
 const wchar_t* const kRemoverPrefix = L"NebulaCoop-Uninstall-";
+
+// Every shortcut a Setup wrote in the Start menu's folder, with the ones of earlier versions: an uninstall removes these.
+const wchar_t* const kStartMenuLinks[] = {L"NebulaCoop.lnk", L"Update NebulaCoop.lnk", L"NebulaCoop Setup.lnk", L"NebulaCoop Settings.lnk",
+                                          L"LumaLink.lnk"};
 
 wstring StartMenuFolder() { return PathCombine(KnownFolder(FOLDERID_Programs), paths::kProductName); }
 wstring DesktopLink() { return PathCombine(KnownFolder(FOLDERID_Desktop), wstring(paths::kProductName) + L".lnk"); }
@@ -940,7 +1265,31 @@ void DeleteQuietly(const wstring& path) {
     } catch (const std::exception&) {
     }
 }
+
+// The shortcut at `path` leads to a file in `root`. One that cannot be read leads nowhere known.
+bool LeadsInto(const wstring& path, const wstring& root) {
+    if (!FileExists(path)) return false;
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) return false;
+    wchar_t target[MAX_PATH] = {};
+    IPersistFile* file = nullptr;
+    if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&file)))) {
+        if (SUCCEEDED(file->Load(path.c_str(), STGM_READ)) && FAILED(link->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH))) target[0] = L'\0';
+        file->Release();
+    }
+    link->Release();
+    return target[0] != L'\0' && StartsWith(FullPath(target), TrimEnd(FullPath(root), L"\\") + L"\\", true);
+}
 }  // namespace
+
+void RemoveShortcuts(const wstring& startMenu, const wstring& desktopLink, const wstring& root) {
+    for (const wchar_t* name : kStartMenuLinks) {
+        const wstring path = PathCombine(startMenu, name);
+        if (LeadsInto(path, root)) DeleteQuietly(path);
+    }
+    if (DirExists(startMenu) && IsDirectoryEmpty(startMenu)) RemoveEmptyDirectory(startMenu);
+    if (LeadsInto(desktopLink, root)) DeleteQuietly(desktopLink);
+}
 
 std::vector<wstring> Register(const InstallLayout& layout, const wstring& version, bool desktop) {
     std::vector<wstring> failures;
@@ -960,7 +1309,8 @@ std::vector<wstring> Register(const InstallLayout& layout, const wstring& versio
     link(PathCombine(StartMenuFolder(), name + L".lnk"), starter, L"", layout.root, L"Play " + name);
     link(PathCombine(StartMenuFolder(), L"Update " + name + L".lnk"), layout.SetupCopy(), L"--update", layout.root, L"Check for and install " + name + L" updates");
     link(PathCombine(StartMenuFolder(), name + L" Setup.lnk"), layout.SetupCopy(), L"", layout.root, L"Repair, restore or uninstall " + name);
-    if (desktop || FileExists(DesktopLink())) link(DesktopLink(), starter, L"", layout.root, L"Play " + name);
+    // A shortcut of that name that leads elsewhere is the player's: written over only when a desktop shortcut is asked for.
+    if (desktop || LeadsInto(DesktopLink(), layout.root)) link(DesktopLink(), starter, L"", layout.root, L"Play " + name);
     // Programs earlier versions had: their shortcuts go (LumaLink has a Setup of its own).
     DeleteQuietly(PathCombine(StartMenuFolder(), name + L" Settings.lnk"));
     DeleteQuietly(PathCombine(StartMenuFolder(), L"LumaLink.lnk"));
@@ -993,44 +1343,53 @@ void RequireClosed(const wstring& root) {
 }
 
 namespace {
-// The kept content of `format` in place, the content there kept beside it; if it cannot move in, the content returns.
-void SwapContent(const InstallLayout& layout, long long format, long long active) {
-    wstring kept = layout.KeptContent(format), aside = layout.KeptContent(active);
-    bool existed = DirExists(layout.Content());
-    if (existed) {
-        if (DirExists(aside)) DeleteTree(aside);
+// The kept packed game in place, the content there kept beside it (its folder, empty when there was none); if it cannot move in, the
+// content returns.
+wstring SwapContent(const InstallLayout& layout, const wstring& kept) {
+    wstring aside;
+    if (DirExists(layout.Content())) {
+        aside = AsideFor(layout, InstallEngine::ContentIdOf(layout.Content()));
         MoveDirectoryInPlace(layout.Content(), aside);
     }
     try {
         MoveDirectoryInPlace(kept, layout.Content());
     } catch (const std::exception&) {
-        if (existed) MoveDirectoryInPlace(aside, layout.Content());
+        if (!aside.empty()) MoveDirectoryInPlace(aside, layout.Content());
         throw;
     }
+    return aside;
 }
 }  // namespace
 
-wstring Rollback(const InstallLayout& layout, std::vector<wstring>* failures) {
+wstring Rollback(const InstallLayout& layout, std::vector<wstring>* failures, wstring* copy) {
     RequireClosed(layout.root);
     auto current = InstalledInfo::Read(layout);
     if (!current || !current->Previous) Fail(ErrorKind::InvalidOperation, Of(L"No previous version is available."));
     const wstring previous = *current->Previous, versionDir = layout.VersionDir(previous);
-    if (InstallEngine::HoldsRecompiledGame(versionDir))
+    const auto refuse = [&] {
         Fail(ErrorKind::InvalidOperation, Of(L"Nebula {0} cannot be restored. Nebula {1} remains installed.", {previous, current->Version}));
-    long long format = InstallEngine::VersionContentFormat(versionDir), active = InstallEngine::ContentFormatOf(layout.Content());
-    if (format <= 0)
-        Fail(ErrorKind::InvalidOperation, Of(L"Nebula {0} cannot be restored. Nebula {1} remains installed.", {previous, current->Version}));
-    bool swap = format != active;
-    if (swap && InstallEngine::ContentFormatOf(layout.KeptContent(format)) != format)
-        Fail(ErrorKind::InvalidOperation, Of(L"Nebula {0} cannot be restored. Nebula {1} remains installed.", {previous, current->Version}));
-    if (swap) SwapContent(layout, format, active);
+    };
+    if (InstallEngine::HoldsRecompiledGame(versionDir) || !FileExists(PathCombine(versionDir, L"Nebula.exe"))) refuse();
+    // The version has to open the game files it gets: the ones here are its own, or the ones an update kept for it are put in place.
+    const InstallEngine::ContentId reads = InstallEngine::VersionReads(versionDir);
+    if (!reads.Known()) refuse();
+    const bool swap = InstallEngine::ContentIdOf(layout.Content()) != reads;
+    const std::optional<wstring> kept = swap ? InstallEngine::KeptContent(layout, reads) : std::nullopt;
+    if (swap && !kept) refuse();
+    // The version going back may not read what this one saved: the saves and settings as they are now are copied first.
+    const std::optional<wstring> copied = snapshot::Take(current->Version, [](const wstring&) {});
+    if (copy != nullptr) *copy = copied.value_or(L"");
+    const wstring aside = swap ? SwapContent(layout, *kept) : wstring();
     try {
         Json record = Json::Object();
         record.Set(L"version", Json::Str(previous));
         record.Set(L"previous", Json::Str(current->Version));
         SaveJson(layout.Current(), record);
     } catch (const std::exception&) {
-        if (swap) SwapContent(layout, active, format);
+        if (swap) {
+            MoveDirectoryInPlace(layout.Content(), *kept);
+            if (!aside.empty()) MoveDirectoryInPlace(aside, layout.Content());
+        }
         throw;
     }
     // The restore stands; a shortcut that could not be written is handed back, not dropped (P-121).
@@ -1042,27 +1401,47 @@ wstring Rollback(const InstallLayout& layout, std::vector<wstring>* failures) {
 void Uninstall(const InstallLayout& layout, bool removeUserData) {
     RequireClosed(layout.root);
     const bool portable = paths::IsPortableRoot(layout.root);
-    std::vector<wstring> kept;
-    if (portable && !removeUserData) {
-        kept.push_back(FullPath(paths::PortableData(layout.root)));
-        kept.push_back(FullPath(PathCombine(layout.root, paths::kPortableMarker)));
-    }
-    // Files first: if one is held, the Add/Remove Programs entry and shortcuts are still there to try again.
     const wstring self = FullPath(ModulePath());
-    for (const wstring& entry : ListEntries(layout.root)) {
-        const wstring full = FullPath(entry);
-        if (IEquals(full, self) || std::any_of(kept.begin(), kept.end(), [&](const wstring& k) { return IEquals(k, full); })) continue;
+    // Files first: if one is held, the Add/Remove Programs entry and shortcuts are still there to try again. Only Setup's own go; a file
+    // or folder it does not know is the player's and stays, with the folders around it.
+    const auto remove = [](const wstring& entry, const auto& how) {
         try {
-            if (DirExists(entry)) DeleteTree(entry);
-            else DeleteFileOrThrow(entry);
+            how(entry);
         } catch (const Error& error) {
             if (error.kind != ErrorKind::Io && error.kind != ErrorKind::Access) throw;
             Fail(ErrorKind::Io, Of(L"Could not remove {0}: {1}", {entry, error.message}) + L" " + Of(L"Close it and uninstall again."));
         }
+    };
+    if (portable || owned::IsInstallRoot(layout)) {
+        owned::WriteRecord(layout, owned::HasLegacyTools(layout) || HoldsRecompiledVersion(layout));
+        if (owned::HasLegacyTools(layout))
+            for (const wstring& dir : layout.LegacyTools()) remove(dir, DeleteTree);
+        if (DirExists(layout.Staging())) {
+            for (const wstring& dir : ListDirs(layout.Staging(), false)) {
+                if (!owned::IsStagingName(FileName(dir))) continue;
+                // A switch ended half way left the packed game here; a file in it that is not Setup's stays.
+                const wstring old = PathCombine(dir, L"content-old");
+                remove(old, RemovePacked);
+                if (DirExists(old)) continue;
+                // The Setup an update downloaded may be the one that runs: its folder goes with the next install or uninstall.
+                if (!StartsWith(self, TrimEnd(FullPath(dir), L"\\") + L"\\", true)) remove(dir, DeleteTree);
+            }
+            if (IsDirectoryEmpty(layout.Staging())) remove(layout.Staging(), RemoveEmptyDirectory);
+        }
+        for (const wstring& dir : ListDirs(layout.root, false))
+            if (IEquals(dir, layout.Content()) || StartsWith(FileName(dir), InstallLayout::kKeptContentPrefix, true)) remove(dir, RemovePacked);
+        if (DirExists(layout.Versions())) {
+            for (const wstring& dir : ListDirs(layout.Versions(), false)) remove(dir, RemoveVersionFolder);
+            if (IsDirectoryEmpty(layout.Versions())) remove(layout.Versions(), RemoveEmptyDirectory);
+        }
+        for (const wstring& file : owned::RootFiles(layout)) remove(file, DeleteFileOrThrow);
+        if (portable && removeUserData) {
+            remove(paths::PortableData(layout.root), DeleteTree);
+            remove(PathCombine(layout.root, paths::kPortableMarker), DeleteFileOrThrow);
+        }
     }
     if (!portable && !paths::LocalAppDataRedirected()) {
-        if (DirExists(StartMenuFolder())) DeleteTree(StartMenuFolder());
-        DeleteQuietly(DesktopLink());
+        RemoveShortcuts(StartMenuFolder(), DesktopLink(), layout.root);
         DeleteTreeKey(kUninstallKey);
         DeleteTreeKey(kProductKey);
         // No .luma type or nebula: links of its own (Register): upstream Nebula's stay as they are.
@@ -1078,8 +1457,8 @@ void Uninstall(const InstallLayout& layout, bool removeUserData) {
         wstring remover = PathCombine(folder, FileName(self));
         CopyFileOrThrow(self, remover, false);
         StartProgram(remover, L"--finish-uninstall " + Num(static_cast<long long>(GetCurrentProcessId())) + L" --root " + QuoteArg(layout.root), folder);
-    } else if (DirExists(layout.root) && IsDirectoryEmpty(layout.root)) {
-        RemoveEmptyDirectory(layout.root);
+    } else {
+        owned::RemoveRootIfDone(layout);
     }
 }
 
@@ -1098,7 +1477,7 @@ void FinishUninstall(DWORD setupProcess, const wstring& root) {
                 Sleep(500);
             }
         }
-        if (DirExists(layout.root) && IsDirectoryEmpty(layout.root)) RemoveEmptyDirectory(layout.root);
+        owned::RemoveRootIfDone(layout);
         const wstring own = DirName(FullPath(ModulePath()));
         for (const wstring& folder : ListDirs(TempDirectory(), false)) {
             if (!StartsWith(FileName(folder), kRemoverPrefix, true) || IEquals(FullPath(folder), own)) continue;

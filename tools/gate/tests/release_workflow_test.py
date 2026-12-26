@@ -13,7 +13,16 @@ python -X utf8 -I tools/gate/tests/release_workflow_test.py
   first) defines NEBULA_NO_MODS for every program, the version's label is -beta.<n> or nothing.
 - Every package the game's update check asks for (runtime/src/update: Nebula-Setup.exe, the Linux tar.gz and AppImage, the Mac zip) gets its
   <package>.manifest in its job (the Windows job's "The update manifest" step is run by bash on a planted Setup), the job
-  uploads it, and installer/sign-release.ps1 signs it.
+  keeps it beside its package, and installer/sign-release.ps1 signs it.
+- No package job adds to the release: the "check" job alone does, after tools/release_check.ps1 passed the package, and it
+  takes every artifact the package jobs keep. Each way round that is planted and must be refused.
+- The Linux package holds the ray tracer: the rt-spirv job makes its shaders, the Linux job waits, builds with -r and
+  NEBULA_REQUIRE_RT, and build_linux.sh stops before it builds anything when the tracer's shaders are not there.
+- The Mac app holds the tracer's shaders (release.yml and apple.yml): the rt-spirv job compiles them on Windows
+  (.github/actions/rt-spirv), the Mac job waits for it, builds with -R on its artifact and has check_macos_app.py look for every
+  one in the program. Each link of that is taken away in turn, which must be refused.
+- The denoiser jobs build, test and keep the plug-in's three archives and add nothing to the release. The step that looks at the
+  release's archives is run by bash on planted ones: the table's pass; one that is missing, or has other bytes, is refused.
 Exit 0 when every case holds.
 """
 import os
@@ -53,6 +62,34 @@ def job_text(job):
     """A job's lines: from its name at two spaces to the next job."""
     match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(job), WORKFLOW, flags=re.S | re.M)
     return match.group(1) if match else ""
+
+
+def tracer_shader_faults(workflow, mac_job, action):
+    """What keeps the Mac app of `workflow` from having the tracer's shaders."""
+    def job(name):
+        match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(name), workflow, flags=re.S | re.M)
+        return match.group(1) if match else ""
+
+    makes, mac, bad = job("rt-spirv"), job(mac_job), []
+    head = mac.split("runs-on")[0]
+    if "runs-on: windows-latest" not in makes or "uses: ./.github/actions/rt-spirv" not in makes:
+        bad.append("no rt-spirv job on Windows")
+    if not re.search(r"needs: (?:rt-spirv|\[[^\]]*\brt-spirv\b[^\]]*\])", head) or (
+            "if:" in head and "needs.rt-spirv.result == 'success'" not in head):
+        bad.append("the Mac job does not wait for the shaders")
+    if not re.search(r"translate_rt_shaders_msl\.py bound [^\n]*dxc\.exe\" \"\$out\"", action) or "bound.tsv" not in action or "*.spv" not in action:
+        bad.append("the action does not compile the shaders")
+    artifact = re.search(r"upload-artifact@.*?\n\s+name: (\S+)", action, re.S)
+    if artifact is None or not re.search(r"download-artifact@[^\n]*\n\s+with:\n\s+name: %s\n\s+path: \$\{\{ runner\.temp \}\}/rt-spirv\n"
+                                         % re.escape(artifact.group(1)), mac):
+        bad.append("the Mac job does not take the shaders' artifact")
+    if not re.search(r"sh platform/apple/build_macos\.sh [^\n]*-R \"\$RUNNER_TEMP/rt-spirv\"", mac):
+        bad.append("the Mac app is built without -R")
+    if not re.search(r"check_macos_app\.py [^\n]*--rt-msl \"\$RUNNER_TEMP/rt-spirv\"", mac):
+        bad.append("nothing looks for the shaders in the app")
+    if not all(re.search(r"^  DXC_%s: \S+$" % name, workflow, re.M) for name in ("RELEASE", "ARCHIVE", "SHA256")):
+        bad.append("the DirectX Shader Compiler is not pinned")
+    return bad
 
 
 def bash():
@@ -136,6 +173,24 @@ with tempfile.TemporaryDirectory(prefix="release-workflow-") as folder:
     check("brew install llvm" not in macos and "LLVM-$LLVM_VERSION-macOS-ARM64.tar.xz" in macos,
           "the Mac job takes the pinned compiler of check.yml, not Homebrew's newest")
     check("runs-on: macos-15-intel" in job_text("macos-intel"), "the Intel Mac's start check runs on an Intel Mac")
+    # The tracer's shaders in the Mac app, and each link of the way there taken away.
+    action = (TREE / ".github" / "actions" / "rt-spirv" / "action.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+    apple = (TREE / ".github" / "workflows" / "apple.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+    for name, workflow, job in (("release.yml", WORKFLOW, "macos"), ("apple.yml", apple, "apple")):
+        check(not tracer_shader_faults(workflow, job, action), "%s: %s" % (name, tracer_shader_faults(workflow, job, action)))
+        for what, taken, given in (
+                ("the job's Windows runner", "runs-on: windows-latest", "runs-on: macos-15"),
+                ("the wait for the shaders", ", rt-spirv]" if name == "release.yml" else "needs: rt-spirv\n", "]" if name == "release.yml" else "\n"),
+                ("the artifact", "name: rt-spirv-metal", "name: rt-spirv"),
+                ("-R", ' -R "$RUNNER_TEMP/rt-spirv"', ""),
+                ("the look for them in the app", ' --rt-msl "$RUNNER_TEMP/rt-spirv"', ""),
+                ("the compiler's pin", "  DXC_SHA256: ", "  DXC_SUM: ")):
+            planted = workflow.replace(taken, given)
+            check(planted != workflow and tracer_shader_faults(planted, job, action), "planted: %s without %s is refused" % (name, what))
+    planted = WORKFLOW.replace("needs.rt-spirv.result == 'success' && ", "")
+    check(planted != WORKFLOW and tracer_shader_faults(planted, "macos", action), "planted: a Mac job that goes on after a failed rt-spirv job is refused")
+    planted = action.replace("translate_rt_shaders_msl.py bound", "translate_rt_shaders_msl.py selftest")
+    check(planted != action and tracer_shader_faults(WORKFLOW, "macos", planted), "planted: an action that compiles nothing is refused")
     linux = job_text("linux")
     check("--gpu-validation 1" in linux and "vulkan-validationlayers" in linux and "VK-LIVE-ERR" in linux,
           "the Linux start check runs the validation layer and fails on its errors")
@@ -182,6 +237,35 @@ with tempfile.TemporaryDirectory(prefix="release-workflow-") as folder:
         code, got, said = configure("-DNEBULA_VERSION_SUFFIX=-rc.1")
         check(code != 0 and "-beta.<n>" in said, "a label that is not -beta.<n> stops the configure: %s" % said[-200:])
 
+    # ---- platform/sdl/CMakeLists.txt: the tracer's block, run by cmake as a script (its target commands stood in for).
+    if cmake:
+        sdl = (TREE / "platform" / "sdl" / "CMakeLists.txt").read_text(encoding="utf-8").replace("\r\n", "\n")
+        block = re.search(r"(?m)^    if\(GALAXY_RT_SHADER_DIR_SPIRV\)\n.*?^    endif\(\)\n", sdl, re.S)
+        check(block is not None, "platform/sdl/CMakeLists.txt has the tracer's block")
+        script = tmp / "tracer_block.cmake"
+        script.write_text('function(target_include_directories)\nendfunction()\nfunction(target_compile_definitions)\n'
+                          '  message(STATUS "DEFINED ${ARGN}")\nendfunction()\n' + (block.group(0) if block else "") +
+                          'message(STATUS "WENT ON")\n', encoding="utf-8", newline="\n")
+
+        def tracer_block(folder=None, require=None):
+            env = {k: v for k, v in os.environ.items() if k != "NEBULA_REQUIRE_RT"}
+            if require is not None:
+                env["NEBULA_REQUIRE_RT"] = require
+            more = ["-DGALAXY_RT_SHADER_DIR_SPIRV=%s" % folder.as_posix()] if folder else []
+            done = subprocess.run([cmake, *more, "-P", str(script)], env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout + done.stderr
+
+        code, said = tracer_block(require="ON")
+        check(code != 0 and "package with ray tracing" in said and "WENT ON" not in said,
+              "planted: a package configure with no tracer shaders stops: %d %r" % (code, said[-300:]))
+        code, said = tracer_block()
+        check(code == 0 and "ray tracing will not" in said and "WENT ON" in said, "a developer's configure without them warns and goes on: %r" % said[-300:])
+        headers = tmp / "headers"
+        headers.mkdir()
+        (headers / "rt_shaders_spirv.h").write_text("// stand-in\n", encoding="utf-8")
+        code, said = tracer_block(folder=headers, require="ON")
+        check(code == 0 and "GALAXY_RT_SPIRV=1" in said, "with the shaders' folder the tracer is built in: %d %r" % (code, said[-300:]))
+
 # The update manifests: the game on Windows takes a Setup only with Nebula-Setup.exe.manifest and its signature.
 with tempfile.TemporaryDirectory(prefix="release-manifest-") as folder:
     dist = pathlib.Path(folder) / "dist"
@@ -196,16 +280,14 @@ with tempfile.TemporaryDirectory(prefix="release-manifest-") as folder:
     check(done.returncode == 0 and "version=2.0.0\nasset=Nebula-Setup.exe\nsize=8\n" in text,
           "the Windows job writes Nebula-Setup.exe.manifest: %d %r %s" % (done.returncode, text, done.stderr[-300:]))
 windows = job_text("windows-setup")
-check(re.search(r"gh release upload [^\n]*dist/\*Setup\.exe\.manifest", windows) is not None, "the Windows job uploads the Setup's manifest")
-check("dist/*Setup.exe.manifest" in windows.split("Keep its manifest (dry run)")[-1].split("- name:")[0],
-      "a dry run keeps the Setup's manifest")
+check("dist/*Setup.exe.manifest" in windows.split("- name: Keep its manifest")[-1].split("- name:")[0],
+      "the Windows job keeps the Setup's manifest")
 for job, pattern in (("linux", "*.tar.gz"), ("macos", "macOS.zip")):
     check("tools/release_manifest.py" in job_text(job), "the %s job writes its package's manifest" % job)
 linux_job = job_text("linux")
 check(re.search(r'"\$RUNNER_TEMP"/dist-appimage/\*\.AppImage; do\n +python3 tools/release_manifest\.py', linux_job) is not None,
       "the Linux job writes the AppImage's manifest")
-check(re.search(r'gh release upload "\$TAG" [^\n]*"\$RUNNER_TEMP"/dist-appimage/\*', linux_job) is not None,
-      "the Linux job uploads the AppImage and its manifest")
+check("${{ runner.temp }}/dist-appimage/*" in linux_job.split("- name: Keep it")[-1], "the Linux job keeps the AppImage and its manifest")
 signing = (TREE / "installer" / "sign-release.ps1").read_text(encoding="utf-8")
 listed = re.search(r"\$manifests = @\(([^)]*)\)", signing)
 names = re.findall(r'"\$prefix-([^"]+)\.manifest"', listed.group(1)) if listed else []
@@ -218,6 +300,300 @@ check('"Nebula-Linux-"' in linux_asset and '".AppImage"' in linux_asset, "the Li
 windows_asset = (TREE / "runtime" / "src" / "update" / "update_install_windows.cpp").read_text(encoding="utf-8")
 check('"Nebula-Setup.exe"' in windows_asset and '"Nebula-Beta-Setup.exe"' in windows_asset,
       "the Windows update check asks for Nebula-Setup.exe (and the beta's)")
+
+# D-09: files reach a release only through tools/release_upload.sh, which adds them to a draft and refuses a published
+# release; the draft step uses a draft again and refuses a published one. Both run by bash with a stand-in gh that
+# answers isDraft as planted and logs what it was asked.
+check("gh release upload" not in WORKFLOW.replace(step_script("The draft release"), ""), "no job uploads but through release_upload.sh")
+
+PACKAGE_JOBS = ("windows-setup", "linux", "macos", "android")
+
+
+def release_faults(workflow):
+    """What lets `workflow` hand out a package tools/release_check.ps1 did not pass."""
+    def job(name):
+        match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(name), workflow, flags=re.S | re.M)
+        return match.group(1) if match else ""
+
+    def steps(text):
+        return re.split(r"(?m)^      - ", text.partition("\n    steps:\n")[2])[1:]
+
+    names = re.findall(r"(?m)^  ([a-z0-9-]+):$", workflow.partition("\njobs:\n")[2])
+    bad = ["the %s job adds to the release itself" % n for n in names
+           if n != "check" and re.search(r"(?m)^ *[^#\n]*(?:bash|sh) +tools/release_upload\.sh", job(n))]
+    check_job = job("check")
+    head = check_job.partition("\n    steps:\n")[0]
+    needs = re.search(r"needs: \[([^\]]*)\]", head)
+    if not needs or not {"release", *PACKAGE_JOBS} <= {n.strip() for n in needs.group(1).split(",")}:
+        bad.append("the check job does not wait for every package job")
+    if "runs-on: windows-" not in head:
+        bad.append("the check job is not on Windows")
+    matrix = re.search(r"package: \[([^\]]*)\]", head)
+    taken = [n.strip() for n in matrix.group(1).split(",")] if matrix else []
+    for package_job in PACKAGE_JOBS:
+        for artifact in re.findall(r"upload-artifact@[^\n]*\n\s+with:\n\s+name: (\S+)", job(package_job)):
+            if not any(artifact.startswith(prefix) for prefix in taken):
+                bad.append("the %s artifact of the %s job is not checked" % (artifact, package_job))
+    all_steps = steps(check_job)
+    if "continue-on-error" in check_job:
+        bad.append("the check job goes on past a failure")
+    download = [i for i, s in enumerate(all_steps) if "actions/download-artifact@" in s and "pattern: ${{ matrix.package }}*" in s
+                and "merge-multiple: true" in s and "path: ${{ runner.temp }}/dist\n" in s]
+    checked = [i for i, s in enumerate(all_steps) if re.search(
+        r"\.\\tools\\release_check\.ps1 -Path \(Join-Path \$env:RUNNER_TEMP 'dist'\) -SkipDefender -NoPrivateTerms\n\s+exit \$LASTEXITCODE\n", s)
+        and not re.search(r"(?m)^\s+if:", s) and "shell: powershell" in s]
+    uploads = [i for i, s in enumerate(all_steps) if "tools/release_upload.sh" in s]
+    if len(download) != 1:
+        bad.append("the check job does not take the package's artifact")
+    if len(checked) != 1:
+        bad.append("the check job does not run the release check on it, failing with it")
+    if len(uploads) != 1 or not checked or not uploads[0] > checked[0]:
+        bad.append("the package is not added to the release after its check")
+    elif re.findall(r"(?m)^\s+if: (.*)$", all_steps[uploads[0]]) != ["needs.release.outputs.publish == 'true'"]:
+        bad.append("the upload does not wait for the check's success")
+    return bad
+
+
+check(not release_faults(WORKFLOW), "release.yml: %s" % release_faults(WORKFLOW))
+for what, taken, given in (
+        ("a package job that uploads itself", "      - name: Keep it\n",
+         "      - name: Add it now\n        run: bash tools/release_upload.sh \"$TAG\" dist/*\n      - name: Keep it\n"),
+        ("no run of the release check", ".\\tools\\release_check.ps1 -Path", "Write-Output"),
+        ("a check whose failure is dropped", "          exit $LASTEXITCODE\n      - name: Add it to the release",
+         "          exit 0\n      - name: Add it to the release"),
+        ("a check that may be skipped", "      - name: Release check\n", "      - name: Release check\n        if: false\n"),
+        ("an upload that goes on after a failed check", "      - name: Add it to the release\n        if: needs",
+         "      - name: Add it to the release\n        if: always() && needs"),
+        ("a check job that does not wait for the Linux package", "needs: [release, windows-setup, linux, macos, android]",
+         "needs: [release, windows-setup, macos, android]"),
+        ("a package the check does not take", "package: [windows-setup, linux-x64, macos-universal, android]",
+         "package: [windows-setup, macos-universal, android]"),
+        ("a check job that goes on past a failure", "    name: Release check (${{ matrix.package }})\n",
+         "    name: Release check (${{ matrix.package }})\n    continue-on-error: true\n")):
+    planted = WORKFLOW.replace(taken, given, 1)
+    check(planted != WORKFLOW and release_faults(planted), "planted: %s is refused" % what)
+
+
+# The Linux package's ray tracer, and each link of the way there taken away.
+def linux_tracer_faults(workflow):
+    def job(name):
+        match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(name), workflow, flags=re.S | re.M)
+        return match.group(1) if match else ""
+
+    makes, linux, bad = job("rt-spirv"), job("linux"), []
+    head = linux.partition("\n    steps:\n")[0]
+    if not re.search(r'compile_rt_shaders\.py spirv "\$RUNNER_TEMP/dxc/bin/x64/dxc\.exe" "\$RUNNER_TEMP/rt-header/rt_shaders_spirv\.h"', makes):
+        bad.append("nothing makes the tracer's shaders for Linux")
+    if "name: rt-spirv-linux\n" not in makes:
+        bad.append("they are not kept")
+    if not re.search(r"needs: \[[^\]]*\brt-spirv\b[^\]]*\]", head) or "needs.rt-spirv.result == 'success'" not in head:
+        bad.append("the Linux job does not wait for them")
+    if not re.search(r"download-artifact@[^\n]*\n\s+with:\n\s+name: rt-spirv-linux\n\s+path: \$\{\{ runner\.temp \}\}/rt-header\n", linux):
+        bad.append("the Linux job does not take them")
+    if "NEBULA_REQUIRE_RT: 'ON'" not in head:
+        bad.append("a Linux build without the tracer does not stop")
+    if not re.search(r'sh platform/linux/build_linux\.sh [^\n]*-r "\$RUNNER_TEMP/rt-header"', linux):
+        bad.append("the Linux build is made without -r")
+    return bad
+
+
+check(not linux_tracer_faults(WORKFLOW), "release.yml: %s" % linux_tracer_faults(WORKFLOW))
+for what, taken, given in (
+        ("the shaders' compile", "compile_rt_shaders.py spirv", "compile_rt_shaders.py query"),
+        ("the wait for them", "needs: [release, lumakit, ffx-shaders, rt-spirv]", "needs: [release, lumakit, ffx-shaders]"),
+        ("their artifact", "name: rt-spirv-linux\n          path: ${{ runner.temp }}/rt-header\n", "name: other\n          path: x\n"),
+        ("the requirement", "NEBULA_REQUIRE_RT: 'ON'", "NEBULA_REQUIRE_RT: 'OFF'"),
+        ("-r", ' -r "$RUNNER_TEMP/rt-header"', "")):
+    planted = WORKFLOW.replace(taken, given)
+    check(planted != WORKFLOW and linux_tracer_faults(planted), "planted: a Linux package without %s is refused" % what)
+
+
+def linux_build(require, **more):
+    """platform/linux/build_linux.sh with stand-in deps and LLVM, no -r and no dxc: (exit code, output)."""
+    with tempfile.TemporaryDirectory(prefix="release-linux-") as folder:
+        folder = pathlib.Path(folder)
+        (folder / "llvm" / "bin").mkdir(parents=True)
+        (folder / "deps").mkdir()
+        for tool in ("clang", "clang++", "ld.lld"):
+            (folder / "llvm" / "bin" / tool).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+            (folder / "llvm" / "bin" / tool).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k not in ("NEBULA_REQUIRE_RT", "NEBULA_REQUIRE_FSR3")}
+        env["NEBULA_REQUIRE_RT"] = require
+        # No dxc from here: the shell's own tools alone. The script's next step, the tree's platform checks, is stood in
+        # for by a python3 that says it was reached.
+        done = subprocess.run([bash(), "-c", 'export PATH=/usr/bin:/bin; python3() { echo "went on to build"; exit 7; }; '
+                               '. "$0"', (TREE / "platform" / "linux" / "build_linux.sh").as_posix(),
+                               "-d", (folder / "deps").as_posix(), "-l", (folder / "llvm").as_posix(), "-w", (folder / "work").as_posix()],
+                              env=env, capture_output=True, text=True)
+        return done.returncode, done.stdout + done.stderr
+
+
+code, said = linux_build("ON")
+check(code == 2 and "package with ray tracing" in said and "went on to build" not in said,
+      "planted: a Linux package build with no tracer shaders stops before it builds: %d %r" % (code, said[-300:]))
+code, said = linux_build("")
+check(code == 7 and "this build holds no ray tracer" in said, "a developer's build without them goes on and says so: %d %r" % (code, said[-300:]))
+
+FAKE_GH = r"""#!/bin/sh
+echo "$*" >> '@LOG@'
+case "$1 $2" in
+'release view')
+  case "$*" in
+  *assets*) printf '%s\n' @ASSETS@ ;;
+  *) case '@STATE@' in draft) echo true ;; published) echo false ;; *) exit 1 ;; esac ;;
+  esac ;;
+esac
+exit 0
+"""
+
+
+def with_gh(script, state, assets=()):
+    """Runs a script with a stand-in gh on PATH: state is 'draft', 'published' or 'none', assets the release's files.
+    (exit code, gh's log, output)."""
+    with tempfile.TemporaryDirectory() as folder:
+        folder = pathlib.Path(folder)
+        log = folder / "gh.log"
+        text = FAKE_GH.replace("@LOG@", log.as_posix()).replace("@STATE@", state).replace("@ASSETS@", " ".join(assets) or "''")
+        (folder / "gh").write_text(text, encoding="utf-8", newline="\n")
+        (folder / "gh").chmod(0o755)
+        # The stand-in first on PATH (bash takes a Windows PATH from its environment); a script that would reach the real gh
+        # stops first, so no test talks to GitHub.
+        env = dict(os.environ, GITHUB_REPOSITORY="owner/repo", GH_TOKEN="x", TAG="v2.0.0", VERSION="2.0.0",
+                   PATH=str(folder) + os.pathsep + os.environ.get("PATH", ""))
+        guard = 'case "$(command -v gh)" in */%s/gh) ;; *) echo "the stand-in gh is not the one found: $(command -v gh)"; exit 99 ;; esac; '
+        done = subprocess.run([bash(), "-c", guard % folder.name + script],
+                              cwd=TREE, env=env, capture_output=True, text=True)
+        return done.returncode, log.read_text(encoding="utf-8") if log.is_file() else "", done.stdout + done.stderr
+
+
+# The check job's upload step, on a planted folder as the artifacts unpack: every file of every folder, to a draft.
+with tempfile.TemporaryDirectory(prefix="release-upload-") as folder:
+    for name in ("dist/Nebula-Linux-x64.tar.gz", "dist-appimage/Nebula-Linux-x86_64.AppImage", "Nebula-Setup.exe"):
+        path = pathlib.Path(folder) / "dist" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    step = job_text("check").partition("- name: Add it to the release")[2]
+    script = "\n".join(line[10:] for line in step.partition("run: |\n")[2].split("\n")) or "echo no check job"
+
+
+    code, asked, out = with_gh('command -v cygpath >/dev/null || cygpath() { echo "$2"; }; export RUNNER_TEMP="%s"\n' % pathlib.Path(folder).as_posix()
+                               + script, "draft")
+    sent = [line for line in asked.splitlines() if line.startswith("release upload")]
+    check(code == 0 and len(sent) == 1 and all(n in sent[0] for n in ("Nebula-Linux-x64.tar.gz", "Nebula-Linux-x86_64.AppImage", "Nebula-Setup.exe")),
+          "the check job adds every file of the artifact: %d %r %s" % (code, sent, out[-300:]))
+
+DENOISER_JOBS = ("denoiser-windows", "denoiser", "denoiser-check")
+
+
+def denoiser_faults(workflow):
+    """What keeps `workflow` from building the denoiser's archives, or lets it hand them out by itself."""
+    def job(name):
+        match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(name), workflow, flags=re.S | re.M)
+        return match.group(1) if match else ""
+
+    jobs = {name: job(name) for name in DENOISER_JOBS}
+    bad = ["no %s job" % name for name, text in jobs.items() if not text]
+    for name, text in jobs.items():
+        if re.search(r"release_upload\.sh|gh release (?:upload|create|edit)|gh api|continue-on-error", text):
+            bad.append("the %s job hands something out, or goes on past a failure" % name)
+    for name in DENOISER_JOBS[:2]:
+        if "ctest --test-dir" not in jobs[name] or "pack.py zip" not in jobs[name]:
+            bad.append("the %s job does not test the plug-in, or does not pack it" % name)
+    if "system: linux64" not in jobs["denoiser"] or "system: macos" not in jobs["denoiser"]:
+        bad.append("a system is missing")
+    if "name: nebula-nrd-win64" not in jobs["denoiser-windows"] or "name: nebula-nrd-${{ matrix.system }}" not in jobs["denoiser"]:
+        bad.append("an archive is not kept under its name")
+    if "if: needs.release.outputs.publish == 'true'\n" not in jobs["denoiser-check"]:
+        bad.append("the release's archives are not looked at in a release")
+    if [n for n in PACKAGE_JOBS + ("check",) if "denoiser" in job(n).split("runs-on")[0]]:
+        bad.append("a package waits for the denoiser")
+    return bad
+
+
+check(not denoiser_faults(WORKFLOW), "release.yml's denoiser jobs: %s" % denoiser_faults(WORKFLOW))
+for what, taken, given in (
+        ("an archive added to the release", '          python3 -X utf8 -I tools/nrd_plugin/pack.py check "$RUNNER_TEMP/asked"\n',
+         '          gh release upload "$TAG" "$RUNNER_TEMP"/built/*\n'),
+        ("a plug-in that is not tested", '          ctest --test-dir "$RUNNER_TEMP/nrd" --output-on-failure\n', ""),
+        ("no plug-in for the Mac", "          - system: macos\n", "          - system: other\n"),
+        ("an archive under another name", "          name: nebula-nrd-win64\n", "          name: plugin\n"),
+        ("a release whose archives nobody looks at", "      - name: The release's archives\n        if: needs", "      - name: The release's archives\n        if: false && needs")):
+    planted = WORKFLOW.replace(taken, given, 1)
+    check(planted != WORKFLOW and denoiser_faults(planted), "planted: %s is refused" % what)
+sys.path.insert(0, str(TREE / "tools" / "nrd_plugin"))
+import pack  # noqa: E402
+with tempfile.TemporaryDirectory(prefix="release-denoiser-") as folder:
+    folder = pathlib.Path(folder)
+    heads = {"win64": b"MZ", "linux64": b"\x7fELF\x02", "macos": b"\xca\xfe\xba\xbe"}
+    archives = {system: pack.zipped(system, {library: heads[system] + b"library", "NRD-LICENSE.txt": b"NVIDIA RTX SDKs LICENSE",
+                                             "NOTICE-NVIDIA.txt": pack.SENTENCE}) for system, _, library in pack.SYSTEMS}
+    for name, data in (("tools/nrd_plugin/pack.py", (TREE / "tools/nrd_plugin/pack.py").read_bytes()),
+                       ("runtime/include/galaxy/nrd_packages.h", pack.table_text(archives, "v9.8.7").encode())):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(data)
+    step = step_script("The release's archives")
+    # The stand-in gh takes a file of the planted release v9.8.7: gh release download TAG --repo R --pattern NAME --dir DIR.
+    head = ('python3() { "%s" "$@"; }\ngh() { [ "$1 $2 $3" = "release download v9.8.7" ] && mkdir -p "$9" && cp "release/$7" "$9/"; }\n'
+            % pathlib.Path(sys.executable).as_posix())
+    other = pack.zipped("macos", {"libnebula_nrd.dylib": heads["macos"] + b"another build", "NRD-LICENSE.txt": b"NVIDIA RTX SDKs LICENSE",
+                                  "NOTICE-NVIDIA.txt": pack.SENTENCE})
+    for what, release, right in (("the table's archives", archives, True), ("no archive for Linux", {**archives, "linux64": None}, False),
+                                 ("another build's archive", {**archives, "macos": other}, False)):
+        shutil.rmtree(folder / "release", ignore_errors=True)
+        shutil.rmtree(folder / "temp", ignore_errors=True)
+        (folder / "release").mkdir()
+        (folder / "temp").mkdir()
+        for system, data in release.items():
+            if data is not None:
+                (folder / "release" / pack.archive_name(system)).write_bytes(data)
+        env = dict(os.environ, RUNNER_TEMP=(folder / "temp").as_posix(), GITHUB_REPOSITORY="owner/repo", GH_TOKEN="x")
+        done = subprocess.run([bash(), "-e", "-o", "pipefail", "-c", head + step], cwd=folder, env=env, capture_output=True, text=True)
+        said = done.stdout + done.stderr
+        check((done.returncode == 0) == right and (right or "nebula-nrd-" in said), "%s on the release: %d %s" % (what, done.returncode, said[-300:]))
+
+upload = 'sh tools/release_upload.sh "$TAG" dist/Nebula-Setup.exe'
+code, asked, _ = with_gh(upload, "draft")
+check(code == 0 and "release upload v2.0.0 dist/Nebula-Setup.exe --repo owner/repo --clobber" in asked and "delete-asset" not in asked,
+      "release_upload.sh adds files to a draft: %d %r" % (code, asked))
+code, asked, _ = with_gh(upload, "published")
+check(code == 1 and "release upload" not in asked, "planted: release_upload.sh refuses a published release: %d %r" % (code, asked))
+code, asked, _ = with_gh(upload, "none")
+check(code == 1 and "release upload" not in asked, "planted: release_upload.sh refuses a release that is not there: %d %r" % (code, asked))
+# A draft signed before: what was signed over the files put there again goes first, the rest stays.
+signed = ("Nebula-Setup.exe", "Nebula-Setup.exe.sig", "Nebula-Setup.exe.manifest", "Nebula-Setup.exe.manifest.sig", "Nebula-Android.apk",
+          "Nebula-Android.apk.sig", "Nebula-macOS.zip.manifest.sig", "SHA256SUMS")
+code, asked, out = with_gh('sh tools/release_upload.sh "$TAG" dist/Nebula-Setup.exe dist/Nebula-Setup.exe.manifest', "draft", signed)
+gone = sorted(line.split()[3] for line in asked.splitlines() if line.startswith("release delete-asset"))
+check(code == 0 and gone == ["Nebula-Setup.exe.manifest.sig", "Nebula-Setup.exe.sig", "SHA256SUMS"] and asked.rstrip().endswith("--clobber"),
+      "planted: a Setup put in a signed draft again takes its stale signatures away first: %d %s %r" % (code, gone, out[-300:]))
+code, asked, out = with_gh('sh tools/release_upload.sh "$TAG" dist/Nebula-Android-unsigned.apk', "draft", signed)
+gone = sorted(line.split()[3] for line in asked.splitlines() if line.startswith("release delete-asset"))
+check(code == 0 and gone == ["Nebula-Android.apk", "Nebula-Android.apk.sig", "SHA256SUMS"],
+      "planted: a new unsigned app takes the signed app made from the old one away: %d %s %r" % (code, gone, out[-300:]))
+# The notes are checked before the draft takes them: its own step, only for a release, ahead of the draft step.
+def notes_faults(workflow):
+    at = workflow.find("      - name: The notes are finished\n")
+    draft = workflow.find("      - name: The draft release\n")
+    step = workflow[at:draft] if 0 <= at < draft else ""
+    wanted = ("if: steps.what.outputs.publish == 'true'\n", "shell: pwsh\n",
+              './tools/release_check.ps1 -ReleaseNotes ".github/release-notes/$env:VERSION.md"\n', "exit $LASTEXITCODE\n")
+    return [w.strip() for w in wanted if w not in step] + (["continue-on-error"] if "continue-on-error" in step else [])
+
+
+check(not notes_faults(WORKFLOW), "release.yml checks the notes before the draft is made: %s" % notes_faults(WORKFLOW))
+for planted, fault in (("no step", WORKFLOW.replace("name: The notes are finished", "name: Gone")),
+                       ("a dropped exit code", WORKFLOW.replace("          exit $LASTEXITCODE\n      - name: The draft release",
+                                                                "      - name: The draft release")),
+                       ("no notes named", WORKFLOW.replace("-ReleaseNotes ", "-Path "))):
+    check(notes_faults(fault), "planted: %s before the draft is refused" % planted)
+
+draft_step = step_script("The draft release")
+code, asked, _ = with_gh(draft_step, "none")
+check(code == 0 and "release create v2.0.0" in asked, "the draft step creates a missing release as a draft: %d %r" % (code, asked))
+code, asked, _ = with_gh(draft_step, "draft")
+check(code == 0 and "release create" not in asked, "the draft step uses a draft that is there: %d %r" % (code, asked))
+code, asked, _ = with_gh(draft_step, "published")
+check(code == 1 and "release create" not in asked, "planted: the draft step refuses a published release: %d %r" % (code, asked))
 
 if failures:
     print("release_workflow_test.py: FAILED:\n  " + "\n  ".join(failures))

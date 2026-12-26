@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # Builds Nebula for iPhone and iPad (or the iOS Simulator) and packs it as Nebula.app: the Metal renderer with the SDL
 # host (platform/apple/metal.cmake nebula_metal; SDL's UIKit window, touch and lifecycle), the game module in the app's
@@ -7,7 +8,7 @@
 # time.
 #
 #   build_ios.sh -t <tools> -w <work folder> -H <host tools> [-p iphoneos|iphonesimulator] [-j <jobs>] [-x <Xcode>]
-#                [-c <signing identity>] [-e <provisioning profile>] [-n]
+#                [-c <signing identity>] [-e <provisioning profile>] [-n] [-R <tracer SPIR-V>]
 #
 #   <tools>  holds toolchain/llvm (LLVM 19+), toolchain/libcxx (build_libcxx.sh's ios-arm64 or ios-simulator-arm64
 #            output) and deps (the dependency checkouts platform/apple/CMakeLists.txt names). cmake, ninja and cargo are
@@ -20,9 +21,12 @@
 #   -c       the identity codesign signs with (default "-": an ad-hoc signature, which the Simulator runs; a device needs
 #            an Apple Development identity and -e).
 #   -e       the provisioning profile (embedded.mobileprovision) a device build carries; its entitlements are the
-#            signature's. Give its App ID Extended Virtual Addressing: game.pak (3.7 GB) is mapped whole.
+#            signature's. Give its App ID Extended Virtual Addressing: game.pak (4.2 GB) is mapped whole.
 #   -n       an app with no mod support (CMake NEBULA_MODS=OFF; the environment variable NEBULA_MODS=OFF does the same):
 #            only the plain game module, no .luma type or nebula: link in the Info.plist and no usage text.
+#   -R       the tracer's SPIR-V at its Metal places (build_macos.sh -R's folder): the app's tracer MSL, made with the Mac
+#            build's SPIRV-Cross (spirv_cross in the host tools) and checked by Apple's compiler for this platform. The
+#            tracer starts on an iPhone or iPad that can trace (iOS 17, an Apple GPU with ray tracing).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -39,8 +43,9 @@ xcode=
 identity=-
 profile=
 nomods=
+rt_spirv=
 [ "${NEBULA_MODS:-}" = OFF ] && nomods=1
-while getopts "t:w:H:p:j:x:c:e:n" option; do
+while getopts "t:w:H:p:j:x:c:e:nR:" option; do
     case "$option" in
     t) tools=$OPTARG ;;
     w) work=$OPTARG ;;
@@ -51,12 +56,19 @@ while getopts "t:w:H:p:j:x:c:e:n" option; do
     c) identity=$OPTARG ;;
     e) profile=$OPTARG ;;
     n) nomods=1 ;;
-    *) sed -n '9,26p' "$0" >&2; exit 2 ;;
+    R) rt_spirv=$OPTARG ;;
+    *) sed -n '9,28p' "$0" >&2; exit 2 ;;
     esac
 done
 if [ -z "$tools" ] || [ -z "$work" ] || [ -z "$host_tools" ]; then
-    sed -n '9,26p' "$0" >&2
+    sed -n '9,28p' "$0" >&2
     exit 2
+fi
+rt_option=
+if [ -n "$rt_spirv" ]; then
+    [ -f "$rt_spirv/bound.tsv" ] || { echo "build_ios.sh: -R $rt_spirv has no bound.tsv (a whole translate_rt_shaders_msl.py bound run makes it)" >&2; exit 2; }
+    [ -x "$host_tools/spirv_cross" ] || { echo "build_ios.sh: $host_tools has no spirv_cross: a build_macos.sh build makes it" >&2; exit 2; }
+    rt_option="-DGALAXY_RT_SPIRV_FOR_METAL=$(cd "$rt_spirv" && pwd)"
 fi
 case "$sdk_name" in
 iphoneos) platform=ios; plist_platform=iPhoneOS ;;
@@ -93,7 +105,7 @@ fi
 # programs' MSL is this platform's own (programs_msl ... ios), made here.
 # shellcheck disable=SC2086
 cmake -S "$apple" -B "$work/host" $common "-DNEBULA_DEPS=$tools/deps" "-DNEBULA_HOST_TOOLS=$host_tools" \
-    "-DNEBULA_METAL_DEVELOPER_DIR=$xcode"
+    "-DNEBULA_METAL_DEVELOPER_DIR=$xcode" $rt_option
 # shellcheck disable=SC2086
 cmake --build "$work/host" --target nebula_metal $jobs
 
@@ -153,16 +165,17 @@ done
 if [ -n "$nomods" ]; then
     sed -e "s/@NEBULA_VERSION@/$version/g" -e "s/@NEBULA_IOS_PLATFORM@/$plist_platform/g" "$here/Info.ios.plist.in" |
         sed '/<!-- mods:begin/,/<!-- mods:end -->/d' > "$app/Info.plist"
-    python3 "$root/tools/package_text.py" apple "$app" --no-mods
+    python3 "$root/tools/package_text.py" apple "$app" --no-mods --touch
 else
     sed -e "s/@NEBULA_VERSION@/$version/g" -e "s/@NEBULA_IOS_PLATFORM@/$plist_platform/g" "$here/Info.ios.plist.in" \
         > "$app/Info.plist"
-    python3 "$root/tools/package_text.py" apple "$app"
+    python3 "$root/tools/package_text.py" apple "$app" --touch
 fi
 plutil -lint "$app/Info.plist"
 printf 'APPL????' > "$app/PkgInfo"
 # Nebula's license and the notices of what the app carries.
 python3 -I "$root/tools/package_notices.py" "$app"
+python3 -I "$root/tools/package_notices.py" --check "$app"
 
 # The icon: the asset catalog (platform/ios/Assets.xcassets, one 1024 px opaque picture, every size made from it)
 # compiled by actool into Assets.car and the iPhone and iPad sizes, its Info.plist keys (CFBundleIcons,

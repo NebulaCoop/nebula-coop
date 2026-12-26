@@ -67,7 +67,10 @@ add_custom_target(nebula_apple_utility_files DEPENDS "${nebula_apple_utility_msl
 get_target_property(nebula_apple_vk_sources galaxy_render_vk SOURCES)
 set(nebula_apple_mtl_sources)
 foreach(source IN LISTS nebula_apple_vk_sources)
-    if(source MATCHES "/render/vk/" OR source MATCHES "_vk\\.cpp$" OR source MATCHES "utility_spirv_data\\.h$")
+    # The tracer's host code is listed below, once, with Metal's own shader table (mtl/rt_mtl_backend.mm): what the Vulkan
+    # library might hold of runtime/src/render/rt is not taken a second time.
+    if(source MATCHES "/render/vk/" OR source MATCHES "_vk\\.cpp$" OR source MATCHES "utility_spirv_data\\.h$"
+       OR source MATCHES "/render/rt/" OR source MATCHES "rt_shaders_spirv\\.h$")
         continue()
     endif()
     list(APPEND nebula_apple_mtl_sources "${source}")
@@ -83,6 +86,153 @@ add_library(galaxy_render_mtl STATIC ${nebula_apple_mtl_sources} ${nebula_apple_
     "${nebula_apple_utility_msl_dir}/utility_msl_data.h")
 target_link_libraries(galaxy_render_mtl PRIVATE nebula_shader_compiler)
 target_compile_features(galaxy_render_mtl PUBLIC cxx_std_20)
+# The ray tracer's Metal back end (mtl/rt_mtl_backend.mm, in the glob above) and the code every API's tracer shares: the
+# capability record, the gate rt_active() and its start rule, the denoiser choice, the scene and its geometry
+# (runtime/src/render/rt/rt_sources.cmake lists the same for the other APIs). Not rt_shaders.cpp: Metal's shader table is
+# the back end's own (rt_shader() and rt_shaders_present() are defined there). With the option off, or as plain C++, the
+# back end is a refusal the render core links against and nothing here is used. Nothing runs until the render core
+# starts it, which asks rt_start_allowed() first: with the setting off nothing is allocated. Direct3D 11 and Android are
+# not built from this file.
+option(NEBULA_METAL_RAY_TRACING "Build the ray tracer's Metal back end (it starts only on a device that can trace)" ON)
+set(nebula_apple_rt_dir "${nebula_root}/runtime/src/render/rt")
+if(NOT TARGET galaxy_pbr)
+    include("${nebula_root}/runtime/src/render/pbr/pbr_sources.cmake")
+endif()
+if(NOT TARGET galaxy_water)
+    include("${nebula_root}/runtime/src/render/water/water_sources.cmake")
+    add_library(galaxy_water STATIC ${GALAXY_WATER_SOURCES})
+    target_include_directories(galaxy_water PUBLIC "${nebula_root}/runtime/include")
+    target_compile_features(galaxy_water PUBLIC cxx_std_20)
+endif()
+target_sources(galaxy_render_mtl PRIVATE
+    "${nebula_apple_rt_dir}/rt_caps.cpp"
+    "${nebula_apple_rt_dir}/rt_active.cpp"
+    "${nebula_root}/runtime/src/render/core/rt_stages.cpp"
+    "${nebula_apple_rt_dir}/rt_denoiser.cpp"
+    "${nebula_apple_rt_dir}/rt_nrd_library.cpp"
+    "${nebula_apple_rt_dir}/rt_nrd_pass.cpp"
+    "${nebula_apple_rt_dir}/rt_geometry.cpp"
+    "${nebula_apple_rt_dir}/rt_omm_upload.cpp"
+    "${nebula_apple_rt_dir}/rt_pose_pass.cpp"
+    "${nebula_apple_rt_dir}/vis_buffer.cpp"
+    "${nebula_apple_rt_dir}/rt_scene.cpp"
+    "${nebula_apple_rt_dir}/rt_transient_heap.cpp"
+    "${nebula_apple_rt_dir}/rt_program.cpp"
+    "${nebula_apple_rt_dir}/rt_water_device.cpp"
+    "${nebula_apple_rt_dir}/rt_water_scene.cpp"
+    "${nebula_apple_rt_dir}/rt_fluid_stage.cpp"
+    # The frame graph and its glue (rt_sources.cmake's galaxy_rt_walk): the render core calls them (NEBULA_RT_HOST) through
+    # the renderer's hooks (mtl/renderer_mtl_rt.mm); with the back end a refusal, nothing starts.
+    "${nebula_root}/runtime/src/render/core/rt_walk.cpp"
+    "${nebula_root}/runtime/src/render/core/rt_glue.cpp"
+    "${nebula_root}/runtime/src/render/core/rt_emitters.cpp"
+    "${nebula_root}/runtime/src/render/core/rt_records.cpp"
+    "${nebula_root}/runtime/src/rt_game_bridge.cpp")
+target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_RT_HOST=1)
+target_link_libraries(galaxy_render_mtl PRIVATE galaxy_pbr galaxy_water ${CMAKE_DL_LIBS})  # rt_game_bridge.cpp finds the game module's record
+# What the tracer's MSL is made with (below): a dxc with SPIR-V code generation or SPIR-V
+# bound where there is one, SPIRV-Cross as a host tool, and Apple's compiler where the build machine has it.
+set(GALAXY_RT_SPIRV_FOR_METAL "" CACHE PATH
+    "The tracer's SPIR-V at its Metal places: the WORK folder of translate_rt_shaders_msl.py bound (with bound.tsv)")
+set(GALAXY_DXC_SPIRV "" CACHE FILEPATH "A dxc with SPIR-V code generation, for the tracer's shaders")
+if(NEBULA_METAL_RAY_TRACING AND NOT GALAXY_RT_SHADER_DIR_MSL)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(nebula_apple_builds_tools)
+        # SPIRV-Cross's command line (its main.cpp and what that names beside the MSL compiler) as a host tool.
+        add_executable(nebula_apple_spirv_cross "${NEBULA_SPIRV_CROSS_DIR}/main.cpp" "${NEBULA_SPIRV_CROSS_DIR}/spirv_cpp.cpp"
+            "${NEBULA_SPIRV_CROSS_DIR}/spirv_hlsl.cpp" "${NEBULA_SPIRV_CROSS_DIR}/spirv_reflect.cpp"
+            "${NEBULA_SPIRV_CROSS_DIR}/spirv_cross_util.cpp")
+        target_include_directories(nebula_apple_spirv_cross SYSTEM PRIVATE "${NEBULA_SPIRV_CROSS_DIR}")
+        target_link_libraries(nebula_apple_spirv_cross PRIVATE spirv-cross-msl)
+        set_target_properties(nebula_apple_spirv_cross PROPERTIES
+            OUTPUT_NAME spirv_cross RUNTIME_OUTPUT_DIRECTORY "${NEBULA_HOST_TOOLS}")
+        set(nebula_apple_rt_cross "$<TARGET_FILE:nebula_apple_spirv_cross>")
+        set(nebula_apple_rt_cross_dependency nebula_apple_spirv_cross)
+    else()
+        set(nebula_apple_rt_cross "${NEBULA_HOST_TOOLS}/spirv_cross")
+        set(nebula_apple_rt_cross_dependency "${NEBULA_HOST_TOOLS}/spirv_cross")
+    endif()
+    set(nebula_apple_rt_dxc "${GALAXY_DXC_SPIRV}")
+    if(NOT nebula_apple_rt_dxc)
+        find_program(nebula_apple_path_dxc NAMES dxc dxc-3 HINTS "$ENV{VULKAN_SDK}/bin" "$ENV{VULKAN_SDK}/macOS/bin")
+        if(nebula_apple_path_dxc)
+            set(nebula_apple_rt_dxc "${nebula_apple_path_dxc}")
+        endif()
+    endif()
+    # Apple's compiler takes every shader before the header is written, where the build machine has it.
+    set(nebula_apple_rt_metal_check)
+    if(NOT nebula_apple_no_metal_compiler)
+        set(nebula_apple_rt_metal_check --metal ${nebula_apple_metal_sdk})
+    endif()
+endif()
+if(NEBULA_METAL_RAY_TRACING)
+    target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_METAL_RAY_TRACING=1)
+    # The tracer's MSL, made at build (tools/dev/translate_rt_shaders_msl.py): rt_shaders_msl.h, kRtShaders (each table
+    # shader's text and threadgroup, in RtShader's order) and kRtWaterPrograms (the water's programs and where each of
+    # their registers sits in Metal's tables). dxc writes each shader's SPIR-V with every register at its Metal index,
+    # SPIRV-Cross (built here from NEBULA_SPIRV_CROSS_DIR, the source the programs' MSL is made with) writes the MSL, and
+    # with Apple's compiler on the build machine every shader is compiled once before the header is written (an error
+    # refuses it). A Mac has no dxc of its own: the SPIR-V then comes from a `bound` run where there is one
+    # (GALAXY_RT_SPIRV_FOR_METAL, its WORK folder with bound.tsv; build_macos.sh -R), or from a dxc with SPIR-V code
+    # generation named or on the PATH (the Vulkan SDK's). A build with neither holds no tracer shaders: it warns here, the
+    # back end refuses to start and galaxy_rt_mtl_context_tests fails on a device that traces. A folder named
+    # GALAXY_RT_SHADER_DIR_MSL (holding rt_shaders_msl.h) is used as it is.
+    if(NOT GALAXY_RT_SHADER_DIR_MSL)
+        set(nebula_apple_rt_generated "${CMAKE_BINARY_DIR}/generated/rt_shaders")
+        file(MAKE_DIRECTORY "${nebula_apple_rt_generated}")
+        set(nebula_apple_rt_translate "${nebula_root}/tools/dev/translate_rt_shaders_msl.py")
+        file(GLOB nebula_apple_rt_sources CONFIGURE_DEPENDS "${nebula_root}/runtime/shaders/rt/*.hlsl"
+            "${nebula_root}/runtime/shaders/rt/*.hlsli" "${nebula_root}/runtime/shaders/rt/shaders.tsv"
+            "${nebula_root}/runtime/shaders/water/*.hlsl" "${nebula_root}/runtime/shaders/water/*.hlsli"
+            "${nebula_root}/runtime/shaders/pbr/*.hlsli")
+        list(APPEND nebula_apple_rt_sources "${nebula_root}/runtime/src/render/rt/rt_bindings.hlsli"
+            "${nebula_root}/runtime/src/render/mtl/rt_mtl_indices.h" "${nebula_apple_rt_translate}")
+        set(nebula_apple_rt_command)
+        if(nebula_apple_rt_dxc)
+            set(nebula_apple_rt_command "${Python3_EXECUTABLE}" -X utf8 -I "${nebula_apple_rt_translate}" "${nebula_apple_rt_dxc}"
+                "${nebula_apple_rt_cross}" "${nebula_apple_rt_generated}/rt_shaders_msl.h" ${nebula_apple_rt_metal_check})
+            message(STATUS "Nebula: the tracer's MSL from ${nebula_apple_rt_dxc} and SPIRV-Cross")
+        elseif(GALAXY_RT_SPIRV_FOR_METAL)
+            if(NOT EXISTS "${GALAXY_RT_SPIRV_FOR_METAL}/bound.tsv")
+                message(FATAL_ERROR "GALAXY_RT_SPIRV_FOR_METAL (${GALAXY_RT_SPIRV_FOR_METAL}) has no bound.tsv: give the WORK folder of "
+                                    "a whole `translate_rt_shaders_msl.py bound DXC WORK` run of this tree")
+            endif()
+            file(GLOB nebula_apple_rt_spirv CONFIGURE_DEPENDS "${GALAXY_RT_SPIRV_FOR_METAL}/*.spv")
+            list(APPEND nebula_apple_rt_sources "${GALAXY_RT_SPIRV_FOR_METAL}/bound.tsv" ${nebula_apple_rt_spirv})
+            set(nebula_apple_rt_command "${Python3_EXECUTABLE}" -X utf8 -I "${nebula_apple_rt_translate}" cross "${nebula_apple_rt_cross}"
+                "${GALAXY_RT_SPIRV_FOR_METAL}" "${nebula_apple_rt_generated}/rt_shaders_msl.h" ${nebula_apple_rt_metal_check})
+            message(STATUS "Nebula: the tracer's MSL from the SPIR-V in ${GALAXY_RT_SPIRV_FOR_METAL} and SPIRV-Cross")
+        else()
+            message(WARNING "No dxc with SPIR-V code generation (GALAXY_DXC_SPIRV) and no bound SPIR-V (GALAXY_RT_SPIRV_FOR_METAL, "
+                            "build_macos.sh -R): the Metal renderer holds no tracer shaders, ray tracing will not start on Metal "
+                            "and galaxy_rt_mtl_context_tests fails on a device that traces")
+        endif()
+        if(nebula_apple_rt_command)
+            add_custom_command(OUTPUT "${nebula_apple_rt_generated}/rt_shaders_msl.h"
+                COMMAND ${nebula_apple_metal_environment} ${nebula_apple_rt_command}
+                DEPENDS ${nebula_apple_rt_sources} ${nebula_apple_rt_cross_dependency}
+                COMMENT "The tracer's MSL (translate_rt_shaders_msl.py)"
+                USES_TERMINAL VERBATIM)
+            add_custom_target(galaxy_rt_shaders_msl DEPENDS "${nebula_apple_rt_generated}/rt_shaders_msl.h")
+            add_dependencies(galaxy_render_mtl galaxy_rt_shaders_msl)
+            set(GALAXY_RT_SHADER_DIR_MSL "${nebula_apple_rt_generated}")
+        endif()
+    endif()
+    if(GALAXY_RT_SHADER_DIR_MSL)
+        target_include_directories(galaxy_render_mtl PRIVATE "${GALAXY_RT_SHADER_DIR_MSL}")
+        target_compile_definitions(galaxy_render_mtl PRIVATE GALAXY_RT_MSL=1)
+    endif()
+    # The tracer on this Mac's own GPU (runtime/src/render/rt/rt_mtl_context_tests.mm): every pass and water program made,
+    # none refused, a water program run on the GPU and timed. A Mac without a device that traces prints SKIPPED.
+    if(nebula_apple_builds_tools AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        add_executable(galaxy_rt_mtl_context_tests "${nebula_root}/runtime/src/render/rt/rt_mtl_context_tests.mm")
+        set_source_files_properties("${nebula_root}/runtime/src/render/rt/rt_mtl_context_tests.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+        target_compile_features(galaxy_rt_mtl_context_tests PRIVATE cxx_std_20)
+        target_include_directories(galaxy_rt_mtl_context_tests PRIVATE "${nebula_root}/runtime/include" "${nebula_root}/runtime/src"
+            "${nebula_root}/native/include")
+        target_link_libraries(galaxy_rt_mtl_context_tests PRIVATE galaxy_render_mtl galaxy_water "-framework Metal" "-framework Foundation")
+    endif()
+endif()
 # The game's version, from the main project's file (as platform/sdl reads it for its own targets).
 file(STRINGS "${nebula_root}/CMakeLists.txt" nebula_apple_project_line REGEX "^project\\(Nebula VERSION ")
 string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" nebula_apple_version "${nebula_apple_project_line}")
@@ -152,7 +302,7 @@ target_compile_definitions(nebula_metal PRIVATE NEBULA_HOST_RENDERER=1 NEBULA_HO
 set_source_files_properties(${nebula_apple_host_sources} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(nebula_metal PRIVATE galaxy_render_mtl SDL3::SDL3 "-framework CoreVideo")
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    target_link_libraries(nebula_metal PRIVATE "-framework AppKit" "-framework CoreAudio")
+    target_link_libraries(nebula_metal PRIVATE "-framework AppKit" "-framework Carbon" "-framework CoreAudio")
 else()
     # The iPhone and iPad app (platform/ios/build_ios.sh): SDL's UIKit window and lifecycle. The game module is in the
     # app's Frameworks folder, the program at the bundle's top.
@@ -228,6 +378,14 @@ foreach(program IN ITEMS main nebula_metal nebula_native)
     add_dependencies(${program} nebula_apple_importer_file)
     target_link_libraries(${program} PRIVATE "${nebula_apple_importer}" "-liconv" "-lresolv" "-framework Security")
 endforeach()
+foreach(nebula_apple_renderer_test galaxy_rt_mtl_context_tests)
+    if(TARGET ${nebula_apple_renderer_test})
+        # A test that links the renderer's library whole, as the programs do: the importer it calls, Apple's frameworks.
+        add_dependencies(${nebula_apple_renderer_test} nebula_apple_importer_file)
+        target_link_libraries(${nebula_apple_renderer_test} PRIVATE "${nebula_apple_importer}" "-liconv" "-lresolv" "-framework Security"
+            "-framework AppKit" "-framework CoreVideo" "-framework IOKit" "-framework ColorSync" "-framework ImageIO")
+    endif()
+endforeach()
 target_link_libraries(nebula_native PRIVATE galaxy_render_mtl
     "-framework AppKit" "-framework GameController" "-framework CoreHaptics" "-framework AudioToolbox"
     "-framework CoreAudio" "-framework CoreVideo" "-framework IOKit" "-framework ColorSync" "-framework ImageIO")
@@ -235,21 +393,24 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     # The update check and install of the home screen (runtime/include/galaxy/update.h); iOS updates through its store.
     set(nebula_apple_update_objc "${nebula_root}/runtime/src/update/update_transport_apple.mm"
         "${nebula_root}/runtime/src/update/update_install_macos.mm")
+    # The characters the player's keyboard layout types (Text Input Sources): the menu names keys by them.
+    target_link_libraries(nebula_native PRIVATE "-framework Carbon")
     target_sources(nebula_native PRIVATE "${nebula_root}/runtime/src/update/update.cpp"
         "${nebula_root}/runtime/src/update/update_crypto.cpp" "${nebula_root}/runtime/src/update/update_probe_posix.cpp"
+        "${nebula_root}/runtime/src/vendor_download.cpp"
         ${nebula_apple_update_objc})
     set_source_files_properties(${nebula_apple_update_objc} TARGET_DIRECTORY nebula_native PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_compile_definitions(nebula_native PRIVATE NEBULA_UPDATE_CHECK=1)
     if(TARGET nebula_archive)
         # The diagnostics report modes (diag_report.h): zlib from the archive libraries, the update check's transport.
-        target_sources(nebula_native PRIVATE "${nebula_root}/runtime/src/diag_report.cpp"
+        target_sources(nebula_native PRIVATE "${nebula_root}/runtime/src/connectivity.cpp" "${nebula_root}/runtime/src/diag_report.cpp"
             "${nebula_root}/runtime/src/diag_seal.cpp")
         target_compile_definitions(nebula_native PRIVATE NEBULA_DIAG_REPORTS=1)
         # The report's seal (diag_seal.cpp): BoringSSL's HPKE.
         include("${nebula_root}/third_party/boringssl.cmake")
         target_link_libraries(nebula_native PRIVATE nebula_bssl_crypto)
     endif()
-    target_link_libraries(nebula_native PRIVATE "-framework Foundation" "-framework CFNetwork" "-framework Security")
+    target_link_libraries(nebula_native PRIVATE "-framework Foundation" "-framework CFNetwork" "-framework Network" "-framework Security")
 endif()
 
 # The app's Metal libraries beside the program (a development run reads them there; build_macos.sh puts them in the

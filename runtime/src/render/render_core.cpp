@@ -28,30 +28,41 @@
 #include "galaxy/precise_wait.h"
 #include "galaxy/perf_hint.h"
 
+#include "galaxy/render/display_wait.h"
 #include "galaxy/render/present_clock.h"
 #include "galaxy/portable.h"
 #include "galaxy/render/render_core.h"
 #include "render/core/frame_plan.h"
 #include "render/core/compose_plan.h"
+#include "render/core/picture_eye.h"
+#include "render/core/present_gate.h"
+#include "render/core/restore_threads.h"
 #include "galaxy/render/compose_rows_shape.h"
 #include "galaxy/render/present_pointer.h"
 #include "galaxy/render/render_queue.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/render/host_window.h"
+#include "galaxy/render/first_start.h"
 #include "galaxy/render/resolution_fit.h"
 #include "galaxy/render/device_memory.h"
 #if defined(NEBULA_GPU_METAL)
 #include "galaxy/render/mtl/mtl_context.h"
+#elif defined(NEBULA_GPU_VULKAN)
+#include "galaxy/render/vk/vk_context.h"  // a lost device's end at the program's (save_pipelines_at_exit)
 #endif
 
 #include "galaxy/display_aspect.h"
 #include "galaxy/content_viewport.h"
+#include "galaxy/render/rt/rt_active.h"
 #include "galaxy/render/render_config.h"
 #include "galaxy/mod_plugins.h"
 #include "galaxy/windows_power.h"
 #include "galaxy/frame_timeline.h"
 #include "galaxy/render/idle_clock.h"
 #include "galaxy/render/pace_fault.h"
+#if !defined(NEBULA_RT_HOST)
+#include "rt_game_bridge.h"  // the picture's occlusion told to the game (begin_walk_frame)
+#endif
 
 #include <algorithm>
 #include <array>
@@ -150,7 +161,7 @@ std::uint32_t g_drawn_game_frame = 0u;
 // The file an extension keeps this present of the game's picture in (host_extension.h), or none. `kind` is a
 // NEBULA_EXT_PICTURE_*: the picture the game made shown for the first time, shown again, or a frame generated between
 // two of the game's, so a capture with interpolation on compares with one with it off by its game frames alone.
-std::string present_snapshot_path(std::uint32_t kind) {
+std::string present_snapshot_path_of(std::uint32_t kind) {
     if (!galaxy::extensions::keeps_pictures()) {
         return {};
     }
@@ -180,6 +191,17 @@ struct GameWaitTimer {
 
 }  // anonymous namespace
 
+std::string RenderCore::picture_snapshot_path(std::uint32_t kind) const {
+    std::string path = present_snapshot_path_of(kind);
+    if (!path.empty() && picture_eye_known_) {
+        const std::string line = core::picture_eye_line(picture_eye_view_, picture_eye_fov_y_);
+        if (!line.empty()) {
+            std::cerr << line << '\n';
+        }
+    }
+    return path;
+}
+
 void lose_gpu_device() noexcept {
     g_lose_device.store(true, std::memory_order_release);
 }
@@ -198,6 +220,21 @@ void RenderCore::reset_session_state() {
     last_presented_slot_.store(0u, std::memory_order_relaxed);
 }
 
+// queue_wait_ns: a wait until woken is one slice; a moment ahead is waited for, at most a slice; one past is none.
+static_assert(queue_wait_ns(0u, 1'000u, kQueueWaitSliceNs) == kQueueWaitSliceNs);
+static_assert(queue_wait_ns(1'000u + 20'000'000u, 1'000u, kQueueWaitSliceNs) == 20'000'000u);
+static_assert(queue_wait_ns(1'000u + 900'000'000u, 1'000u, kQueueWaitSliceNs) == kQueueWaitSliceNs);
+static_assert(queue_wait_ns(500u, 1'000u, kQueueWaitSliceNs) == 0u);
+static_assert(kQueueWaitSliceNs == 250'000'000u);
+
+namespace {
+// The picture on a window of this size: its exact size, square pixels.
+galaxy::ContentViewport window_content(int width, int height) {
+    const auto aspect = galaxy::drawn_display_aspect();
+    return galaxy::fit_content_viewport(width, height, aspect ? aspect->content_aspect : galaxy::kDesignContentAspect);
+}
+}  // namespace
+
 bool RenderCore::initialize(int w, int h) {
     if (initialized_) {
         return true;
@@ -206,15 +243,24 @@ bool RenderCore::initialize(int w, int h) {
     reset_session_state();
 
     boot_step("begins");
-    // The scene at the window's picture: its exact size, square pixels.
-    const auto start_aspect = galaxy::drawn_display_aspect();
-    const galaxy::ContentViewport start_content =
-        galaxy::fit_content_viewport(w, h, start_aspect ? start_aspect->content_aspect : galaxy::kDesignContentAspect);
+    const galaxy::ContentViewport start_content = window_content(w, h);
     const FrameMap start_frame = start_content.width > 0 && start_content.height > 0
                                      ? FrameMap(static_cast<unsigned>(start_content.width), static_cast<unsigned>(start_content.height))
                                      : FrameMap{};
     renderer_.set_window_owner(window_owner_);
-    if (!renderer_.initialize(w, h, start_frame)) {
+    bool started = false;
+#if defined(_WIN32)
+    try {
+        started = renderer_.initialize(w, h, start_frame);
+    } catch (const WindowNotOpened& error) {
+        // ST2: the window's thread did not hand back a window in time. The start fails with its text (NEB-S07).
+        window_failure_ = error.what();
+        std::cerr << "[RenderCore] " << window_failure_ << '\n';
+    }
+#else
+    started = renderer_.initialize(w, h, start_frame);
+#endif
+    if (!started) {
 #if defined(NEBULA_GPU_VULKAN)
         std::cerr << "[RenderCore] the Vulkan renderer did not start\n";
 #elif defined(NEBULA_GPU_METAL)
@@ -241,36 +287,28 @@ bool RenderCore::initialize(int w, int h) {
         renderer_.shutdown();
         return false;
     }
+    // Before the first picture, so a run that starts in Enhanced or Ray Traced makes each with its levels at once.
+    texture_store_.follow_made_levels(get_render_config().enhanced_lighting || rt::rt_wanted());
     boot_step("frame reads and texture cache");
 
     registries_.initialize(renderer_.device(), device_gate_);
+    registries_.set_textures(texture_store_);
     instance_blocks_.initialize(renderer_.device());
     pipelines_.initialize(renderer_.device(), renderer_.pipeline_root(), renderer_.pipeline_backend());
     boot_step("pipelines");
     cap_texture_packs();
 
     // The first start (no config.ini, and no back end chose for it; or --diagnostics first-start): a conservative height
-    // now, measured in the first 3D scene. Not in a benchmark (it sets every height itself; bench::start runs before this,
-    // with the arguments).
+    // now, for the window as it opened, and the one to keep measured in the first 3D scene against the window as it stays
+    // (calibrate_first_start). Not in a benchmark (it sets every height itself; bench::start runs before this, with the
+    // arguments).
     if (const RenderConfig chosen = get_render_config_chosen();
         ((render_config_first_start() && galaxy::ordinary_start()) || galaxy::diagnosing(galaxy::kDiagnoseFirstStart)) &&
-        chosen.upscaler == 0u && chosen.internal_height == 0u && start_frame.height > 0u && !galaxy::bench::running()) {
-        const bool shared = device_unified_memory();
+        resolution_unchosen(chosen) && !galaxy::bench::running()) {
         calibration_ = {};
-        // The picture's size on the window (the renderer's output, which internal_extent scales).
-        calibration_.width = start_frame.width;
-        calibration_.lines = start_frame.height;
-        calibration_.start = first_start_internal_height(shared, calibration_.lines);
-        // The other height timed: 480 lines against 1080 or the panel.
-        calibration_.heights[0] = calibration_.start;
-        calibration_.heights[1] = calibration_.start == kFitLowestHeight ? (calibration_.lines > 1080u ? 1080u : 0u) : kFitLowestHeight;
-        calibration_.stage = calibration_.lines > kFitLowestHeight ? 1u : 0u;
-        RenderConfig start = chosen;
-        start.internal_height = calibration_.start;
-        set_render_config(start);
-        calibration_.armed = get_render_config_chosen();
-        std::fprintf(stderr, "[settings] first start: %s memory, %ux%u: internal height %u until measured\n",
-                     shared ? "shared" : "dedicated", calibration_.width, calibration_.lines, calibration_.start);
+        calibration_.shared = device_unified_memory();
+        calibration_.stage = 1u;
+        arm_first_start(start_frame.width, start_frame.height);
     }
 
     initialized_ = true;
@@ -279,18 +317,27 @@ bool RenderCore::initialize(int w, int h) {
     present_chunks_in_flight_ = 0;
     render_thread_ = std::thread(&RenderCore::render_thread_main, this);
     if (::galaxy::diagnosing(::galaxy::kDiagnoseTelemetry)) {
+        // --diagnostics telemetry: a publisher of the picture counts. It is optional: without memory or a thread for it
+        // the game plays on with a line saying so.
+        const auto counts = [this] {
+            const DisplayPresentStats stats = display_present_stats();
+            return galaxy::telemetry::Counts{
+                pictures_made(),
+                stats.new_pictures_shown,
+                stats.presented,
+                stats.pictures_shown_again,
+                stats.last_presented_picture,
+                stats.last_presented_frame_stamp,
+                stats.last_presented_slot,
+                picture_made_cadence_.published_last_sample_ns.load(std::memory_order_relaxed),
+                new_picture_shown_cadence_.published_last_sample_ns.load(std::memory_order_relaxed)};
+        };
         try {
-            frame_telemetry_ = std::make_unique<galaxy::telemetry::Publisher>([this] {
-                const auto stats = display_present_stats();
-                return galaxy::telemetry::Counts{
-                    pictures_made(), stats.new_pictures_shown, stats.presented,
-                    stats.pictures_shown_again, stats.last_presented_picture,
-                    stats.last_presented_frame_stamp, stats.last_presented_slot,
-                    picture_made_cadence_.published_last_sample_ns.load(std::memory_order_relaxed),
-                    new_picture_shown_cadence_.published_last_sample_ns.load(std::memory_order_relaxed)};
-            }, static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h),
-               renderer_.frame_map().height);
-        } catch (...) { /* Optional startup allocation cannot fail gameplay. */ }
+            frame_telemetry_ = std::make_unique<galaxy::telemetry::Publisher>(
+                counts, static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h), renderer_.frame_map().height);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[telemetry] off: %s\n", error.what());
+        }
     }
     return true;
 }
@@ -325,87 +372,43 @@ DisplayPresentStats RenderCore::display_present_stats() const noexcept {
     return stats;
 }
 
-void RenderCore::record_monotonic_cadence_sample(
-    MonotonicCadenceAccumulator& accumulator) noexcept {
-    const auto signed_now_ns =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    const std::uint64_t now_ns =
-        signed_now_ns > 0 ? static_cast<std::uint64_t>(signed_now_ns) : 0u;
-    const std::uint64_t prior_samples =
-        accumulator.samples.fetch_add(1u, std::memory_order_relaxed);
-    accumulator.published_last_sample_ns.store(
-        now_ns, std::memory_order_relaxed);
+void RenderCore::record_monotonic_cadence_sample(MonotonicCadenceAccumulator& accumulator) noexcept {
+    const std::uint64_t now_ns = steady_now_ns();
+    accumulator.published_last_sample_ns.store(now_ns, std::memory_order_relaxed);
     if (!accumulator.has_last_sample) {
         accumulator.has_last_sample = true;
         accumulator.last_sample_ns = now_ns;
-        if (prior_samples == 0u) {
-            accumulator.published_first_sample_ns.store(
-                now_ns, std::memory_order_relaxed);
-        }
         return;
     }
-
-    const std::uint64_t interval_ns =
-        now_ns >= accumulator.last_sample_ns
-            ? now_ns - accumulator.last_sample_ns
-            : 0u;
+    const std::uint64_t interval_ns = now_ns >= accumulator.last_sample_ns ? now_ns - accumulator.last_sample_ns : 0u;
     accumulator.last_sample_ns = now_ns;
-    const bool monitor=::galaxy::diagnosing(::galaxy::kDiagnoseFrameTails);
-    if(monitor) {
-        ++accumulator.monitor_intervals; accumulator.monitor_total_ns+=interval_ns;
-        accumulator.monitor_max_ns=std::max(accumulator.monitor_max_ns,interval_ns);
-        ++accumulator.monitor_bins[std::min<std::size_t>(interval_ns/1000000u,511u)];
-    }
-    if (accumulator.retained_interval_samples <
-        accumulator.interval_samples.size()) {
-        accumulator.interval_samples[accumulator.retained_interval_samples++] =
-            interval_ns;
-    } else {
-        accumulator.interval_samples_overflowed = true;
-    }
-    accumulator.intervals.fetch_add(1u, std::memory_order_relaxed);
-    accumulator.total_interval_ns.fetch_add(
-        interval_ns, std::memory_order_relaxed);
-
-    std::uint64_t observed_min =
-        accumulator.min_interval_ns.load(std::memory_order_relaxed);
-    while (interval_ns < observed_min &&
-           !accumulator.min_interval_ns.compare_exchange_weak(
-               observed_min,
-               interval_ns,
-               std::memory_order_relaxed,
-               std::memory_order_relaxed)) {
-    }
-    std::uint64_t observed_max =
-        accumulator.max_interval_ns.load(std::memory_order_relaxed);
-    while (interval_ns > observed_max &&
-           !accumulator.max_interval_ns.compare_exchange_weak(
-               observed_max,
-               interval_ns,
-               std::memory_order_relaxed,
-               std::memory_order_relaxed)) {
+    if (::galaxy::diagnosing(::galaxy::kDiagnoseFrameTails)) {
+        accumulator.tails.add(interval_ns, 1'000'000u);
     }
 }
 
-void RenderCore::reset_monotonic_cadence(
-    MonotonicCadenceAccumulator& accumulator) noexcept {
-    accumulator.monitor_bins.fill(0u);
-    accumulator.monitor_intervals=accumulator.monitor_total_ns=accumulator.monitor_max_ns=0u;
+void RenderCore::reset_monotonic_cadence(MonotonicCadenceAccumulator& accumulator) noexcept {
+    accumulator.tails.clear();
     accumulator.has_last_sample = false;
-    accumulator.last_sample_ns = 0;
-    accumulator.retained_interval_samples = 0;
-    accumulator.interval_samples_overflowed = false;
-    accumulator.samples.store(0, std::memory_order_relaxed);
-    accumulator.intervals.store(0, std::memory_order_relaxed);
-    accumulator.total_interval_ns.store(0, std::memory_order_relaxed);
-    accumulator.min_interval_ns.store(
-        ~std::uint64_t{0}, std::memory_order_relaxed);
-    accumulator.max_interval_ns.store(0, std::memory_order_relaxed);
-    accumulator.published_first_sample_ns.store(0, std::memory_order_relaxed);
-    accumulator.published_last_sample_ns.store(0, std::memory_order_relaxed);
+    accumulator.last_sample_ns = 0u;
+    accumulator.published_last_sample_ns.store(0u, std::memory_order_relaxed);
 }
+
+namespace {
+
+// The diagnostics lines' window: one line every two seconds.
+constexpr std::uint64_t kDiagnosticsLineNs = 2'000'000'000u;
+
+// After an snprintf into a buffer of N chars at `used`: the text's new length, kept inside the buffer when the line was
+// cut short.
+template <std::size_t N>
+void put_text(const char (&)[N], std::size_t& used, int written) noexcept {
+    if (written > 0) {
+        used = std::min(used + static_cast<std::size_t>(written), N - 1u);
+    }
+}
+
+}  // namespace
 
 #if defined(_WIN32)
 namespace {
@@ -481,96 +484,111 @@ void RenderCore::trace_memory() {
     }(renderer_);
 }
 
+// --diagnostics frame-tails: every two seconds, the intervals between pictures made and between new pictures first
+// presented (the copy to the window and Present's return, not the panel's light), as percentile upper edges.
 void RenderCore::report_frame_tail_window() noexcept {
-    const bool enabled=::galaxy::diagnosing(::galaxy::kDiagnoseFrameTails);
-    if(!enabled) return;
-    const auto now=new_picture_shown_cadence_.last_sample_ns;
-    if(!frame_tail_report_ns_) { frame_tail_report_ns_=now; return; }
-    if(now-frame_tail_report_ns_<2000000000u) return;
-    const auto elapsed=now-frame_tail_report_ns_;frame_tail_report_ns_=now;
-    try {
-        std::ostringstream row;
-        row<<"[new-frame-tails] boundary=owned-display picture-copy-and-first-Present-return physical-display-time=unmeasured window-ns="<<elapsed;
-        const auto append=[&](const char* name,MonotonicCadenceAccumulator& a) {
-            const auto percentile=[&](unsigned p) {
-                const auto rank=(a.monitor_intervals*p+99u)/100u;
-                std::uint64_t n=0u;
-                for(std::size_t i=0;i<a.monitor_bins.size();++i) {
-                    n+=a.monitor_bins[i];
-                    if(n>=rank && rank) return i==511u ? a.monitor_max_ns/1000u : (i+1u)*1000u;
-                }
-                return std::uint64_t{0};
-            };
-            row<<' '<<name<<"-intervals="<<a.monitor_intervals<<' '<<name<<"-mean-us="
-               <<(a.monitor_intervals?a.monitor_total_ns/a.monitor_intervals/1000u:0u)
-               <<' '<<name<<"-p95-upper-us="<<percentile(95u)<<' '<<name<<"-p99-upper-us="<<percentile(99u)
-               <<' '<<name<<"-max-us="<<a.monitor_max_ns/1000u;
-            // Percentile ladder (1 ms bins) to show the shape of the interval distribution: even steps
-            // for a continuous process, plateaus for intervals quantized to display refreshes. Meaningful
-            // only in a window with tens of intervals.
-            row<<' '<<name<<"-pct-upper-us="
-               <<percentile(5u)<<'/'<<percentile(10u)<<'/'<<percentile(25u)<<'/'
-               <<percentile(50u)<<'/'<<percentile(75u)<<'/'<<percentile(90u);
-            a.monitor_bins.fill(0u);a.monitor_intervals=a.monitor_total_ns=a.monitor_max_ns=0u;
-        };
-        append("production",picture_made_cadence_);append("first-present",new_picture_shown_cadence_);
-        row<<'\n';std::cerr<<row.str();
-    } catch (...) { /* Optional monitoring must not unwind rendering. */ }
+    if (!::galaxy::diagnosing(::galaxy::kDiagnoseFrameTails)) {
+        return;
+    }
+    const std::uint64_t now = new_picture_shown_cadence_.last_sample_ns;
+    if (frame_tail_report_ns_ == 0u) {
+        frame_tail_report_ns_ = now;
+        return;
+    }
+    if (now - frame_tail_report_ns_ < kDiagnosticsLineNs) {
+        return;
+    }
+    const std::uint64_t elapsed = now - frame_tail_report_ns_;
+    frame_tail_report_ns_ = now;
+    char line[1024];
+    std::size_t used = 0u;
+    put_text(line, used,
+             std::snprintf(line, sizeof(line),
+                           "[new-frame-tails] boundary=owned-display picture-copy-and-first-Present-return "
+                           "physical-display-time=unmeasured window-ns=%llu",
+                           static_cast<unsigned long long>(elapsed)));
+    const std::pair<const char*, IntervalBins*> windows[] = {{"production", &picture_made_cadence_.tails},
+                                                             {"first-present", &new_picture_shown_cadence_.tails}};
+    for (const auto& [name, window] : windows) {
+        IntervalBins& tails = *window;
+        // The ladder of 1 ms bins shows the distribution's shape: even steps for a smooth process, plateaus for intervals
+        // held to display refreshes. It means something only in a window of tens of intervals.
+        put_text(
+            line, used,
+            std::snprintf(line + used, sizeof(line) - used,
+                          " %s-intervals=%llu %s-mean-us=%llu %s-p95-upper-us=%llu %s-p99-upper-us=%llu %s-max-us=%llu"
+                          " %s-pct-upper-us=%llu/%llu/%llu/%llu/%llu/%llu",
+                          name, static_cast<unsigned long long>(tails.count), name,
+                          static_cast<unsigned long long>(tails.mean() / 1000u), name,
+                          static_cast<unsigned long long>(tails.upper_us(95u)), name,
+                          static_cast<unsigned long long>(tails.upper_us(99u)), name,
+                          static_cast<unsigned long long>(tails.largest / 1000u), name,
+                          static_cast<unsigned long long>(tails.upper_us(5u)),
+                          static_cast<unsigned long long>(tails.upper_us(10u)),
+                          static_cast<unsigned long long>(tails.upper_us(25u)),
+                          static_cast<unsigned long long>(tails.upper_us(50u)),
+                          static_cast<unsigned long long>(tails.upper_us(75u)),
+                          static_cast<unsigned long long>(tails.upper_us(90u))));
+        tails.clear();
+    }
+    std::fprintf(stderr, "%s\n", line);
 }
 
+// --diagnostics pointer-latency: the first picture presented for a pad sample a list answered (render_frame stamps it),
+// timed from when the controls took the sample; a line every two seconds with the window's percentiles.
 void RenderCore::record_pointer_response(const DisplayTexture& texture) noexcept {
-    const bool enabled=::galaxy::diagnosing(::galaxy::kDiagnosePointerLatency);
-    if (!enabled) return;
-    const auto& stamp=texture.pointer_response;
-    if (!stamp.serial || !stamp.selected_ns || !stamp.drawn_ns ||
-        (stamp.generation==last_response_.generation && stamp.serial<=last_response_.serial)) return;
-    const auto now=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-    if (now<stamp.selected_ns || stamp.processed_ns<stamp.selected_ns || stamp.drawn_ns<stamp.processed_ns) return;
-    last_response_=stamp;
-    const auto latency=now-stamp.selected_ns;
-    ++pointer_response_count_; pointer_latency_total_+=latency;
-    pointer_latency_max_=std::max(pointer_latency_max_,latency);
-    ++pointer_latency_bins_[std::min<std::size_t>(latency/1000000u,511u)];
-    if(stamp.acquisition_age_known) {
-        ++pointer_acquisition_age_count_;
-        pointer_acquisition_age_total_+=stamp.acquisition_age_ms;
-        pointer_acquisition_age_max_=std::max(pointer_acquisition_age_max_,stamp.acquisition_age_ms);
-        ++pointer_acquisition_age_bins_[std::min<std::uint64_t>(stamp.acquisition_age_ms,511u)];
+    if (!::galaxy::diagnosing(::galaxy::kDiagnosePointerLatency)) {
+        return;
     }
-    if (now-pointer_report_ns_<2000000000u) return;
-    pointer_report_ns_=now;
-    const auto percentile=[&](unsigned p) {
-        const auto rank=(pointer_response_count_*p+99u)/100u;
-        std::uint64_t count=0u;
-        for (std::size_t i=0u;i<pointer_latency_bins_.size();++i) {
-            count+=pointer_latency_bins_[i];
-            if(count>=rank) return i==511u ? pointer_latency_max_/1000u : (i+1u)*1000u;
-        }
-        return std::uint64_t{0};
-    };
-    try {
-        std::ostringstream row;
-        row<<"[mouse-response-latency] boundary=selected-pad-sample-to-first-marked-display picture-Present-return physical-display-time=unmeasured"
-           <<" samples="<<pointer_response_count_<<" mean-us="<<pointer_latency_total_/pointer_response_count_/1000u
-           <<" p50-upper-us="<<percentile(50u)<<" p95-upper-us="<<percentile(95u)<<" p99-upper-us="<<percentile(99u)
-           <<" max-us="<<pointer_latency_max_/1000u<<" source-serial="<<stamp.serial<<" generation="<<stamp.generation
-           <<" display-serial="<<texture.picture_number<<" selected-ns="<<stamp.selected_ns<<" processed-ns="<<stamp.processed_ns
-           <<" drawn-ns="<<stamp.drawn_ns<<" present-return-ns="<<now
-           <<" acquisition-age-clock=GetTickCount64-coarse-ms acquisition-age-samples="<<pointer_acquisition_age_count_
-           <<" acquisition-age-mean-ms="<<(pointer_acquisition_age_count_?pointer_acquisition_age_total_/pointer_acquisition_age_count_:0u)
-           <<" acquisition-age-max-ms="<<pointer_acquisition_age_max_
-           <<" source-acquisition-age-known="<<stamp.acquisition_age_known
-           <<" source-acquisition-age-ms="<<stamp.acquisition_age_ms;
-        const auto age_rank=(pointer_acquisition_age_count_*95u+99u)/100u;
-        std::uint64_t age_seen=0u,age_p95=0u;
-        for(std::size_t i=0;age_rank && i<pointer_acquisition_age_bins_.size();++i) {
-            age_seen+=pointer_acquisition_age_bins_[i];
-            if(age_seen>=age_rank) {age_p95=i==511u?pointer_acquisition_age_max_:i;break;}
-        }
-        row<<" acquisition-age-p95-upper-ms="<<age_p95<<" present-moved-pictures="<<present_moved_pictures_<<'\n';
-        std::cerr<<row.str();
-    } catch (...) { /* observational text must not unwind rendering */ }
+    const PointerResponseStamp& stamp = texture.pointer_response;
+    if (stamp.serial == 0u || stamp.selected_ns == 0u || stamp.drawn_ns == 0u ||
+        (stamp.generation == last_response_.generation && stamp.serial <= last_response_.serial)) {
+        return;
+    }
+    const std::uint64_t now = steady_now_ns();
+    if (now < stamp.selected_ns || stamp.processed_ns < stamp.selected_ns || stamp.drawn_ns < stamp.processed_ns) {
+        return;
+    }
+    last_response_ = stamp;
+    pointer_latency_.add(now - stamp.selected_ns, 1'000'000u);
+    if (stamp.acquisition_age_known) {
+        pointer_acquisition_age_.add(stamp.acquisition_age_ms, 1u);
+    }
+    if (now - pointer_report_ns_ < kDiagnosticsLineNs) {
+        return;
+    }
+    pointer_report_ns_ = now;
+    // The age's bins are whole milliseconds: a bin's own number is its samples' age.
+    const std::size_t age_bin = pointer_acquisition_age_.percentile_bin(95u);
+    std::uint64_t age_p95 = 0u;
+    if (age_bin == IntervalBins::kBins - 1u) {
+        age_p95 = pointer_acquisition_age_.largest;
+    } else if (age_bin < IntervalBins::kBins) {
+        age_p95 = age_bin;
+    }
+    std::fprintf(
+        stderr,
+        "[mouse-response-latency] boundary=selected-pad-sample-to-first-marked-display picture-Present-return "
+        "physical-display-time=unmeasured samples=%llu mean-us=%llu p50-upper-us=%llu p95-upper-us=%llu "
+        "p99-upper-us=%llu max-us=%llu source-serial=%llu generation=%llu display-serial=%llu selected-ns=%llu "
+        "processed-ns=%llu drawn-ns=%llu present-return-ns=%llu acquisition-age-clock=GetTickCount64-coarse-ms "
+        "acquisition-age-samples=%llu acquisition-age-mean-ms=%llu acquisition-age-max-ms=%llu "
+        "source-acquisition-age-known=%d source-acquisition-age-ms=%llu acquisition-age-p95-upper-ms=%llu "
+        "present-moved-pictures=%llu\n",
+        static_cast<unsigned long long>(pointer_latency_.count),
+        static_cast<unsigned long long>(pointer_latency_.mean() / 1000u),
+        static_cast<unsigned long long>(pointer_latency_.upper_us(50u)),
+        static_cast<unsigned long long>(pointer_latency_.upper_us(95u)),
+        static_cast<unsigned long long>(pointer_latency_.upper_us(99u)),
+        static_cast<unsigned long long>(pointer_latency_.largest / 1000u),
+        static_cast<unsigned long long>(stamp.serial), static_cast<unsigned long long>(stamp.generation),
+        static_cast<unsigned long long>(texture.picture_number), static_cast<unsigned long long>(stamp.selected_ns),
+        static_cast<unsigned long long>(stamp.processed_ns), static_cast<unsigned long long>(stamp.drawn_ns),
+        static_cast<unsigned long long>(now), static_cast<unsigned long long>(pointer_acquisition_age_.count),
+        static_cast<unsigned long long>(pointer_acquisition_age_.mean()),
+        static_cast<unsigned long long>(pointer_acquisition_age_.largest), stamp.acquisition_age_known ? 1 : 0,
+        static_cast<unsigned long long>(stamp.acquisition_age_ms), static_cast<unsigned long long>(age_p95),
+        static_cast<unsigned long long>(present_moved_pictures_));
 }
 
 void RenderCore::note_picture_shown(
@@ -626,8 +644,7 @@ void RenderCore::render_frame(bool present_swap_chain, bool black, bool list_sho
     if (::galaxy::diagnosing(::galaxy::kDiagnosePointerLatency)) {
         PresentPointer step;
         if (read_present_pointer(kStepPointer, step) && step.sequence * kPointerSerialRoom != producer_pointer_response_.serial) {
-            const auto now_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
+            const std::uint64_t now_ns = steady_now_ns();
             producer_pointer_response_.serial = step.sequence * kPointerSerialRoom;
             producer_pointer_response_.generation = 1u;
             producer_pointer_response_.selected_ns = step.sampled_ns != 0u && step.sampled_ns <= now_ns ? step.sampled_ns : now_ns;
@@ -635,7 +652,7 @@ void RenderCore::render_frame(bool present_swap_chain, bool black, bool list_sho
             producer_pointer_response_.drawn_ns = now_ns;
         }
     }
-    chunk.pointer_response=producer_pointer_response_;
+    chunk.pointer_response = producer_pointer_response_;
     chunk.list = std::exchange(producer_list_, nullptr);
     if (chunk.list != nullptr) {
         galaxy::bench::note_frame_list(chunk.list->item_count);
@@ -647,9 +664,10 @@ void RenderCore::render_frame(bool present_swap_chain, bool black, bool list_sho
         chunk.list_asked_qpc = galaxy::qpc_now();
         chunk.list_step_qpc = step_moment_for(chunk.list_asked_qpc);
         chunk.shows = list_shows;
+        chunk.generates = take_frame_generation_report();
     }
-    chunk.prerecorded_movie=producer_movie_content_;
-    chunk.movie_frame=producer_movie_frame_;
+    chunk.prerecorded_movie = producer_movie_content_;
+    chunk.movie_frame = producer_movie_frame_;
     chunk.present_swap_chain = present_swap_chain;
     chunk.black = black;
     chunk.present_asked_qpc = present_swap_chain ? galaxy::qpc_now() : 0;
@@ -671,6 +689,7 @@ void RenderCore::render_frame(bool present_swap_chain, bool black, bool list_sho
         const std::size_t stalled_depth_limit =
             std::max(queue_depth_limit, kStalledRenderQueueDepth);
         const GameWaitTimer game_wait{game_wait_qpc_};
+        bool queue_waited = false;  // a timeline event pair around the wait for room (QueueWaitBegin/End)
         for (;;) {
             if (stop_render_thread_ || render_thread_error_ != nullptr) {
                 break;
@@ -682,11 +701,16 @@ void RenderCore::render_frame(bool present_swap_chain, bool black, bool list_sho
             if (place.take) {
                 break;
             }
-            if (place.until_ns == 0u) {
-                queue_space_cv_.wait(lock);
-            } else {
-                queue_space_cv_.wait_for(lock, std::chrono::nanoseconds(place.until_ns - now));
+            if (!queue_waited && galaxy::timeline::recording()) {
+                queue_waited = true;
+                galaxy::timeline::record(galaxy::timeline::Event::QueueWaitBegin, queued_render_chunks(), queue_depth_limit);
             }
+            // ST1: never an unbounded wait: a render thread that stopped without a word is seen at the next slice
+            // (the loop's first check), and a moment already past (a slow wake) is no huge unsigned wait.
+            queue_space_cv_.wait_for(lock, std::chrono::nanoseconds(queue_wait_ns(place.until_ns, now, kQueueWaitSliceNs)));
+        }
+        if (queue_waited) {
+            galaxy::timeline::record(galaxy::timeline::Event::QueueWaitEnd);
         }
         if (render_thread_error_ != nullptr) {
             // Rethrow the render thread's failure here rather than leave a frozen display.
@@ -746,6 +770,53 @@ bool RenderCore::finish_pictures(std::chrono::milliseconds limit) {
     pictures_finish_asked_.store(true, std::memory_order_release);
     queue_cv_.notify_all();
     return pictures_finished_cv_.wait_for(lock, limit, [this] { return pictures_finished_; });
+}
+
+bool RenderCore::save_pipelines_at_exit(std::chrono::milliseconds limit) {
+    if (!initialized_) {
+        return true;
+    }
+    struct Answer {
+        std::mutex lock;
+        std::condition_variable done;
+        bool ended = false, devices_ended = false;
+        std::size_t bytes = 0u;
+    };
+    try {
+        const auto until = std::chrono::steady_clock::now() + limit;
+        const auto answer = std::make_shared<Answer>();  // outlives a wait given up
+        std::thread([this, answer] {
+            const auto hold = device_gate_.hold();  // never beside a card's remake, which lets the cache go
+            const std::size_t bytes = pipelines_.save();
+            {
+                const std::lock_guard<std::mutex> guard(answer->lock);
+                answer->bytes = bytes;
+                answer->ended = true;
+                answer->done.notify_all();
+            }
+#if defined(NEBULA_GPU_VULKAN)
+            // A lost device still at rest, or in its end, ends here: the process goes without the renderer's shutdown. Under
+            // the gate, as no remake hands another one over meanwhile.
+            vk::Context::get().join_retired();
+#endif
+            const std::lock_guard<std::mutex> guard(answer->lock);
+            answer->devices_ended = true;
+            answer->done.notify_all();
+        }).detach();
+        std::unique_lock<std::mutex> wait(answer->lock);
+        if (!answer->done.wait_until(wait, until, [&] { return answer->ended; })) {
+            return false;
+        }
+        if (!answer->done.wait_until(wait, until, [&] { return answer->devices_ended; })) {
+            std::fprintf(stderr, "[render] a lost device had not ended when the game did\n");  // a compile cannot be cut short
+        }
+        if (answer->bytes != 0u) {
+            std::fprintf(stderr, "[pipelines] cache %zu bytes written at the end of the run\n", answer->bytes);
+        }
+        return true;
+    } catch (...) {
+        return false;  // no thread, no memory: the next start makes them again
+    }
 }
 
 void RenderCore::wait_for_render_idle() {
@@ -838,7 +909,7 @@ void RenderCore::ScheduleView::reset_generated_gpu_ms() {
 }
 
 bool RenderCore::ScheduleView::benchmark() const {
-    return galaxy::bench::running();
+    return galaxy::bench::uncapped();  // a run as played keeps play's schedule
 }
 
 bool RenderCore::ScheduleView::tracing() const {
@@ -1023,34 +1094,41 @@ void plant_gpu_ramp() {
 
 }  // namespace
 
-// A first start on a display where the game's 60 cannot be even takes the display's own rate (brief AD point 3), once the
-// display's kind is known (the system's answer or the presents' proof, g_refresh_kind), and saves it, as the first start's
-// height is saved: it is then the player's setting, shown on the menu and theirs to change. A player who chose a rate
-// before (config.ini) is never changed.
+// The game's 60 on a display that cannot show it evenly (brief AD point 3), once the display's kind is known (the system's
+// answer or the presents' proof, g_refresh_kind): the display is asked for an even rate of its own where it has one
+// (g_even_refresh_hz, g_even_refresh_asked), and on a first start whose display does not take it the frame rate becomes the
+// display's own (first_start.h EvenRate). That is saved as the first start's height is: the player's setting then, shown on
+// the menu and theirs to change. A rate the player chose before (config.ini) is never changed.
 void RenderCore::choose_even_first_rate() {
-    if (!render_config_first_start() || !galaxy::ordinary_start() || galaxy::bench::running()) {
+    const bool first = render_config_first_start();
+    const double even_hz = g_even_refresh_hz.load(std::memory_order_relaxed);
+    if (!galaxy::ordinary_start() || galaxy::bench::running() || (!first && !(even_hz > 1.0))) {
         even_rate_done_ = true;
+        g_even_refresh_asked.store(false, std::memory_order_relaxed);
         return;
     }
-    const auto kind = static_cast<RefreshKind>(g_refresh_kind.load(std::memory_order_relaxed));
     const double hz = renderer_.display_refresh_hz();
-    if (kind == RefreshKind::kUnknown || !(hz > 1.0)) {
-        return;
+    const float before = get_render_config_chosen().max_fps;
+    const bool was_asking = even_rate_.asking();
+    even_rate_done_ = choose_even_rate(
+        even_rate_,
+        {.first_start = first, .hz = hz, .kind = static_cast<RefreshKind>(g_refresh_kind.load(std::memory_order_relaxed)),
+         .even_hz = even_hz, .now_ns = galaxy::qpc_to_ns(galaxy::qpc_now())},
+        calibration_.stage != 0u, [](const RenderConfig& chosen) { set_render_config(chosen); },
+        [] { (void)save_render_config_to_file(); });
+    g_even_refresh_asked.store(even_rate_.asking(), std::memory_order_relaxed);
+    if (even_rate_.asking() && !was_asking) {
+        std::fprintf(stderr, "[display] %.2f Hz, a fixed refresh 60 is uneven on: %.2f asked for\n", hz, even_hz);
+    } else if (was_asking && !even_rate_.asking()) {
+        std::fprintf(stderr, "[display] %.2f Hz still, %.2f not taken: no longer asked for\n", hz, even_hz);
     }
-    even_rate_done_ = true;
-    RenderConfig chosen = get_render_config_chosen();
-    const float rate = even_first_frame_rate(chosen.max_fps, hz, kind);
-    if (rate == chosen.max_fps) {
-        return;
+    if (get_render_config_chosen().max_fps != before) {
+        if (calibration_.stage != 0u) {
+            calibration_.armed.max_fps = 0.0f;  // the calibration's own copy: not a change of the player's
+        }
+        std::fprintf(stderr, "[settings] first start: %.2f Hz, a fixed refresh 60 is uneven on: frame rate the display's own "
+                     "(in-between pictures)\n", hz);
     }
-    chosen.max_fps = rate;
-    set_render_config(chosen);
-    if (calibration_.stage != 0u) {
-        calibration_.armed.max_fps = rate;  // the calibration's own copy: not a change of the player's
-    }
-    (void)save_render_config_to_file();
-    std::fprintf(stderr, "[settings] first start: %.2f Hz, a fixed refresh 60 is uneven on: frame rate the display's own "
-                 "(in-between pictures)\n", hz);
 }
 
 void RenderCore::advance_interp_sequence(bool flush) {
@@ -1079,14 +1157,14 @@ void RenderCore::advance_interp_sequence(bool flush) {
     if (picture.kind == SchedulePicture::Kind::Generated) {
         content_moment(t);
         const auto start = std::chrono::steady_clock::now();
-        const std::int64_t generated_start = galaxy::qpc_now();
+        const OwnWork work;
         // The picture shows the slot's moment (a vblank where they are timed): presentation times show it there.
-        renderer_.set_present_moment(slot);
+        set_picture_moment(slot);
         galaxy::pacing::describe(slot, content_moment_qpc(step_qpc, t, slot), step_qpc, true);
         const bool presented = render_generated_frame(static_cast<float>(t));
-        renderer_.set_present_moment(0);
+        set_picture_moment(0);
         skip_slot_for_depth();
-        const auto spent = static_cast<std::uint64_t>(galaxy::qpc_now() - generated_start);
+        const std::uint64_t spent = work.spent(galaxy::qpc_now());
         interp_cpu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         if (presented) {
             ++interp_presented_;
@@ -1100,13 +1178,13 @@ void RenderCore::advance_interp_sequence(bool flush) {
     }
     if (!flush) content_moment(1.0);
     interp_presenting_real_ = true;
-    renderer_.set_present_moment(flush ? 0 : slot);
+    set_picture_moment(flush ? 0 : slot);
     {
         const std::int64_t asked = flush ? now : slot;
         galaxy::pacing::describe(asked, content_moment_qpc(step_qpc, 1.0, asked), step_qpc, false);
     }
     render_generated_frame(1.0f);
-    renderer_.set_present_moment(0);
+    set_picture_moment(0);
     note_present_vblank(slot);
     interp_presenting_real_ = false;
     ++interp_sequences_;
@@ -1214,8 +1292,9 @@ void RenderCore::report_interp_stats() {
             << " lists-skipped=" << interp_lists_skipped_
             << " presents-during-sequence=" << interp_present_skipped_
             << " failed=" << interp_failed_
-            << " history-resets=" << counts.history_resets
+            << " history-resets=" << counts.history_resets << " shot-resets=" << picture_continuity_.resets()
             << " history-carried=" << counts.history_carried
+            << " clock-steps=" << counts.clock_steps
             << " real-only=" << real_only
             << " (overlay=" << interp_real_only_[0] << " other=" << interp_real_only_[1] << ")"
             << " motion(camera-cuts/game-cuts/teleports/flips)=" << pairing_.camera_cuts << '/' << pairing_.game_cuts << '/'
@@ -1280,26 +1359,46 @@ bool RenderCore::render_generated_frame(float t) {
         plant_gpu_ramp();
     }
     ListEntry& entry = *interp_entry_;
+    // Fitted with its own list's shape (PW6): the next list taken meanwhile set its own, and during a window drag in auto
+    // aspect the sequence's last in-between pictures took that one.
+    if (entry.aspect_word != 0u) ::galaxy::g_drawn_aspect_word.store(entry.aspect_word, std::memory_order_release);
     walk_frame(entry, interp_walk_time(entry, t, true), true);
     note_interp_walked(entry, t);
     return true;
 }
 
 core::WalkTime RenderCore::interp_walk_time(const ListEntry& entry, float t, bool count) {
-    // The game's cuts between the pair's lists (G2.7: a cut in a list never shown parts it too).
-    const bool cut = entry.before != nullptr && entry.before->data.list->camera_epoch != entry.data.list->camera_epoch;
-    const ScheduleWalk walk = schedule_.walk_time(&entry, entry.before, cut, t, count);
+    // A cut parts the pair's lists: their steps are of different shots (the game's cut, a turn or a jump of the camera it
+    // did not call one, a resume), or, where either has no snapshot, the game's own cuts differ (G2.7: a cut in a list
+    // never shown parts it too).
+    const bool cut = entry.before != nullptr &&
+                     (PictureContinuity::shots_differ(entry.snapshot.get(), entry.before->snapshot.get()) ||
+                      entry.before->data.list->camera_epoch != entry.data.list->camera_epoch);
+    const float span = entry.before != nullptr ? static_cast<float>(entry.before->steps) / static_cast<float>(entry.steps) : 1.0f;
+    const ScheduleWalk walk = schedule_.walk_time(&entry, entry.before, cut, t, count, span);
+    // F5: the history starts over at the first picture of a newer shot only, however many pictures its step has.
+    const ShotTransition shot = picture_continuity_.picture(entry.snapshot.get(), walk.t);
     core::WalkTime time;
     time.t = walk.t;
     time.t_prev = walk.t_prev;
     time.generated = t < 1.0f;
-    time.reset = walk.reset;
+    time.reset = walk.reset || shot.reset;
     return time;
 }
 
 void RenderCore::note_interp_walked(const ListEntry& entry, float t) noexcept {
     schedule_.walked(&entry, t);
 }
+
+namespace {
+
+// A game step's time in the QPC's ticks.
+std::int64_t game_step_ticks() noexcept {
+    static const std::int64_t ticks = std::llround(static_cast<double>(galaxy::qpc_frequency()) / kGameStepRate);
+    return ticks;
+}
+
+}  // namespace
 
 bool RenderCore::skip_for_present_rate() {
     const RenderConfig cfg = get_render_config();
@@ -1348,6 +1447,8 @@ bool RenderCore::newer_present_queued(const FrameChunk& chunk) {
             return QueuedPresent{present, queued.black, queued.list != nullptr && queued.device_epoch != epoch};
         });
     }
+    // Only after a present that held the render thread, within its allowance (render_queue.h NewestPictureHold).
+    newer = newer && newest_hold_.may_leave(galaxy::qpc_now(), game_step_ticks());
     if (newer && ++presents_left_for_newer_ % 600u == 1u) {
         std::cerr << "[present] pictures left unpresented for a newer one queued behind them: "
                   << presents_left_for_newer_ << '\n';
@@ -1355,12 +1456,64 @@ bool RenderCore::newer_present_queued(const FrameChunk& chunk) {
     return newer;
 }
 
+bool RenderCore::planted_drop(const ListEntry& entry) noexcept {
+    const std::uint64_t at = entry.data.serial % ::galaxy::kRtDropEvery;
+    return ::galaxy::rt_diagnosing(::galaxy::kRtDiagnoseDroppedPictures) &&
+           (at == 0u || (at >= ::galaxy::kRtDropEvery / 2u && at < ::galaxy::kRtDropEvery / 2u + 3u));
+}
+
+void RenderCore::note_planted_drop(const ListEntry& entry) {
+    if (planted_drop(entry)) {
+        std::cerr << "[rt] planted drop: list " << entry.data.serial << " has no picture\n";
+    }
+}
+
+void RenderCore::note_list_undrawn() {
+    if (++undrawn_lists_ % 1800u == 1u) {
+        std::cerr << "[frame-rate] lists left undrawn, at the present rate or for a newer one behind a late one: " << undrawn_lists_ << '\n';
+    }
+}
+
 bool RenderCore::list_may_go_undrawn(const FrameChunk& chunk, const NebulaFrameList& list) {
-    if (interp_on_ || interp_stopping_ || chunk.black || calibration_.stage != 0u || native_settings_overlay_visible() ||
-        frame_generation_running() || galaxy::extensions::keeps_pictures()) {
+    if (interp_on_ || chunk.black || calibration_.stage != 0u || native_settings_overlay_visible() || frame_generation_running() ||
+        !core::may_go_undrawn(list)) {
         return false;
     }
-    return core::may_go_undrawn(list) && present_rate_leaves_out();
+    if (!interp_stopping_ && present_rate_leaves_out()) {
+        return !galaxy::extensions::keeps_pictures();  // an extension that keeps pictures names them by their steps
+    }
+    return late_for_newer(chunk);
+}
+
+// LateLists: a newer list that shows waits behind this one, whose step is past due. A run of fixed steps has no due
+// moments, so none of its lists is late: every picture is drawn.
+// A list left undrawn takes no GPU frame of its own: its services' operations wait in deferred_ops_ and are applied, in
+// their order, at the start of the next frame that walks (begin_walk_frame), the same place against every walk as when
+// they had a frame of their own. That frame took a frame slot, and the slot it reused was the picture just submitted's
+// whenever two lists in a row went undrawn: the render thread waited out that whole picture with nothing queued behind
+// it, the card idled while the next was recorded, and the two pictures after went out together (Batch F, 4K native:
+// Observatory, Beach Bowl and Buoy Base pictures of 43 ms then 3 ms, p99 twice the mean, wherever a picture took longer
+// than a step). The frame slots now turn with the pictures alone.
+void RenderCore::defer_list_ops(ListEntry& entry) {
+    if (!entry.ops_waiting) {
+        return;
+    }
+    entry.ops_waiting = false;
+    deferred_ops_.push_back({std::move(entry.registry_ops), std::move(entry.texture_ops), entry.data.serial,
+                             entry.data.list->game_frame});
+    entry.registry_ops = {};
+}
+
+bool RenderCore::late_for_newer(const FrameChunk& chunk) {
+    bool newer = false;
+    {
+        const std::lock_guard<std::mutex> lock(queue_mutex_);
+        const std::uint64_t epoch = device_gate_.epoch();
+        newer = std::any_of(frame_queue_.begin(), frame_queue_.end(), [epoch](const FrameChunk& queued) {
+            return queued.list != nullptr && queued.shows && !queued.black && queued.device_epoch == epoch;
+        });
+    }
+    return late_lists_.may_leave(newer, chunk.list_step_qpc, galaxy::qpc_now(), game_step_ticks());
 }
 
 void RenderCore::present_cached_display(
@@ -1420,6 +1573,7 @@ void RenderCore::render_thread_main() {
 #if defined(_WIN32)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
+    core::RestoreThreads::prepare();
     {
         // Opt the process out of EcoQoS throttling, so hybrid CPUs do not park the
         // simulation, render or audio threads on efficiency cores.
@@ -1451,7 +1605,14 @@ bool RenderCore::bear_device_loss(std::exception_ptr error) {
         if (!galaxy::crash::is_gpu_lost(lost.what()) && !gpu::device_removed(renderer_.device())) {
             return false;
         }
-        std::cerr << "[render] the graphics card was reset: " << lost.what() << '\n';
+        // One line for every loss, on every renderer and however it was seen (a removed device, a fence that never came):
+        // what a log search and the harness look for.
+        // A loss a test asked for is named so, whichever call saw it first (DUO1/F-003: the matrix ring's grow, before).
+        std::cerr << "[render] the graphics card was reset (DEVICE REMOVED, loss " << ++device_losses_seen_ << " of this run): ";
+        if (asked_loss_frame_ != 0u) {
+            std::cerr << "the loss asked at frame " << asked_loss_frame_ << ", first seen by: ";
+        }
+        std::cerr << lost.what() << '\n';
     } catch (...) {
         return false;
     }
@@ -1491,10 +1652,12 @@ void RenderCore::drop_device_state() {
     }
     lists_.clear();
     free_lists_.clear();
+    deferred_ops_.clear();
     freed_textures_.clear();
     retired_tables_.clear();
 
     schedule_.forget();
+    picture_continuity_.forget();
     interp_entry_ = nullptr;
     interp_next_entry_ = nullptr;
     interp_list_shown_ = false;
@@ -1530,9 +1693,10 @@ void RenderCore::give_up_released_lists() {
     released_lists_.clear();
 }
 
-bool RenderCore::restart_renderer(const FrameMap& frame, bool same_card) {
+bool RenderCore::restart_renderer(const FrameMap& frame, bool same_card, std::int64_t& ended_qpc) {
     Renderer::Kept kept = renderer_.take_apart_lost_device();
     std::destroy_at(&renderer_);
+    ended_qpc = galaxy::qpc_now();
 #if !defined(NEBULA_GPU_VULKAN) && !defined(NEBULA_GPU_METAL) && !defined(NEBULA_GPU_D3D11)
     Renderer::list_live_objects(kept);
 #endif
@@ -1553,12 +1717,14 @@ bool RenderCore::restart_device() {
     const std::int64_t started = galaxy::qpc_now();
     g_device_rebuilding.store(true, std::memory_order_release);
     struct Steps {
-        std::int64_t waited = 0, pipelines = 0, textures = 0, rest = 0, device = 0, starts = 0;
+        std::int64_t waited = 0, tracer = 0, pipelines = 0, textures = 0, rest = 0, device = 0, ended = 0, starts = 0;
     } steps;
     struct RebuildMark {
         ~RebuildMark() { g_device_rebuilding.store(false, std::memory_order_release); }
     } rebuild_mark;
+    std::size_t lifted = 0u;
     try {
+        core::RestoreThreads restore_threads;  // every thread a step below may wait for (DUO1/F-003)
         std::unique_lock<std::shared_mutex> rebuilding = device_gate_.begin_rebuild();
         if (const std::uint32_t delay = galaxy::extensions::device_rebuild_delay_ms(); delay != 0u) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay));  // a test's slow driver
@@ -1571,6 +1737,9 @@ bool RenderCore::restart_device() {
             mark = now;
         };
         lap(steps.waited);
+        rt_stop(true);  // the device's memory goes: nothing recorded runs any more, so no wait (it starts again at the next chunk)
+        rt_gave_up_ = false;
+        lap(steps.tracer);
         pipelines_.shutdown();
         lap(steps.pipelines);
         movie_playback_.shutdown();
@@ -1587,11 +1756,16 @@ bool RenderCore::restart_device() {
         // The driver takes a moment to come back.
         constexpr unsigned kTries = 5u;
         bool back = false;
+        const std::int64_t device_began = mark;
         for (unsigned attempt = 0u; attempt < kTries && !back; ++attempt) {
             if (attempt != 0u) {
                 std::this_thread::sleep_for(std::chrono::seconds(2));
             }
-            back = restart_renderer(frame, attempt + 1u != kTries);
+            std::int64_t ended = 0;
+            back = restart_renderer(frame, attempt + 1u != kTries, ended);
+            if (attempt == 0u) {
+                steps.ended = (ended - device_began) * 1000 / galaxy::qpc_frequency();
+            }
         }
         lap(steps.device);
         if (!back || !display_pictures_.initialize(renderer_.device(), frame)) {
@@ -1602,9 +1776,14 @@ bool RenderCore::restart_device() {
         registries_.restart(renderer_.device());
         instance_blocks_.initialize(renderer_.device());
         pipelines_.initialize(renderer_.device(), renderer_.pipeline_root(), renderer_.pipeline_backend());
+        // The raster's visibility forms went with the device: off until the next scene queues them again, and a tracer's
+        // start waits for them (rt_ready_told). Left on, the tracer started on its own passes while they were still
+        // being made, and its first pictures lacked the draws that miss theirs (DUO1/F-030).
+        pipelines_.set_vis_forms(false);
         cap_texture_packs();
         lap(steps.starts);
         device_gate_.end_rebuild(rebuilding);
+        lifted = restore_threads.end();
     } catch (...) {
         device_gate_.give_up();
         const std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -1613,11 +1792,13 @@ bool RenderCore::restart_device() {
         queue_space_cv_.notify_all();
         return false;
     }
-    // Each step's time, so a slow restore names the step that took it (N-1072).
+    // Each step's time, so a slow restore names the step that took it (N-1072), the pipeline stop's in its parts (F-003).
+    const core::Pipelines::StopTimes stop = pipelines_.last_stop();
     std::cerr << "[render] a new device in " << (galaxy::qpc_now() - started) * 1000 / galaxy::qpc_frequency()
-              << " ms (the gate " << steps.waited << ", pipeline workers stopped " << steps.pipelines << ", movies and textures "
+              << " ms (the gate " << steps.waited << ", the tracer stopped " << steps.tracer << ", pipeline workers stopped " << steps.pipelines << ", movies and textures "
               << steps.textures << ", the rest " << steps.rest << ", the device " << steps.device << ", started again "
-              << steps.starts << ")\n";
+              << steps.starts << "; the pipeline stop: joins " << stop.joins_ms << " (the queue's lock " << stop.lock_ms << ", the workers " << stop.crew_ms << ") with " << stop.in_jobs
+              << " in a build, " << stop.left << " left in the driver, the last of the others done at " << stop.jobs_ms << ", cache " << stop.cache_ms << "; of the device, the lost one's end " << steps.ended << "; threads lifted " << lifted << ")\n";
     if (asked_loss_frame_ != 0u) {
         std::cerr << "[gpu] recovered from the device loss asked at frame " << asked_loss_frame_ << " (rendering goes on)\n";
         asked_loss_frame_ = 0u;
@@ -1660,11 +1841,9 @@ void RenderCore::render_loop() {
         // RendererD3D12::present_to_swap_chain): no picture of its own is presented, no generated frame is made, and nothing
         // polls. A covered window is looked at every 100 ms to see whether the OS shows it again; the device and its
         // resources stay as they are, so a return costs no rebuild.
+        // A window in sight but not in front is shown as one in front, in-between pictures and all (PW4, render_api.h).
         const bool hidden = out_of_sight();
-        // Open but not in front (set_window_background): the game's own frames at its own rate, no generated frames and no
-        // repeated pictures.
-        const bool background = window_background_.load(std::memory_order_relaxed);
-        if (hidden || background) {
+        if (hidden) {
             try {
                 end_interp_sequences();
                 const std::int64_t now = galaxy::qpc_now();
@@ -1684,11 +1863,11 @@ void RenderCore::render_loop() {
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             // Draining for a stop, out of sight or behind another window: queued frames present without generated frames.
-            interp_stopping_ = stop_render_thread_ || hidden || background;
+            interp_stopping_ = stop_render_thread_ || hidden;
             // A native overlay over a game showing no interpolated frames (the HOME Menu's paused game draws no 3D
             // scene): the latest frame again at each display slot, so the overlay keeps the rate play had instead of the
             // game's 60 Hz frame rate.
-            overlay_idle = !hidden && !background && !stop_render_thread_ && overlay_idle_presents();
+            overlay_idle = !hidden && !stop_render_thread_ && overlay_idle_presents();
             if (!overlay_idle) {
                 overlay_idle_due_qpc_ = 0;
             } else if (overlay_idle_due_qpc_ == 0) {
@@ -1698,6 +1877,7 @@ void RenderCore::render_loop() {
                 // Coarse and interruptible to about 1.5 ms before the slot
                 // (the condition variable wakes on the 1 ms scheduler tick),
                 // then a high-resolution timer for the rest.
+                const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::PacingSleep);
                 const std::int64_t remaining_us = schedule_.remaining_us(galaxy::qpc_now());
                 if (remaining_us > 2000) {
                     queue_cv_.wait_for(lock, std::chrono::microseconds(remaining_us - 1500), [this] {
@@ -1710,6 +1890,7 @@ void RenderCore::render_loop() {
                     lock.lock();
                 }
             } else if (overlay_idle && frame_queue_.empty()) {
+                const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::PacingSleep);
                 static const std::int64_t frequency = galaxy::qpc_frequency();
                 const std::int64_t remaining_us = (overlay_idle_due_qpc_ - galaxy::qpc_now()) * 1'000'000 / frequency;
                 if (remaining_us > 2000) {
@@ -1724,10 +1905,13 @@ void RenderCore::render_loop() {
                     lock.lock();
                 }
             } else {
+                const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::GameWait);
+                const std::int64_t from = galaxy::qpc_now();
                 // A service waiting for a new card can't reach this thread any other way (DeviceGate).
                 queue_cv_.wait_for(lock, std::chrono::milliseconds(hidden ? 100 : 250), [this] {
                     return stop_render_thread_ || !frame_queue_.empty() || pictures_finish_asked_.load(std::memory_order_relaxed);
                 });
+                game_waited_ticks_ += static_cast<std::uint64_t>(std::max<std::int64_t>(0, galaxy::qpc_now() - from));
             }
             // A due slot goes before queued chunks, so presents keep their
             // cadence while a game frame's chunks stream in; except a slot
@@ -1863,6 +2047,9 @@ void RenderCore::render_loop() {
         }
 
         render_work_ends();
+        if (have_chunk) {
+            core::RestoreThreads::frame_done();
+        }
         if (have_chunk && chunk.present_only) {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (present_chunks_in_flight_ != 0u) {
@@ -1885,18 +2072,19 @@ void RenderCore::render_loop() {
     }
 }
 
-void RenderCore::present_black_picture(bool in_frame) {
+bool RenderCore::present_black_picture(bool in_frame) {
     const DisplayTexture* layout = display_pictures_.latest();
     if (layout == nullptr || (black_shown_ && !native_settings_overlay_visible())) {
-        return;
+        return false;
     }
-    const std::string snapshot_path = present_snapshot_path(NEBULA_EXT_PICTURE_GAME);
+    const std::string snapshot_path = picture_snapshot_path(NEBULA_EXT_PICTURE_GAME);
     if (!snapshot_path.empty()) {
         renderer_.set_debug_capture_paths(snapshot_path);
     }
     if (!in_frame) {
         renderer_.begin_frame();
     }
+    set_frame_generation_allowed(false);
     renderer_.present(layout, !snapshot_path.empty(), true);
     still_after_black_ = true;
     if (!snapshot_path.empty()) {
@@ -1908,6 +2096,7 @@ void RenderCore::present_black_picture(bool in_frame) {
     black_shown_ = true;
     // The frame shown next is new to the display, even when it repeats the last display picture.
     last_presented_picture_.store(~std::uint64_t{0}, std::memory_order_relaxed);
+    return true;
 }
 
 void RenderCore::present_cached_display_on_thread(
@@ -1941,7 +2130,11 @@ void RenderCore::present_cached_display_on_thread(
     if (skip_duplicate_present) {
         return;
     }
-    const std::string snapshot_path = !count_game_display_present ? std::string{} : present_snapshot_path(duplicate_stamp ? NEBULA_EXT_PICTURE_REPEAT : NEBULA_EXT_PICTURE_GAME);
+    if (duplicate_stamp) {
+        // The settings over a game that is held: nothing lies between a picture and itself. The next list says again.
+        set_frame_generation_allowed(false);
+    }
+    const std::string snapshot_path = !count_game_display_present ? std::string{} : picture_snapshot_path(duplicate_stamp ? NEBULA_EXT_PICTURE_REPEAT : NEBULA_EXT_PICTURE_GAME);
     if (!snapshot_path.empty()) {
         renderer_.set_debug_capture_paths(snapshot_path);
     }
@@ -1974,6 +2167,7 @@ void RenderCore::present_cached_display_on_thread(
 
 RenderCore::ListEntry& RenderCore::list_arrived(FrameChunk& chunk) {
     in_hand_list_ = nullptr;
+    set_frame_generation_allowed(chunk.generates);
     std::unique_ptr<ListEntry> entry;
     if (!free_lists_.empty()) {
         entry = std::move(free_lists_.back());
@@ -2023,9 +2217,14 @@ RenderCore::ListEntry& RenderCore::list_arrived(FrameChunk& chunk) {
         lists_.pop_back();
     }
     entry->before = lists_.empty() ? nullptr : lists_.back().get();
+    entry->steps = entry->before != nullptr && chunk.list->game_frame > entry->before->data.list->game_frame
+                       ? std::min(chunk.list->game_frame - entry->before->data.list->game_frame, kMostStepsApart)
+                       : 1u;
+    entry->snapshot = picture_continuity_.arrive(*chunk.list);  // F3: its step's snapshot, the shot read on its scene camera
     entry->pointer_response = chunk.pointer_response;
     entry->prerecorded_movie = chunk.prerecorded_movie;
     entry->movie_frame = chunk.movie_frame;
+    entry->aspect_word = chunk.aspect_word;
     entry->registry_ops = std::move(chunk.registry_ops);
     entry->texture_ops = std::move(chunk.texture_ops);
     entry->ops_waiting = true;
@@ -2147,40 +2346,164 @@ void RenderCore::report_movie_stats() {
                      static_cast<unsigned long long>(stats.cooked_failed),
                      stats.cooked_decode_ms / static_cast<double>(stats.cooked_decoded));
     }
+    if (stats.cadence_resyncs != 0u) {
+        std::fprintf(stderr, "[movie] cadence-resyncs=%llu\n", static_cast<unsigned long long>(stats.cadence_resyncs));
+    }
+}
+
+// One list's services' operations, in the frame open now: the tracer's meshes and the registries, then its textures,
+// the tables they leave and the idle sweep. `walked`: the list that walks in this frame, whose ids are checked after
+// (null for a list left undrawn, whose operations came here in its place: defer_list_ops).
+void RenderCore::apply_list_ops(core::RegistryOps& registry, std::shared_ptr<TextureStore::Ops>& textures, std::uint32_t serial,
+                                std::uint32_t list_game_frame, ListEntry* walked) {
+    galaxy::timeline::record(galaxy::timeline::Event::ListOpsBegin, serial, 0u);
+    g_drawn_game_frame = list_game_frame;
+    advance_idle_clock(serial);
+    rt_meshes(registry);  // the tracer's structures for the meshes this list brings or frees
+    registries_.apply(registry, renderer_.submitted_fence_value());
+    if (const std::string bad = walked != nullptr ? registries_.bad_id(*walked->data.list) : std::string{}; !bad.empty()) [[unlikely]] {
+        walked->data.refused = true;
+        static std::atomic<unsigned> told{0u};
+        if (told.fetch_add(1u, std::memory_order_relaxed) < 4u) {
+            std::fprintf(stderr, "[render] list %u refused: it names %s\n", serial, bad.c_str());
+        }
+        ::galaxy::loss::note(::galaxy::loss::Kind::ListRefused);
+    }
+    freed_textures_.clear();
+    if (textures != nullptr) {
+        texture_store_.apply_ops(*textures, freed_textures_);
+        textures.reset();
+    } else {
+        texture_store_.release_held(freed_textures_);
+    }
+    retired_tables_.clear();
+    registries_.forget_textures(freed_textures_, retired_tables_);
+    give_up_released_lists();
+#if defined(NEBULA_GPU_VULKAN) || defined(NEBULA_GPU_METAL) || defined(NEBULA_GPU_D3D11)
+    // Draws with texture lists keep no tables: their lists are written each walk.
+    if (!renderer_.bindless()) {
+        for (const gpu::Table table : retired_tables_) {
+            renderer_.retire_texture_table(table);
+        }
+    }
+#endif
+    for (const std::uint32_t id : freed_textures_) {
+        if (TextureStore::is_target(id)) {
+            renderer_.free_target(id, texture_store_);
+            target_slots_.forget(id);  // forget_textures dropped the tables naming it
+        }
+    }
+    // Tables no walk has named for a long while give up what was built for them (core::Registries::retire_idle_tables).
+    // The idle time and the sweep interval are game frames (this list's serial), whatever the rate shows them at.
+    const std::uint64_t game_frame = serial;
+    if (game_frame >= table_sweep_at_) {
+        table_sweep_at_ = game_frame + core::Registries::kTableSweepFrames;
+        retired_tables_.clear();
+        registries_.retire_idle_tables(game_frame, retired_tables_, core::Registries::kTableIdleFrames);
+        give_up_released_lists();
+#if defined(NEBULA_GPU_VULKAN) || defined(NEBULA_GPU_METAL) || defined(NEBULA_GPU_D3D11)
+        if (!renderer_.bindless()) {
+            for (const gpu::Table table : retired_tables_) {
+                renderer_.retire_texture_table(table);
+            }
+        }
+#endif
+    }
+    // --diagnostics memory: every 600 game frames, the texture tables and where the video memory is.
+    if (game_frame >= table_log_at_ && ::galaxy::diagnosing(::galaxy::kDiagnoseMemory)) {
+        table_log_at_ = game_frame + 600u;
+        const core::Registries::TableCounts tables = registries_.table_counts();
+        std::fprintf(stderr, "[render] texture tables: %u live, %u retired (%llu released since the start)\n", tables.live,
+                     tables.retired, static_cast<unsigned long long>(tables.retirements));
+        const TextureStore::BudgetStats held = texture_store_.budget_stats();
+        std::fprintf(stderr, "[render] textures: %u resident, %llu KB; made levels on the card for %u of %u\n", held.resident,
+                     static_cast<unsigned long long>(held.resident_bytes >> 10u), held.made_held, held.made);
+#if !defined(NEBULA_GPU_VULKAN) && !defined(NEBULA_GPU_METAL) && !defined(NEBULA_GPU_D3D11)
+        // The same 600 frames: where the process's video memory is (the renderer adds its own targets, rings and heaps).
+        Renderer::VideoMemoryOutside outside;
+        const PlacedTextureAllocator::Stats texture_heap = texture_store_.backend().heap_stats();
+        outside.texture_heap_bytes = texture_heap.heap_bytes;
+        outside.texture_used_bytes = texture_heap.used_bytes;
+        outside.texture_heaps = texture_heap.heaps;
+        outside.texture_committed = texture_heap.committed_fallbacks;
+        outside.staging_bytes = TextureStore::staging_bytes();
+        const core::Registries::MemoryStats meshes = registries_.memory_stats();
+        outside.mesh_pages = meshes.pages;
+        outside.mesh_empty_pages = meshes.empty_pages;
+        outside.mesh_page_bytes = meshes.page_bytes;
+        outside.mesh_local_bytes = meshes.local_bytes;
+        outside.mesh_live_bytes = meshes.live_bytes;
+        outside.slot_bytes = meshes.slot_bytes;
+        outside.slots = meshes.slots;
+        display_pictures_.for_each_texture([&](gpu::TextureObject* texture) {
+            outside.picture_bytes += renderer_.allocation_bytes(texture);
+            ++outside.picture_count;
+        });
+        outside.pipelines = pipelines_.created();
+        renderer_.log_video_memory(outside);
+#else
+        // The same 600 frames: the device-local heap as the driver and the allocator read it (the renderer adds its images and rings).
+        Renderer::VideoMemoryOutside outside;
+        outside.staging_bytes = TextureStore::staging_bytes();
+        const core::Registries::MemoryStats meshes = registries_.memory_stats();
+        outside.mesh_pages = meshes.pages;
+        outside.mesh_empty_pages = meshes.empty_pages;
+        outside.mesh_page_bytes = meshes.page_bytes;
+        outside.mesh_local_bytes = meshes.local_bytes;
+        outside.mesh_live_bytes = meshes.live_bytes;
+        outside.slot_bytes = meshes.slot_bytes;
+        outside.slots = meshes.slots;
+        display_pictures_.for_each_texture([&](gpu::TextureObject* texture) {
+            outside.picture_bytes += Renderer::allocation_bytes(texture);
+            ++outside.picture_count;
+        });
+        outside.pipelines = pipelines_.created();
+        renderer_.log_video_memory(outside);
+#endif
+    }
+    galaxy::timeline::record(galaxy::timeline::Event::ListOpsEnd, serial, 0u);
 }
 
 void RenderCore::begin_walk_frame(ListEntry& entry) {
     const RenderConfig render = get_render_config();
     enhanced_lighting_ = render.enhanced_lighting;
+    effects_lit_ = lights_effects(render);
     pixel_lit_ = lights_at_pixel(render);
     curved_refine_ = render.curved_surfaces;
     // G10.15: the renderer's last choice (dynamic_resolution.h: 0 in a run of fixed steps unless a test's switch walks it).
     detail_eased_ = g_detail_eased.load(std::memory_order_relaxed);
     wide_scene_ = scene_wide(render);
-    ambient_occlusion_ = render.ambient_occlusion && renderer_.ambient_occlusion_ready();
+    // Not under the tracer: its sky and bounce light is the occlusion, and the screen's over it darkened every corner
+    // twice and cost its time for nothing (C14). Until the tracer has started (its staged start) the screen's stays.
+    ambient_occlusion_ = render.ambient_occlusion && !rt::rt_active() && renderer_.ambient_occlusion_ready();
+#if !defined(NEBULA_RT_HOST)
+    // No tracer on this renderer (rt_glue.cpp's picture_takes tells it where there is): the game leaves out the player's
+    // wall shade while the screen's occlusion runs, and draws it while it does not (P0-4).
+    galaxy::rt_game_set_picture_takes(ambient_occlusion_ ? galaxy::kPictureTakesOcclusion : 0u);
+#endif
     // The complete native list is available before begin_frame can resize a
     // ring. Include all eye/world rows, even rows a particular program omits.
     const NebulaFrameList& list = *entry.data.list;
     std::size_t matrix_bytes = std::size_t{list.item_count} * 16u + 32u;
-    // The frame's incoming models (a load's) by id, sorted once: an id's first entry, the one a search from the front finds.
-    const auto& models = entry.registry_ops.models;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> incoming;
-    if (!models.empty()) {
-        incoming.reserve(models.size());
-        for (std::uint32_t i = 0; i < models.size(); ++i) {
-            incoming.emplace_back(models[i].first, i);
-        }
-        std::sort(incoming.begin(), incoming.end());
+    // The models as they will be when this list walks: its own registrations and those of the lists left undrawn before it,
+    // whose operations the walk applies first (core::IncomingModels), over the registry's.
+    frame_deferred_registries_.clear();
+    for (const DeferredOps& d : deferred_ops_) {
+        frame_deferred_registries_.push_back(&d.registry);
     }
-    std::vector<const core::GpuModel*> block_models(list.block_count, nullptr);
+    core::IncomingModels& incoming = frame_incoming_models_;
+    incoming.gather(entry.registry_ops, frame_deferred_registries_.data(), frame_deferred_registries_.size());
+    std::vector<const core::GpuModel*>& block_models = frame_block_models_;
+    block_models.assign(list.block_count, nullptr);
     for (std::uint32_t b = 0; b < list.block_count; ++b) {
         const auto& block = list.blocks[b];
         std::size_t matrices = block.joint_count;
         if (block.model != 0u) {
-            const auto found = std::lower_bound(incoming.begin(), incoming.end(), std::pair{block.model, 0u});
-            block_models[b] = found != incoming.end() && found->first == block.model ? &models[found->second].second
-                : &registries_.model(block.model);
-            matrices = block_models[b]->draw_matrices.size();
+            const core::GpuModel* model = incoming.incoming(block.model);
+            block_models[b] = model != nullptr ? model : registries_.model_if_held(block.model);
+            if (block_models[b] != nullptr) {
+                matrices = block_models[b]->draw_matrices.size();
+            }
         }
         matrix_bytes += matrices * core::kRowsPerMatrix * 16u * 2u;
     }
@@ -2228,6 +2551,8 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
     }
     display_pictures_.begin_frame(renderer_.frame_slot(), kFramesInFlight);
     texture_store_.begin_frame(renderer_.frame_slot(), kFramesInFlight);
+    // The levels the cook made are on the card while the look reads them (the walk's native_look).
+    texture_store_.follow_made_levels(enhanced_lighting_ || rt::rt_wanted());
     enforce_video_memory();
     // New textures upload through this frame's command list.
     renderer_.attach_texture_uploads(texture_store_);
@@ -2293,111 +2618,15 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
             return texture_store_.backend().create_upload_chunk(size);
         });
     }
-    // What the services queued before this list: its ids exist when it walks, and the lists before it have walked.
+    // What the services queued before this list: its ids exist when it walks, and the lists before it have walked. The
+    // lists left undrawn behind a newer one gave theirs to deferred_ops_ (defer_list_ops): first, in their order.
+    for (DeferredOps& d : deferred_ops_) {
+        apply_list_ops(d.registry, d.textures, d.serial, d.game_frame, nullptr);
+    }
+    deferred_ops_.clear();
     if (entry.ops_waiting) {
         entry.ops_waiting = false;
-        galaxy::timeline::record(galaxy::timeline::Event::ListOpsBegin, entry.data.serial, 0u);
-        g_drawn_game_frame = entry.data.list->game_frame;
-        advance_idle_clock(entry.data.serial);
-        registries_.apply(entry.registry_ops, renderer_.submitted_fence_value());
-        if (const std::string bad = registries_.bad_id(*entry.data.list); !bad.empty()) [[unlikely]] {
-            entry.data.refused = true;
-            static std::atomic<unsigned> told{0u};
-            if (told.fetch_add(1u, std::memory_order_relaxed) < 4u) {
-                std::fprintf(stderr, "[render] list %u refused: it names %s\n", entry.data.serial, bad.c_str());
-            }
-            ::galaxy::loss::note(::galaxy::loss::Kind::ListRefused);
-        }
-        freed_textures_.clear();
-        if (entry.texture_ops != nullptr) {
-            texture_store_.apply_ops(*entry.texture_ops, freed_textures_);
-            entry.texture_ops.reset();
-        } else {
-            texture_store_.release_held(freed_textures_);
-        }
-        retired_tables_.clear();
-        registries_.forget_textures(freed_textures_, retired_tables_);
-        give_up_released_lists();
-#if defined(NEBULA_GPU_VULKAN) || defined(NEBULA_GPU_METAL) || defined(NEBULA_GPU_D3D11)
-        // Draws with texture lists keep no tables: their lists are written each walk.
-        if (!renderer_.bindless()) {
-            for (const gpu::Table table : retired_tables_) {
-                renderer_.retire_texture_table(table);
-            }
-        }
-#endif
-        for (const std::uint32_t id : freed_textures_) {
-            if (TextureStore::is_target(id)) {
-                renderer_.free_target(id, texture_store_);
-                target_slots_.forget(id);  // forget_textures dropped the tables naming it
-            }
-        }
-        // Tables no walk has named for a long while give up what was built for them (core::Registries::retire_idle_tables).
-        // The idle time and the sweep interval are game frames (this list's serial), whatever the rate shows them at.
-        const std::uint64_t game_frame = entry.data.serial;
-        if (game_frame >= table_sweep_at_) {
-            table_sweep_at_ = game_frame + core::Registries::kTableSweepFrames;
-            retired_tables_.clear();
-            registries_.retire_idle_tables(game_frame, retired_tables_, core::Registries::kTableIdleFrames);
-            give_up_released_lists();
-#if defined(NEBULA_GPU_VULKAN) || defined(NEBULA_GPU_METAL) || defined(NEBULA_GPU_D3D11)
-            if (!renderer_.bindless()) {
-                for (const gpu::Table table : retired_tables_) {
-                    renderer_.retire_texture_table(table);
-                }
-            }
-#endif
-        }
-        // --diagnostics memory: every 600 game frames, the texture tables and where the video memory is.
-        if (game_frame >= table_log_at_ && ::galaxy::diagnosing(::galaxy::kDiagnoseMemory)) {
-            table_log_at_ = game_frame + 600u;
-            const core::Registries::TableCounts tables = registries_.table_counts();
-            std::fprintf(stderr, "[render] texture tables: %u live, %u retired (%llu released since the start)\n", tables.live,
-                         tables.retired, static_cast<unsigned long long>(tables.retirements));
-#if !defined(NEBULA_GPU_VULKAN) && !defined(NEBULA_GPU_METAL) && !defined(NEBULA_GPU_D3D11)
-            // The same 600 frames: where the process's video memory is (the renderer adds its own targets, rings and heaps).
-            Renderer::VideoMemoryOutside outside;
-            const PlacedTextureAllocator::Stats texture_heap = texture_store_.backend().heap_stats();
-            outside.texture_heap_bytes = texture_heap.heap_bytes;
-            outside.texture_used_bytes = texture_heap.used_bytes;
-            outside.texture_heaps = texture_heap.heaps;
-            outside.texture_committed = texture_heap.committed_fallbacks;
-            outside.staging_bytes = TextureStore::staging_bytes();
-            const core::Registries::MemoryStats meshes = registries_.memory_stats();
-            outside.mesh_pages = meshes.pages;
-            outside.mesh_empty_pages = meshes.empty_pages;
-            outside.mesh_page_bytes = meshes.page_bytes;
-            outside.mesh_local_bytes = meshes.local_bytes;
-            outside.mesh_live_bytes = meshes.live_bytes;
-            outside.slot_bytes = meshes.slot_bytes;
-            outside.slots = meshes.slots;
-            display_pictures_.for_each_texture([&](gpu::TextureObject* texture) {
-                outside.picture_bytes += renderer_.allocation_bytes(texture);
-                ++outside.picture_count;
-            });
-            outside.pipelines = pipelines_.created();
-            renderer_.log_video_memory(outside);
-#else
-            // The same 600 frames: the device-local heap as the driver and the allocator read it (the renderer adds its images and rings).
-            Renderer::VideoMemoryOutside outside;
-            outside.staging_bytes = TextureStore::staging_bytes();
-            const core::Registries::MemoryStats meshes = registries_.memory_stats();
-            outside.mesh_pages = meshes.pages;
-            outside.mesh_empty_pages = meshes.empty_pages;
-            outside.mesh_page_bytes = meshes.page_bytes;
-            outside.mesh_local_bytes = meshes.local_bytes;
-            outside.mesh_live_bytes = meshes.live_bytes;
-            outside.slot_bytes = meshes.slot_bytes;
-            outside.slots = meshes.slots;
-            display_pictures_.for_each_texture([&](gpu::TextureObject* texture) {
-                outside.picture_bytes += Renderer::allocation_bytes(texture);
-                ++outside.picture_count;
-            });
-            outside.pipelines = pipelines_.created();
-            renderer_.log_video_memory(outside);
-#endif
-        }
-        galaxy::timeline::record(galaxy::timeline::Event::ListOpsEnd, entry.data.serial, 0u);
+        apply_list_ops(entry.registry_ops, entry.texture_ops, entry.data.serial, entry.data.list->game_frame, &entry);
     }
     registries_.reclaim(renderer_.completed_fence_value());
     instance_blocks_.walk_began(renderer_.submitted_fence_value());
@@ -2408,7 +2637,13 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
     if (render_movie_frame_.frame != MovieFrameMark::kNone || texture_store_.movie_override_active()) {
         movie_drawn_since_report_ = true;
         const bool due = movie_stats_report_.due();
-        texture_store_.set_movie_override(render_movie_frame_, movie_playback_.frame(render_movie_frame_));
+        // The frame of this picture's own present moment on a display of this refresh (MV3-MV5, MovieFrameClock); with
+        // neither known, the frame the step named.
+        const double present_seconds = picture_moment_qpc_ > 0 ? static_cast<double>(picture_moment_qpc_) /
+                                                                      static_cast<double>(galaxy::qpc_frequency())
+                                                                : -1.0;
+        texture_store_.set_movie_override(render_movie_frame_, movie_playback_.frame(render_movie_frame_, present_seconds,
+                                                                                    renderer_.display_refresh_hz()));
         // Once after its first 60 frames as well: a process ends without stopping this thread, and a test's fixed
         // steps play a movie in less wall time than the first four seconds.
         if (++movie_walks_ == 60u || due) {
@@ -2420,23 +2655,36 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
     }
     // Pipelines not yet asked for, for the settings in use.
     {
-        const bool wide = wide_scene_;
+        const bool wide = wide_scene_ || renderer_.light_scene();
+        const bool float_scene = renderer_.float_scene();
         // Native interpolation replays geometry and does not write temporal reconstruction targets.
         const bool motion = renderer_.temporal_mode();
         const bool one_pass = motion && renderer_.motion_pass_only();
         const bool layer = motion && renderer_.has_layer_targets();
         const unsigned samples = renderer_.scene_samples_log2();
+        if (pipelines_settle_list_ != 0u) {
+            pipelines_settle_.drew(std::exchange(pipelines_settle_list_, 0u), pipelines_.misses());
+        }
+        follow_vis_forms();
         const std::uint32_t settings =
-            samples | (wide ? 4u : 0u) | (motion ? 8u : 0u) | (pixel_lit_ ? 16u : 0u) | (one_pass ? 32u : 0u);
+            samples | (wide ? 4u : 0u) | (motion ? 8u : 0u) | (pixel_lit_ ? 16u : 0u) | (one_pass ? 32u : 0u) |
+            (float_scene ? 64u : 0u);
         if (settings != pipelines_settings_) {
+            if (pipelines_queued_.load(std::memory_order_relaxed) != 0u) {
+                // Every registered pipeline queued again for the new settings (samples, wide, motion, lit, one pass, HDR).
+                std::fprintf(stderr, "[pipelines] the scene's settings changed (%x -> %x): every pipeline is queued again\n",
+                             pipelines_settings_, settings);
+                pipelines_settle_.begin();
+                (void)core::gPresentGate.take_most_in_play();
+                pipelines_requeued_at_ = std::chrono::steady_clock::now();
+                pipelines_requeued_ = true;
+            }
             pipelines_settings_ = settings;
             pipelines_queued_.store(0u, std::memory_order_relaxed);
         }
         const std::uint32_t count = registries_.pipeline_count();
         if (pipelines_queued_.load(std::memory_order_relaxed) != count) {
-            std::vector<unsigned> variants{samples, 8u};
-            if (samples != 0u) variants.push_back(0u);
-            if (wide) variants.push_back(samples | kSceneVariantHdr);
+            const std::vector<unsigned> variants = prepared_scene_variants(samples, wide, float_scene);
             std::vector<core::Pipelines::Prepared> entries;
             entries.reserve(count - pipelines_queued_.load(std::memory_order_relaxed));
             for (std::uint32_t id = pipelines_queued_.load(std::memory_order_relaxed); id < count; ++id) {
@@ -2449,17 +2697,30 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
                 }
                 entries.push_back({id, std::make_shared<const core::PipelineEntry>(pipeline)});
             }
-            pipelines_.prepare(entries, variants, motion, layer, one_pass);
+            pipelines_.prepare(entries, variants, motion, layer, one_pass, pipelines_queued_.load(std::memory_order_relaxed) == 0u);
             pipelines_queued_.store(count, std::memory_order_relaxed);
             pipelines_noted_ = std::max(pipelines_noted_, count);
         }
-        // Fixed steps: a missing pipeline is waited for, not left out, and a scene's load gate drains the queue and the left
-        // forms here.
-        pipelines_.set_wait_for_missing((galaxy::extensions::flags() & NEBULA_EXT_FIXED_STEPS) != 0u);
+        // The requeue's end: how long it took and what a Present in play met at worst (present_gate.h kInPlayBackground).
+        if (pipelines_requeued_ && pipelines_.pending() == 0u) {
+            pipelines_requeued_ = false;
+            const auto [most, background] = core::gPresentGate.take_most_in_play();
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - pipelines_requeued_at_).count();
+            std::fprintf(stderr, "[pipelines] queued again and made in %lld ms; in play at most %u creations in flight at once, %u of them nothing waited for (%u Presents held so far)\n",
+                         static_cast<long long>(ms), most, background, core::gPresentGate.play_waits());
+        }
+        pipelines_.follow_saves(g_rt_pipelines_made.load(std::memory_order_acquire));
+        // Fixed steps, and the scenes after a setting changed in play (PipelineSettle): a missing pipeline is waited for, not
+        // left out.
+        // Nor the visibility forms still being loaded behind a tracer turned on in play (Pipelines::vis_needed).
+        // A scene's load gate drains the queue and the left forms here.
+        pipelines_.set_wait_for_missing((galaxy::extensions::flags() & NEBULA_EXT_FIXED_STEPS) != 0u || pipelines_settle_.waits() ||
+                                        (rt_ready_ && pipelines_.vis_left() != 0u));
         if (pipelines_drain_.exchange(false, std::memory_order_acq_rel)) {
             pipelines_.drain();
         }
     }
+    rt_hold_for_start();  // a hidden start's tracer, made beside the raster's pipelines just queued (core/rt_glue.cpp)
     renderer_.bind_scene();
 }
 
@@ -2494,7 +2755,7 @@ void RenderCore::walk_frame(ListEntry& entry, const core::WalkTime& time, bool p
     galaxy::timeline::record(galaxy::timeline::Event::WalkEnd, entry.data.serial, 0u);
     const bool real = time.t >= 1.0f;
     const DisplayTexture* selected = present ? display_pictures_.latest() : nullptr;
-    const std::string snapshot_path = selected != nullptr ? present_snapshot_path(real ? NEBULA_EXT_PICTURE_GAME : NEBULA_EXT_PICTURE_GENERATED) : std::string{};
+    const std::string snapshot_path = selected != nullptr ? picture_snapshot_path(real ? NEBULA_EXT_PICTURE_GAME : NEBULA_EXT_PICTURE_GENERATED) : std::string{};
     if (selected != nullptr) {
         if (!snapshot_path.empty()) {
             renderer_.set_debug_capture_paths(snapshot_path);
@@ -2555,6 +2816,7 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
         std::cerr << "[gpu] device lost (asked) at frame " << frame_index_ << '\n';
         renderer_.lose_device();
     }
+    rt_follow_setting();  // ray tracing starts or stops with the config.ini flag (core/rt_glue.cpp); nothing when it is off
     {
         // Interpolated frames: a present rate above 60. Decided per list.
         const RenderConfig cfg = get_render_config();
@@ -2581,6 +2843,17 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
         }
     }
     if (interp_on_ && shows && !interp_stopping_ && chunk.shows && !(chunk.present_swap_chain && chunk.black)) {
+        // On a card slower than the steps the late list is left here too, while the sequence before it plays on: its own
+        // sequence would walk it whether or not a picture of it was shown. Its services' operations come after the playing
+        // list's, so that one has walked.
+        if (!schedule_.waiting() && interp_entry_ != nullptr && !interp_entry_->ops_waiting && calibration_.stage == 0u &&
+            !native_settings_overlay_visible() && !frame_generation_running() && core::may_go_undrawn(list) && deferred_room(entry) && (late_for_newer(chunk) || planted_drop(entry))) {
+            entry.undrawn = true;
+            note_planted_drop(entry);
+            defer_list_ops(entry);
+            note_list_undrawn();
+            return;
+        }
         // It walks on the display's clock, after the frames between it and the list before: its sequence starts as it
         // arrives (I-004), on its own step's moment. A present already asked for it only feeds the cadence count.
         start_interp_sequence(entry, chunk.list_asked_qpc, chunk.list_step_qpc);
@@ -2609,22 +2882,37 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
     render_movie_content_ = entry.prerecorded_movie;
     render_movie_frame_ = entry.movie_frame;
     render_still_run_ = entry.still_run;
-    const std::int64_t frame_began = galaxy::qpc_now();
+    const OwnWork work;
     // 2D: a list whose picture the present rate leaves unshown (under 60 a second: at 30 every other step's) is not drawn,
-    // so the GPU's time follows the pictures shown, not the steps. Its services' operations are applied all the same
+    // so the GPU's time follows the pictures shown, not the steps; nor a late one with a newer behind it (LateLists), so
+    // the steps keep their rate on a card that does not. Its services' operations are applied all the same
     // (begin_walk_frame); with no picture made nothing presents (frame_end_present), and an asked present repeats the shown
     // picture, which it skips. The next list pairs with the one drawn before it (list_arrived).
-    entry.undrawn = shows && list_may_go_undrawn(chunk, list);
+    entry.undrawn = shows && (list_may_go_undrawn(chunk, list) || (planted_drop(entry) && !chunk.black && core::may_go_undrawn(list)));
+    if (entry.undrawn) {
+        note_planted_drop(entry);
+    }
+    if (entry.undrawn && !chunk.present_swap_chain && !chunk.black && deferred_room(entry)) {
+        defer_list_ops(entry);
+        // Nothing to present either (a frame's end presents only a picture made in it): the step's work ends here.
+        note_list_undrawn();
+        g_step_work.record(chunk.list_step_qpc, galaxy::qpc_now());
+        release_lists_before(entry);
+        return;
+    }
     begin_walk_frame(entry);
     const std::int64_t walk_began = calibration_.stage != 0u ? galaxy::qpc_now() : 0;
     if (!entry.undrawn) {
         galaxy::timeline::record(galaxy::timeline::Event::WalkBegin, entry.data.serial, 0u);
         galaxy::pacing::walk_began();
-        walk_list(entry.data, entry.before != nullptr ? &entry.before->data : nullptr, core::WalkTime{});
+        // Its one picture, at its own step: the history starts over where it begins a newer shot (F5).
+        core::WalkTime time;
+        time.reset = picture_continuity_.picture(entry.snapshot.get(), 1.0f).reset;
+        walk_list(entry.data, entry.before != nullptr ? &entry.before->data : nullptr, time);
         galaxy::pacing::walk_ended();
         galaxy::timeline::record(galaxy::timeline::Event::WalkEnd, entry.data.serial, 0u);
-    } else if (++undrawn_lists_ % 1800u == 1u) {
-        std::cerr << "[frame-rate] lists left undrawn at the present rate: " << undrawn_lists_ << '\n';
+    } else {
+        note_list_undrawn();
     }
     if (calibration_.stage != 0u) [[unlikely]] {
         calibrate_first_start((list.flags & NEBULA_FRAME_HAS_SCENE) != 0u,
@@ -2655,8 +2943,9 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
         note_interp_real_present();
     }
     std::int64_t handed_qpc = 0;  // the picture handed to the renderer's present (the step's work ends here on Metal)
+    bool black_drawn = false;     // into this frame's swap chain image: the frame's end hands it over
     if (present_swap_chain) {
-        const std::string snapshot_path = present_snapshot_path(duplicate_display_present ? NEBULA_EXT_PICTURE_REPEAT : NEBULA_EXT_PICTURE_GAME);
+        const std::string snapshot_path = picture_snapshot_path(duplicate_display_present ? NEBULA_EXT_PICTURE_REPEAT : NEBULA_EXT_PICTURE_GAME);
         if (!snapshot_path.empty()) {
             renderer_.set_debug_capture_paths(snapshot_path);
         }
@@ -2675,14 +2964,17 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
         }
         handed_qpc = galaxy::qpc_now();
         renderer_.present(selected_display, !snapshot_path.empty());
+        newest_hold_.presented(handed_qpc, galaxy::qpc_now(), game_step_ticks());
         if (!snapshot_path.empty()) {
             renderer_.set_debug_capture_paths({});
         }
     } else if (present_black) {
-        present_black_picture(true);
+        black_drawn = present_black_picture(true);
     }
+    // A black picture is presented like any other: not handed over, the display kept the last picture, and on Vulkan the
+    // image taken for it was never given back, so after two or three the next one waited its whole second.
     (void)renderer_.end_frame(
-        present_swap_chain,
+        present_swap_chain || black_drawn,
         [](void*, std::uint64_t fence_value) {
             galaxy::timeline::record(galaxy::timeline::Event::RenderSubmitted, 0u, fence_value);
         },
@@ -2697,7 +2989,7 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
         // No sequence plays this frame (no in-between pictures): the arbiter judges it alone.
         const RenderConfig cfg = get_render_config();
         const std::int64_t now = galaxy::qpc_now();
-        schedule_.frame_alone(now, static_cast<std::uint64_t>(now - frame_began),
+        schedule_.frame_alone(now, work.spent(now), game_waited_ticks_,
                               present_frame_rate(presented_max_fps(cfg), cfg.vsync_interval, renderer_.display_refresh_hz()));
     }
     // The step's list walked and handed to the display: its work ends here for the host's frame phase. A renderer whose
@@ -2713,7 +3005,47 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
 }
 
 
-// The first start's calibration, once a real list: in its first 3D scene, once the start's pipelines are made, each of two
+// The first start's settings for a picture of this size, until measured: the conservative height, and the two to time.
+void RenderCore::arm_first_start(unsigned width, unsigned lines) {
+    FirstStartCalibration& c = calibration_;
+    const FirstHeights heights = first_heights(c.shared, lines);
+    c.width = width;
+    c.lines = lines;
+    c.start = heights.start;
+    c.heights[0] = heights.start;
+    c.heights[1] = heights.other;
+    c.measures = heights.measures;
+    RenderConfig start = get_render_config_chosen();
+    start.internal_height = c.start;
+    set_render_config(start);
+    c.armed = get_render_config_chosen();
+    c.first_height = true;
+    std::fprintf(stderr, "[settings] first start: %s memory, %ux%u: internal height %u until measured\n",
+                 c.shared ? "shared" : "dedicated", width, lines, c.start);
+}
+
+// The heights timed again from the first: the pictures so far were another size's or another setting's. False where none
+// were being timed.
+bool RenderCore::restart_first_start_timing(unsigned height_now) {
+    FirstStartCalibration& c = calibration_;
+    if (c.stage < 2u) {
+        return false;
+    }
+    if (!c.timing_was_on) {
+        renderer_.set_gpu_timing(false);
+    }
+    c.stage = 1u;
+    c.first_height = height_now == c.heights[0];
+    c.frames = 0u;
+    c.pixels.clear();
+    c.ms.clear();
+    c.cpu_over = 0.0;
+    c.list_qpc = 0;
+    return true;
+}
+
+// The first start's calibration, once a real list: in its first 3D scene, once the window's size has settled (first_start.h
+// SettledSize; a change of it starts over) and the start's pipelines are made, each of two
 // internal heights is shown kCalibrationSettle frames (the resize and the pass timers' 0.1 average settle) and timed
 // kCalibrationSamples frames (the pass timers' sum); the fit's largest height that fits a heavy stage is kept. What is kept:
 //   no GPU timestamps, the CPU the limit, no fit      the start's height
@@ -2734,7 +3066,7 @@ void RenderCore::calibrate_first_start(bool scene, double walk_ms) {
     }
     const RenderConfig chosen = get_render_config_chosen();
     if (!(chosen == c.armed)) {
-        if (chosen.internal_height != c.armed.internal_height || chosen.upscaler != c.armed.upscaler) {
+        if (!same_resolution(chosen, c.armed)) {
             // The player chose the resolution (the menu, Nebula Settings): theirs stands, and nothing is set or saved.
             end_first_start_calibration(0u, nullptr);
             return;
@@ -2743,23 +3075,30 @@ void RenderCore::calibrate_first_start(bool scene, double walk_ms) {
         // pictures timed so far were another config's: timed again from the first height.
         c.armed = chosen;
         c.changed = true;
-        if (c.stage >= 2u) {
-            if (!c.timing_was_on) {
-                renderer_.set_gpu_timing(false);
-            }
+        if (restart_first_start_timing(chosen.internal_height)) {
             ++c.restarts;
-            c.stage = 1u;
-            c.first_height = chosen.internal_height == c.heights[0];
-            c.frames = 0u;
-            c.pixels.clear();
-            c.ms.clear();
-            c.cpu_over = 0.0;
-            c.list_qpc = 0;
             if (c.restarts <= kCalibrationRestarts) {
                 std::fprintf(stderr, "[settings] first start: a setting changed while measuring: measured again (%u of %u)\n",
                              c.restarts, kCalibrationRestarts);
             }
         }
+    }
+    const int window_width = host_window::backbuffer_width, window_height = host_window::backbuffer_height;
+    const galaxy::ContentViewport content = window_content(window_width, window_height);
+    const auto content_width = static_cast<unsigned>(std::max(content.width, 0));
+    const auto content_lines = static_cast<unsigned>(std::max(content.height, 0));
+    const bool settled = c.size.note(static_cast<unsigned>(std::max(window_width, 0)), static_cast<unsigned>(std::max(window_height, 0)));
+    if (!settled || content_width != c.width || content_lines != c.lines) {
+        (void)restart_first_start_timing(chosen.internal_height);
+        if (!settled) {
+            return;
+        }
+        arm_first_start(content_width, content_lines);
+    }
+    if (!c.measures) {
+        // An output no taller than the lowest height: match display, with nothing to choose.
+        end_first_start_calibration(0u, nullptr);
+        return;
     }
     // The settings menu over the scene: its pictures are not the scene's alone, and a height set while it is open would not
     // be the one its draft holds (an apply would write the draft's back as the player's). Held, then settled again.
@@ -2877,7 +3216,7 @@ void RenderCore::end_first_start_calibration(unsigned height, const char* why, b
         return;
     }
     RenderConfig chosen = get_render_config_chosen();
-    if (chosen.internal_height != c.armed.internal_height || chosen.upscaler != c.armed.upscaler) {
+    if (!same_resolution(chosen, c.armed)) {
         std::fprintf(stderr, "[settings] first start: the player chose the resolution, nothing kept\n");
         return;
     }
@@ -2898,6 +3237,14 @@ void boot_step(const char* step) noexcept {
     std::fprintf(stderr, "[boot] renderer %s %.0f ms\n", step,
                  std::chrono::duration<double, std::milli>(now - last).count());
     last = now;
+}
+
+// A part of a boot step, on whichever thread it ran: parts may lie beside each other, so they need not add up to the step.
+void boot_part(const char* part, std::chrono::steady_clock::time_point from) noexcept {
+    static const std::chrono::steady_clock::time_point first = from;
+    const auto now = std::chrono::steady_clock::now();
+    std::fprintf(stderr, "[boot] part %s %.1f ms at %.1f\n", part, std::chrono::duration<double, std::milli>(now - from).count(),
+                 std::chrono::duration<double, std::milli>(from - first).count());
 }
 
 void note_layer_2d_lines(unsigned lines) noexcept {

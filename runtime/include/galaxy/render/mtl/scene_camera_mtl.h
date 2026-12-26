@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The wide 3D scene's camera (scene_camera.h, scene_camera.hlsl turned to MSL at build) on Metal, as
 // vk/scene_camera_vk.h for Vulkan. meter runs with no encoder open, widen and draw inside the scene pass they name.
@@ -29,6 +30,10 @@ public:
     void prepare_pipelines(std::span<const ScenePassFormat> scene_passes, std::span<const ScenePassFormat> wide_passes);
     void shutdown() noexcept;
     [[nodiscard]] bool ready() const noexcept { return ready_; }
+    // Asked before the scene goes into the wide colour: every pipeline that brings it back out is there at this sample count.
+    // Without one the scene would stay in the wide target and the picture be black behind the game's own 2D; so the camera stays
+    // off, as where it has no meter. One the device refused is not asked for again.
+    [[nodiscard]] bool can_show(Format scene_color, Format wide_color, unsigned samples);
     // Each works in the top-left `width` x `height` of its targets (the scene's drawn part: dynamic resolution's
     // rectangle, or all of them).
     // `picture` is the scene target's colour; every sample of the wide target (the pass `encoder`'s colour, of

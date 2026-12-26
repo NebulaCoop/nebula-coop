@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // A written material: runtime/src/render/materials/<name>.hlsl includes this, defines MaterialConstants (its site's
 // SiteMaterial::constants, floats in order), `void material_vertex(NativeVertex v, inout NativeVaryings o)` (its texture
-// coordinates) and `float4 material_color(NativeVaryings i)` (its colour, alpha tested by the material itself; native_ps clamps the result to 0-1). Bindings
+// coordinates) and `float4 material_color(NativeVaryings i)` (its colour, alpha tested by the material itself; native_ps keeps its light above 0 and its alpha 0-1, and leaves light over 1 to a wide target). Bindings
 // and output variants are every program's (program.hlsli); b1 holds the material in both stages. NATIVE_WIDE: the vertices
 // are corners a site's line or point became. NATIVE_PARTICLE: the corners place themselves by the presented frame's time.
+// NATIVE_BRIGHT: it adds up many lights, and itself keeps to white where the target is not wide (view_flags bit 2).
 // NATIVE_OWN_VERTEX: the includer writes its own vertex stage (particle_shapes.hlsl).
 // NATIVE_COORDS (set by the includer before this header): how many texture coordinates the material reads and its
 // varyings carry. Any number: the device's own interpolator count is the limit.
@@ -16,8 +17,6 @@
 // trample star).
 #if NATIVE_LIT
 #include "program_lit.hlsli"
-#else
-#define AMBIENT_TERM(x) (x)
 #endif
 
 #ifndef NATIVE_COORDS
@@ -89,14 +88,16 @@ float4 channel_light(uint n, uint atten, uint diffuse, float3 pos, float3 nrm) {
     return light_term(g_light_base, n, atten, diffuse, pos, nrm);
 }
 
-// fog over the colour, from its values (fog: start, end, near, far; fog_color: rgb, w the fog type): its type (fog_color.w: perspective 2-7 by the eye depth, orthographic 10-15
-// by the depth between near and far), the range start-end, its curve.
-float3 native_fog(float3 c, float4 pos, float4 fog, float4 fog_color) {
+// fog over the colour, from its values (fog: start, end, near, far; fog_color: rgb, w the fog type): its type (fog_color.w:
+// perspective 2-7 by the distance from the eye, the eye-space position's length (radial: the same at the screen's sides
+// as at its middle, as programs.rs fog_lines lays it); orthographic 10-15 by the depth between near and far as the
+// console's depth runs, near 0 to far 1, which the host's reversed depth gives as 1 - z), the range start-end, its curve.
+float3 native_fog(float3 c, float4 pos, float3 eye, float4 fog, float4 fog_color) {
     const uint type = uint(fog_color.w);
     if (type == 0u) {
         return c;
     }
-    const float ze = (type & 8u) != 0u ? lerp(fog.z, fog.w, pos.z) : pos.w;
+    const float ze = (type & 8u) != 0u ? lerp(fog.z, fog.w, 1.0 - pos.z) : length(eye);
     float f = saturate((ze - fog.x) / max(fog.y - fog.x, 1.0e-6));
     switch (type & 7u) {
     case 4u: f = 1.0 - exp2(-8.0 * f); break;
@@ -110,9 +111,12 @@ float3 native_fog(float3 c, float4 pos, float4 fog, float4 fog_color) {
 
 #define NATIVE_LIT_MEMBERS
 
+// fog_eye: the eye-space position, which a fogged material's distance is the length of (native_fog). Its coordinate is
+// the last Vulkan guarantees (TEXCOORD13, location 15: vk/shader_compile_vk.cpp semantic_location), past every written
+// material's own (6 at most), the motion's two and the visibility instance, so no material's numbering meets it.
 #define NATIVE_VARYING_MEMBERS \
     float4 pos : SV_Position; PER_SAMPLE float4 color : COLOR0; PER_SAMPLE float4 color1 : COLOR1; PER_SAMPLE float4 uv[NATIVE_COORDS] : NATIVE_UV_SEMANTIC; \
-    VARYINGS_MOTION NATIVE_LIT_MEMBERS
+    PER_SAMPLE float3 fog_eye : TEXCOORD13; VARYINGS_MOTION NATIVE_LIT_MEMBERS
 
 // What the vertex stage writes and the pixel stage reads.
 struct NativeVaryings {
@@ -285,6 +289,7 @@ NativeVaryings native_vs(NativeVertexIn input) {
     }
     NativeVaryings o = (NativeVaryings)0;
     PLACE_OUT(o, place);
+    o.fog_eye = place.eye;
     material_vertex(v, o);
 #if NATIVE_WIDE
     // A corner of a widened point or line: moved out by the draw's size in pixels. A line widens across its major axis
@@ -314,8 +319,30 @@ NativeVaryings native_vs(NativeVertexIn input) {
 #endif
 
 
-NativeOut native_ps(NativeVaryings i) {
-    // The material's colour as it is; the target rounds it once.
-    const float4 c = saturate(material_color(i));
+// The visibility buffer's word (program.hlsli NATIVE_VIS). The triangle is an input of this stage alone, never a member of
+// NativeVaryings: the vertex stage writes that structure whole and cannot write SV_PrimitiveID. Without it no pixel of a
+// code-drawn surface named its item, and the tracer, which held the surface, left the raster's own colour on it (Snow
+// Cap's snow bright green, Beach Bowl's kelp orange in the dark).
+#if NATIVE_MOTION && NATIVE_VIS
+#define NATIVE_PS_VIS , uint vis_primitive : SV_PrimitiveID
+#undef NATIVE_VIS_WORD
+#define NATIVE_VIS_WORD(i) \
+    (draw_vis_item != 0u ? uint2(draw_vis_item + i.vis_instance, vis_primitive) : uint2(0u, kNativeVisNoPrimitive))
+#else
+#define NATIVE_PS_VIS
+#endif
+
+NativeOut native_ps(NativeVaryings i NATIVE_PS_VIS) {
+    // The material's colour as it is (the target rounds it once), its light unclamped above 1 (W4): in the wide (FP16)
+    // scene of the enhanced look and of ray tracing a sea's glint, a glow's core or a flash keeps its highlight for the HDR
+    // picture and the bloom. Never below 0 (no light is negative; a NaN is 0, as saturate made it); the alpha stays 0-1, for
+    // its blend. In the original look the target is 8-bit UNORM, which clamps the output to 0-1 itself, before any blend too:
+    // its pixels are the same bits as with the old clamp. A NATIVE_BRIGHT material ends at 64.
+    const float4 m = material_color(i);
+#if NATIVE_BRIGHT
+    const float4 c = float4(min(max(m.rgb, 0.0), 64.0), saturate(m.a));
+#else
+    const float4 c = float4(max(m.rgb, 0.0), saturate(m.a));
+#endif
     PROGRAM_RETURN(c);
 }

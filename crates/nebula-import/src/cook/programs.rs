@@ -302,6 +302,42 @@ pub const COORD_KIND_PROJECTION: u8 = 3;
 pub const COORD_KIND_PLANAR: u8 = 4;
 pub const COORD_KIND_COLOR: u8 = 5;
 
+/// A test of two compares (`op` GX's and, or, xor, xnor) that is one compare of alpha: alpha is 8 bits where the GPU
+/// tests it, so trying every value finds where the test holds; a run from a step up is GEQUAL that step, a run down to one
+/// LEQUAL, every value none. None: a band, an equality, a gap, a test that never draws (the program tests).
+fn one_step(comp0: u8, op: u8, comp1: u8, refs: [u8; 2]) -> Option<(u8, f32)> {
+    let compare = |comp: u8, a: u8, r: u8| match comp {
+        0 => false,
+        1 => a < r,
+        2 => a == r,
+        3 => a <= r,
+        4 => a > r,
+        5 => a != r,
+        6 => a >= r,
+        _ => true,
+    };
+    let holds = |a: u8| {
+        let (x, y) = (compare(comp0, a, refs[0]), compare(comp1, a, refs[1]));
+        match op {
+            0 => x && y,
+            1 => x || y,
+            2 => x != y,
+            _ => x == y,
+        }
+    };
+    let first = (0..=255u8).find(|&a| holds(a))?;
+    let last = (0..=255u8).rev().find(|&a| holds(a))?;
+    if !(first..=last).all(holds) {
+        return None;
+    }
+    match (first, last) {
+        (0, 255) => Some((ALPHA_NONE, 0.0)),
+        (_, 255) => Some((ALPHA_GEQUAL, f32::from(first) / 255.0)),
+        (0, _) => Some((ALPHA_LEQUAL, f32::from(last) / 255.0)),
+        _ => None,
+    }
+}
+
 pub fn describe(source: &MaterialIr, form: Form) -> Result<Description> {
     let m = &with_pass(source, form.pass);
     let (comp0, op, comp1) = (m.alpha_comp0, m.alpha_op & 3, m.alpha_comp1);
@@ -322,7 +358,11 @@ pub fn describe(source: &MaterialIr, form: Form) -> Result<Description> {
         Some((6, r)) => (ALPHA_GEQUAL, r),
         Some((1, r)) => (ALPHA_LESS, r),
         Some((3, r)) => (ALPHA_LEQUAL, r),
-        _ => (ALPHA_PROGRAM, 0.0),
+        // Two compares that are one (the same twice, one that every alpha passes or none does): that one.
+        _ => {
+            let byte_refs = if form.pass & PASS_PLAYER_OPACITY != 0 { [0, 0] } else { [m.alpha_ref0, m.alpha_ref1] };
+            one_step(comp0, op, comp1, byte_refs).unwrap_or((ALPHA_PROGRAM, 0.0))
+        }
     };
     let stages = &m.stages[..(m.pixel_stage_count as usize).min(m.stages.len())];
     let base_slot = if form.replace != 0 {
@@ -688,13 +728,35 @@ fn constant_range(sel: u8) -> Range {
     }
 }
 
-fn fog_lines(fog_type: u8, rows: &mut Rows) -> Vec<String> {
+/// The varying a perspective fog reads its distance from: the lit forms' eye-space position, else the fog's own
+/// (`fog_eye`, written by the vertex stage when `fog_reads_eye`).
+fn fog_eye(form: Form) -> &'static str {
+    if form.lit {
+        "i.lit_eye"
+    } else {
+        "i.fog_eye"
+    }
+}
+
+/// Whether a fog type measures its distance from the eye (a perspective type, 2-7): the vertex stage hands the pixel
+/// its eye-space position.
+fn fog_reads_eye(fog_type: u8) -> bool {
+    fog_type != 0 && fog_type & 8 == 0
+}
+
+/// The fog over the stages' colour. A perspective type's distance is the eye-space position's length (radial), not its
+/// depth along the view: the same distance at every place on the screen, so a wide or ultrawide picture's sides fog as
+/// its middle does and turning the camera never moves the fog across the scenery. The fog's start and end are the
+/// game's (along the view at the middle, where both measures agree). An orthographic type (10-15) reads the depth
+/// between its near and far as the console's depth runs, near 0 to far 1: the host's depth is reversed (1 at the near
+/// plane, frame_pass.h viewport_pixels), so the console's is 1 - z.
+fn fog_lines(fog_type: u8, rows: &mut Rows, eye: &str) -> Vec<String> {
     if fog_type == 0 {
         return Vec::new();
     }
     let fog = rows.at(ROW_FOG);
     let color = rows.at(ROW_FOG_COLOR);
-    let ze = if fog_type & 8 != 0 { format!("lerp({fog}.z, {fog}.w, i.pos.z)") } else { "i.pos.w".to_string() };
+    let ze = if fog_type & 8 != 0 { format!("lerp({fog}.z, {fog}.w, 1.0 - i.pos.z)") } else { format!("length({eye})") };
     let amount = format!("fog_amount({ze}, {fog}.x, {fog}.y)");
     let curved = match fog_type & 7 {
         4 => format!("fog_exp({amount})"),
@@ -770,7 +832,7 @@ fn replace_lines(p: &mut Pixel, fog_type: u8) -> Result<()> {
     p.lines.push(format!("    if (round({tested} * 255.0) <= {ovr}.w) {{"));
     p.lines.push("        discard;".into());
     p.lines.push("    }".into());
-    let fog = fog_lines(fog_type, &mut p.rows);
+    let fog = fog_lines(fog_type, &mut p.rows, fog_eye(p.form));
     p.lines.extend(fog);
     Ok(())
 }
@@ -889,8 +951,6 @@ fn stage_lines(p: &mut Pixel, registers: &Registers) -> Result<bool> {
             let sampled = p.sample(map, &coord);
             let sampled = format!("{sampled}.{}", swizzle(&p.m.swaps[s.texture_swap as usize & 3]));
             let wrapped = if p.form.lit && p.env_coords.contains(&c) { format!("enh_env({sampled})") } else { sampled };
-            // A painted environment, through program.hlsli ENV_FETCH, which gives it back as it is.
-            let wrapped = if p.env_coords.contains(&c) { format!("ENV_FETCH({wrapped})") } else { wrapped };
             // A painted highlight sprite: not drawn under the relight in a lit form; the sun's highlight stands for it.
             let wrapped = if p.form.lit && p.sprite_coords.contains(&c) { format!("HIGHLIGHT_FETCH({wrapped})") } else { wrapped };
             p.lines.push(format!("        const float4 t = {wrapped};"));
@@ -1031,6 +1091,90 @@ fn surface_globals(p: &mut Pixel, sf: &SurfaceIr) -> String {
 }
 
 
+/// A surface shader's ray-hit form (materials.md section 3.4, layer 3): the same `surface` run at a ray's hit, in a
+/// namespace of its own (`RT_MOD_SURFACE_NS`, `rt_mod` unless the includer names another), so the tracer can include
+/// every mod material's form in one program. The includer gives, before it:
+/// - `struct RtModHit { float2 uv; float4 color; float3 normal; float3 world_position; float3 view; float time; float lod; }`:
+///   the hit's first coordinate (the tracer's vertices carry no second: uv1 is uv0), its vertex colour (1 without),
+///   its smooth normal and the way back to the ray's start (world space, unit), its place (game units), the frame's
+///   time (view_scale.y) and the ray cone's map level;
+/// - `struct RtModSurface { float3 base; float alpha; float3 normal; float roughness; float metal; float3 emission; }`:
+///   in, what the hit record says (base x the vertex colour where the record says so, not x a map; display-encoded);
+///   out, what the shader made of it;
+/// - `float4 rt_mod_place(uint place)`: the material's place on this hit's item (0 to 2 registers, -4 to 4; 3 to 6
+///   constant colours, 0 to 1), as content.model set_param leaves it;
+/// - `float4 rt_mod_map(uint slot, float2 uv, float lod)`: the material's map `slot` at `uv`, level `lod`.
+/// It calls `RT_MOD_SURFACE_NS::surface_hit(RtModHit h, inout RtModSurface o)`. A texture function samples at the
+/// cone's level; `ddx`, `ddy` and `fwidth` are 0 (a hit has no neighbours); `discard` and `clip` leave alpha 0, which the
+/// tracer reads as no surface there. Class and through stay the record's (shader.json `ray`).
+pub fn ray_hit_form(sf: &SurfaceIr) -> String {
+    use super::surface_shader::{READ_NORMAL, READ_TIME, READ_VIEW, READ_WORLD};
+    let mut out = String::from("#ifndef RT_MOD_SURFACE_NS\n#define RT_MOD_SURFACE_NS rt_mod\n#endif\nnamespace RT_MOD_SURFACE_NS {\n");
+    out.push_str("struct SurfaceIn {\n    float2 uv0;\n    float2 uv1;\n    float4 color;\n");
+    for (bit, field) in [(READ_NORMAL, "float3 normal"), (READ_WORLD, "float3 world_position"), (READ_VIEW, "float3 view"), (READ_TIME, "float time")] {
+        if sf.reads & bit != 0 {
+            let _ = writeln!(out, "    {field};");
+        }
+    }
+    out.push_str("};\nstruct Surface {\n    float3 base;\n    float alpha;\n    float3 normal;\n    float roughness;\n    float metal;\n    float3 emission;\n};\n");
+    for (name, four, _) in &sf.params {
+        let _ = writeln!(out, "static {} {name};", if *four { "float4" } else { "float" });
+    }
+    out.push_str("static float rt_mod_lod_;\nstatic bool rt_mod_cut_;\n");
+    for (name, slot) in &sf.textures {
+        let _ = writeln!(out, "float4 {name}(float2 uv) {{ return rt_mod_map({slot}u, uv, rt_mod_lod_); }}");
+        let _ = writeln!(out, "float4 {name}_level(float2 uv, float lod) {{ return rt_mod_map({slot}u, uv, lod); }}");
+    }
+    // What a pixel has and a hit does not: neighbours (ddx, ddy, fwidth: 0) and an end that drops it (no surface there).
+    out.push_str(concat!(
+        "#define ddx(v) ((v) - (v))\n#define ddy(v) ((v) - (v))\n#define ddx_coarse(v) ((v) - (v))\n#define ddy_coarse(v) ((v) - (v))\n",
+        "#define ddx_fine(v) ((v) - (v))\n#define ddy_fine(v) ((v) - (v))\n#define fwidth(v) ((v) - (v))\n",
+        "#define discard rt_mod_cut_ = true\n#define clip(v) (rt_mod_cut_ = rt_mod_cut_ || any((v) < 0))\n",
+    ));
+    let file = sf.file.replace(['"', '\\'], "_");
+    let _ = writeln!(out, "#line 1 \"{file}\"");
+    out.push_str(&sf.code);
+    if !sf.code.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("#line 1 \"program\"\n");
+    out.push_str("#undef ddx\n#undef ddy\n#undef ddx_coarse\n#undef ddy_coarse\n#undef ddx_fine\n#undef ddy_fine\n#undef fwidth\n#undef discard\n#undef clip\n");
+    out.push_str("void surface_hit(RtModHit h, inout RtModSurface o) {\n");
+    for (name, four, place) in &sf.params {
+        let _ = writeln!(out, "    {name} = rt_mod_place({place}u){};", if *four { "" } else { ".x" });
+    }
+    out.push_str("    rt_mod_lod_ = h.lod;\n    rt_mod_cut_ = false;\n");
+    out.push_str("    const float3 rt_n_ = dot(h.normal, h.normal) > 0.0 ? normalize(h.normal) : float3(0.0, 0.0, 1.0);\n");
+    out.push_str("    SurfaceIn si = (SurfaceIn)0;\n");
+    for k in 0..2 {
+        if sf.uv[k] {
+            let _ = writeln!(out, "    si.uv{k} = h.uv;");
+        }
+    }
+    out.push_str("    si.color = h.color;\n");
+    if sf.reads & READ_NORMAL != 0 {
+        out.push_str("    si.normal = rt_n_;\n");
+    }
+    if sf.reads & READ_WORLD != 0 {
+        out.push_str("    si.world_position = h.world_position;\n");
+    }
+    if sf.reads & READ_VIEW != 0 {
+        out.push_str("    si.view = dot(h.view, h.view) > 0.0 ? normalize(h.view) : rt_n_;\n");
+    }
+    if sf.reads & READ_TIME != 0 {
+        out.push_str("    si.time = h.time;\n");
+    }
+    out.push_str(concat!(
+        "    Surface s;\n    s.base = o.base;\n    s.alpha = o.alpha;\n    s.normal = rt_n_;\n    s.roughness = o.roughness;\n",
+        "    s.metal = o.metal;\n    s.emission = o.emission;\n    surface(si, s);\n",
+        "    o.base = saturate(s.base);\n    o.alpha = rt_mod_cut_ ? 0.0 : saturate(s.alpha);\n",
+        "    o.normal = dot(s.normal, s.normal) > 0.0 ? normalize(s.normal) : rt_n_;\n",
+        "    o.roughness = saturate(s.roughness);\n    o.metal = saturate(s.metal);\n    o.emission = max(s.emission, 0.0);\n",
+        "}\n}\n",
+    ));
+    out
+}
+
 /// A surface shader's call, before the material's light (it may turn the normal): its parameters from their places,
 /// the factors, SurfaceIn, Surface from the material's colour, metal, roughness and glow, `surface`, its normal.
 fn surface_head_lines(p: &mut Pixel, sf: &SurfaceIr, shade: &PbrShading) -> Vec<String> {
@@ -1084,12 +1228,12 @@ fn surface_tail_lines(p: &mut Pixel, fog_type: u8) -> bool {
     p.lines.push("    {".into());
     p.lines.push("        const float surf_metal = saturate(s.metal);".into());
     p.lines.push("        const float surf_rough = saturate(s.roughness);".into());
-    p.lines.push("        const float4 pbr_env = ENV_FETCH(pbr_reflection(prev.rgb, surf_metal, surf_rough, pbr_ao));".into());
+    p.lines.push("        const float4 pbr_env = pbr_reflection(prev.rgb, surf_metal, surf_rough, pbr_ao);".into());
     p.lines.push("        prev.rgb = pbr_finish(prev.rgb, surf_metal, surf_rough, pbr_ao, pbr_env.rgb);".into());
     p.lines.push("    }".into());
     p.lines.push("    prev.rgb += max(s.emission, 0.0);".into());
     let tested = alpha_test_lines(p, false);
-    let fog = fog_lines(fog_type, &mut p.rows);
+    let fog = fog_lines(fog_type, &mut p.rows, fog_eye(p.form));
     p.lines.extend(fog);
     tested
 }
@@ -1253,7 +1397,7 @@ fn channel_lines(m: &MaterialIr, ch: usize, names: &Channel, eye: &str, nrm: &st
         let terms: Vec<String> =
             light_list(c).iter().map(|(n, atten, diffuse)| format!("light_term({base}, {n}u, {atten}u, {diffuse}u, {eye}, {nrm}).{part}")).collect();
         let terms = if terms.is_empty() { "0.0".to_string() } else { terms.join(" + ") };
-        let level = format!("saturate((AMBIENT_TERM({amb}) * 255.0 + {terms}) / 255.0)");
+        let level = format!("saturate((({amb}) * 255.0 + {terms}) / 255.0)");
         out.push(format!("    {target}.{part} = {mat} * {level};"));
     }
 }
@@ -1274,7 +1418,7 @@ fn enhanced_channel_lines(m: &MaterialIr, ch: usize, names: &Channel, eye: &str,
         out.push(format!("        const float3 enh_mat = {mat};"));
         out.push(format!("        const float3 enh_amb = {amb};"));
         out.push("        const float3 enh_amb_lin = enh_lin(enh_amb);".into());
-        out.push("        float3 enh_acc = AMBIENT_TERM(enh_amb_lin * enh_sky(g_enh));".into());
+        out.push("        float3 enh_acc = enh_amb_lin * enh_sky(g_enh);".into());
         for (i, (n, atten, diffuse)) in light_list(c).iter().enumerate() {
             out.push(format!(
                 "        enh_add_light({base}, {n}u, {}, {diffuse}u, {}, {metal}, {eye}, enh_amb, enh_amb_lin, enh_acc);",
@@ -1337,11 +1481,11 @@ fn pbr_channel_lines(m: &MaterialIr, eye: &str, base: &str, rows: &mut Rows, out
 }
 
 /// A glTF material's light after its base colour (program_pbr.hlsli): metal and roughness by their factors and map,
-/// the occlusion, the stage's reflection through ENV_FETCH, then pbr_finish on prev.
+/// the occlusion, the stage's reflection (pbr_reflection), then pbr_finish on prev.
 fn pbr_lines(p: &mut Pixel, shade: &PbrShading) -> Vec<String> {
     let mut out = vec!["    {".to_string()];
     out.extend(pbr_factor_lines(p, shade, "        "));
-    out.push("        const float4 pbr_env = ENV_FETCH(pbr_reflection(prev.rgb, pbr_metal, pbr_rough, pbr_ao));".into());
+    out.push("        const float4 pbr_env = pbr_reflection(prev.rgb, pbr_metal, pbr_rough, pbr_ao);".into());
     out.push("        prev.rgb = pbr_finish(prev.rgb, pbr_metal, pbr_rough, pbr_ao, pbr_env.rgb);".into());
     out.push("    }".into());
     out
@@ -1478,7 +1622,7 @@ pub fn generate(source: &MaterialIr, form: Form, skinned: bool, registers: &Regi
                 "    if (enh_on()) prev.rgb = enh_finish_bare(prev.rgb);".into()
             });
         }
-        let fog = fog_lines(fog_type, &mut p.rows);
+        let fog = fog_lines(fog_type, &mut p.rows, fog_eye(p.form));
         p.lines.extend(fog);
     }
     // glTF 2.0 normalTexture: normalize((texel x 2 - 1) x (scale, scale, 1)) in the surface's tangent space (tangent,
@@ -1676,6 +1820,11 @@ pub fn generate(source: &MaterialIr, form: Form, skinned: bool, registers: &Regi
             surface_vary.push(("float3", "surf_world".into()));
         }
     }
+    // A perspective fog's distance (fog_lines): the eye-space position, the lit forms' own varying or the fog's.
+    if fog_reads_eye(fog_type) && !form.lit {
+        body.push("    o.fog_eye = p.eye;".into());
+        surface_vary.push(("float3", "fog_eye".into()));
+    }
     let read_normal = body.iter().any(|l| l.contains("v.nrm"));
     let vary = varyings(&uv_kinds, color_written, form.lit, normal_map.is_some(), &surface_vary);
     let mut vertex_in = String::from("struct VertexIn {\n    float3 pos : POSITION;\n    uint draw_matrix : BLENDINDICES;\n");
@@ -1705,8 +1854,7 @@ pub fn generate(source: &MaterialIr, form: Form, skinned: bool, registers: &Regi
     }
     vertex_in.push_str("};\n");
 
-    // A vertex stage that sums lights takes the game's ambient as it is (program_lit.hlsli's AMBIENT_TERM).
-    let mut vertex = String::from("#include \"program.hlsli\"\n#define AMBIENT_TERM(x) (x)\n");
+    let mut vertex = String::from("#include \"program.hlsli\"\n");
     vertex.push_str(&v_rows.declare(1, "MaterialVertex"));
     vertex.push_str(&vertex_in);
     vertex.push_str(&vary);
@@ -1800,15 +1948,102 @@ pub fn written_or_unknown() -> Written {
     WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(Written::unknown)
 }
 
-/// Every animation that can write a register, for the store's whole cook.
-pub fn prepare_written_files(files: &[super::PakFile], read: &mut dyn FnMut(&super::PakFile) -> Result<Vec<u8>>) -> Result<()> {
-    let mut written = Written::default();
-    walk_partition_files(files, read, &mut |name, bytes| {
-        if name.to_ascii_lowercase().ends_with(".brk") {
-            written.add(&clip::read(&bytes).with_context(|| name.to_string())?);
+/// Files read here, one after another, and worked on on every core at once (`find`), and what each holds taken here again
+/// (`take`), in the files' own order whichever was ready first. `tell` hears the share done after each file, and the same
+/// share again while none is ready; false ends it.
+/// A file that does not read or whose work fails ends it at its turn, with every file before it taken.
+fn each_in_order<F: Send>(
+    order: &[&super::PakFile],
+    read: &mut dyn FnMut(&super::PakFile) -> Result<Vec<u8>>,
+    find: &(dyn Fn(&super::PakFile, Vec<u8>) -> Result<F> + Sync),
+    take: &mut dyn FnMut(F),
+    tell: &mut dyn FnMut(f64) -> bool,
+) -> Result<()> {
+    // What is read and not yet taken stays within this, the file whose turn it is always let in.
+    const IN_FLIGHT_BYTES: u64 = 32 << 20;
+    let whole: u64 = order.iter().map(|f| f.length).sum();
+    let find_job = |(index, file, bytes): (usize, &super::PakFile, Result<Vec<u8>>)| {
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bytes.and_then(|b| find(file, b))))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("{} could not be read", file.path)));
+        (index, found)
+    };
+    let mut done = 0u64;
+    let mut count = |more: u64| -> Result<()> {
+        done += more;
+        anyhow::ensure!(tell(done as f64 / whole.max(1) as f64), "the import was cancelled");
+        Ok(())
+    };
+    super::workers::run(find_job, |jobs, worked| {
+        let mut ready = std::collections::BTreeMap::new();
+        let (mut next_read, mut in_flight) = (0usize, 0u64);
+        // The first to be dropped, however this ends: the workers stop before what is ready is given up.
+        let jobs = jobs;
+        for (next_take, taken) in order.iter().enumerate() {
+            while next_read < order.len() && (next_read == next_take || in_flight < IN_FLIGHT_BYTES) {
+                in_flight += order[next_read].length;
+                let bytes = read(order[next_read]);
+                jobs.give((next_read, order[next_read], bytes))?;
+                next_read += 1;
+            }
+            let found = loop {
+                if let Some(found) = ready.remove(&next_take) {
+                    break found;
+                }
+                let (index, found) = super::workers::next(worked, &mut || count(0))?;
+                ready.insert(index, found);
+                // Told as each is read, in whatever order: one slow file does not hold the bar.
+                count(order[index].length)?;
+            };
+            take(found?);
+            in_flight -= taken.length;
         }
         Ok(())
-    })?;
+    })
+}
+
+/// Every animation that can write a register, for the store's whole cook.
+///
+/// A model's textures are encoded as it is read, most of the time this takes, so the files are worked on side by side
+/// (each_in_order); what they hold is taken in the disc's order, so the store is the same, byte for byte, as one whose files
+/// were walked one at a time.
+pub fn prepare_written_files(
+    files: &[super::PakFile],
+    read: &mut dyn FnMut(&super::PakFile) -> Result<Vec<u8>>,
+    tell: &mut dyn FnMut(f64) -> bool,
+) -> Result<()> {
+    enum Found {
+        Writes(String, clip::ClipIr),
+        Moves(String, clip::ClipIr),
+        Model(String, Box<super::model_ir::ModelIr>),
+    }
+    let find = |file: &super::PakFile, bytes: Vec<u8>| -> Result<Vec<Found>> {
+        let mut found = Vec::new();
+        walk_file(&format!("/{}", file.path), bytes, &mut |name, bytes| {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".brk") {
+                found.push(Found::Writes(name.to_string(), clip::read(&bytes).with_context(|| name.to_string())?));
+            } else if lower.ends_with(".btk") || lower.ends_with(".btp") {
+                found.push(Found::Moves(name.to_string(), clip::read(&bytes).with_context(|| name.to_string())?));
+            } else if super::native_data::is_model_file(&bytes) {
+                found.extend(super::hit_record::twins_read(&bytes).map(|ir| Found::Model(name.to_string(), Box::new(ir))));
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    };
+    let mut written = Written::default();
+    // Every model read once before the cook (hit_record.rs TWINS: the near and far twins, the bloom twins).
+    super::hit_record::twins_begin();
+    let mut take = |found: Vec<Found>| {
+        for one in found {
+            match one {
+                Found::Writes(name, clip) => written.add(&name, &clip),
+                Found::Moves(name, clip) => written.add_moves(&name, &clip),
+                Found::Model(name, ir) => super::hit_record::twins_put(&name, &ir),
+            }
+        }
+    };
+    each_in_order(&walked_files(files), read, &find, &mut take, tell)?;
     *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(written);
     Ok(())
 }
@@ -2045,19 +2280,81 @@ fn track_range(c: &ClipIr, t: &Track) -> Range {
     Range(r.0 - 1.0, r.1 + 1.0)
 }
 
+/// A file's archive, as clips and the models they move share it: the path up to its `.arc`, else its folder.
+fn archive_of(file: &str) -> String {
+    let file = file.trim_start_matches('/').to_ascii_lowercase();
+    let end = file.find(".arc").map(|at| at + 4).or_else(|| file.rfind('/')).unwrap_or(0);
+    file[..end].to_string()
+}
+
+/// An archive's own name, which is its model's.
+fn archive_stem(file: &str) -> String {
+    let archive = archive_of(file);
+    let name = archive.rsplit('/').next().unwrap_or(&archive);
+    name.strip_suffix(".arc").unwrap_or(name).to_string()
+}
+
+/// A track's value at its first or its last key.
+fn track_end(c: &ClipIr, t: &Track, last: bool) -> f32 {
+    let (stride, value) = (usize::from(t.stride), usize::from(t.stride >= 3));
+    let key = if last { (t.count as usize).saturating_sub(1) } else { 0 };
+    match t.count {
+        0 => 0.0,
+        1 => c.values[t.at as usize],
+        _ => c.values[t.at as usize + key * if stride < 3 { 1 } else { stride } + value],
+    }
+}
+
 /// What register animations can write, by material name: every animation of the game, because an actor can play another
 /// archive's. Colour and alpha of registers 0 to 2.
 #[derive(Default, Clone)]
-pub struct Written(HashMap<Vec<u8>, [[Option<Range>; 2]; 3]>, bool);
+pub struct Written(HashMap<Vec<u8>, [[Option<Range>; 2]; 3]>, bool, HashMap<(String, Vec<u8>), super::pbr_pack::finished::Moves>, HashMap<(String, Vec<u8>), TurnedOn>,
+    HashMap<(String, Vec<u8>), std::collections::BTreeSet<(u8, u32)>>);
+
+/// What the clip that turns a part of the Observatory on (REVIVAL) gives one of its materials: registers C0 to C2 and
+/// constants K0 to K3 at its first frame and its last, in steps of 1/255; None where it leaves one alone.
+type TurnedOn = [Option<[[f32; 4]; 2]>; 7];
+
+/// The clip a part of the Observatory comes on with; the game holds it at its first frame until the player has the star.
+const REVIVAL: &str = "revival.brk";
 
 impl Written {
     /// For materials cooked apart from the game's whole set (a mod's): any animation may write any register.
     pub fn unknown() -> Written {
-        Written(HashMap::new(), true)
+        Written(HashMap::new(), true, HashMap::new(), HashMap::new(), HashMap::new())
     }
-    pub fn add(&mut self, c: &ClipIr) {
+    /// What the texture matrix and pattern clips of an archive move, by material: `file` any file of the archive.
+    pub fn add_moves(&mut self, file: &str, c: &ClipIr) {
+        for (e, t) in c.targets.iter().enumerate() {
+            if let (clip::KIND_PATTERN, Some(track)) = (c.kind, c.tracks.get(e)) {
+                let named = c.indices.iter().skip(track.at as usize).take(track.count as usize);
+                self.4.entry((archive_stem(file), t.name.clone())).or_default().extend(named.map(|&n| (t.slot, n)));
+            }
+            let of = self.2.entry((archive_of(file), t.name.clone())).or_default();
+            let bit = 1u16.checked_shl(u32::from(t.slot)).unwrap_or(0);
+            match c.kind {
+                clip::KIND_TEXTURE_MATRICES => of.matrices |= bit,
+                clip::KIND_PATTERN => of.maps |= bit,
+                _ => {}
+            }
+        }
+    }
+    pub fn moves(&self, file: &str, material: &str) -> super::pbr_pack::finished::Moves {
+        self.2.get(&(archive_of(file), material.as_bytes().to_vec())).copied().unwrap_or_default()
+    }
+    pub fn add(&mut self, file: &str, c: &ClipIr) {
         if c.kind != KIND_REGISTERS {
             return;
+        }
+        if file.to_ascii_lowercase().ends_with(REVIVAL) {
+            for (e, target) in c.targets.iter().enumerate() {
+                let slot = usize::from(target.slot) + if e < c.first_count as usize { 0 } else { 3 };
+                if (e < c.first_count as usize && target.slot >= 3) || slot >= 7 {
+                    continue;
+                }
+                let ends = [false, true].map(|last| [0, 1, 2, 3].map(|k| track_end(c, &c.tracks[e * 4 + k], last)));
+                self.3.entry((archive_stem(file), target.name.clone())).or_default()[slot] = Some(ends);
+            }
         }
         for e in 0..c.first_count as usize {
             let target = &c.targets[e];
@@ -2073,6 +2370,47 @@ impl Written {
                 *at = Some(at.map_or(r, |o| o.hull(r)));
             }
         }
+    }
+    /// The model as the player has it for the rest of the game: a paint its file holds turned off, every colour the clip
+    /// raises standing where the clip begins (the Observatory's centre at no star: constant 0), at the clip's end. What
+    /// the tracer reads of a surface is cooked from it, its colour and its program's own values alike, so that the game's
+    /// lit values change nothing and its dark ones darken. Cooked dark, the lit ones were eight times the colour: lime.
+    pub fn turned_on<'a>(&self, model: &str, ir: &'a ModelIr) -> std::borrow::Cow<'a, ModelIr> {
+        const NEAR: f32 = 8.0; // steps of 1/255 a value may stand off the clip's first frame
+        const RISE: f32 = 40.0; // and has to rise by, to be one the clip turns on
+        let most = |c: &[f32; 4]| c[0].max(c[1]).max(c[2]);
+        let mut out = std::borrow::Cow::Borrowed(ir);
+        for (i, m) in ir.materials.iter().enumerate() {
+            let Some(row) = self.3.get(&(model.to_ascii_lowercase(), m.name.as_bytes().to_vec())) else { continue };
+            let held = |n: usize| if n < 3 { m.registers[n].map(f32::from) } else { m.constants[n - 3].map(f32::from) };
+            let raised: Vec<(usize, [f32; 4], [f32; 4])> =
+                (0..7).filter_map(|n| row[n].map(|[first, last]| (n, first, last))).filter(|(_, first, last)| most(last) >= most(first) + RISE).collect();
+            let off = |(n, first, _): &(usize, [f32; 4], [f32; 4])| (0..3).all(|k| (held(*n)[k] - first[k]).abs() <= NEAR);
+            if raised.is_empty() || !raised.iter().all(off) {
+                continue; // nothing is raised, or its file has it on
+            }
+            let m = &mut out.to_mut().materials[i];
+            for (n, _, last) in raised {
+                for k in 0..4 {
+                    let v = last[k].round();
+                    if n < 3 { m.registers[n][k] = v.clamp(-1024.0, 1023.0) as i16 } else { m.constants[n - 3][k] = v.clamp(0.0, 255.0) as u8 }
+                }
+            }
+        }
+        out
+    }
+    /// `m`, a material of `model`, with each other picture its pattern clips give one of its maps (`textures` in the model).
+    pub fn swapped(&self, model: &str, m: &MaterialIr, textures: usize) -> Vec<MaterialIr> {
+        let Some(named) = self.4.get(&(model.to_ascii_lowercase(), m.name.as_bytes().to_vec())) else { return Vec::new() };
+        let mut out = Vec::new();
+        for &(slot, n) in named {
+            if (n as usize) < textures && m.textures.get(usize::from(slot)).is_some_and(|own| *own != n) {
+                let mut other = m.clone();
+                other.textures[usize::from(slot)] = n;
+                out.push(other);
+            }
+        }
+        out
     }
     pub fn registers(&self, m: &MaterialIr) -> Registers {
         let mut out = Registers::of(m);
@@ -2095,30 +2433,38 @@ impl Written {
 
 fn walk_partition_files(files: &[super::PakFile], read: &mut dyn FnMut(&super::PakFile) -> Result<Vec<u8>>,
     visit: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
-    fn walk(name: &str, bytes: Vec<u8>, visit: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
-        let mut bytes = bytes;
-        if archive::is_compressed(&bytes) {
-            bytes = archive::expand(&bytes)?;
-        }
-        if archive::is_archive(&bytes) {
-            for member in archive::members(&bytes)? {
-                let file = member.path.rsplit('/').next().unwrap_or(&member.path);
-                walk(&format!("{name}/{file}"), member.bytes, visit)?;
-            }
-            return Ok(());
-        }
-        visit(name, bytes)
-    }
-    let mut order: Vec<_> = files.iter().collect();
-    order.sort_by_key(|f| f.offset);
-    for file in order {
-        let lower = file.path.to_ascii_lowercase();
-        if !(lower.ends_with(".arc") || lower.ends_with(".szs") || lower.ends_with(".bdl") || lower.ends_with(".bmd") || lower.ends_with(".brk")) {
-            continue;
-        }
-        walk(&format!("/{}", file.path), read(file)?, visit)?;
+    for file in walked_files(files) {
+        walk_file(&format!("/{}", file.path), read(file)?, visit)?;
     }
     Ok(())
+}
+
+/// The partition's files that can hold a model or an animation, in disc order, so a reader of the source reads forwards.
+fn walked_files(files: &[super::PakFile]) -> Vec<&super::PakFile> {
+    let mut order: Vec<_> = files
+        .iter()
+        .filter(|file| {
+            let lower = file.path.to_ascii_lowercase();
+            [".arc", ".szs", ".bdl", ".bmd", ".brk"].iter().any(|ending| lower.ends_with(ending))
+        })
+        .collect();
+    order.sort_by_key(|f| f.offset);
+    order
+}
+
+/// One file given to `visit`, expanded; an archive's members each by itself, archives inside it too.
+fn walk_file(name: &str, mut bytes: Vec<u8>, visit: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
+    if archive::is_compressed(&bytes) {
+        bytes = archive::expand(&bytes)?;
+    }
+    if archive::is_archive(&bytes) {
+        for member in archive::members(&bytes)? {
+            let file = member.path.rsplit('/').next().unwrap_or(&member.path);
+            walk_file(&format!("{name}/{file}"), member.bytes, visit)?;
+        }
+        return Ok(());
+    }
+    visit(name, bytes)
 }
 
 /// Every model, archive member and animation of a disc's game partition, as the cook meets them. `input` is what
@@ -2155,7 +2501,7 @@ pub fn write_set(input: &Path, output: &Path) -> Result<()> {
     let mut written = Written::default();
     walk_files(input, &mut |name, bytes| {
         if name.to_ascii_lowercase().ends_with(".brk") {
-            written.add(&clip::read(&bytes).with_context(|| name.to_string())?);
+            written.add(name, &clip::read(&bytes).with_context(|| name.to_string())?);
         }
         Ok(())
     })?;
@@ -2234,12 +2580,144 @@ mod fold_tests {
 mod tests {
     use super::*;
 
+    /// The Observatory's centre (astrobasecentera's pink and white): its file holds the colour turned off, its archive's
+    /// revival clip raises it. The tracer's record and program are cooked from the clip's end; a file that holds it lit, a
+    /// clip of another name or of another model's archive changes nothing.
+    #[test]
+    fn a_part_that_comes_on_is_cooked_lit() {
+        let clip = |constant: u8, last: f32| ClipIr {
+            kind: KIND_REGISTERS,
+            frames: 119,
+            second_count: 1,
+            tracks: (0..4u32).map(|k| Track { count: 2, stride: 3, integer_keys: false, at: k * 6 }).collect(),
+            targets: vec![clip::Target { name: b"pink".to_vec(), material: 0, slot: constant, center: [0.0; 3] }],
+            values: (0..4).flat_map(|k| if k < 3 { [0.0, 0.0, 0.0, 119.0, last, 0.0] } else { [0.0, 255.0, 0.0, 119.0, 255.0, 0.0] }).collect(),
+            ..ClipIr::default()
+        };
+        let model = |constant: u8| {
+            let pink = MaterialIr { name: "pink".into(), constants: [[constant, constant, constant, 255], [255; 4], [255; 4], [255; 4]], ..MaterialIr::default() };
+            ModelIr { materials: vec![pink, MaterialIr { name: "other".into(), ..MaterialIr::default() }], ..ModelIr::default() }
+        };
+        let mut written = Written::default();
+        written.add("/ObjectData/Center.arc/Revival.brk", &clip(0, 127.0));
+        written.add("/ObjectData/Lamp.arc/Active.brk", &clip(0, 200.0));
+        let shown = |name: &str, file: u8| written.turned_on(name, &model(file)).materials.iter().map(|m| m.constants[0]).collect::<Vec<_>>();
+        assert_eq!(shown("center", 0), [[127, 127, 127, 255], [0; 4]], "off in its file: as the clip leaves it");
+        assert_eq!(shown("center", 126)[0], [126, 126, 126, 255], "lit in its file: the file's own");
+        assert_eq!(shown("lamp", 0)[0], [0, 0, 0, 255], "a lamp that comes on now and then stays as its file has it");
+        assert_eq!(shown("centertop", 0)[0], [0, 0, 0, 255], "another model");
+        assert!(matches!(written.turned_on("center", &model(126)), std::borrow::Cow::Borrowed(_)), "no copy where nothing changes");
+    }
+
+    #[test]
+    fn files_worked_on_side_by_side_are_taken_in_the_discs_order() {
+        use super::super::PakFile;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        // 120 files, the first of each ten the slowest to work on: whatever is ready first, the disc's order is kept.
+        let files: Vec<PakFile> = (0..120).map(|n| PakFile { node: n, path: format!("f{n}.arc"), offset: 0, length: if n == 60 { 200 << 20 } else { 3 << 20 } }).collect();
+        let order: Vec<&PakFile> = files.iter().collect();
+        let (read_bytes, taken_bytes, at_once, most) = (AtomicU64::new(0), AtomicU64::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = |file: &PakFile, bytes: Vec<u8>| -> Result<usize> {
+            most.fetch_max(at_once.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(if file.node % 10 == 0 { 12 } else { 1 }));
+            at_once.fetch_sub(1, Ordering::SeqCst);
+            anyhow::ensure!(bytes == file.node.to_le_bytes(), "another file's bytes");
+            Ok(file.node)
+        };
+        let mut read = |file: &PakFile| {
+            // What is read and not yet taken is within 32 MB when another file is read, or it is that file's turn.
+            let ahead = read_bytes.fetch_add(file.length, Ordering::SeqCst) - taken_bytes.load(Ordering::SeqCst);
+            anyhow::ensure!(ahead < 32 << 20, "{ahead} bytes wait to be taken");
+            Ok(file.node.to_le_bytes().to_vec())
+        };
+        let (mut got, mut shares) = (Vec::new(), Vec::new());
+        each_in_order(&order, &mut read, &work, &mut |n| { got.push(n); taken_bytes.fetch_add(files[n].length, Ordering::SeqCst); }, &mut |s| { shares.push(s); true }).unwrap();
+        assert_eq!(got, (0..120).collect::<Vec<_>>());
+        shares.dedup();  // the same share again while no file is ready
+        assert!(shares.len() == 120 && shares.windows(2).all(|w| w[0] < w[1]) && shares[119] == 1.0);
+        assert!(most.load(Ordering::SeqCst) > 1 || std::thread::available_parallelism().map_or(1, |n| n.get()) == 1, "one file at a time");
+
+        // A file that does not read, one whose work fails and one whose work panics: each ends it at its turn, in its words.
+        let said = |reads: usize, fails: usize, panics: usize, stop: usize| {
+            let mut got = Vec::new();
+            let error = each_in_order(&order, &mut |f| if f.node == reads { bail!("no bytes") } else { Ok(Vec::new()) },
+                &|f, _| if f.node == fails { bail!("not a file of the game") } else if f.node == panics { std::panic::resume_unwind(Box::new(())) } else { Ok(f.node) },
+                &mut |n| got.push(n), &mut |s| s < stop as f64 / 120.0).unwrap_err();
+            (got.len(), error.to_string())
+        };
+        assert_eq!(said(30, 200, 200, 999), (30, "no bytes".to_string()));
+        assert_eq!(said(200, 30, 20, 999), (20, "f20.arc could not be read".to_string()));
+        assert_eq!(said(40, 30, 200, 999), (30, "not a file of the game".to_string()));
+        let (taken, why) = said(200, 200, 200, 10);
+        assert!(taken < 120 && why == "the import was cancelled", "{taken} {why}");
+    }
+
+    /// A cancel is heard while every file given out is still worked on, not only when one of them is done.
+    #[test]
+    fn a_cancel_is_heard_while_a_file_is_worked_on() {
+        use super::super::PakFile;
+        use std::sync::{Condvar, Mutex};
+        let files: Vec<PakFile> = (0..3).map(|n| PakFile { node: n, path: format!("f{n}.arc"), offset: 0, length: 4 }).collect();
+        let (cancelled, heard) = (Mutex::new(false), Condvar::new());
+        // Each file takes until the cancel is heard; 20 s without it and the file ends by itself.
+        let work = |_: &PakFile, _: Vec<u8>| -> Result<()> {
+            drop(heard.wait_timeout_while(cancelled.lock().unwrap(), std::time::Duration::from_secs(20), |c| !*c).unwrap());
+            Ok(())
+        };
+        let mut shares = Vec::new();
+        let error = each_in_order(&files.iter().collect::<Vec<_>>(), &mut |_| Ok(vec![0; 4]), &work, &mut |_| {}, &mut |share| {
+            shares.push(share);
+            *cancelled.lock().unwrap() = true;
+            heard.notify_all();
+            false
+        })
+        .unwrap_err();
+        assert_eq!((error.to_string().as_str(), shares), ("the import was cancelled", vec![0.0]), "asked with nothing done yet");
+    }
+
     #[test]
     fn the_opacity_pass_gives_a_material_of_no_stage_a_stage_of_its_own() {
         // P-310: a material with no stage under the player's opacity pass read one stage past its list.
         let m = with_pass(&MaterialIr::default(), PASS_PLAYER_OPACITY);
         assert_eq!((m.pixel_stage_count, m.stages.len()), (1, 1));
         assert_eq!((m.stages[0].map, m.stages[0].color_in), (0, [8, 15, 15, 15]));
+    }
+
+    /// A material of one textured stage under `fog_kind` (model_ir FogIr: 2-7 perspective, 10-15 orthographic).
+    fn fogged(fog_kind: u8) -> MaterialIr {
+        let mut m = with_pass(&MaterialIr::default(), PASS_PLAYER_OPACITY);
+        m.coords.push(Default::default());
+        m.fog.kind = fog_kind;
+        m
+    }
+
+    /// Perspective fog is radial: the pixel's distance is the length of its eye-space position, which the vertex stage
+    /// hands on (the lit forms' lit_eye, else the fog's own fog_eye), never the depth along the view (SV_Position's w),
+    /// which thins the fog at a wide picture's sides. Orthographic fog reads the console's depth, 1 - the host's
+    /// reversed z. A material without fog carries no fog varying.
+    #[test]
+    fn fog_is_radial_and_orthographic_fog_reads_the_consoles_depth() {
+        let registers = layout_registers();
+        for kind in [2u8, 4, 5, 6, 7] {
+            let t = generate(&fogged(kind), Form::default(), false, &registers).unwrap();
+            assert!(t.pixel.contains("fog_amount(length(i.fog_eye), "), "type {kind}: {}", t.pixel);
+            assert!(!t.pixel.contains("i.pos.w"), "type {kind}: no depth along the view");
+            assert!(t.vertex.contains("o.fog_eye = p.eye;"), "type {kind}: {}", t.vertex);
+            assert!(t.pixel.contains("float3 fog_eye : TEXCOORD") && t.vertex.contains("float3 fog_eye : TEXCOORD"));
+            let lit = generate(&fogged(kind), Form { lit: true, ..Form::default() }, false, &registers).unwrap();
+            assert!(lit.pixel.contains("fog_amount(length(i.lit_eye), "), "lit type {kind}: {}", lit.pixel);
+            assert!(!lit.pixel.contains("fog_eye") && !lit.vertex.contains("fog_eye"), "a lit form has its eye already");
+        }
+        for kind in [10u8, 12, 15] {
+            let t = generate(&fogged(kind), Form::default(), false, &registers).unwrap();
+            assert!(t.pixel.contains(", 1.0 - i.pos.z), "), "type {kind}: {}", t.pixel);
+            assert!(!t.pixel.contains("fog_eye") && !t.vertex.contains("fog_eye"), "type {kind}: no eye varying");
+        }
+        let plain = generate(&fogged(0), Form::default(), false, &registers).unwrap();
+        assert!(!plain.pixel.contains("fog") && !plain.vertex.contains("fog_eye"), "{}", plain.pixel);
+        // The player's light list's linear fog over a material cooked without any is radial too.
+        let linear = generate(&fogged(0), Form { fog_linear: true, ..Form::default() }, false, &registers).unwrap();
+        assert!(linear.pixel.contains("fog_amount(length(i.fog_eye), "), "{}", linear.pixel);
     }
 
     fn tested(alpha_comp0: u8, alpha_op: u8, alpha_comp1: u8, alpha_ref0: u8, alpha_ref1: u8) -> MaterialIr {
@@ -2329,6 +2807,19 @@ mod tests {
         // Untested: both always, or "or" with an always.
         assert_eq!(describe(&tested(7, 0, 7, 0, 0), Form::default()).unwrap().alpha_mode, ALPHA_NONE);
         assert_eq!(describe(&tested(4, 1, 7, 10, 0), Form::default()).unwrap().alpha_mode, ALPHA_NONE);
+        // Two compares that are one: the same twice; one every alpha passes; the looser of two "or"; one of a pair
+        // under its other's bound.
+        let one = |m: &MaterialIr| {
+            let d = describe(m, Form::default()).unwrap();
+            (d.alpha_mode, d.alpha_cutoff)
+        };
+        assert_eq!(one(&tested(6, 0, 6, 128, 128)), (ALPHA_GEQUAL, 128.0 / 255.0));
+        assert_eq!(one(&tested(4, 0, 3, 0, 255)), (ALPHA_GEQUAL, 1.0 / 255.0));
+        assert_eq!(one(&tested(6, 1, 6, 128, 200)), (ALPHA_GEQUAL, 128.0 / 255.0));
+        assert_eq!(one(&tested(3, 0, 1, 100, 255)), (ALPHA_LEQUAL, 100.0 / 255.0));
+        assert_eq!(one(&tested(6, 0, 3, 0, 255)), (ALPHA_NONE, 0.0));
+        // A difference of two (xor) that is a band stays the program's.
+        assert_eq!(one(&tested(6, 2, 6, 10, 200)).0, ALPHA_PROGRAM);
     }
 
     #[test]

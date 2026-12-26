@@ -7,6 +7,9 @@
 #include "Game/Map/RaceManager.hpp"
 #include "Game/Map/ScenarioSelectStar.hpp"
 #include "Game/Screen/BackButton.hpp"
+#include "Game/Screen/LayoutManager.hpp"
+#include "Game/Screen/MenuFocusSearch.hpp"
+#include "Game/Screen/NebulaMenuFocus.hpp"
 #include "Game/System/GalaxyStatusAccessor.hpp"
 #include "Game/System/GameDataConst.hpp"
 #include "Game/Util/EffectUtil.hpp"
@@ -40,8 +43,9 @@ namespace {
     const f32 cSelectedEffectSpeedMin = 9.0f;
     const f32 cSelectedEffectSpeedMax = 15.0f;
     const s32 cSelectedEndAnimStartStep = NebulaFrameClock::stepsOfSeconds(1);
-    const s32 cSelectedFadeOutStartStep = NebulaFrameClock::stepsOfSeconds(3);
+    // The flight ends in white as soon as the galaxy is loaded, 1.2 s after the star was chosen at the earliest.
     const s32 cSelectedFadeOutFrame = 30;
+    const s32 cSelectedFadeOutLeastStep = NebulaFrameClock::stepsOfMilliseconds(1200) - cDecideFrame - cSelectedFadeOutFrame;
     const s32 cSelectedFadeInFrame = 180;
     const s32 cCancelFadeOutFrame = 90;
     const f32 cSkyScale = 10.0f;
@@ -136,7 +140,7 @@ void ScenarioSelectLayout::init(const TableIter& /*rIter*/) {
     mCoopPlayers = new NebulaSelectPlayers(false);
     mCoopPlayers->initWithoutIter();
 
-    if (!NebulaRegion::isEurope()) {
+    if (!NebulaRegion::hasEuropesChanges()) {
         MR::hidePaneRecursive(this, "CometAppear");
     }
 
@@ -225,12 +229,13 @@ void ScenarioSelectLayout::appear() {
     mScenarioSky->appear();
     MultiScene::startBtk(mScenarioSky, "ScenarioSelectSky");
 
-    if (NebulaRegion::isEurope()) {
+    if (NebulaRegion::hasEuropesChanges()) {
         MR::hidePaneRecursive(this, "CometAppear");
     }
 
     mSelectedScenarioNo = -1;
     mIsDecided = false;
+    mFadeOutStep = -1;
 
     setNerve(GET_NERVE(ScenarioSelectLayout, ScenarioSelectLayoutNrvAppearStar));
 }
@@ -295,7 +300,7 @@ s32 ScenarioSelectLayout::getSelectedScenarioNo() const {
 
 bool ScenarioSelectLayout::isReadyToDisappear() const {
     if (isNerve(GET_NERVE(ScenarioSelectLayout, ScenarioSelectLayoutNrvAfterScenarioSelected))) {
-        return MR::isGreaterStep(this, NebulaFrameClock::stepsOfMilliseconds(3500));
+        return mFadeOutStep >= 0 && MR::isGreaterStep(this, mFadeOutStep + ::cSelectedFadeOutFrame);
     }
 
     return false;
@@ -349,10 +354,14 @@ void ScenarioSelectLayout::updateSelectedScenario() {
     ScenarioSelectStar* star;
 
     if (isNerve(GET_NERVE(ScenarioSelectLayout, ScenarioSelectLayoutNrvWaitScenarioSelect))) {
+        // While the D-pad or stick moves the highlight, it alone says which star is pointed.
+        const bool isFocusMoved = NebulaMenuFocus::isActive();
+
         for (s32 i = 0; i < 7; i++) {
             star = mStar[i];
 
-            if (!star->mIsDead && MR::isStarPointerPointingTarget(this, ::cStarPaneName[i], 0, true, "弱")) {
+            if (!star->mIsDead && (isFocusMoved ? NebulaMenuFocus::isTargetFocused(star) :
+                                                  MR::isStarPointerPointingTarget(this, ::cStarPaneName[i], 0, true, "弱"))) {
                 mSelectedScenarioNo = star->mScenarioNo;
                 return;
             }
@@ -433,7 +442,8 @@ bool ScenarioSelectLayout::trySelect() {
             return true;
         }
 
-        if (!MR::isStarPointerInScreen(PLAYER_1)) {
+        // The pointer away and nothing highlighted: the first star not yet held. A highlight on Back chooses no star.
+        if (!MR::isStarPointerInScreen(PLAYER_1) && !NebulaMenuFocus::isActive()) {
             for (s32 i = 0; i < 7; i++) {
                 if (mStar[i]->mIsDead) {
                     continue;
@@ -469,8 +479,10 @@ ScenarioSelectStar* ScenarioSelectLayout::getSelectedStar() const {
     return nullptr;
 }
 
+// The inverse of the picture's projection (ScenarioSelectScene::setupCameraMtx): its drawn field of view, which a picture
+// narrower than 16:9 widens, so the place drawn there is under the screen position on every shape.
 void ScenarioSelectLayout::calcWorldPositionFromScreenPos(Vec3f* pWorldPos, const Vec2f& rScreenPos, f32 depth) const {
-    f32 fovy = mCameraContext->getFovy() * (PI / 180.0f);
+    f32 fovy = mCameraContext->getRenderFovy() * (PI / 180.0f);
     f32 height = static_cast< s32 >(NebulaFrameClock::cScreenLines);
     f32 focalLength = (height * 0.5f) / MR::tan(fovy * 0.5f);
     f32 distance;
@@ -626,18 +638,64 @@ void ScenarioSelectLayout::tryChangePage() {
     const s32 pages = (mListNum + 5) / 6;
     // A pointer: pressing with it at either side of the screen, on no star.
     const f32 pointerX = MR::isStarPointerInScreen(0) && MR::testPointerMenuPadDecideTrigger() && mSelectedScenarioNo <= 0 ? MR::getStarPointerScreenPosition(0)->x : MR::getScreenWidth() * 0.5f;
-    const bool left = MR::isHeldLeft(0) || MR::isMoveStickPressedLeft(0) || pointerX < MR::getScreenWidth() * 0.15f;
-    const bool right = MR::isHeldRight(0) || MR::isMoveStickPressedRight(0) || pointerX > MR::getScreenWidth() * 0.85f;
+    // The D-pad and stick: past the page's last star that way, where the highlight was before this press moved it.
+    const NebulaMenuFocus::Direction press = NebulaMenuFocus::getPress();
+    const f32 way = press == NebulaMenuFocus::Direction_Right ? 1.0f : press == NebulaMenuFocus::Direction_Left ? -1.0f : 0.0f;
+    bool isPastEdge = false;
+    if (way != 0.0f && mFocusStar >= 0 && !mStar[mFocusStar]->mIsDead) {
+        Vec2f places[7];
+        s32 star[7];
+        s32 from = 0;
+        const s32 count = getStarPlaces(places, star);
+        for (s32 i = 0; i < count; i++) {
+            from = star[i] == mFocusStar ? i : from;
+        }
+        isPastEdge = MenuFocusSearch::isEdge(places, count, from, way, 0.0f);
+    }
+    const bool left = (isPastEdge && way < 0.0f) || pointerX < MR::getScreenWidth() * 0.15f;
+    const bool right = (isPastEdge && way > 0.0f) || pointerX > MR::getScreenWidth() * 0.85f;
     if (!left && !right) {
-        mPageKeyHeld = false;
         return;
     }
-    if (mPageKeyHeld) {
-        return;
-    }
-    mPageKeyHeld = true;
     MR::startSystemSE("SE_SY_GALAMAP_CURSOR_ON");
     appearPage((mListPage + (right ? 1 : pages - 1)) % pages);
+    if (isPastEdge) {
+        // On through the next page from its near side.
+        Vec2f places[7];
+        s32 star[7];
+        const s32 count = getStarPlaces(places, star);
+        const s32 first = MenuFocusSearch::start(places, count, -way, 0.0f);
+        if (first >= 0) {
+            NebulaMenuFocus::setTargetFocus(mStar[star[first]]);
+        }
+    }
+}
+
+// The stars on the screen: where each is, and which of the seven it is.
+s32 ScenarioSelectLayout::getStarPlaces(Vec2f* pPlaces, s32* pStar) const {
+    s32 count = 0;
+    for (s32 i = 0; i < 7; i++) {
+        if (!mStar[i]->mIsDead) {
+            MR::copyPaneTrans(&pPlaces[count], this, ::cStarPaneName[i]);
+            // Screen positions go down; the search's y goes up.
+            pPlaces[count].y = -pPlaces[count].y;
+            pStar[count++] = i;
+        }
+    }
+    return count;
+}
+
+// The D-pad and stick move between the stars (and Back, which offers itself).
+void ScenarioSelectLayout::offerStarsToMenuFocus() {
+    mFocusStar = -1;
+    for (s32 i = 0; i < 7; i++) {
+        if (!mStar[i]->mIsDead) {
+            NebulaMenuFocus::offerPane(mStar[i], getLayoutManager()->findPaneByName(::cStarPaneName[i]));
+            if (NebulaMenuFocus::isTargetFocused(mStar[i])) {
+                mFocusStar = i;
+            }
+        }
+    }
 }
 
 void ScenarioSelectLayout::appearStar(s32 starId, s32 scenarioNo, int a3) {
@@ -780,6 +838,7 @@ void ScenarioSelectLayout::exeWaitScenarioSelect() {
     }
 
     tryChangePage();
+    offerStarsToMenuFocus();
     updateSelectedScenario();
     updateScenarioText();
     MR::startSystemLevelSE("SE_DM_LV_SENARIO_SEL_FLY");
@@ -831,7 +890,8 @@ void ScenarioSelectLayout::exeAfterScenarioSelected() {
     MR::setEffectRate(this, "ScenarioSelectEffect", rate);
     MR::setEffectDirectionalSpeed(this, "ScenarioSelectEffect", directionalSpeed);
 
-    if (MR::isStep(this, ::cSelectedFadeOutStartStep)) {
+    if (mFadeOutStep < 0 && MR::isGreaterEqualStep(this, ::cSelectedFadeOutLeastStep) && MR::isInitializeStateEnd()) {
+        mFadeOutStep = getNerveStep();
         MR::stopStageBGM(::cSelectedFadeOutFrame);
         MR::closeSystemWipeWhiteFade(::cSelectedFadeOutFrame);
     }

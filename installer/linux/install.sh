@@ -1,14 +1,19 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 keepvaibin
 # SPDX-License-Identifier: GPL-3.0-only
 # Installs Nebula, or updates an installed copy.
 #
-#   ./install.sh [--disc <image or folder>] [--portable <folder>] [--yes]
+#   ./install.sh [--disc <image or folder>] [--portable <folder>] [--yes] [--allow-older] [--no-denoiser]
 #
 # --disc      Your Super Mario Galaxy disc image (.iso, .rvz, .wbfs and others) or extracted game folder. Not
 #             needed when updating an install that already has the game.
 # --portable  Install into this folder. Saves and settings are kept in the folder.
 #             Without --portable, Nebula installs to ~/.local/share/Nebula and adds a menu entry.
 # --yes       Do not ask questions.
+# --allow-older  Install over a newer Nebula without asking: the older one may not read what the newer one saved.
+# --no-denoiser  Do not download the ray tracing denoiser, NVIDIA NRD. A first install downloads it otherwise, and by
+#             downloading it you accept the NVIDIA RTX SDKs License. Without it, or without an internet connection,
+#             Nebula is complete and offers the download when ray tracing is turned on.
 #
 # Started in a terminal, it asks there. Started without one (a file manager, a launcher), it asks and answers in windows
 # of the desktop (zenity or kdialog, and notify-send or xmessage for answers): whether to install for the account or as a
@@ -79,6 +84,8 @@ disc=
 portable=
 ask=0
 windows=0
+older=0
+denoiser=1
 if [ -t 0 ]; then
     ask=1
 elif has_window_tool; then
@@ -90,7 +97,9 @@ while [ $# -gt 0 ]; do
         --disc) [ $# -ge 2 ] || fail "--disc needs a disc image or folder after it"; disc=$2; shift 2 ;;
         --portable) [ $# -ge 2 ] || fail "--portable needs a folder after it"; portable=$2; shift 2 ;;
         --yes) ask=0; shift ;;
-        -h | --help) sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --allow-older) older=1; shift ;;
+        --no-denoiser) denoiser=0; shift ;;
+        -h | --help) sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) fail "unknown option $1 (see ./install.sh --help)" ;;
     esac
 done
@@ -118,6 +127,24 @@ choose_disc() {
     fi
 }
 
+# A yes or no, in a window or the terminal: $1 says why it is asked, $2 is the question. Anything but yes is no.
+confirm() {
+    if [ "$windows" = 1 ] && command -v zenity >/dev/null 2>&1; then
+        status=0
+        zenity --question --no-markup --default-cancel --title=Nebula --text="$1 $2" >/dev/null 2>&1 || status=$?
+        if [ "$status" -gt 1 ]; then
+            status=0
+            zenity --question --title=Nebula --text="$1 $2" >/dev/null 2>&1 || status=$?
+        fi
+        [ "$status" = 0 ]
+    elif [ "$windows" = 1 ] && command -v kdialog >/dev/null 2>&1; then
+        kdialog --title Nebula --warningyesno "$1 $2" >/dev/null 2>&1
+    else
+        printf '%s\n%s [y/N]: ' "$1" "$2"
+        read -r answer || return 1
+        case $answer in [Yy] | [Yy][Ee][Ss]) return 0 ;; *) return 1 ;; esac
+    fi
+}
 # Install for the account or portable, asked in a window (zenity, else kdialog). Prints install or portable; OK with
 # nothing chosen is the recommended one; a closed window is an error.
 choose_mode() {
@@ -208,6 +235,68 @@ desktop_quoted() {
     printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
 }
 
+# The ray tracing denoiser: NVIDIA's NRD in a library of its own, which this package cannot hold. It is downloaded into plugins/nrd
+# beside the saves, where updates leave it. support/denoiser names it (installer/package-linux.sh): the archive's address, SHA-256
+# and size, then a line a file with its name, SHA-256 and size, the library first. A package without that file has none.
+denoiser_whole() {
+    sed 1d "$support/denoiser" | while read -r name hash size; do
+        [ "$(sha256sum "$1/$name" 2>/dev/null | cut -d ' ' -f 1)" = "$hash" ] || exit 1
+    done
+}
+# Downloads it into the folder $1, whole or not at all; `reason` says why not. Three seconds for a connection, a minute in all.
+denoiser_fetch() {
+    work=$1/.download
+    rm -rf "${work:?}"
+    reason="$1 cannot be written"
+    mkdir -p "$work/files" || return 1
+    read -r url hash size < "$support/denoiser"
+    status=0
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 3 --max-time 60 -o "$work/nrd.zip" "$url" 2>/dev/null || status=$?
+        offline="6 7 28"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --tries=1 --timeout=3 -O "$work/nrd.zip" "$url" 2>/dev/null || status=$?
+        offline=4
+    else
+        reason="neither curl nor wget is installed"
+        return 1
+    fi
+    if [ "$status" != 0 ]; then
+        reason="the download failed"
+        case " $offline " in *" $status "*) reason="there is no internet connection" ;; esac
+        return 1
+    fi
+    reason="the download does not match its checksum"
+    [ "$(sha256sum "$work/nrd.zip" | cut -d ' ' -f 1)" = "$hash" ] || return 1
+    reason="unzip, bsdtar or python3 is needed to unpack it"
+    unzip -q -o "$work/nrd.zip" -d "$work/files" >/dev/null 2>&1 || bsdtar -xf "$work/nrd.zip" -C "$work/files" 2>/dev/null ||
+        python3 -I -m zipfile -e "$work/nrd.zip" "$work/files" >/dev/null 2>&1 || return 1
+    reason="the download does not match its checksum"
+    denoiser_whole "$work/files" || return 1
+    # The library last: with it there, the rest is.
+    reason="$1 cannot be written"
+    for name in $(sed '1,2d' "$support/denoiser" | cut -d ' ' -f 1) $(sed -n 2p "$support/denoiser" | cut -d ' ' -f 1); do
+        mv -f "$work/files/$name" "$1/$name" || return 1
+    done
+}
+# Whether the person wants it, with NVIDIA's licence named: yes unless they say no. Nobody to ask: a first install has it, an update
+# has it when the version before had it.
+denoiser_wanted() {
+    words="Nebula cleans ray traced light with NVIDIA NRD, a download of its own ($(sed -n 1p "$support/denoiser" | awk '{ printf "%.1f", $3 / 1048576 }') MB). By downloading, you accept the NVIDIA RTX SDKs License: https://github.com/NVIDIA-RTX/NRD/blob/v4.18.0/LICENSE.txt"
+    if [ "$ask" = 0 ]; then
+        [ -z "$previous" ] || [ -f "$1/$(sed -n 2p "$support/denoiser" | cut -d ' ' -f 1)" ] || return 1
+        say "$words"
+    elif [ "$windows" = 1 ] && command -v zenity >/dev/null 2>&1; then
+        zenity --question --title=Nebula --text="$words" --ok-label=Download --cancel-label="Not now" >/dev/null 2>&1
+    elif [ "$windows" = 1 ]; then
+        kdialog --title Nebula --yes-label Download --no-label "Not now" --yesno "$words" >/dev/null 2>&1
+    else
+        printf '%s\nDownload it? [Y/n]: ' "$words"
+        read -r answer || return 1
+        case $answer in [Nn] | [Nn][Oo]) return 1 ;; esac
+    fi
+}
+
 say "Nebula $version"
 if [ -z "$portable" ] && [ "$ask" = 1 ] && [ "$windows" = 0 ]; then
     say ""
@@ -237,6 +326,10 @@ if [ -n "$portable" ]; then
     if [ -f "$root/current.json" ] && [ ! -f "$root/portable.txt" ]; then
         fail "$root holds an installed Nebula, not a portable one: choose another folder"
     fi
+    # Only into an empty folder or a portable Nebula: what an update or uninstall.sh later takes away is then what was put there.
+    if [ ! -f "$root/portable.txt" ] && [ -n "$(ls -A "$root")" ]; then
+        fail "$root is not empty and holds no portable Nebula: choose an empty folder, or a new one"
+    fi
 else
     root=${XDG_DATA_HOME:-$HOME/.local/share}/Nebula
     [ -f "$root/portable.txt" ] && fail "$root is a portable Nebula: give --portable $root to update it"
@@ -245,21 +338,45 @@ fi
 
 previous=
 [ -f "$root/current.json" ] && previous=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$root/current.json")
+# One program at a time prepares, replaces or updates the game here, and a replacement that ended half way is mended first (nebula-game.sh).
+[ -f "$here/files/nebula-game.sh" ] || fail "this is not the whole download: files/nebula-game.sh is missing. Unpack the archive again and run install.sh from the folder it made."
+. "$here/files/nebula-game.sh"
+saved=$root
+[ -z "$portable" ] || saved=$root/data
+[ -n "$previous" ] || previous=$(game_installed_version "$root")
+# An older version over a newer one may not read what the newer one saved: never without saying so.
+if [ "$older" = 0 ] && [ -n "$previous" ] && game_newer "$previous" "$version"; then
+    words="Nebula $previous is installed there, and this download is the older Nebula $version. The older version may not be able to read saves and settings made by the newer one. Nothing is deleted, and a copy of the saves and settings is kept in $saved/update-backup."
+    [ "$ask" = 1 ] || fail "$words To install the older version all the same, run: ./install.sh --allow-older"
+    confirm "$words" "Install the older Nebula $version?" || fail "you chose to keep Nebula $previous."
+fi
+if [ -n "$portable" ]; then
+    # The list uninstall.sh goes by for the folder itself, written when Nebula takes it: data/ is Nebula's when nothing else than
+    # Nebula's own was in the folder before.
+    if [ ! -f "$root/nebula-files.txt" ]; then
+        own_data=1
+        for entry in "$root"/* "$root"/.[!.]*; do
+            [ -e "$entry" ] || continue
+            case ${entry##*/} in
+                versions | current.json | current.json.new | nebula-launch | uninstall.sh | portable.txt | content | content.new | \
+                    content.old | data | update-backup | game-source.txt | import.log | nebula-message.txt | .preparing) ;;
+                *) own_data=0 ;;
+            esac
+        done
+        printf 'current.json\nnebula-launch\nuninstall.sh\n' > "$root/nebula-files.txt"
+        [ "$own_data" = 0 ] || printf 'data\n' >> "$root/nebula-files.txt"
+    fi
+    printf 'Portable Nebula. Saves and settings are in the data folder.\n' > "$root/portable.txt"
+fi
+game_lock "$root" || fail "Nebula is being installed in $root already, or its game files are being prepared there. Run install.sh again when that is done."
+game_put_back "$root" || fail "the prepared game in $root/content.old could not be put back in $root/content"
 have_game=0
 [ -f "$root/content/game.pak" ] && have_game=1
-# A game prepared by an older version, of another form than this one's importer writes (files/STORE_VERSION; bytes 8 to
-# 11 of game.pak, galaxy/asset_store.h): prepared again, from the disc image it was made from (game-source.txt) when that
-# is where it was, as the game cannot read it.
-if [ "$have_game" = 1 ] && [ -f "$here/files/STORE_VERSION" ] &&
-    [ "$(od -An -tu4 -j8 -N4 "$root/content/game.pak" 2>/dev/null | tr -d ' \n')" != "$(tr -d ' \r\n' < "$here/files/STORE_VERSION")" ]; then
+# A game prepared by an older version, of another form than this one's importer writes: prepared again, from the disc image it was made
+# from when that is where it was, as the game cannot read it.
+if game_stale "$root" "$here/files"; then
     have_game=0
-    if [ -z "$disc" ] && [ -f "$root/game-source.txt" ]; then
-        remembered=$(sed -n 1p "$root/game-source.txt")
-        size=$(sed -n 2p "$root/game-source.txt")
-        if [ -d "$remembered" ] && [ "$size" = folder ]; then disc=$remembered
-        elif [ -f "$remembered" ] && [ "$(wc -c < "$remembered" | tr -d ' ')" = "$size" ]; then disc=$remembered
-        fi
-    fi
+    [ -n "$disc" ] || disc=$(game_source "$root")
     say "This version of Nebula reads the game files in a newer form: they are prepared again from your disc image."
 fi
 if [ -z "$disc" ] && [ "$have_game" = 0 ]; then
@@ -274,17 +391,50 @@ if [ -n "$disc" ]; then
     disc=$(cd "$(dirname "$disc")" && pwd)/$(basename "$disc")
 fi
 
-# The program: versions/<version>, the running one named by current.json.
-target=$root/versions/$version
-rm -rf "$target.new"
-mkdir -p "$target.new"
-cp -R "$here/files/." "$target.new/" || fail "the files could not be copied to $target"
-rm -rf "$target"
-mv "$target.new" "$target"
-chmod 755 "$target/nebula" "$target/nebula-import"
-if [ -n "$portable" ]; then
-    printf 'Portable Nebula. Saves and settings are in the data folder.\n' > "$root/portable.txt"
+# The saves and settings of the version that was there are copied aside, as the update in the game does.
+game_kept=
+[ -z "$previous" ] || game_keep_player_data "$saved" "$previous"
+
+# Room on the drive first (C-32): the program's copy beside the one there, and with a disc the prepared game beside
+# the one there (what the importer says it needs), with 256 MB to spare. df -P's fourth column is what an ordinary user
+# may still write.
+need_kb=$(( $(du -sk "$here/files" | cut -f1) + 262144 ))
+if [ -n "$disc" ]; then
+    room=$("$here/files/nebula-import" room) || fail "The importer in this package does not start; download it again."
+    need_kb=$(( need_kb + room / 1024 ))
 fi
+free_kb=$(df -Pk "$root" 2>/dev/null | awk 'NR == 2 { print $4 }')
+if [ -n "$free_kb" ] && [ "$free_kb" -lt "$need_kb" ]; then
+    fail "$root has $(( free_kb / 1024 )) MB free; Nebula needs $(( need_kb / 1024 )) MB there. Free some room, or choose another folder, and run install.sh again."
+fi
+
+# The program: versions/<version>, the running one named by current.json. Its list of files is written with it: an update and
+# uninstall.sh take away what it names and nothing else.
+target=$root/versions/$version
+game_list "$here/files" > "$root/.nebula-list"
+for folder in "$target.new" "$target.old"; do
+    [ ! -d "$folder" ] || game_remove_listed "$folder" "$root/.nebula-list"
+done
+mkdir -p "$target.new"
+cp "$root/.nebula-list" "$target.new/nebula-files.txt"
+cp -R "$here/files/." "$target.new/" || fail "the files could not be copied to $target"
+if [ -d "$target" ]; then
+    # The same version again: the one there is put aside whole, and what in it is not Nebula's goes into the new one.
+    [ ! -e "$target.old" ] || fail "$target.old holds files that are not Nebula's: move it away and run install.sh again"
+    mv "$target" "$target.old" || fail "the files could not be copied to $target"
+fi
+mv "$target.new" "$target" || { [ ! -d "$target.old" ] || mv "$target.old" "$target"; fail "the files could not be copied to $target"; }
+if [ -d "$target.old" ]; then
+    game_remove_version "$target.old" "$root/.nebula-list"
+    if [ -d "$target.old" ]; then
+        (cd "$target.old" && find . ! -type d | sed 's:^\./::') | while IFS= read -r left; do
+            mkdir -p "$target/$(dirname "$left")"
+            [ -e "$target/$left" ] || mv "$target.old/$left" "$target/$left"
+        done
+        find "$target.old" -depth -type d -exec rmdir {} + 2>/dev/null || true
+    fi
+fi
+chmod 755 "$target/nebula" "$target/nebula-import"
 
 # The game, cooked from the disc image (the Windows Setup's import).
 if [ -n "$disc" ]; then
@@ -292,43 +442,40 @@ if [ -n "$disc" ]; then
     announce "Reading the disc image and preparing the game. This takes a few minutes. Nebula tells you when it is done."
     # Into content.new (the importer makes it and refuses one that is there), then in place of the game before, whole: a
     # failed import leaves the game that was there.
-    rm -rf "$root/content.new" "$root/content.old"
+    game_clear "$root/content.new" || fail "$root/content.new could not be moved out of the way"
     status=0
     run_import "$disc" "$root/content.new" || status=$?
     if [ "$status" = 2 ] && [ "$windows" = 1 ]; then
-        rm -rf "$root/content.new"
+        game_clear "$root/content.new" || true
         fail "the import was stopped when its window was closed. Run install.sh again to prepare the game."
     fi
     if [ "$status" != 0 ] || [ ! -f "$root/content.new/game.pak" ]; then
-        rm -rf "$root/content.new"
+        game_clear "$root/content.new" || true
         if [ -f "$root/import.log" ]; then
             fail "the disc image could not be read (is it Super Mario Galaxy?). What the import wrote is in $root/import.log."
         fi
         fail "the disc image could not be read (is it Super Mario Galaxy?)"
     fi
     rm -f "$root/import.log"
-    if [ -d "$root/content" ]; then
-        mv "$root/content" "$root/content.old" || { rm -rf "$root/content.new"; fail "the game in $root/content cannot be replaced"; }
-    fi
-    if ! mv "$root/content.new" "$root/content"; then
-        [ ! -d "$root/content.old" ] || mv "$root/content.old" "$root/content" || true
-        fail "the prepared game could not be put in $root/content"
-    fi
-    rm -rf "$root/content.old"
+    game_place "$root" || { game_clear "$root/content.new" || true; fail "the prepared game could not be put in $root/content"; }
     # The disc image the game was prepared from, with its size: an update whose game is of another form prepares it
     # again from it without a question (nebula-launch, the next install.sh).
-    if [ -d "$disc" ]; then size=folder; else size=$(wc -c < "$disc" | tr -d ' '); fi
-    printf '%s\n%s\n' "$disc" "$size" > "$root/game-source.txt" 2>/dev/null || true
+    game_remember "$root" "$disc"
 fi
 [ -f "$root/content/game.pak" ] || fail "there is no game in $root/content"
 
+# The files are on the disk before current.json names them, and it is replaced whole.
+sync
+current=$root/current.json.new
 if [ -n "$previous" ] && [ "$previous" != "$version" ]; then
-    printf '{\n  "version": "%s",\n  "previous": "%s"\n}\n' "$version" "$previous" > "$root/current.json"
+    printf '{\n  "version": "%s",\n  "previous": "%s"\n}\n' "$version" "$previous" > "$current"
 else
-    printf '{\n  "version": "%s",\n  "previous": null\n}\n' "$version" > "$root/current.json"
+    printf '{\n  "version": "%s",\n  "previous": null\n}\n' "$version" > "$current"
 fi
-cp "$support/nebula-launch" "$support/uninstall.sh" "$root/"
-chmod 755 "$root/nebula-launch" "$root/uninstall.sh"
+for script in nebula-launch uninstall.sh; do  # one that runs is read on while it is replaced: never written over
+    cp "$support/$script" "$root/$script.new" && chmod 755 "$root/$script.new" && mv -f "$root/$script.new" "$root/$script" || fail "$root/$script could not be replaced"
+done
+mv -f "$current" "$root/current.json" || fail "$root/current.json could not be written"
 
 if [ -z "$portable" ]; then
     # The menu entry, the icon, .luma files and nebula:// links opening in Nebula, and nebula-launch on PATH.
@@ -361,14 +508,32 @@ if [ -z "$portable" ]; then
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$share/icons/hicolor" >/dev/null 2>&1 || true
 fi
 
-# Older versions go once the new one is in place.
+# Once the new one is in place, only the version that was there stays beside it (nebula-launch --rollback).
 for old in "$root"/versions/*; do
-    [ -d "$old" ] && [ "$old" != "$target" ] && rm -rf "$old"
+    [ -d "$old" ] && [ "$old" != "$target" ] && [ "$old" != "$root/versions/$previous" ] || continue
+    game_remove_version "$old" "$root/.nebula-list"
 done
+rm -f "${root:?}/.nebula-list"
+game_unlock
+
+# Nebula is installed; what follows does not change that.
+plugin=$saved/plugins/nrd
+without=
+if [ "$denoiser" = 1 ] && [ -f "$support/denoiser" ] && ! denoiser_whole "$plugin" && denoiser_wanted "$plugin"; then
+    if denoiser_fetch "$plugin"; then
+        say "The ray tracing denoiser is installed."
+    else
+        without=" Skipped the ray tracing denoiser download ($reason). You can download it later when enabling Ray Tracing."
+    fi
+    rm -rf "${plugin:?}/.download"
+    rmdir "$plugin" "$saved/plugins" 2>/dev/null || true
+fi
 
 say ""
+copy=
+[ -z "$game_kept" ] || copy=" A copy of the saves and settings from before is in $game_kept."
 if [ -n "$portable" ]; then
-    tell info "Portable Nebula $version is ready. To play, run: $root/nebula-launch"
+    tell info "Portable Nebula $version is ready. To play, run: $root/nebula-launch$without$copy"
 else
-    tell info "Nebula $version is installed. Start it from your app menu (Nebula), or run: nebula-launch"
+    tell info "Nebula $version is installed. Start it from your app menu (Nebula), or run: nebula-launch$without$copy"
 fi

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/input/wiimote_motion.h"
 #include "galaxy/input/wiimote_lean.h"
@@ -51,6 +52,13 @@ void Motion::reset() {
     pointer_passed_ = false;
     have_report_ = false;
     valid_samples_ = invalid_samples_ = 0;
+}
+
+void Motion::restart() {
+    reset();
+    const std::lock_guard<std::mutex> lock(lock_);
+    newest_ = PlayerInput{};
+    pressed_ = ButtonState{};
 }
 
 void Motion::push(Hand& hand, const std::array<float, 3>& value) {

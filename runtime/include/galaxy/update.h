@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Nebula's update check and install on the desktop hosts (Windows, Linux, macOS): the check starts as the process
 // starts, a start takes its answer within kFreshBudgetMs or else the last kept answer, offline ends the wait at once, within an
@@ -9,8 +10,11 @@
 // cancel_install never block; offer blocks at most its budget; finish at most the check's timeout (15 s).
 #pragma once
 
+#include "galaxy/ui/commit_token.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -50,7 +54,17 @@ void skip(std::string_view version);
 // Whether a start checks for updates ("update_check" in update-check.json; on unless turned off). Turning it off
 // leaves a check that runs to its end.
 [[nodiscard]] bool check_enabled();
-void set_check_enabled(bool on);
+// As Apply sets it, once its file holds it.
+void set_check_enabled(bool on, const ui::CommitToken&);
+// Set and written at once: the engine's own files and the tests (galaxy/ui/commit_token.h).
+void set_check_enabled(bool on, ui::EngineCaller = NEBULA_ENGINE_CALLER);
+// update-check.json as it would be with that answer, for Apply to write with the other settings; an empty path where there
+// is no data folder.
+struct CheckFile {
+    std::filesystem::path path;
+    std::string text;
+};
+[[nodiscard]] CheckFile check_file_with(bool on);
 
 // Checks now, whatever the last answer's age (the settings' CHECK NOW). False where this platform has no package of
 // its own (Android, iOS) or a check runs already.
@@ -78,6 +92,11 @@ bool start_install(const Release& release);
 [[nodiscard]] InstallProgress install_progress();
 void cancel_install();
 
+// Linux, after an update: what a restart runs in place of the program it came from. A folder install (install.sh's, P-125) whose
+// current.json names another version than `program_folder` holds: its nebula-launch, which starts that version and first prepares a
+// game of the version's form. Empty: the same program again.
+[[nodiscard]] std::filesystem::path restart_launcher(const std::filesystem::path& program_folder);
+
 // Waits for a running check so its answer is kept for the next start; at once when none runs.
 void finish();
 
@@ -90,7 +109,7 @@ bool start_setup_update();
 
 // The rules, shared with the platform files and the tests.
 [[nodiscard]] int compare_versions(std::string_view a, std::string_view b) noexcept;
-[[nodiscard]] bool is_beta(std::string_view version) noexcept;
+[[nodiscard]] bool is_beta(std::string_view version) noexcept;  // any label after the numbers is a pre-release
 // The newest release in a GitHub release listing newer than `installed` that it takes (takes), with its package (a
 // release's `release_asset`, a beta's `beta_asset`), the package's manifest and the manifest's signature served over
 // HTTPS (HTTP to 127.0.0.1 only). is_list false: the answer is no release list (a rate limit's message, a captive

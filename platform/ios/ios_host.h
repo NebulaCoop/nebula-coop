@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The iPhone and iPad host's own pieces beside SDL's (platform/ios/ios_host.mm): what SDL's UIKit backend does not
 // do for the game. Built into the iOS program only (platform/apple/metal.cmake); called from the SDL host on the main
@@ -26,7 +27,8 @@ void export_copy(const std::filesystem::path& file, std::function<void(int)> don
 // reads, or a folder with a luma.json), looked for off the main thread at the first call and each time the app comes
 // back to the front: each is moved into Documents/Imported and handed over (at a later call, once ready) as a copy in
 // the app's tmp folder, to go where a dropped file goes (native_settings_files_dropped: the importer, with its consent
-// screens). One that cannot be moved stays in Documents and is not taken. Main thread.
+// screens). One that cannot be moved stays in Documents and is not taken. The copy in Imported goes once the import has
+// taken the mod (galaxy::imported_file); one the import did not take stays there. Main thread.
 [[nodiscard]] std::vector<std::filesystem::path> files_folder_imports();
 
 // Before SDL's delegate gets a file other apps open Nebula with (Open in Nebula, share, launch URL): a file lent from
@@ -70,6 +72,11 @@ void window_made(void* sdl_window) noexcept;
 // version reads, one is taken from Nebula's folder in the Files app, or made from a disc image found there or chosen in
 // the document picker. False: there was no screen to ask on. After launch_arguments, on the main thread.
 [[nodiscard]] bool ensure_game_data(int argc, char** argv);
+// The Home Screen quick action "Reset to touch controls" (Info.ios.plist.in UIApplicationShortcutItems). Chosen with the
+// game not running, ensure_game_data writes input_mode=phone into the settings file before the game reads it; chosen
+// while it runs, `use_touch` is called (on the main thread: the window's request to the game, as a finger on a lost
+// controller's message asks).
+void set_touch_quick_action(void (*use_touch)()) noexcept;
 // The game's data at `pak` opens as the game opens it (its store version, its index, a release the game plays).
 [[nodiscard]] bool game_data_opens(const std::string& pak);
 

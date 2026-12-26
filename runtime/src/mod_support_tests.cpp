@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // Mod support in a build and in a test run (mod_support.h), and the settings pages it takes away (ui/settings_tabs.h).
 // The game module's choice under it is tested with the mods (mods_tests.cpp, module_choice).
@@ -37,13 +38,15 @@ int main() {
     g_launch_args.extensions.clear();
 
     const ui::SettingsTabs all = ui::settings_tabs(false, true);
-    ok &= expect(all.count == 7u && shows(all, ui::kSettingsTabMods) && !shows(all, ui::kSettingsTabAdvanced),
-                 "a player's pages: seven, MODS among them, no ADVANCED");
+    ok &= expect(all.count == 10u && shows(all, ui::kSettingsTabMods) && !shows(all, ui::kSettingsTabAdvanced),
+                 "a player's pages: ten, MODS among them (and co-op's ONLINE and PLAYER), no ADVANCED");
     const ui::SettingsTabs none = ui::settings_tabs(false, false);
-    ok &= expect(none.count == 6u && !shows(none, ui::kSettingsTabMods), "with no mod support the pages have no MODS");
-    ok &= expect(none.tabs[4] == 4u && none.tabs[5] == 6u, "the others keep their numbers and their order");
+    ok &= expect(none.count == 9u && !shows(none, ui::kSettingsTabMods), "with no mod support the pages have no MODS");
+    ok &= expect(none.tabs[4] == 4u && none.tabs[5] == ui::kSettingsTabPlayer && none.tabs[6] == ui::kSettingsTabAccessibility &&
+                     none.tabs[7] == 6u && none.tabs[8] == ui::kSettingsTabOnline,
+                 "the others keep their numbers and their order");
     const ui::SettingsTabs test = ui::settings_tabs(true, false);
-    ok &= expect(test.count == 7u && shows(test, ui::kSettingsTabAdvanced) && !shows(test, ui::kSettingsTabMods),
+    ok &= expect(test.count == 10u && shows(test, ui::kSettingsTabAdvanced) && !shows(test, ui::kSettingsTabMods),
                  "ADVANCED and MODS are decided apart");
     ok &= expect(ui::settings_tab_shown(ui::kSettingsTabMods, false, true) && !ui::settings_tab_shown(ui::kSettingsTabMods, false, false) &&
                      !ui::settings_tab_shown(ui::kSettingsTabAdvanced, false, true) && ui::settings_tab_shown(0u, false, false),

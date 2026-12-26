@@ -74,7 +74,7 @@ pictures_per_step and every cpu_<name>_ms of a frame thread other than game and 
   step_max_ms     the longest game step's work
   steps_over_18   game steps whose work took over 18 ms
   render_ms       the render thread's work per picture (a list's walk), median
-  gpu_ms          the GPU's time per frame, the median of the frames' times (a frame's command lists added when it has
+  gpu_ms          the GPU's time per picture, the median of the pictures' times (a picture's command lists added when it has
                   more than one): an average would take in every moment another program held the graphics card. A
                   renderer that records no GPU times in the timeline gives `not measured` (written -, never 0), compared
                   with nothing
@@ -100,14 +100,15 @@ Every figure is better lower (band.py FIGURES names the bad side of each); each 
 floor (band.py FLOORS). A history line written before cpu_ms existed has that cell empty (never 0); it is no baseline for it.
 
 THE PAIR (for a PC that is in use: the owner works on it, his own jobs use the processors and the graphics card)
-  measure.py pair --base BIN --cand BIN --runs d3d12[,d3d11,vulkan] --work WORK --pending FILE [--calibration FILE]
+  measure.py pair --base BIN --cand BIN --runs d3d12[,d3d12-rt,d3d11,vulkan] --work WORK --pending FILE [--calibration FILE]
                   [--base-pak PAK --cand-pak PAK --base-commit SHA --cand-commit SHA --form hidden|visible]
                   [--name measure/step/pc] [--verdict every|median|median-times] [--floor-ms F] [--memory-rise-mb M]
                   [--gate-lock ... --board FILE --who NAME]
                   [--lock measure.lock]
-  measure.py pair-calibrate --bin BIN --runs d3d12[,d3d11,vulkan] --pairs 5 --work WORK [--calibration FILE]
+  measure.py pair-calibrate --bin BIN --runs d3d12[,d3d12-rt,d3d11,vulkan] --pairs 5 --work WORK [--calibration FILE]
   measure.py pair-accept --commit SHA --renderer R --figure F --reason TEXT [--calibration FILE]
   measure.py pair-probe --bin BIN --renderer R --work WORK [--form hidden|visible]
+      The run kind d3d12-rt is Direct3D 12 with the route's ray tracing on (RT_SETTINGS, 2560x1440).
       The two builds run side by side, in the same minutes, on the same processors, each as the single measure runs one
       (the harness, its own work folder, saves and app data, the same stage, size and rate, no sound), and only the ratio
       of a figure is judged: whatever the PC is doing reaches both alike. Nothing is compared with another day, so the
@@ -154,6 +155,7 @@ THE PAIR (for a PC that is in use: the owner works on it, his own jobs use the p
       gives every judged figure makes hidden the form).
 """
 import argparse
+import bisect
 import ctypes
 import datetime
 import json
@@ -190,7 +192,7 @@ SCENE_LINE = re.compile(r"^\[ *([0-9.]+)\] game: scene: \[(initialize Scene: [^\
 # The harness's frame 0 line with its time: the one place the log's seconds and a game frame of the timeline are known together.
 FRAME_ZERO_TIME = re.compile(r"^\[ *([0-9.]+)\][^\n]*harness: frame 0 is game frame (\d+)", re.M)
 # frame_timeline.h's events.
-GPU_BEGIN, GPU_END, PRESENT_END, GAME_FRAME, WALK_BEGIN, WALK_END, WAIT_BEGIN, WAIT_END = 7, 8, 15, 26, 29, 30, 31, 32
+RENDER_SUBMITTED, GPU_BEGIN, GPU_END, PRESENT_END, GAME_FRAME, WALK_BEGIN, WALK_END, WAIT_BEGIN, WAIT_END = 6, 7, 8, 15, 26, 29, 30, 31, 32
 CONTENT_TIME = 33  # render: a picture of an interpolation sequence; a = its list's game frame (every platform)
 
 
@@ -267,15 +269,20 @@ def timeline_figures(path, first_frame, span_steps=None):
         elif e == WALK_END and walk is not None:
             walks.append((q - walk) * ms)
             walk = None
-    # A frame's GPU time: its spans (one a fence) added when a frame has more than one.
+    # A picture's GPU time: the spans of all its lists added. Each list has its own fence, and a picture's are those up to its
+    # submission's: Direct3D draws a picture in one list and shows it by a small one of its own, whose times among the
+    # pictures' halved the number (N-1080). With no submission in the timeline, a fence is a picture.
+    submitted = sorted({b for _q, e, _a, b in records if e == RENDER_SUBMITTED})
     gpu_open, gpu_frames = {}, {}
     for q, e, a, _b in records:
         if e == GPU_BEGIN:
             gpu_open.setdefault(a, []).append(q)
         elif e == GPU_END and gpu_open.get(a):
             began = gpu_open[a].pop(0)
-            if q > began:
-                gpu_frames[a] = gpu_frames.get(a, 0.0) + (q - began) * ms
+            at = bisect.bisect_left(submitted, a)
+            picture = a if not submitted else submitted[at] if at < len(submitted) else None
+            if q > began and picture is not None:
+                gpu_frames[picture] = gpu_frames.get(picture, 0.0) + (q - began) * ms
     gpu = list(gpu_frames.values())
     f = {}
     if gaps:
@@ -1161,6 +1168,16 @@ PAIR_FORM = HIDDEN         # the form of both sides (measure.py pair-probe choos
 PAIR_RATE = "120"          # the rate of the route (its GALAXY_MAX_FPS)
 PAIR_VSYNC_INTERVAL = "0"  # a pair's pictures wait for nothing of the display
 CALIBRATION = HISTORY.parent / "pair-bands.tsv"
+# The pair's run kind that is no renderer of its own: the same route with ray tracing on, on Direct3D 12. Its settings hold still
+# what would make its time follow the load (no dynamic resolution, no made frames) and its picture is 1440p, so that the tracer
+# is most of the card's work. It has its own lines in pair-bands.tsv (the key names the run kind), made by pair-calibrate as the
+# others are. A run in which the tracer never started is no run at all, never a time.
+RT_RUN = "d3d12-rt"
+PAIR_ON = {RT_RUN: "d3d12"}
+RT_SETTINGS = ("GALAXY_LOOK=ray_traced", "GALAXY_RT_PRESET=high", "GALAXY_UPSCALER=dlss", "GALAXY_RENDER_SCALE=67",
+               "GALAXY_RAY_TRACING_DENOISER=built-in", "GALAXY_FRAME_GENERATION=off", "GALAXY_DYNAMIC_RESOLUTION=0", "GALAXY_HDR=0")
+RT_WINDOW = [2560, 1440]
+RT_EXPECT = [{"log": r"\[rt\] ray tracing started"}, {"no_log": "DEVICE REMOVED"}]
 PAIRS_FILE, ACCEPTED_FILE = "pairs.tsv", "pair-accepted.tsv"
 PAIR_CHECK = "measure/step/pc"
 PENDING_COLUMNS = ("check", "renderer", "figure", "state", "line")
@@ -1279,8 +1296,8 @@ def start_process(command, env, log_path):
         raise
 
 
-def pair_route(work, form):
-    """WORK/route/test.json: the route of the single measure cut at ROUTE_END game steps after frame 0 and in the form given
+def pair_route(work, form, run=None):
+    """WORK/route/test.json (WORK/route-rt/test.json for the ray traced run kind): the route of the single measure cut at ROUTE_END game steps after frame 0 and in the form given
     (hidden: the harness starts the game with its window hidden; visible: shown, taking no focus, as the single measure's
     is), with the pictures presented without waiting for the display (GALAXY_VSYNC_INTERVAL=0: how long a present of a hidden
     window holds the threads is Windows' choice, and it differed between the two sides of a pair) and the frame cap the route
@@ -1293,7 +1310,11 @@ def pair_route(work, form):
                         for s in test["settings"]]
     test["about"] = ("The play route cut at game step %d after the stage's first frame, for tools/measure/measure.py pair "
                      "(the file the tool writes beside the runs from tests/measure/route/test.json)." % ROUTE_END)
-    folder = pathlib.Path(work) / "route"
+    if run == RT_RUN:
+        names = {s.split("=")[0] for s in RT_SETTINGS}
+        test.update(name="measure-pair-rt", window=RT_WINDOW, expect=test["expect"] + RT_EXPECT,
+                    settings=[s for s in test["settings"] if s.split("=")[0] not in names] + list(RT_SETTINGS))
+    folder = pathlib.Path(work) / ("route-rt" if run == RT_RUN else "route")
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "test.json").write_text(json.dumps(test, indent=1) + "\n", encoding="utf-8", newline="\n")
     return folder
@@ -1322,11 +1343,13 @@ class Pair:
                         "cand": getattr(args, "cand_commit", getattr(args, "commit", "unknown")) or "unknown"}
         self.calibration = pathlib.Path(getattr(args, "calibration", "") or CALIBRATION)
         self.route = pair_route(self.work, getattr(args, "form", PAIR_FORM))
+        self.route_rt = pair_route(self.work, getattr(args, "form", PAIR_FORM), RT_RUN)
         self.seconds = []   # how long each round took, from its start to its figures
 
     def command(self, side, renderer, folder, lock):
-        command = [sys.executable, "-X", "utf8", "-I", str(TREE / "tools/lumacore/luma_test.py"), "run", str(self.route),
-                   "--bin", str(self.bins[side]), "--work", str(folder), "--who", "measure pair", "--renderer", renderer,
+        route = self.route_rt if renderer == RT_RUN else self.route
+        command = [sys.executable, "-X", "utf8", "-I", str(TREE / "tools/lumacore/luma_test.py"), "run", str(route),
+                   "--bin", str(self.bins[side]), "--work", str(folder), "--who", "measure pair", "--renderer", PAIR_ON.get(renderer, renderer),
                    "--commit", self.commits[side], "--lock", str(lock)]
         if self.paks[side]:
             command += ["--pak", self.paks[side]]
@@ -1353,7 +1376,7 @@ class Pair:
         codes = {side: started[side].wait() for side in order}
         found, out = {}, {"status": "ran", "figures": {}, "folders": {}, "first": first}
         for side in ("base", "cand"):
-            run_folder = run_folder_of(folders[side], renderer)
+            run_folder = run_folder_of(folders[side], PAIR_ON.get(renderer, renderer))
             tail = tail_of(folders[side] / "runner.log")
             if codes[side] != 0 or run_folder is None:
                 return {"status": "no run", "why": "the %s side ended with exit %s%s" % (
@@ -1668,7 +1691,7 @@ def probe_body(args, starter=start_process, tables=None, now=None):
         code = starter(command, dict(os.environ), folder / "runner.log").wait()
     finally:
         restore_mask(old)
-    run_folder = run_folder_of(folder, args.renderer)
+    run_folder = run_folder_of(folder, PAIR_ON.get(args.renderer, args.renderer))
     if code != 0 or run_folder is None:
         print("measure.py pair-probe: the run ended with exit %s: %s" % (code, tail_of(folder / "runner.log")))
         return EXIT_TOOL, "no run"

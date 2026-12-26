@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // What the command line names (docs/using-nebula/command-line-arguments.md), in every build. The host's main fills it once, before any other
 // thread starts; everything after reads it.
@@ -152,7 +153,120 @@ enum Diagnostic : std::uint64_t {
     // 128x128 texels or more that can leave a level out is refused as the device refuses one for want of video memory, so
     // the store makes it smaller and the run goes on with no texture blank
     kDiagnoseTextureRefuse = std::uint64_t{1} << 58u,
+    // distance-models (not a setting; the proof of a model's levels, mod tests 3213 and 3214): an actor's distance model
+    // stands in where its view group says far, as on the console, whatever the far scenery governor allows
+    // (NEBULA_OPTION_DISTANCE_MODELS, nebula_view_policy.h)
+    kDiagnoseDistanceModels = std::uint64_t{1} << 59u,
 };
+// The ray tracer's developer runs (none a setting), --diagnostics names like the others but in their own word
+// (LaunchArgs::rt_diagnostics): the Diagnostic word has no eight bits left for them.
+enum RtDiagnostic : std::uint32_t {
+    // rt-reference (the ray tracer's proof, tools/rt_verify): with ray tracing on, every frame's traced light is the
+    // reference's, the sun pass at 1024 samples a pixel and no filter (core/rt_walk.h), not the real-time filter's
+    kRtDiagnoseReference = 1u << 0u,
+    // rt-no-history (the cut gate's proof, tools/rt_verify): with ray tracing on, every frame is traced with no history,
+    // as the first frame after a camera cut must be; a separate input to the walk from its cut, so a walk that keeps its
+    // history across a cut still differs from this run
+    kRtDiagnoseNoHistory = 1u << 1u,
+    // rt-paths (the ray tracer's ground truth): with ray tracing on, every frame's sun, lamps, sky and bounce light and
+    // reflections are the path tracer's (rt_reference.hlsl, kRtPathsEach paths a pixel a frame kept over the frames while
+    // the view and the world hold, every bounce traced, no cache, no filter), composed by the real-time composite (core/rt_walk.h)
+    kRtDiagnosePaths = 1u << 2u,
+    // rt-view-* (a developer's view of the traced composite): three bits, the view's number (core::RtFrameInput::view,
+    // rt_apply.hlsl): source 1 what each pixel is shaded from, colour 2, light 3, sun 4, specular 5 the specular
+    // picture, bounce 6 I as traced, bounce-own 7 I with no neighbour's reservoir
+    kRtDiagnoseView = 7u << 3u,
+    // rt-toggle (the tracer's start and stop under the validation layers): with ray tracing on, the tracer is stopped
+    // and started again every kRtToggleFrames rendered frames (RenderCore::rt_follow_setting), as a player turning the
+    // setting off and on
+    kRtDiagnoseToggle = 1u << 6u,
+    // rt-items (a developer's census): each traced item's pixels on screen, the middle of them and its material,
+    // written with the tracer's summary (rt_glue.cpp rt_print_items): which draw a picture's pixel is
+    kRtDiagnoseItems = 1u << 7u,
+    // rt-pass-times (the tracer's GPU time by pass): with ray tracing on, each real-time pass of the frame graph and the
+    // walk's whole stretch timed on the GPU, their means logged every core::kRtPassTimesFrames frames ("[rt] pass times",
+    // tools/rt_pass_times.py makes the table)
+    kRtDiagnosePassTimes = 1u << 8u,
+    // rt-cold-pipelines (the cold start's measure; not a setting): the tracer's pipelines are compiled as on a machine that
+    // never ran them, with no cache of the driver's emptied or written over: Direct3D 12 compiles against a root signature
+    // no run had before (an unused static sampler in a space of the run's own), Vulkan without the renderer's pipeline
+    // cache and, on NVIDIA and Mesa, with the driver's disk cache off for this process. The benchmark's result holds the
+    // times (benchmark.h cold_compile)
+    kRtDiagnoseColdPipelines = 1u << 9u,
+    // rt-from-zero (a test's capture; not a setting): with ray tracing on, the tracer starts at the test's frame 0, not
+    // while the harness brings the stage in (extensions::holds_menus): no picture is taken of those frames
+    kRtDiagnoseFromZero = 1u << 10u,
+    // rt-paths-held (with rt-paths): a frame in which the world moved traces one path a pixel, and the means start at the
+    // first frame it is held, at rt-paths' own count. The held means are rt-paths' own (the same seeds, the same paths)
+    kRtDiagnosePathsHeld = 1u << 11u,
+    // rt-no-glow (the owner's matched captures, 12-17): no glowing part is made a lamp or an area light, and hot bodies show
+    // at their art; the exposure stays the stage's, which glow never moves (rt_glue.cpp)
+    kRtDiagnoseNoGlow = 1u << 12u,
+    // rt-signals (the filters' measure): each of the tracer's signals measured every frame (rt_signals.hlsl: its light as
+    // traced, over time and after its last filter, its history's age and why a pixel has none, its specks), told every 32
+    // frames ("[rt] signal", rt_glue.cpp rt_print_signals). No pass of it runs without
+    kRtDiagnoseSignals = 1u << 13u,
+    // rt-signal-* (one signal shown alone): four bits, the signal's number (rt_signals.hlsl kSignal*), and three, the stage
+    // it is shown at: its result, or with rt-signal-raw as traced, -time over time, -age its history's age, -lost why a
+    // pixel has no history
+    kRtDiagnoseSignal = 15u << 14u,
+    kRtDiagnoseSignalStage = 7u << 18u,
+    // rt-frame-counts (the water's proof, 12-20): every frame, the clear layer's pixels the GPU counted and this frame's
+    // water rings placed and draws hidden ("[rt] frame N: counts", rt_glue.cpp), so a frame that loses its sea shows in a line
+    kRtDiagnoseFrameCounts = 1u << 21u,
+    // rt-lamps (the lamps' proof, gold6 playtest): each tracer frame whose game lamps differ from the frame before by their
+    // ids, whose read of the game's record failed, or that follows a gap past kRtIntervalLongest, one line ("[rt] lamps",
+    // rt_glue.cpp rt_takes_lamps), and every 300 frames how the record kept up with the frame lists. Nothing per frame else
+    kRtDiagnoseLamps = 1u << 22u,
+    // rt-dropped-pictures (the histories' proof, gold7; not a setting): the renderer leaves lists undrawn as a machine short
+    // of time does (RenderCore::planted_drop): of every kRtDropEvery lists one, and half of that later three in a row
+    kRtDiagnoseDroppedPictures = 1u << 23u,
+};
+inline constexpr unsigned kRtDiagnoseSignalShift = 14u, kRtDiagnoseSignalStageShift = 18u;
+inline constexpr std::uint64_t kRtToggleFrames = 90u;
+inline constexpr std::uint64_t kRtDropEvery = 120u;
+inline constexpr unsigned kRtDiagnoseViewShift = 3u;  // kRtDiagnoseView's lowest bit
+
+struct RtDiagnosticName {
+    std::string_view name;
+    std::uint32_t what;
+};
+inline constexpr RtDiagnosticName kRtDiagnosticNames[] = {
+    {"rt-reference", kRtDiagnoseReference},
+    {"rt-no-history", kRtDiagnoseNoHistory},
+    {"rt-paths", kRtDiagnosePaths},
+    {"rt-toggle", kRtDiagnoseToggle},
+    {"rt-items", kRtDiagnoseItems},
+    {"rt-pass-times", kRtDiagnosePassTimes},
+    {"rt-cold-pipelines", kRtDiagnoseColdPipelines},
+    {"rt-from-zero", kRtDiagnoseFromZero},
+    {"rt-paths-held", kRtDiagnosePathsHeld},
+    {"rt-no-glow", kRtDiagnoseNoGlow},
+    {"rt-signals", kRtDiagnoseSignals},
+    {"rt-signal-sun", 1u << kRtDiagnoseSignalShift},
+    {"rt-signal-lamps", 2u << kRtDiagnoseSignalShift},
+    {"rt-signal-highlights", 3u << kRtDiagnoseSignalShift},
+    {"rt-signal-reflections", 4u << kRtDiagnoseSignalShift},
+    {"rt-signal-bounce", 5u << kRtDiagnoseSignalShift},
+    {"rt-signal-near", 6u << kRtDiagnoseSignalShift},
+    {"rt-signal-clear", 7u << kRtDiagnoseSignalShift},
+    {"rt-signal-air", 8u << kRtDiagnoseSignalShift},
+    {"rt-signal-raw", 1u << kRtDiagnoseSignalStageShift},
+    {"rt-signal-time", 2u << kRtDiagnoseSignalStageShift},
+    {"rt-signal-age", 3u << kRtDiagnoseSignalStageShift},
+    {"rt-signal-lost", 4u << kRtDiagnoseSignalStageShift},
+    {"rt-frame-counts", kRtDiagnoseFrameCounts},
+    {"rt-lamps", kRtDiagnoseLamps},
+    {"rt-dropped-pictures", kRtDiagnoseDroppedPictures},
+    {"rt-view-source", 1u << kRtDiagnoseViewShift},
+    {"rt-view-colour", 2u << kRtDiagnoseViewShift},
+    {"rt-view-light", 3u << kRtDiagnoseViewShift},
+    {"rt-view-sun", 4u << kRtDiagnoseViewShift},
+    {"rt-view-specular", 5u << kRtDiagnoseViewShift},
+    {"rt-view-bounce", 6u << kRtDiagnoseViewShift},
+    {"rt-view-bounce-own", 7u << kRtDiagnoseViewShift},
+};
+
 // gpu-ramp's shape (render_core.cpp): the extra cost of a picture at the whole render size rises linearly to the most in
 // the seconds given, then starts again from nothing.
 inline constexpr double kGpuRampMostMs = 24.0;
@@ -216,6 +330,7 @@ inline constexpr DiagnosticName kDiagnosticNames[] = {
     {"record-all", kDiagnoseRecordAll},
     {"cold-store", kDiagnoseColdStore},
     {"texture-refuse", kDiagnoseTextureRefuse},
+    {"distance-models", kDiagnoseDistanceModels},
     {"walk-every-picture", kDiagnoseWalkEveryPicture},
     {"replay-check", kDiagnoseReplayCheck},
     {"detail-steps", kDiagnoseDetailSteps},
@@ -258,11 +373,13 @@ inline constexpr unsigned kHintShareLeast = 10u;
     return true;
 }
 
-// The items a comma-separated list names, and the hint's share where an item gives it (`hint_share` is left as it is
-// otherwise); false (and `unknown` the first item it does not take) when one is not a name or a share it takes.
-[[nodiscard]] inline bool diagnostics_from_text(std::string_view list, std::uint64_t& what, unsigned& hint_share,
-                                                std::string_view& unknown) noexcept {
+// The items a comma-separated list names (`what`, and the ray tracer's in `rt_what`), and the hint's share where an
+// item gives it (`hint_share` is left as it is otherwise); false (and `unknown` the first item it does not take) when
+// one is not a name or a share it takes.
+[[nodiscard]] inline bool diagnostics_from_text(std::string_view list, std::uint64_t& what, std::uint32_t& rt_what,
+                                                unsigned& hint_share, std::string_view& unknown) noexcept {
     what = 0u;
+    rt_what = 0u;
     if (list.empty()) {
         return true;
     }
@@ -276,6 +393,13 @@ inline constexpr unsigned kHintShareLeast = 10u;
             for (const DiagnosticName& entry : kDiagnosticNames) {
                 if (entry.name == name) {
                     what |= entry.what;
+                    known = true;
+                    break;
+                }
+            }
+            for (const RtDiagnosticName& entry : kRtDiagnosticNames) {
+                if (!known && entry.name == name) {
+                    rt_what |= entry.what;
                     known = true;
                     break;
                 }
@@ -312,6 +436,7 @@ struct LaunchArgs {
     std::filesystem::path crash_dumps;  // --crash-dumps: crash dumps and reports; empty: <data>/crashes
     std::filesystem::path timeline;     // --timeline: the recorded timeline's file; empty: the diagnostics folder's
     std::uint64_t diagnostics = 0u;     // --diagnostics: Diagnostic bits
+    std::uint32_t rt_diagnostics = 0u;  // --diagnostics: the ray tracer's RtDiagnostic bits
     unsigned hint_share = kHintShareDefault;  // --diagnostics hint-share-N: the hint target's share of its cycle, per cent
     unsigned gpu_validation = 0u;       // --gpu-validation: 1 the graphics API's validation layer, 2 also Direct3D 12's GPU-based
     bool console_log = false;           // --console-log 1: the log stays on the console, not logs/latest.log
@@ -395,6 +520,11 @@ inline constexpr unsigned kResolutionStepsPictures = 120u;
 // Whether this run records any of `what` (Diagnostic bits).
 [[nodiscard]] inline bool diagnosing(std::uint64_t what) noexcept {
     return (g_launch_args.diagnostics & what) != 0u;
+}
+
+// Whether this run is any of the ray tracer's developer runs `what` (RtDiagnostic bits).
+[[nodiscard]] inline bool rt_diagnosing(std::uint32_t what) noexcept {
+    return (g_launch_args.rt_diagnostics & what) != 0u;
 }
 
 }  // namespace galaxy

@@ -2,11 +2,11 @@
 // A mod's glTF material (glTF 2.0 metallic-roughness) in a program's lit form: the template the generator writes for a
 // material with MaterialIr pbr (crates/nebula-import/src/cook/programs.rs pbr_*; docs/modding/how-tos/writing-material-shaders.md).
 // The material's stages make its base colour (factor x base map x vertex colour, display-encoded, as the cook writes
-// them); this lights it: the light set's ambient and lights summed as the game's lit channel sums them (the ambient by
-// AMBIENT_TERM: MOD-MATERIALS-FC.md 1), Lambert for the diffuse
+// them); this lights it: the light set's ambient and lights summed as the game's lit channel sums them (the ambient as
+// it is: MOD-MATERIALS-FC.md 1), Lambert for the diffuse
 // part, GGX with the material's roughness for the first light's highlight, and a reflection of the stage along the
 // mirrored view: the stage's light as an environment (its fill as the sky about the player's up, its ambient as the
-// ground), through ENV_FETCH. Metal from the factor and the map's blue, roughness from the factor and its green, occlusion on the
+// ground). Metal from the factor and the map's blue, roughness from the factor and its green, occlusion on the
 // indirect light.
 
 #ifndef PROGRAM_PBR_HLSLI
@@ -34,7 +34,7 @@ static PbrShade g_pbr;
 void pbr_begin(float3 amb) {
     g_pbr = (PbrShade)0;
     g_pbr.amb_lin = enh_lin(amb);
-    g_pbr.ambient = AMBIENT_TERM(g_pbr.amb_lin * enh_sky(g_enh));
+    g_pbr.ambient = g_pbr.amb_lin * enh_sky(g_enh);
 }
 
 // Light n of the material's channel, summed as enh_add_light sums it; the first one
@@ -50,7 +50,11 @@ void pbr_add_one_light(uint base, uint n, bool spot, uint diffuse, bool first, f
     float facing = diffuse == 1u ? dot(g_enh.N, ldir) : diffuse == 2u ? max(dot(g_enh.N, ldir), 0.0) : 1.0;
     const float x = attn * facing;
     const float3 amb_lin = g_pbr.amb_lin;
-    g_pbr.direct += lerp(enh_lin(amb + lcol * x) - amb_lin, (enh_lin(amb + lcol) - amb_lin) * x, kEnhRamp);
+    float3 added = lerp(enh_lin(amb + lcol * x) - amb_lin, (enh_lin(amb + lcol) - amb_lin) * x, kEnhRamp);
+    [branch] if (draw_wrap != 0u && diffuse == 2u) {
+        added = enh_lin(amb + lcol * (attn * enh_wrapped(dot(g_enh.N, ldir)))) - amb_lin;
+    }
+    g_pbr.direct += added;
     if (first && diffuse != 0u && g_enh.valid) {
         g_pbr.key = enh_lin(lcol) * attn;
         g_pbr.key_dir = ldir;
@@ -79,7 +83,7 @@ float3 pbr_environment(float3 R, float rough) {
     return lerp(lerp(ground, sky, t), 0.5 * (ground + sky), rough * rough);
 }
 
-// The reflection the material takes of the stage, display-encoded for ENV_FETCH: the environment by the split-sum
+// The reflection the material takes of the stage, display-encoded: the environment by the split-sum
 // environment BRDF (Karis analytic fit, "Physically Based Shading on Mobile", 2014) at F0 lerp(0.04, base, metal), by
 // the specular occlusion.
 float4 pbr_reflection(float3 base_srgb, float metal, float rough, float ao) {
@@ -98,7 +102,7 @@ float4 pbr_reflection(float3 base_srgb, float metal, float rough, float ao) {
 }
 
 // The lit colour, display-encoded, 0 to 1: the base colour (the stages' result) lit, plus the key highlight, plus the
-// reflection (linear, as ENV_FETCH gave it back). Metal takes no diffuse light; a dielectric keeps what its Fresnel
+// reflection (linear, as pbr_reflection gives it back). Metal takes no diffuse light; a dielectric keeps what its Fresnel
 // leaves.
 float3 pbr_finish(float3 base_srgb, float metal, float rough, float ao, float3 reflection_srgb) {
     const float3 base = enh_lin(saturate(base_srgb));
@@ -107,7 +111,11 @@ float3 pbr_finish(float3 base_srgb, float metal, float rough, float ao, float3 r
     }
     const float r = max(rough, kPbrRoughMin);
     const float3 f0 = lerp(float3(0.04, 0.04, 0.04), base, metal);
-    float3 lit = base * (1.0 - metal) * (g_pbr.ambient * ao + g_pbr.direct);
+    float3 light = g_pbr.ambient * ao + g_pbr.direct;
+    [branch] if (draw_wrap != 0u) {
+        light = enh_flesh(light);
+    }
+    float3 lit = base * (1.0 - metal) * light;
     if (g_pbr.has_key) {
         const float NoL = saturate(dot(g_enh.Nv, g_pbr.key_dir));
         if (NoL > 0.0) {
@@ -122,7 +130,7 @@ float3 pbr_finish(float3 base_srgb, float metal, float rough, float ao, float3 r
         }
     }
     lit += enh_lin(saturate(reflection_srgb));
-    return saturate(enh_srgb((view_flags & 4u) != 0u ? lit : enh_shoulder(lit)));
+    return saturate(enh_srgb((view_flags & 4u) != 0u ? lit : enh_knee(lit)));
 }
 
 #endif  // PROGRAM_PBR_HLSLI

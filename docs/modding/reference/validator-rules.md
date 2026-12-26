@@ -80,8 +80,16 @@ The content in `layers/`.
 | L306 | Error | {mod}: "{entry}" is not in files/, patches/, merge/ or assets/, nor a .png or .dds in textures/. |
 | L307 | Error | {mod}: layer "{layer}" is chosen by the mod's code, which does not run on {platform}. |
 | L308 | Error | {mod}: {file}: hides "{found}", which is no model of the game. |
-| L309 | Error | {mod}: "{entry}" is in merge/, which adds only to tables (.json), messages (.json), particles (.jpc, .jpc.json) and lighting rows (NebulaData/Rt*.tsv). |
+| L309 | Error | {mod}: "{entry}" is in merge/, which adds only to tables (.json), messages (.json), particles (.jpc, .jpc.json) and Nebula's own tables of surfaces, lamps, water and skies (NebulaData/*.tsv). |
 | L310 | Note | {mod}: {file}: this Nebula no longer has "{found}"; that file is skipped and the rest of the mod is used. |
+| L311 | Error | {mod}: {file} line {line}: {why}. |
+| L312 | Error | {mod}: {file} line {line}: {why}. No real surface is like that. |
+| L313 | Error | {mod}: {file} line {line}: {why}. Leaves, wings, cloth, skin, hair, fur and food are never metal or solid glass. |
+| L314 | Error | {mod}: {file} line {line}: {why}. |
+| L315 | Error | {mod}: {file} line {line}: {why}. |
+| L316 | Note | {mod}: {file}: {why}. The mod still works. |
+| L317 | Note | {mod}: no row of NebulaData/Materials.tsv says what the model "{found}" is made of; each of its surfaces gets the default for its textures. |
+| L318 | Note | {mod} and {other} both give the row "{row}" of {target}; {winner}'s is used (it is higher in the list). |
 
 ## Table patches (L400)
 
@@ -185,7 +193,7 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Budget.Depth` | levels of nesting |
 | `Budget.Items` | records |
 | `Budget.Steps` | work (steps) |
-| `Check.Failed` | the check stopped on a fault of its own |
+| `Check.Failed` | the check itself failed |
 | `Check.SelfDescription` | the game's list of what mods may use could not be read; reinstall Nebula |
 
 ### The ZIP archive
@@ -260,6 +268,7 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | Key | Words |
 |---|---|
 | `Clash.Column` | the column "{column}" |
+| `Clash.More` | this and {count} more changes |
 | `Clash.Row` | one adds the row and the other removes it |
 
 ### Entry kinds
@@ -286,6 +295,7 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Json.NotUtf8` | it is not UTF-8 text |
 | `Json.TooDeep` | lists and objects are nested more than {detail} deep |
 | `Json.TooLarge` | it is larger than 1 MiB |
+| `Json.TooMuch` | it holds more values than one mod may use |
 | `Json.TrailingComma` | a comma comes before a closing bracket |
 | `Json.Truncated` | the file ends before the JSON does |
 | `Json.Unexpected` | "{detail}" cannot be here |
@@ -394,7 +404,9 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Perm.RootCount` | roots lists 1 to 8 files |
 | `Perm.RootMissing` | the mod has no file "{entry}" |
 | `Perm.RootNotPem` | the root "{entry}" holds no PEM certificate (-----BEGIN CERTIFICATE-----) |
+| `Perm.RootNotX509` | the root "{entry}" has a certificate that cannot be read; its data is damaged or is not an X.509 certificate |
 | `Perm.RootPath` | the root "{entry}" must be a file in the mod's certs/ folder |
+| `Perm.RootPemBroken` | the root "{entry}" has a certificate that is cut short or is not base64 text |
 | `Perm.RootSize` | the root "{entry}" is larger than 64 KiB |
 | `Perm.RootTwice` | the root "{entry}" is listed twice |
 | `Perm.RootsOnlyNet` | only net.local and net.internet take roots |
@@ -421,7 +433,7 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Save.RegionNotOfMod` | its region is not in game.regions |
 | `Save.Short` | it is too short to be a save |
 | `Save.Table` | its table of parts is damaged |
-| `Save.UnknownRegion` | its region must be RMGE01, RMGP01 or RMGJ01 |
+| `Save.UnknownRegion` | its region must be RMGE01, RMGP01, RMGJ01 or RMGK01 |
 | `Save.Unreadable` | the file cannot be read |
 | `Save.Version` | it is a save of a version this game does not read |
 
@@ -702,7 +714,7 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Cook.Clip.Undrawn` | the animation {animation} changes the material {material}, which no mesh draws |
 | `Cook.Collision.Attribute` | a collision part uses material {found}; the most is {max} |
 | `Cook.ConsoleOnly` | {file}: only the console reads this file (its banner, HOME menu or module list); the game has no use for it |
-| `Cook.Cooked` | it is already in the form Nebula cooks to ({kind}), which a mod does not give; give the game's own form ({expected}) |
+| `Cook.Cooked` | it is already in the form Nebula cooks to ({kind}), which a mod does not give; give the original form ({expected}) |
 | `Cook.Effect.Choice` | {where} is "{value}", which is not one of {expected} |
 | `Cook.Effect.Color` | {where} is "{value}", not a color written as rrggbbaa |
 | `Cook.Effect.Count` | the mods' particles come to {count}; the game takes at most {max} |
@@ -777,6 +789,7 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Cook.Material.Clamped` | the material {material}'s {factor} is {found}, outside what glTF allows; it was brought to the nearest allowed value |
 | `Cook.Material.CoordSet` | the material {material}'s {map} reads texture coordinates {set}, which the mesh {mesh} does not have |
 | `Cook.Material.MissingTexture` | the material {material}'s {map} names texture {texture}, which has no image in the file |
+| `Cook.Material.Ray` | the material {material}: {key} is not a ray value a material takes, or not in its range (ior, thickness, body, shine, tint_keep, traced, sun_through, metal_kind, glow, vertex_colour) |
 | `Cook.Material.TextureTransform` | the material {material}'s {map} has a KHR_texture_transform; it was baked into its texture coordinates |
 | `Cook.Material.TransformShared` | the material {material}'s {map} has its own KHR_texture_transform on texture coordinates {set}, which another of its textures also reads; give it a set of its own |
 | `Cook.Merge.ChangeForm` | each item of "change" must have a "where" and a "set", each a set of columns |
@@ -829,18 +842,19 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Cook.Model.WeightsOver4` | the mesh {mesh} weighs {vertices} vertices on more than four joints; a vertex follows up to four |
 | `Cook.Movie.AudioTrack` | {uri}: its own sound track ({found}) is not read; give the sound as a WAV, FLAC or Ogg Vorbis file in audio |
 | `Cook.Movie.Codec` | {uri} is {found}; give the video as AV1 in WebM or IVF (the game decodes AV1 itself on every system) |
-| `Cook.Movie.Colour` | {uri} has the color {found}; give BT.709 limited range or BT.601 full range |
+| `Cook.Movie.Colour` | {uri} has the color {found}; give BT.709 limited range, BT.601 full range, or HDR10 (BT.2020 limited range, PQ, 10 bits) |
 | `Cook.Movie.File` | {uri} cannot be read as a WebM or IVF movie: {detail} |
 | `Cook.Movie.FirstKey` | {uri} does not start with a key frame |
-| `Cook.Movie.Form` | {uri} is AV1 {found}; the game decodes AV1 main profile, 8 bits, 4:2:0 |
+| `Cook.Movie.Form` | {uri} is AV1 {found}; the game decodes AV1 main profile, 8 or 10 bits, 4:2:0 |
 | `Cook.Movie.Name` | {where}: "{name}" is not a game movie's name (its file name in MovieData without .thp) |
 | `Cook.Movie.NoGameMovie` | {where} names the game movie "{name}", which the game does not have |
 | `Cook.Movie.NotAsset` | {file}: a movie goes in a layer's assets folder (assets/<path>.movie.json) |
 | `Cook.Movie.Rate` | {uri} plays at {value} frames a second; a movie plays at more than 0 and at most {max} |
-| `Cook.Movie.Size` | {uri} is {width} x {height}; a movie is at most 1920 x 1080 (or 1080 x 1920) |
+| `Cook.Movie.Size` | {uri} is {width} x {height}; a movie is at most 4096 x 2160 (or 2160 x 4096) |
 | `Cook.Movie.Subtitle` | {where}: the subtitle's time {value} is not inside the movie's {seconds} seconds, or ends before it starts |
 | `Cook.Movie.TooLong` | the movie lasts {seconds} seconds; a movie lasts at most {max} |
 | `Cook.NotArchive` | {file} is named as an archive (.arc) but is not one |
+| `Cook.NotItsKind` | {file} is named as a .{ending} file, but its contents are not |
 | `Cook.Post.Forbidden` | {file} line {line}: a screen pass may not write {word}; the scene, depth, motion, its parameters and the entry point come from the game |
 | `Cook.Post.Json` | {file}: {key} is not what a screen pass's interface takes (params with name, type float to float4 and default; reads depth and motion; draw contract 15) |
 | `Cook.Post.Missing` | {file} is a screen pass, but the mod has no {other} beside it |
@@ -849,13 +863,14 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Cook.Post.TooLarge` | {file} is {value} bytes; a screen pass has at most {max} |
 | `Cook.Post.TooManyParams` | {file}: the parameters take {count} floats; a screen pass has {max}, in 4 rows of 4, and a parameter never crosses a row |
 | `Cook.Post.Twice` | {file}: the name "{name}" is given twice |
-| `Cook.RayData` | lighting data: read and not used by this game |
 | `Cook.Shader.Compile` | {file} line {line} does not compile for {target}: {detail} |
 | `Cook.Shader.CompileProgram` | the material {material} with the shader {file} does not compile for {target} where the shader's code meets the material's: {detail} |
 | `Cook.Shader.Compiler` | the shader compiler {file} did not run: {detail} |
 | `Cook.Shader.Forbidden` | {file} line {line}: a shader may not write {word}; its parameters, textures and inputs come through SurfaceIn and Surface |
+| `Cook.Shader.Hidden` | {file} line {line}: a shader may not write {word}: it makes words the check of its loops cannot read |
 | `Cook.Shader.Json` | {file}: {key} is not what a shader's interface takes (stage material; params, textures and reads as the materials contract 3.4 says) |
 | `Cook.Shader.Loop` | {file} line {line}: a loop must be a for that counts its own counter from a written whole number to another by a written step, with nothing else changing it (while and do are not taken) |
+| `Cook.Shader.Materials` | {count} materials of the model have a shader; a model has at most {max} |
 | `Cook.Shader.Missing` | the material {material} names the shader "{name}", but the mod has no {file} in any layer |
 | `Cook.Shader.Name` | the material {material} names the shader "{name}": a shader is named by its path under assets without its ending (letters, digits, _ and -) |
 | `Cook.Shader.NoSurface` | {file} defines no surface(in SurfaceIn i, inout Surface s) |
@@ -932,6 +947,31 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Pack.OptionsValue` | that option does not take this value |
 | `Pack.Unnamed` | no member of pack.json names it |
 
+### Tables of surfaces, lamps, water and skies
+
+| Key | Words |
+|---|---|
+| `Rt.Again` | "{found}" has a row already, on line {first} |
+| `Rt.Becomes` | the column {name} is an earlier Nebula's; it is read as "{expected}" |
+| `Rt.Cells` | the row has {found} cells and the header {expected} columns |
+| `Rt.Column` | "{found}" is not a column of this table ({expected}) |
+| `Rt.ColumnTwice` | the column "{found}" is given twice |
+| `Rt.Gone` | the column {name} is an earlier Nebula's and is no longer used |
+| `Rt.Most` | {stage} has more rows of "{name}" than it may ({expected}) |
+| `Rt.Nature` | "{name}" is {expected}, and the row makes it {found} |
+| `Rt.NoBody` | {stage} has no body of water "{found}" |
+| `Rt.NoColumn` | the column "{expected}" is missing |
+| `Rt.NoDirection` | the light of {stage} needs a direction, three numbers; "{found}" is none |
+| `Rt.NoHeader` | the table has no header row |
+| `Rt.NoName` | the row needs its "{expected}" |
+| `Rt.NoStage` | a row of "{found}" stands before the row that opens that stage |
+| `Rt.NotText` | the file is not UTF-8 text from here on |
+| `Rt.NotWater` | "{found}" is not water, and only water's look is changed here |
+| `Rt.Range` | {name} "{found}" is outside {expected} |
+| `Rt.Suns` | {stage} has more than one sun |
+| `Rt.Toward` | the direction "{found}" in {stage} is {length} long, not 1 |
+| `Rt.Value` | {name} "{found}" is not what it takes ({expected}) |
+
 ### Other reasons
 
 | Key | Words |
@@ -941,7 +981,7 @@ A finding's `{why}`, `{what}` or `{kind}` is one of these phrases, listed by its
 | `Rich.CalloutKind` | a callout is [!NOTE], [!TIP] or [!WARNING] |
 | `Rich.Caption` | a caption is 1 to 120 characters of plain text |
 | `Rich.CloseWithoutOpen` | this closes nothing |
-| `Rich.Color` | a colour is written #RRGGBB |
+| `Rich.Color` | a color is written #RRGGBB |
 | `Rich.Control` | a control character is not allowed |
 | `Rich.Crossed` | marks cross: close the inner one first |
 | `Rich.Html` | raw HTML is not allowed |

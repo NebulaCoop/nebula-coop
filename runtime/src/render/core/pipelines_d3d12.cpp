@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "render/core/pipelines.h"
 
@@ -5,10 +6,12 @@
 #include "render/core/pipeline_cache_file.h"
 #include "render/core/present_gate.h"
 #include "render/core/utility_pipeline_d3d12.h"
+#include "galaxy/benchmark.h"
 #include "galaxy/render/program_table.h"
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/renderer_d3d12.h"
 
+#include <chrono>
 #include <nebula_model.h>
 
 #include <array>
@@ -37,16 +40,23 @@ std::uint64_t blob_hash(const void* data, std::size_t size) noexcept {
     return cache_bytes_hash(data, size);
 }
 
+using Microsoft::WRL::ComPtr;
+
+ComPtr<IDXGIAdapter1> adapter_of(ID3D12Device* device) {
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        (void)factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter));
+    }
+    return adapter;
+}
+
 // What the cache is good for: the adapter's vendor, device and revision and its user-mode driver's version.
 D3d12CacheIdentity adapter_identity(gpu::Device* device) {
-    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter)))) {
-        return {};
-    }
+    const ComPtr<IDXGIAdapter1> adapter = adapter_of(device);
     DXGI_ADAPTER_DESC1 desc{};
     LARGE_INTEGER driver{};
-    if (FAILED(adapter->GetDesc1(&desc)) || FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver))) {
+    if (adapter == nullptr || FAILED(adapter->GetDesc1(&desc)) || FAILED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver))) {
         return {};
     }
     D3d12CacheIdentity identity;
@@ -131,6 +141,7 @@ ID3D12PipelineLibrary* driver_cache(gpu::Device* device) {
 std::size_t write_driver_cache() noexcept {
     static std::mutex writing;
     std::lock_guard one(writing);
+    const auto began = std::chrono::steady_clock::now();
     std::vector<char> bytes;
     std::filesystem::path file;
     {
@@ -149,7 +160,14 @@ std::size_t write_driver_cache() noexcept {
         gCache.changed = false;
         file = gCache.file;
     }
-    if (!replace_file(file, bytes.data(), bytes.size())) {
+    const auto taken = std::chrono::steady_clock::now();
+    const bool replaced = replace_file(file, bytes.data(), bytes.size());
+    const auto ms = [](auto from, auto to) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count()); };
+    if (const auto done = std::chrono::steady_clock::now(); done - began > std::chrono::milliseconds(250)) {
+        std::fprintf(stderr, "[pipelines] the cache took %lld ms out of the driver and %lld ms to the disk (%zu bytes)\n", ms(began, taken), ms(taken, done),
+                     bytes.size());
+    }
+    if (!replaced) {
         std::lock_guard guard(gCache.lock);
         gCache.changed = true;
         gCache.stale = true;
@@ -172,6 +190,84 @@ void release_driver_cache() noexcept {
     gCache.device = nullptr;
     gCache.opened = false;
     gCache.changed = false;
+}
+
+// The second device (utility_pipeline_d3d12.h) hangs on the presenting one, a root signature's serialized form and its twin
+// there on it: they go with the objects they serve, a lost device's too.
+constexpr GUID kRootBlob = {0x5d1c8a52, 0x3f0b, 0x4c61, {0x9b, 0x7e, 0x21, 0x4a, 0x6f, 0x0c, 0x5e, 0x02}};
+constexpr GUID kCompileDevice = {0x5d1c8a52, 0x3f0b, 0x4c61, {0x9b, 0x7e, 0x21, 0x4a, 0x6f, 0x0c, 0x5e, 0x03}};
+constexpr GUID kCompileRoot = {0x5d1c8a52, 0x3f0b, 0x4c61, {0x9b, 0x7e, 0x21, 0x4a, 0x6f, 0x0c, 0x5e, 0x04}};
+
+template <typename T>
+ComPtr<T> held_by(ID3D12Object* object, const GUID& name) {
+    ComPtr<T> held;
+    UINT size = sizeof(T*);
+    (void)object->GetPrivateData(name, &size, held.GetAddressOf());
+    return held;
+}
+
+// The serialized form make_root_signature kept on `root`; empty for any other.
+std::vector<char> root_blob(ID3D12RootSignature* root) {
+    UINT size = 0u;
+    (void)root->GetPrivateData(kRootBlob, &size, nullptr);
+    std::vector<char> blob(size);
+    (void)root->GetPrivateData(kRootBlob, &size, blob.data());
+    return blob;
+}
+
+// `root` on the second device, made with it at the first compile; null without what they need.
+ComPtr<ID3D12RootSignature> compile_root(ID3D12Device* device, ID3D12RootSignature* root) {
+    static std::mutex making;
+    const std::lock_guard one(making);
+    ComPtr<ID3D12RootSignature> twin = held_by<ID3D12RootSignature>(root, kCompileRoot);
+    const std::vector<char> blob = twin != nullptr ? std::vector<char>{} : root_blob(root);
+    if (blob.empty()) {
+        return twin;
+    }
+    ComPtr<ID3D12Device> second = held_by<ID3D12Device>(device, kCompileDevice);
+    if (second == nullptr) {
+        const auto factory = held_by<ID3D12DeviceFactory>(device, kDeviceFactory);
+        const ComPtr<IDXGIAdapter1> adapter = adapter_of(device);
+        if (factory == nullptr || adapter == nullptr ||
+            FAILED(factory->CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&second))) ||
+            FAILED(device->SetPrivateDataInterface(kCompileDevice, second.Get()))) {
+            return nullptr;
+        }
+        std::fprintf(stderr, "[pipelines] what no cache holds is compiled on a second device: no Present waits for it\n");
+    }
+    if (SUCCEEDED(second->CreateRootSignature(0u, blob.data(), blob.size(), IID_PPV_ARGS(&twin)))) {
+        (void)root->SetPrivateDataInterface(kCompileRoot, twin.Get());
+    }
+    return twin;
+}
+
+HRESULT create_on(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out) {
+    return device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(out));
+}
+HRESULT create_on(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out) {
+    return device->CreateComputePipelineState(&desc, IID_PPV_ARGS(out));
+}
+
+template <typename Desc>
+HRESULT compile_new(ID3D12Device* device, Desc desc, ID3D12PipelineState** out) {
+    ComPtr<ID3DBlob> made;
+    if (const ComPtr<ID3D12RootSignature> twin = compile_root(device, desc.pRootSignature); twin != nullptr) {
+        Desc there = desc;
+        there.pRootSignature = twin.Get();
+        ComPtr<ID3D12Device> second;
+        ComPtr<ID3D12PipelineState> compiled;
+        if (SUCCEEDED(twin->GetDevice(IID_PPV_ARGS(&second))) && SUCCEEDED(create_on(second.Get(), there, compiled.GetAddressOf())) &&
+            SUCCEEDED(compiled->GetCachedBlob(&made))) {
+            desc.CachedPSO = {made->GetBufferPointer(), made->GetBufferSize()};
+        }
+    }
+    const CreationScope gate;
+    HRESULT hr = create_on(device, desc, out);
+    if (FAILED(hr) && made != nullptr) {
+        desc.CachedPSO = {};  // the driver would not take its own blob back
+        hr = create_on(device, desc, out);
+    }
+    return hr;
 }
 
 // A pipeline's key in the library: every field of its description and of its inputs, and the programs' bytes, so a program
@@ -200,6 +296,11 @@ std::uint64_t cache_hash(const PipelineEntry& entry, unsigned program, unsigned 
     }
     for (const unsigned value : {program, variant, aux}) {
         hash = (hash ^ value) * 1099511628211ull;
+    }
+    // A model's program with the written shaders' bit in its hash was laid out as one of theirs: inputs it never read. A library from
+    // before holds it so, refuses the shorter layout under that name and keeps the name; it would be compiled at every start.
+    if (desc.vertex >> 63u != 0u && !program_written(desc.vertex)) {
+        hash = (hash ^ 1u) * 1099511628211ull;
     }
     for (const ProgramBytes* bytes : {&vs, &ps}) {
         hash = (hash ^ blob_hash(bytes->data, bytes->size)) * 1099511628211ull;
@@ -267,7 +368,7 @@ DXGI_FORMAT input_format(std::uint32_t format) noexcept {
 
 void fill_inputs(const PipelineEntry& entry, bool motion, InputList& list) {
     const NebulaPipelineDesc& desc = entry.desc;
-    const bool site = (desc.vertex & NEBULA_PROGRAM_SITE) != 0u;
+    const bool site = program_written(desc.vertex);
     const bool wide = site && (desc.vertex & 1u) != 0u;
     list.add("POSITION", 0u, DXGI_FORMAT_R32G32B32_FLOAT, gpu::kStreamPosition, 0u);
     if (desc.position_stride == 0u) {
@@ -328,7 +429,7 @@ void fill_inputs(const PipelineEntry& entry, bool motion, InputList& list) {
 gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, unsigned aux) {
     const NebulaPipelineDesc& desc = entry.desc;
     const unsigned samples_log2 = variant & kSceneVariantSamplesMask;
-    const unsigned program = program_variant(desc.pixel, aux,
+    const unsigned program = program_variant(desc.vertex, desc.pixel, aux,
         (desc.state & NEBULA_STATE_PIXEL_SHADING) != 0u ? 0u : samples_log2);
     const ProgramBytes vs = program_bytes(desc.vertex, program, false);
     const ProgramBytes ps = program_bytes(desc.pixel, program, true);
@@ -427,6 +528,11 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         };
         pd.DepthStencilState.FrontFace = face(stencil.front);
         pd.DepthStencilState.BackFace = face(stencil.back);
+        // A clamped volume (NEBULA_STENCIL_VOLUME_CLAMPED): its depth clamped, never clipped (a back face past the far
+        // plane still counts).
+        if (stencil.depth_clamp) {
+            pd.RasterizerState.DepthClipEnable = FALSE;
+        }
     }
 
     pd.SampleMask = UINT_MAX;
@@ -447,6 +553,26 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         pd.BlendState.IndependentBlendEnable = TRUE;
         pd.BlendState.RenderTarget[1] = D3D12_RENDER_TARGET_BLEND_DESC{};
         pd.BlendState.RenderTarget[1].RenderTargetWriteMask = 0u;
+    } else if (aux_vis(targets) || targets == kAuxFirstInterface) {
+        // The motion pass with the visibility buffer beside it: 5 writes the motion and the word plain (a program without
+        // a visibility form, a mod's built before it, leaves the word: vis_written), 6 leaves both as they are. 7, the
+        // clear layer's first interface: the word alone (the colour and motion bound and left as they are).
+        const bool vis_written = aux_vis_form(targets) && program == kProgramVis;
+        if (targets == kAuxFirstInterface) {
+            if (!vis_written) {
+                return nullptr;  // no visibility form: the draw names nothing in the first interface
+            }
+            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 0u;
+        }
+        pd.NumRenderTargets = 3u;
+        pd.RTVFormats[1] = kMotionVectorFormat;
+        pd.RTVFormats[2] = kVisFormatD3D12;
+        pd.BlendState.IndependentBlendEnable = TRUE;
+        pd.BlendState.RenderTarget[1] = D3D12_RENDER_TARGET_BLEND_DESC{};
+        pd.BlendState.RenderTarget[1].RenderTargetWriteMask = targets == 5u ? D3D12_COLOR_WRITE_ENABLE_ALL : 0u;
+        pd.BlendState.RenderTarget[2] = D3D12_RENDER_TARGET_BLEND_DESC{};
+        pd.BlendState.RenderTarget[2].RenderTargetWriteMask =
+            vis_written ? static_cast<UINT8>(D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN) : 0u;
     } else if (targets == 2u || targets == 3u) {
         pd.NumRenderTargets = 2u;
         pd.RTVFormats[1] = kReactiveMaskFormat;
@@ -476,9 +602,24 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         }
     }
     pd.DSVFormat = kSceneDepthFormat;
+    if (targets == kAuxFirstInterface) {
+        // The first interface's own depth: the nearest water or glass draw stands (reversed: greater is nearer), whatever
+        // the draw's own test, write or stencil (the scene's depth and stencil are not bound).
+        pd.DSVFormat = kWaterDepthFormatD3D12;
+        pd.DepthStencilState = D3D12_DEPTH_STENCIL_DESC{};
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pd.BlendState.RenderTarget[0].BlendEnable = FALSE;
+        pd.BlendState.AlphaToCoverageEnable = FALSE;
+        // Never cut by the near plane: with the eye less than it over the water, the surface before him was left out along a straight
+        // line and the bottom stood there dry, up to the moment he went under.
+        pd.RasterizerState.DepthClipEnable = FALSE;
+    }
     pd.SampleDesc.Count = 1u << samples_log2;
 
     gpu::PipelineRef pipeline;
+    const auto began = std::chrono::steady_clock::now();
     ID3D12PipelineLibrary* cache = driver_cache(device_);
     HRESULT hr = E_FAIL;
     if (cache != nullptr) {
@@ -492,10 +633,7 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
             hr = cache->LoadGraphicsPipeline(name.data(), &pd, IID_PPV_ARGS(&pipeline));
         }
         if (FAILED(hr)) {
-            {
-                const CreationScope gate;
-                hr = device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pipeline));
-            }
+            hr = compile_new(device_, pd, &pipeline);
             if (SUCCEEDED(hr)) {
                 const std::lock_guard held(named);
                 const std::unique_lock alone(gCache.use);
@@ -504,8 +642,7 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
             }
         }
     } else {
-        const CreationScope gate;
-        hr = device_->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pipeline));
+        hr = compile_new(device_, pd, &pipeline);
     }
     if (FAILED(hr)) {
         if (hr == E_OUTOFMEMORY) {
@@ -517,6 +654,10 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
                      static_cast<unsigned long long>(desc.vertex), static_cast<unsigned long long>(desc.pixel), state, variant, aux);
         return nullptr;
     }
+    char name[64];
+    std::snprintf(name, sizeof(name), "draw %llx %llx %08x", static_cast<unsigned long long>(desc.vertex),
+                  static_cast<unsigned long long>(desc.pixel), state);
+    galaxy::bench::note_pipeline(name, galaxy::bench::PipelineSet::Raster, began, true);
     gpu::Pipeline* raw = pipeline.Get();
     std::lock_guard guard(lock_);
     owned_.push_back(std::move(pipeline));
@@ -530,8 +671,16 @@ gpu::Pipeline* Pipelines::build_fast(const PipelineEntry&, unsigned, unsigned) {
 }
 
 void Pipelines::destroy_all() noexcept {
+    const auto began = std::chrono::steady_clock::now();
+    const std::size_t count = owned_.size();
     owned_.clear();
+    const auto released = std::chrono::steady_clock::now();
     release_driver_cache();
+    const auto ms = [](auto from, auto to) { return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count()); };
+    if (const auto done = std::chrono::steady_clock::now(); done - began > std::chrono::milliseconds(250)) {
+        std::fprintf(stderr, "[pipelines] the release of %zu pipelines took %lld ms, the cache %lld ms\n", count,
+                     ms(began, released), ms(released, done));
+    }
 }
 
 std::size_t Pipelines::save_cache() noexcept {
@@ -539,7 +688,7 @@ std::size_t Pipelines::save_cache() noexcept {
 }
 
 bool Pipelines::cache_file_state(std::filesystem::path& file, std::uint64_t& accepted) {
-    if (driver_cache(device_) == nullptr) {
+    if (device_ == nullptr || driver_cache(device_) == nullptr) {
         return false;
     }
     std::lock_guard guard(gCache.lock);
@@ -685,15 +834,8 @@ std::atomic<std::uint64_t> gUtilityMade{0u};
 
 template <typename Desc>
 HRESULT utility_through_cache(ID3D12Device* device, const Desc& desc, ID3D12PipelineState** out) {
-    constexpr bool kGraphics = std::is_same_v<Desc, D3D12_GRAPHICS_PIPELINE_STATE_DESC>;
     const auto create = [&] {
-        const CreationScope gate;
-        HRESULT made = E_FAIL;
-        if constexpr (kGraphics) {
-            made = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(out));
-        } else {
-            made = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(out));
-        }
+        const HRESULT made = compile_new(device, desc, out);
         if (SUCCEEDED(made)) {
             gUtilityMade.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -713,7 +855,10 @@ HRESULT utility_through_cache(ID3D12Device* device, const Desc& desc, ID3D12Pipe
     if (cache == nullptr) {
         return create();
     }
-    const std::uint64_t hash = utility_hash(desc);
+    std::uint64_t hash = utility_hash(desc);
+    if (const std::vector<char> root = root_blob(desc.pRootSignature); !root.empty()) {
+        hash = (hash ^ blob_hash(root.data(), root.size())) * 1099511628211ull;
+    }
     // 'u' and the hash: never one of the game's names (cache_name, the hash alone).
     std::array<wchar_t, 40> name{};
     std::swprintf(name.data(), name.size(), L"u%016llx", static_cast<unsigned long long>(hash));
@@ -723,7 +868,7 @@ HRESULT utility_through_cache(ID3D12Device* device, const Desc& desc, ID3D12Pipe
         const std::lock_guard held(named);
         const std::shared_lock shared(gCache.use);
         const CreationScope gate;
-        if constexpr (kGraphics) {
+        if constexpr (std::is_same_v<Desc, D3D12_GRAPHICS_PIPELINE_STATE_DESC>) {
             hr = cache->LoadGraphicsPipeline(name.data(), &desc, IID_PPV_ARGS(out));
         } else {
             hr = cache->LoadComputePipeline(name.data(), &desc, IID_PPV_ARGS(out));
@@ -753,6 +898,22 @@ HRESULT utility_pipeline(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STA
 HRESULT utility_pipeline(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                          ID3D12PipelineState** out) {
     return utility_through_cache(device, desc, out);
+}
+
+HRESULT compile_pipeline(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out) {
+    return compile_new(device, desc, out);
+}
+
+HRESULT make_root_signature(ID3D12Device* device, const D3D12_ROOT_SIGNATURE_DESC& desc, ID3D12RootSignature** out) {
+    if (desc.NumStaticSamplers != 0u) {
+        return E_INVALIDARG;
+    }
+    ComPtr<ID3DBlob> blob, errors;
+    HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors);
+    if (SUCCEEDED(hr)) {
+        hr = device->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(out));
+    }
+    return FAILED(hr) ? hr : (*out)->SetPrivateData(kRootBlob, static_cast<UINT>(blob->GetBufferSize()), blob->GetBufferPointer());
 }
 
 UtilityPipelineCounts utility_pipeline_counts() noexcept {

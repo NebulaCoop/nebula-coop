@@ -1,6 +1,7 @@
 // Textures by id: levels staged on the calling thread, created and uploaded on the render thread.
 
 #include "galaxy/windows_api.h"
+#include "galaxy/windows_power.h"
 
 #include "galaxy/render/texture_store.h"
 #include "galaxy/benchmark.h"
@@ -27,6 +28,7 @@
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -62,6 +64,9 @@ public:
 
 private:
     void run() {
+#if defined(_WIN32)
+        (void)::galaxy::host::set_thread_stack_guarantee();  // ST4: room left for a stack overflow's report
+#endif
         for (;;) {
             std::function<void()> work;
             {
@@ -146,10 +151,12 @@ void detail::expand_record_level(std::uint8_t layout, const std::uint8_t* src, s
         }
         break;
     case NEBULA_TEXTURE_BC1:
-    case NEBULA_TEXTURE_ASTC4: {
+    case NEBULA_TEXTURE_ASTC4:
+    case NEBULA_TEXTURE_BC7: {
         // As the GPU that samples the blocks shows them (texture_blocks.h, the cook's decoders).
         const bool astc = layout == NEBULA_TEXTURE_ASTC4;
-        const std::uint32_t bytes = astc ? texture_blocks::kAstcBytes : texture_blocks::kBc1Bytes;
+        const bool bc7 = layout == NEBULA_TEXTURE_BC7;
+        const std::uint32_t bytes = astc ? texture_blocks::kAstcBytes : bc7 ? texture_blocks::kBc7Bytes : texture_blocks::kBc1Bytes;
         const std::uint32_t blocks_x = (width + 3u) / 4u;
         texture_blocks::Texel texels[16];
         for (std::uint32_t by = 0; by < (height + 3u) / 4u; ++by) {
@@ -157,6 +164,8 @@ void detail::expand_record_level(std::uint8_t layout, const std::uint8_t* src, s
                 const std::uint8_t* block = src + (static_cast<std::size_t>(by) * blocks_x + bx) * bytes;
                 if (astc) {
                     (void)texture_blocks::astc_texels(block, texels);
+                } else if (bc7) {
+                    texture_blocks::bc7_texels(block, texels);
                 } else {
                     texture_blocks::bc1_texels(block, texels);
                 }
@@ -178,6 +187,16 @@ void detail::expand_record_level(std::uint8_t layout, const std::uint8_t* src, s
 
 std::uint64_t detail::authored_judgements() noexcept {
     return g_authored_judgements.load(std::memory_order_relaxed);
+}
+
+bool detail::lava_picture(std::uint64_t image_id) noexcept {
+    static constexpr std::uint64_t kLavas[] = {
+        0xefb7885b915ac15aull,  // LavaSun, 256 texels: thirty-three models, Melty Molten's and Freezeflame's lava among them
+        0xc745dded8c9a6b2dull,  // LavaSun, 128 texels: suns of lava
+        0x12ac538c2df7d694ull,  // LavaBallLava: Freezeflame's lava plates
+        0x8b7ada8e7eedf7b1ull,  // Lava_02: the lava of asteroidblockplanet
+    };
+    return std::find(std::begin(kLavas), std::end(kLavas), image_id) != std::end(kLavas);
 }
 
 bool detail::authored_levels(std::uint8_t layout, const std::uint8_t* texels, std::uint32_t width, std::uint32_t height,
@@ -330,7 +349,7 @@ bool TextureStore::updates_images(const Ops* ops) noexcept {
         return false;
     }
     return std::any_of(ops->list.begin(), ops->list.end(), [](const Op& op) {
-        return op.kind == Op::Kind::Update || op.kind == Op::Kind::BuiltIn || (op.kind == Op::Kind::Create && op.resize);
+        return op.kind == Op::Kind::Update || (op.kind == Op::Kind::Create && op.resize);
     });
 }
 
@@ -339,6 +358,8 @@ bool TextureStore::initialize(gpu::Device* device, DeviceGate& gate) {
     next_srv_index_ = 0u;
     free_srv_indices_.clear();
     queued_ = std::make_shared<Ops>();
+    follow_at_ = ~0u;
+    near_budget_ = false;
     return backend_.initialize(device, kViewPageSize);
 }
 
@@ -404,12 +425,6 @@ void TextureStore::restart(gpu::Device* device) {
             queued_->list.push_back(std::move(op));
         }
     }
-    // The game's larger paintings are not kept (a copy was 5.3 MB an icon sheet for as long as the game ran, P-343): the
-    // images are drawn as they are, and the game, seeing built_ins_lost change, hands the paintings again.
-    if (!built_ins_.empty()) {
-        built_ins_.clear();
-        built_ins_lost_.fetch_add(1u, std::memory_order_release);
-    }
 }
 
 TextureStore::ChunkRef TextureStore::allocate_staging(std::uint64_t bytes, std::uint64_t& offset) {
@@ -471,6 +486,9 @@ TextureStore::Staged TextureStore::stage(const std::uint8_t* texels, std::uint32
                             ? TexelFormat::Rgb565
                             : TexelFormat::Rgba8;
         break;
+    // A BC7 record's blocks where the GPU samples BC7, else its texels whole: its colours are 8-bit, and 565 would band them
+    // again.
+    case NEBULA_TEXTURE_BC7: staged.format = TextureBackend::supports_bc7() ? TexelFormat::Bc7 : TexelFormat::Rgba8; break;
     default: staged.format = TexelFormat::Rgba8; break;
     }
     const bool expand =
@@ -520,7 +538,8 @@ void TextureStore::write_levels(const Staged& staged, const std::uint8_t* texels
             }
         }
     } const convert_span{((layout == NEBULA_TEXTURE_BC1 && staged.format != TexelFormat::Bc1) ||
-                          (layout == NEBULA_TEXTURE_ASTC4 && staged.format != TexelFormat::Astc4x4)) &&
+                          (layout == NEBULA_TEXTURE_ASTC4 && staged.format != TexelFormat::Astc4x4) ||
+                          (layout == NEBULA_TEXTURE_BC7 && staged.format != TexelFormat::Bc7)) &&
                                  ::galaxy::diagnosing(::galaxy::kDiagnoseSceneLoads)
                              ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{}};
@@ -627,6 +646,7 @@ bool TextureStore::stage_image(Op& op, const void* bytes, std::uint32_t size, st
     } else {
         op.authored = detail::authored_levels(record->layout, texels, record->width, record->height, record->levels);
     }
+    op.lava = op.authored && detail::lava_picture(record->image_id);
     if (drop != 0u) {
         // The levels after the dropped ones, in the record's own order; the name stays with the whole texture.
         const std::uint8_t* kept = texels;
@@ -640,9 +660,9 @@ bool TextureStore::stage_image(Op& op, const void* bytes, std::uint32_t size, st
         op.staged = stage(kept, level_width, level_height, record->levels - drop, record->layout);
         return true;
     }
-    // Levels the cook generated are not staged: a draw reads the first level alone (a quarter of such an image's memory
-    // and upload; on a GPU that samples no form of its blocks, a quarter of its texels widened).
-    op.trimmed = op.generated && record->levels > 1u;
+    // Levels the cook generated are staged only for a look that reads them (follow_made_levels): without them such an
+    // image takes a quarter less memory and upload, and on a GPU that samples no form of its blocks a quarter less widening.
+    op.trimmed = op.generated && record->levels > 1u && !made_levels_.load(std::memory_order_relaxed);
     op.full_levels = record->levels;
     // A cooked record's bytes never change while it is registered (an image the game makes may be painted again in place
     // before update_image): its conversion may be the load workers'.
@@ -706,6 +726,7 @@ void TextureStore::update_image(std::uint32_t id, const void* bytes, std::uint32
             source->second.size = size;
             source->second.authored = op.authored;
         }
+        means_.erase(id);
         queued_->list.push_back(std::move(op));
     });
 }
@@ -722,52 +743,120 @@ void TextureStore::free_image(std::uint32_t id) {
     const std::lock_guard guard(lock_);
     linear_images_.erase(id);
     sources_.erase(id);
-    built_ins_.erase(id);
+    means_.erase(id);
     queued_->list.push_back(std::move(op));
+}
+
+std::uint32_t TextureStore::mean_colour(std::uint32_t id) {
+    const std::lock_guard guard(lock_);
+    if (const auto known = means_.find(id); known != means_.end()) {
+        return known->second;
+    }
+    const auto source = sources_.find(id);
+    if (source == sources_.end() || source->second.bytes == nullptr) {
+        return 0u;
+    }
+    const Source& s = source->second;
+    const auto* const bytes = static_cast<const std::uint8_t*>(s.bytes);
+    std::uint8_t layout = 0u;
+    const std::uint8_t* texels = nullptr;
+    std::uint32_t width = 0u, height = 0u, levels = 0u;
+    if (s.format >= NEBULA_TEXTURE_LINEAR_L8 && s.format <= NEBULA_TEXTURE_LINEAR_RGBA8) {
+        layout = nebula_texture_linear_layout(s.format);
+        width = s.width;
+        height = s.height;
+        levels = 1u;
+        texels = bytes;
+        if (width == 0u || height == 0u || s.size < nebula_texture_level_bytes(width, height, 1u, layout)) {
+            return means_[id] = 0u;
+        }
+    } else {
+        const NebulaTexture* const record = nebula_texture_record(bytes);
+        if (record == nullptr || record->levels == 0u || record->levels > NEBULA_TEXTURE_MAX_LEVELS ||
+            NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(record->width, record->height, record->levels, record->layout) > s.size) {
+            return means_[id] = 0u;
+        }
+        layout = record->layout;
+        width = record->width;
+        height = record->height;
+        levels = record->levels;
+        texels = bytes + NEBULA_TEXTURE_HEADER;
+    }
+    // The smallest level that still has the picture (one of at most kMeanTexels texels, else the last there is).
+    for (std::uint32_t l = 0; l + 1u < levels && std::uint64_t{width} * height > kMeanTexels; ++l) {
+        texels += nebula_texture_level_bytes(width, height, 1u, layout);
+        width = std::max(1u, width >> 1u);
+        height = std::max(1u, height >> 1u);
+    }
+    if (std::uint64_t{width} * height > std::uint64_t{kMeanTexels} * 16u) {
+        return means_[id] = 0u;
+    }
+    std::vector<RGBA8> out(static_cast<std::size_t>(width) * height);
+    detail::expand_record_level(layout, texels, width, height, out.data());
+    double sum[3]{}, weight = 0.0;
+    for (const RGBA8& t : out) {
+        const double a = t.a / 255.0;
+        sum[0] += a * t.r;
+        sum[1] += a * t.g;
+        sum[2] += a * t.b;
+        weight += a;
+    }
+    std::uint32_t mean = 0u;
+    if (weight > 0.0) {
+        for (unsigned c = 0; c < 3u; ++c) {
+            mean |= static_cast<std::uint32_t>(std::min(255.0, sum[c] / weight + 0.5)) << (24u - 8u * c);
+        }
+        mean |= std::max(1u, static_cast<std::uint32_t>(std::min(255.0, 255.0 * weight / static_cast<double>(out.size()) + 0.5)));
+    }
+    return means_[id] = mean;
+}
+
+bool TextureStore::made_levels_differ(const Entry& entry) const noexcept {
+    return entry.texture && entry.own.generated_mips && entry.dropped == 0u && entry.full_levels > 1u &&
+           entry.trimmed == made_wanted_;
+}
+
+void TextureStore::follow_again(std::uint32_t id, const Entry& entry) noexcept {
+    if (made_levels_differ(entry)) {
+        follow_at_ = std::min(follow_at_, id);
+    }
+}
+
+void TextureStore::follow_made_levels(const bool wanted) {
+    if (wanted != made_wanted_) {
+        made_wanted_ = wanted;
+        made_levels_.store(wanted, std::memory_order_relaxed);
+        follow_at_ = 0u;
+    }
+    // Levels are added only with room for them: the budget's own law, which leaves top levels out past it. Leaving them
+    // out frees memory and always goes on.
+    if (follow_at_ >= entries_.size() || (wanted && (near_budget_ || frame_ < refused_until_frame_))) {
+        return;
+    }
+    {
+        // What was asked last is not staged yet (several walks of one list): no more until it is.
+        const std::lock_guard guard(lock_);
+        if (!resize_requests_.empty()) {
+            return;
+        }
+    }
+    std::uint64_t bytes = 0u;
+    for (std::uint32_t asked = 0u; follow_at_ < entries_.size() && asked < kFollowPerFrame && bytes < kFollowBytesPerFrame;
+         ++follow_at_) {
+        Entry* const entry = entries_[follow_at_].get();
+        if (entry == nullptr || !made_levels_differ(*entry)) {
+            continue;
+        }
+        request_resize(follow_at_, *entry, 0u);
+        // What is staged: the whole chain is a third over the first level, the first level three quarters of the chain.
+        bytes += wanted ? entry->bytes + entry->bytes / 3u : entry->bytes - entry->bytes / 4u;
+        ++asked;
+    }
 }
 
 std::uint32_t TextureStore::new_target() {
     const std::lock_guard guard(lock_);
     return kTargetBit | next_target_++;
-}
-
-void TextureStore::set_built_in(std::uint32_t id, const void* record_bytes) {
-    if (id == 0u || is_target(id)) {
-        return;
-    }
-    gate_->use([&] {
-        // Staged here, from the game's memory, as the game's API says (texture_hd): the game paints its next sheet in the
-        // same memory at once (P-216). No copy is kept: a device restart drops the painting (restart).
-        const NebulaTexture* record = nullptr;
-        if (record_bytes != nullptr) {
-            record = nebula_texture_record(record_bytes);
-            if (record == nullptr || record->layout != NEBULA_TEXTURE_RGBA8 || record->levels == 0u ||
-                record->levels > NEBULA_TEXTURE_MAX_LEVELS ||
-                NEBULA_TEXTURE_HEADER + nebula_texture_level_bytes(record->width, record->height, record->levels, record->layout) >
-                    record->size) {
-                return;
-            }
-        }
-        queue_built_in(id, record);
-        const std::lock_guard guard(lock_);
-        if (record == nullptr) {
-            built_ins_.erase(id);
-        } else {
-            built_ins_.insert(id);
-        }
-    });
-}
-
-void TextureStore::queue_built_in(std::uint32_t id, const NebulaTexture* record) {
-    Op op;
-    op.kind = Op::Kind::BuiltIn;
-    op.id = id;
-    if (record != nullptr) {
-        op.staged = stage(reinterpret_cast<const std::uint8_t*>(record) + NEBULA_TEXTURE_HEADER, record->width, record->height,
-                          record->levels, record->layout);
-    }
-    const std::lock_guard guard(lock_);
-    queued_->list.push_back(std::move(op));
 }
 
 std::shared_ptr<TextureStore::Ops> TextureStore::take_ops() {
@@ -950,7 +1039,6 @@ void TextureStore::apply_ops(Ops& ops, std::vector<std::uint32_t>& freed) {
         case Op::Kind::Update: update_entry(op); break;
         case Op::Kind::Free:
         case Op::Kind::FreeTarget: held_frees_.push_back(op.id); break;
-        case Op::Kind::BuiltIn: apply_built_in(op); break;
         }
         op.staged.chunk.reset();
     }
@@ -970,44 +1058,6 @@ void TextureStore::apply_ops(Ops& ops, std::vector<std::uint32_t>& freed) {
     }
 }
 
-void TextureStore::apply_built_in(Op& op) {
-    Entry* const entry = op.id < entries_.size() ? entries_[op.id].get() : nullptr;
-    if (entry == nullptr) {
-        return;
-    }
-    if (entry->built_in.texture) {
-        retire(std::move(entry->built_in.texture), ~0u);
-    }
-    entry->built_in = {};
-    if (op.staged.chunk != nullptr) {
-        try {
-            std::uint64_t bytes = 0u;
-            gpu::TextureRef texture;
-            {
-                const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::TextureCreate);
-                texture = backend_.create_texture(op.staged.width, op.staged.height, op.staged.levels, bytes, TexelFormat::Rgba8, true);
-            }
-            if (texture) {
-                const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::TextureUpload);
-                backend_.record_upload(gpu::raw(texture), false, *op.staged.chunk, op.staged.offset, op.staged.width, op.staged.height,
-                                       op.staged.levels, op.staged.offsets.data(), op.staged.pitches.data());
-                keep(op.staged.chunk);
-                entry->built_in.texture = std::move(texture);
-                entry->built_in.width = op.staged.width;
-                entry->built_in.height = op.staged.height;
-                entry->built_in.levels = op.staged.levels;
-                entry->built_in.bytes = bytes;
-                entry->built_in.lod_shift = static_cast<float>(std::max(0.0, std::log2(static_cast<double>(op.staged.width) / static_cast<double>(entry->own.width))));
-            }
-        } catch (const std::exception& error) {
-            // Out of video memory: the original stays.
-            std::cerr << "[texture] built-in replacement upload failed: " << error.what() << '\n';
-            entry->built_in = {};
-        }
-    }
-    look_up(op.id, *entry);
-}
-
 namespace {
 // Whether a staged image can be made with its top `less` levels left out: a level stays, at least 4 texels on its short side,
 // and a block format's top level whole blocks.
@@ -1016,8 +1066,7 @@ bool can_leave_out(const std::uint32_t width, const std::uint32_t height, const 
     if (less >= levels || less > 15u || (std::min(width, height) >> less) < 4u) {
         return false;
     }
-    const bool blocks = format == TexelFormat::Bc1 || format == TexelFormat::Astc4x4;
-    return !blocks || (((width >> less) | (height >> less)) & 3u) == 0u;
+    return !texel_blocks(format) || (((width >> less) | (height >> less)) & 3u) == 0u;
 }
 }  // namespace
 
@@ -1080,6 +1129,7 @@ void TextureStore::make_own(Entry& entry, const Op& op, bool once) {
     own.mip_levels = static_cast<std::uint8_t>(levels);
     own.generated_mips = op.generated;
     own.authored_levels = op.authored;
+    own.lava = op.lava;
     backend_.write_view(own.srv_index, gpu::raw(entry.texture), levels);
 }
 
@@ -1099,6 +1149,7 @@ void TextureStore::create_entry(Op& op) {
         }
     }
     look_up(op.id, *entry);
+    follow_again(op.id, *entry);
     entries_[op.id] = std::move(entry);
 }
 
@@ -1132,6 +1183,7 @@ void TextureStore::update_entry(Op& op) {
             entry.current = own;
         }
         ++revision_;
+        follow_again(op.id, entry);
     }
     // New texels have a new name: what stood in for the old ones goes.
     entry.name = op.name;
@@ -1185,6 +1237,7 @@ void TextureStore::resize_entry(Op& op) {
         entry.current = entry.own;
     }
     ++revision_;  // the tables naming it read the new texture
+    follow_again(op.id, entry);
 }
 
 void TextureStore::free_entry(std::uint32_t id) {
@@ -1193,9 +1246,6 @@ void TextureStore::free_entry(std::uint32_t id) {
     }
     Entry& entry = *entries_[id];
     stop_showing(entry);
-    if (entry.built_in.texture) {
-        retire(std::move(entry.built_in.texture), ~0u);
-    }
     retire(std::move(entry.texture), entry.own.srv_index);
     entries_[id].reset();
     // Below entries_.size(): a target's id (kTargetBit) is never an entry.
@@ -1277,7 +1327,7 @@ void TextureStore::show(Entry& entry, const TextureReplacement& replacement, std
     }
 }
 
-// Decides what stands for an entry: a pack's replacement, else the game's larger painting, else the original.
+// Decides what stands for an entry: a pack's replacement, else the original.
 void TextureStore::look_up(std::uint32_t id, Entry& entry) {
     const bool was_own = entry.current.srv_index == entry.own.srv_index;
     stop_showing(entry);
@@ -1299,12 +1349,6 @@ void TextureStore::look_up(std::uint32_t id, Entry& entry) {
             }
             return;
         }
-    }
-    // A dump wants the image itself.
-    if (entry.built_in.texture && !packs_.dumping()) {
-        show(entry, entry.built_in, TexturePacks::kNone);
-        ++revision_;
-        return;
     }
     if (!was_own) {
         ++revision_;
@@ -1398,12 +1442,14 @@ void TextureStore::enforce_budget(std::uint64_t usage, std::uint64_t budget) {
     // Out of video memory a moment ago: nothing comes back whole for a while (it would be refused again).
     const bool refused = frame_ < refused_until_frame_;
     if (budget == 0u || packs_.dumping()) {
+        near_budget_ = false;
         restore_room_ = refused ? 0u : kRestoreBytesPerFrame;
         return;
     }
     // What the textures replaced earlier still hold will be gone once their frames finish: it counts as freed already.
     const std::uint64_t pending = std::min(evicting_bytes_, usage);
     const std::uint64_t held = usage - pending;
+    near_budget_ = held > budget - budget / 10u;
     // Reduced textures come back while the memory in use is under 80% of the budget.
     const std::uint64_t calm = budget - budget / 5u;
     restore_room_ = held < calm && !refused ? std::min(kRestoreBytesPerFrame, calm - held) : 0u;
@@ -1479,6 +1525,10 @@ TextureStore::BudgetStats TextureStore::budget_stats() const {
         }
         ++stats.resident;
         stats.resident_bytes += entry->bytes;
+        if (entry->own.generated_mips && entry->full_levels > 1u) {
+            ++stats.made;
+            stats.made_held += entry->trimmed ? 0u : 1u;
+        }
         if (entry->dropped != 0u) {
             ++stats.reduced;
             stats.reduced_bytes += entry->full_bytes > entry->bytes ? entry->full_bytes - entry->bytes : 0u;
@@ -1707,15 +1757,16 @@ void TextureStore::set_movie_override(const MovieFrameMark& mark, const MovieFra
             const std::uint32_t w = p == 0u ? frame->width : (frame->width + 1u) / 2u;
             const std::uint32_t h = p == 0u ? frame->height : (frame->height + 1u) / 2u;
             MoviePlane& plane = movie_ring_[movie_ring_at_][p];
-            if (!plane.texture || plane.width != w || plane.height != h) {
+            if (!plane.texture || plane.width != w || plane.height != h || plane.hdr10 != frame->hdr10) {
                 if (plane.texture) {
-                    // Another size: the old texture and its slot retire after the frames that may still read them.
+                    // Another size or form: the old texture and its slot retire after the frames that may still read them.
                     retire(std::move(plane.texture), plane.srv_index);
                 }
                 std::uint64_t bytes = 0;
-                plane.texture = backend_.create_texture(w, h, 1u, bytes, TexelFormat::R8);
+                plane.texture = backend_.create_texture(w, h, 1u, bytes, frame->hdr10 ? TexelFormat::R16 : TexelFormat::R8);
                 plane.width = w;
                 plane.height = h;
+                plane.hdr10 = frame->hdr10;
                 plane.uploaded = false;
                 plane.srv_index = allocate_srv_index();
                 backend_.write_view(plane.srv_index, gpu::raw(plane.texture), 1u);

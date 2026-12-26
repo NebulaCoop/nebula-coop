@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/render/scene_camera.h"
 #include "galaxy/render/scene_camera_shape.h"
@@ -104,6 +105,11 @@ void SceneCamera::shutdown() {
     failed_ = 0u;
     exposure_.Reset();
     device_ = nullptr;
+}
+
+bool SceneCamera::can_show(unsigned samples) {
+    return ready_ && widen_pipeline(samples) != nullptr && camera_pipeline(samples, false) != nullptr &&
+           (samples <= 1u || camera_pipeline(samples, true) != nullptr);
 }
 
 ID3D12PipelineState* SceneCamera::camera_pipeline(unsigned samples, bool resolve) {

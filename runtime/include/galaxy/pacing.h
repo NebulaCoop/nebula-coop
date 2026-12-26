@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -99,6 +100,15 @@ struct Summary {
         double us_per_step = 0.0;
     };
     std::vector<ThreadUs> thread_cpu;
+    // The GPU time of the window's frames that drew the scene (Window::set_gpu_ms), in microseconds: average, 99th
+    // percentile and longest, and how many ran past the refresh period (a picture then misses its refresh whatever its
+    // present call's time: pacing.h missed_system counts those too). gpu_known false: none measured, the line leaves them out.
+    bool gpu_known = false;
+    std::uint64_t gpu_frames = 0;
+    double gpu_avg_us = 0.0;
+    double gpu_p99_us = 0.0;
+    double gpu_max_us = 0.0;
+    std::uint64_t gpu_over_refresh = 0;
 };
 
 class Window {
@@ -110,12 +120,21 @@ public:
     void set_cpu_ns(std::int64_t cpu_ns) { cpu_ns_ = cpu_ns; }
     // The frame threads' work processor time over the window (empty: not known). Cleared with the window.
     void set_thread_work(std::vector<ThreadWorkNs> threads) { threads_ = std::move(threads); }
+    // The GPU milliseconds of the window's scene frames (gpu_frame_window.h) and the longest of all of them. Cleared with
+    // the window.
+    void set_gpu_ms(std::vector<float> ms, float most) {
+        gpu_ms_ = std::move(ms);
+        gpu_most_ms_ = most;
+    }
     // refresh_qpc: the display's refresh period in ticks as the renderer reported it (0: unknown, then no refresh counts); a
     // report longer by more than a twentieth than the median gap between two pictures shown one after the other is not the
     // display's, and that median is the window's refresh (P-335). frequency: ticks a second.
     [[nodiscard]] Summary summarize(std::int64_t refresh_qpc, std::int64_t frequency) const;
     // Empties the window and forgets the one before.
     void clear();
+    // The display moments given so far were no display's (a report refused: present timing's stage times on another
+    // clock): every picture of the window becomes not reported, and none is the one shown before.
+    void forget_displayed();
     // Empties the window for the next one; its last displayed picture stays, the one the next window's first is compared
     // with for a jump.
     void next();
@@ -128,6 +147,8 @@ private:
     std::vector<Picture> pictures_;
     std::int64_t cpu_ns_ = -1;
     std::vector<ThreadWorkNs> threads_;
+    std::vector<float> gpu_ms_;
+    float gpu_most_ms_ = 0.0f;
     Picture before_;             // the last displayed picture of the window before (next)
     bool has_before_ = false;
 };

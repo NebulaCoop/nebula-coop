@@ -122,7 +122,9 @@ def run_harness(proofs, move=True, given=True, dirty=False):
     try:
         g = gate.Gate(args)
         g.dirty = dirty
+        gate.harness_first(g)
         gate.self_checks(g)
+        g.join_first()
     finally:
         gate.scripts = real
     rows = {r["check"]: r for r in g.results}
@@ -399,7 +401,9 @@ def asked_gate(remote, groups=("tools",), here=True, root=None, clock=None, gate
     try:
         g = gate.Gate(args)
         g.dirty = False
+        gate.harness_first(g)
         gate.self_checks(g)
+        g.join_first()
         beside.end(wait=True)
     finally:
         gate.scripts, icarus.POLL_SECONDS = real, poll
@@ -673,7 +677,8 @@ class TheTimingTest(unittest.TestCase):
                 active.append(what)
                 runs.append(row)
             time.sleep(0.15)
-            code, text = (answers(what) if answers else None) or (0, "100% tests passed, 0 tests failed out of 1\n")
+            code, text = (answers(what) if answers else None) or (0, "100% tests passed, 0 tests failed out of 1\n" if what != "windows ctest" else gate.ctest_said(gate.tests_of(
+                "unit/game" if pathlib.Path(said[said.index("-Dir") + 1]).name == "game" else "unit/windows")))
             pathlib.Path(log).write_text(text, encoding="utf-8")
             with lock:
                 active.remove(what)

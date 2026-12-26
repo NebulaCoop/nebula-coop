@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The crash record (when-a-mod-fails.md, "The next start after a crash"): what a crash with mods on leaves for the next start, in the
 // mods folder's .crash. The next start reads it (mods.h take_safe_start): the mod it names is off for that start and
@@ -8,6 +9,8 @@
 // from what arm() prepared). Every platform's handler calls write() for a fault, an abort and the game's own fatal
 // error while the record is armed; the guard's handler and Windows' crash filter name the mod when they can.
 #pragma once
+
+#include "nebula_mod_id.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -26,8 +29,11 @@ struct Record {
     std::string mod;       // the mod whose code, or a call its code made, crashed; empty when none can be named
 };
 
-// The longest mod id a record holds (a mod id is at most 64 characters: mods.md).
-inline constexpr std::size_t kModMax = 64;
+// The longest mod id a record holds: the session's (a modpack's member is "<pack id>+<mod id>", each at most 64).
+inline constexpr std::size_t kModMax = NEBULA_MOD_ID_MOST;
+// Whether `id` is what a record can name: its characters and length. The writer, the reader and the list of the mods
+// that crashed at their start use this one rule.
+[[nodiscard]] bool names_mod(std::string_view id) noexcept;
 
 // The record's text: "nebula crash 1\nphase start\ncode 1\nmod some.id\n" (the mod line only with a mod).
 [[nodiscard]] std::string format(const Record& record);

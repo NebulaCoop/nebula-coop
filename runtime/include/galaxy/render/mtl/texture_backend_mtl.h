@@ -1,10 +1,13 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // TextureStore's Metal side (gpu_texture_backend.h; Vulkan's is vk/texture_backend_vk.h).
 //
 // A texture's view is a slot, the store's index for it. Where the device reads every texture from one array
 // (mtl::DeviceCaps::texture_arrays) the slots are a buffer of resource ids, texture_array(), which a draw's programs
-// index; elsewhere a draw binds its own table, built from texture_at(). A slot no texture has holds the null texture
-// (one transparent black texel), never nothing.
+// index; elsewhere a draw binds its own table, built from texture_at(). The array is kept where the GPU has argument
+// buffers of tier 2 even when the draws use tables: the tracer's compute passes read it (rt_mtl_backend.mm), and they
+// name its textures to their encoder with use_textures_compute. A slot no texture has holds the null texture (one
+// transparent black texel), never nothing.
 //
 // Metal wants every texture a pass reaches through that array named to the pass. The textures made here come from
 // heaps this class owns, so a pass names the heaps: use_textures(), once for each render command encoder that
@@ -81,8 +84,11 @@ public:
     // `targets`: the textures the pass draws into, which are left out (a target's own picture may hold a slot while
     // the next pass draws into it again).
     void use_textures(mtl::Object render_encoder, const mtl::Object* targets = nullptr, std::size_t target_count = 0u) const;
-    // The render pass that is open and draws with the game's programs (null: none): a heap made, and a picture given
-    // a slot, while it is open are named to it at once. Render thread.
+    // The same for `compute_encoder` (an id<MTLComputeCommandEncoder>: the tracer's passes, which read the array).
+    void use_textures_compute(mtl::Object compute_encoder) const;
+    // The render pass that is open and draws with the game's programs (null: none): a texture or a picture given a slot
+    // while it is open is named to it at once, a texture by its heap. Render thread: a heap a load worker makes is named
+    // when the render thread gives a texture of it its slot (write_view), never from the worker.
     void set_open_pass(mtl::Object render_encoder) noexcept { open_pass_ = render_encoder; }
     // How many times the array was replaced by a longer one: its last slot, the null texture's, moved each time.
     [[nodiscard]] std::uint32_t array_generation() const noexcept { return array_generation_; }
@@ -121,6 +127,7 @@ public:
     [[nodiscard]] bool host_writes() const noexcept { return false; }
     [[nodiscard]] static bool direct_written(const mtl::Texture*) noexcept { return false; }
     [[nodiscard]] static bool supports_bc1();
+    [[nodiscard]] static bool supports_bc7();
     [[nodiscard]] static bool supports_astc4x4();
     // Every Metal GPU samples BC1 (a Mac's AMD or Intel) or ASTC (Apple's): never needed.
     [[nodiscard]] static bool supports_rgb565() noexcept { return false; }
@@ -167,6 +174,7 @@ private:
     mtl::Object null_view_ = nullptr;
     std::uint64_t null_id_ = 0u;
     std::shared_ptr<mtl::Buffer> array_;
+    bool draws_read_array_ = false;                   // the draws index array_ (texture_arrays), not the tracer alone
     std::uint32_t array_slots_ = 0u;
     std::uint32_t array_generation_ = 0u;
     mtl::Object open_pass_ = nullptr;                 // id<MTLRenderCommandEncoder>, not retained

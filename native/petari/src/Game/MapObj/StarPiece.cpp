@@ -7,6 +7,9 @@
 #include "Game/MapObj/PowerStar.hpp"
 #include "Game/MapObj/StarPieceDirector.hpp"
 #include "Game/System/NebulaCoopWorld.hpp"
+#include "Game/MapObj/StarPiecePhase.hpp"
+#include "Game/MapObj/StarPieceTwinkle.hpp"
+#include "Game/Scene/SceneObjHolder.hpp"
 #include "Game/Util.hpp"
 #include "Game/Util/ActorMovementUtil.hpp"
 #include "Game/Util/ActorSensorUtil.hpp"
@@ -28,6 +31,7 @@
 #include <nebula_geometry.hpp>
 
 #include <NebulaGpuTypes.h>
+#include <cstring>
 #include <nebula_math.h>
 #include "Game/System/LumaCore.hpp"
 
@@ -44,7 +48,7 @@ namespace {
     const f32 cPointerRadius = 28.0f;
     const u16 cSensorGroupSize = 16;
     const f32 cGiftBtkFrame = 5.0f;
-    const f32 cSpinSpeed = 15.0f;
+    constexpr f32 cSpinSpeed = 15.0f;
     const f32 cScaleMin = 0.1f;
     const f32 cScaleMax = 2.0f;
     const f32 cScaleRange = 1.9f;
@@ -85,10 +89,8 @@ namespace {
     const f32 cPointRadius = 30.0f;
     const f32 cNearCameraScreenRadius = 30.0f;
     const f32 cGettableDistance = 15000.0f;
-    const s32 cGettableEffectPeriod = 90;
     const s32 cGettableEffectStep = 20;
     const f32 cGettableEffectSize = 4.0f;
-    const f32 cGettableEffectScale = 0.8f;
     const f32 cTouchEffectScale = 1.0f;
     // The piece color plus 255 always clamped to white.
     const u8 cGettablePrimary = 0xFF;
@@ -107,6 +109,95 @@ namespace {
     u8 lighten(u8 channel) {
         return MR::clamp(static_cast< s32 >(channel) + cGettableLighten, 0x00, 0xFF);
     }
+
+    u32 floatBits(f32 value) {
+        u32 bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
+
+    // F4, checked as the game builds: a group of 32 pieces from one placement no longer moves as one. Over 1000 steps, more
+    // than six periods, no more than 4 of them start a twinkle on the same step (all 32 did) and no more than 12 are lit
+    // together, their first counts and periods spread, and their spins start apart and run at their own speeds, 50% to 70%
+    // of the console's (E2E P1-10); another placement or another scene gives other phases.
+    constexpr s32 cSpreadPieces = 32;
+    constexpr s32 cSpreadSteps = 1000;
+    constexpr s32 cSpreadMostTogether = 4;
+    constexpr s32 cSpreadMostLit = 12;
+
+    constexpr bool phasesSpread(u32 scene, u32 placement) {
+        s32 starts[cSpreadPieces] = {};
+        s32 periods[cSpreadPieces] = {};
+        u32 spins[cSpreadPieces] = {};
+        u32 speeds[cSpreadPieces] = {};
+        for (s32 i = 0; i < cSpreadPieces; i++) {
+            const u32 phase = StarPiecePhase::of(scene, placement, static_cast< u32 >(i));
+            periods[i] = StarPiecePhase::sparklePeriod(phase);
+            starts[i] = StarPiecePhase::sparkleStart(phase) % periods[i];
+            spins[i] = StarPiecePhase::spinTurn(phase);
+            speeds[i] = StarPiecePhase::spinShare(phase);
+            // E2E P1-10: 50% to 70% of the console's spin, never faster.
+            const f32 speed = StarPiecePhase::spinSpeed(phase, cSpinSpeed);
+            if (speeds[i] < StarPiecePhase::cSpinShareLeast || speeds[i] > StarPiecePhase::cSpinShareMost || speed < 0.5f * cSpinSpeed ||
+                speed > 0.7f * cSpinSpeed) {
+                return false;
+            }
+            if (periods[i] < StarPiecePhase::cSparklePeriod - StarPiecePhase::cSparkleSpread ||
+                periods[i] > StarPiecePhase::cSparklePeriod + StarPiecePhase::cSparkleSpread || StarPiecePhase::sparkleStart(phase) < 0 ||
+                StarPiecePhase::sparkleStart(phase) >= StarPiecePhase::cSparklePeriod) {
+                return false;
+            }
+        }
+        s32 distinctStarts = 0;
+        s32 distinctPeriods = 0;
+        s32 distinctSpins = 0;
+        s32 distinctSpeeds = 0;
+        u32 slowest = 0xffffffffu;
+        u32 fastest = 0;
+        for (s32 i = 0; i < cSpreadPieces; i++) {
+            bool newStart = true;
+            bool newPeriod = true;
+            bool newSpin = true;
+            bool newSpeed = true;
+            for (s32 j = 0; j < i; j++) {
+                newStart = newStart && starts[j] != starts[i];
+                newPeriod = newPeriod && periods[j] != periods[i];
+                newSpin = newSpin && spins[j] != spins[i];
+                newSpeed = newSpeed && speeds[j] != speeds[i];
+            }
+            distinctStarts += newStart ? 1 : 0;
+            distinctPeriods += newPeriod ? 1 : 0;
+            distinctSpins += newSpin ? 1 : 0;
+            distinctSpeeds += newSpeed ? 1 : 0;
+            slowest = speeds[i] < slowest ? speeds[i] : slowest;
+            fastest = speeds[i] > fastest ? speeds[i] : fastest;
+        }
+        // The speeds spread too: most pieces their own, and across at least half the 50%..70% range.
+        if (distinctStarts < cSpreadPieces / 2 || distinctPeriods < cSpreadPieces / 4 || distinctSpins < cSpreadPieces - 2 ||
+            distinctSpeeds < cSpreadPieces - 4 || fastest - slowest < (StarPiecePhase::cSpinShareMost - StarPiecePhase::cSpinShareLeast) / 2) {
+            return false;
+        }
+        for (s32 step = 0; step < cSpreadSteps; step++) {
+            s32 together = 0;
+            s32 lit = 0;
+            for (s32 i = 0; i < cSpreadPieces; i++) {
+                const s32 count = (starts[i] + step) % periods[i];
+                together += count == cGettableEffectStep ? 1 : 0;
+                lit += count >= cGettableEffectStep && count < cGettableEffectStep + StarPieceTwinkle::cLife ? 1 : 0;
+            }
+            if (together > cSpreadMostTogether || lit > cSpreadMostLit) {
+                return false;
+            }
+        }
+        return StarPiecePhase::of(scene, placement, 0) != StarPiecePhase::of(scene, placement + 1, 0) &&
+               StarPiecePhase::of(scene, placement, 0) != StarPiecePhase::of(scene + 1, placement, 0) &&
+               StarPiecePhase::of(scene, placement, 1) != StarPiecePhase::of(scene, placement, 0);
+    }
+
+    static_assert(phasesSpread(StarPiecePhase::ofText("RedBlueExGalaxy"), 0x00000001u), "F4: a group's Star Bits move as one");
+    static_assert(phasesSpread(StarPiecePhase::ofText("HeavensDoorGalaxy"), StarPiecePhase::cNoPlacement),
+                  "F4: the pool's Star Bits move as one");
+    static_assert(phasesSpread(0u, 0u), "F4: Star Bits with no scene or placement move as one");
 }  // namespace
 
 namespace NrvStarPiece {
@@ -126,7 +217,9 @@ namespace NrvStarPiece {
 
 StarPiece::StarPiece(const char* pName)
     : LiveActor(pName), mFront(0, 0, 1), mTurnRate(cTurnRateStart), mChaseRate(), mThrowStart(0, 0, 0), mThrowEnd(0, 0, 0), mDelegator(nullptr), mTargetSensor(),
-      mGettableEffectStep(-1), mGettableDelayCounter(-1), mFallKillTimer(), mColor(NebulaColor8{0, 0, 0, 255}), mGroupType(groupType_noGroup), mHostInfo(nullptr),
+      mGettableEffectStep(-1), mGettableDelayCounter(-1), mPhase(0), mSparklePeriod(StarPiecePhase::cSparklePeriod), mSparkleStart(0),
+      mSpinSpeed(StarPiecePhase::spinSpeed(0, cSpinSpeed)), mPhasePlacement(0),
+      mPhaseIndex(0), mPhaseKeySet(false), mFallKillTimer(), mColor(NebulaColor8{0, 0, 0, 255}), mGroupType(groupType_noGroup), mHostInfo(nullptr),
       mReceiverInfo(nullptr), mNumGift(1) {
     lumacore::setClass(this, lumacore::kClassId< StarPiece >);
     mFlags.isGoToPlayer = false;
@@ -153,6 +246,27 @@ void StarPiece::initAndSetRailMoveFromGroup(const TableIter& rIter) {
     mFlags.isGroup = true;
 }
 
+void StarPiece::setPhaseKey(u32 placement, u32 index) {
+    mPhasePlacement = placement;
+    mPhaseIndex = index;
+    mPhaseKeySet = true;
+}
+
+// Its zone, its link id and where it is placed: what tells one placement from another in a scene.
+u32 StarPiece::makePhasePlacement(const TableIter& rIter) {
+    if (!MR::isValidInfo(rIter)) {
+        return StarPiecePhase::cNoPlacement;
+    }
+    s32 linkId = -1;
+    MR::getPlacementLinkID(rIter, &linkId);
+    Vec3f trans(0.0f, 0.0f, 0.0f);
+    MR::getPlacementTrans(rIter, &trans);
+    u32 placement = StarPiecePhase::combine(static_cast< u32 >(MR::getPlacedZoneId(rIter)), static_cast< u32 >(linkId));
+    placement = StarPiecePhase::combine(placement, floatBits(trans.x));
+    placement = StarPiecePhase::combine(placement, floatBits(trans.y));
+    return StarPiecePhase::combine(placement, floatBits(trans.z));
+}
+
 void StarPiece::init(const TableIter& rIter) {
     s32 colorIndex = -1;
 
@@ -160,6 +274,20 @@ void StarPiece::init(const TableIter& rIter) {
         MR::initDefaultPos(this, rIter);
         MR::getPlacementArg3NoInit(rIter, &colorIndex);
     }
+
+    // F4: the phase, from the scene, the placement and the index there (no placement: the scene's next turn).
+    if (!mPhaseKeySet) {
+        mPhasePlacement = makePhasePlacement(rIter);
+        mPhaseIndex = 0;
+        if (mPhasePlacement == StarPiecePhase::cNoPlacement && MR::isExistSceneObj(SceneObj_StarPieceDirector)) {
+            mPhaseIndex = MR::getStarPieceDirector()->takePhaseTurn();
+        }
+    }
+    mPhase = StarPiecePhase::of(StarPiecePhase::ofText(MR::getCurrentStageName()), mPhasePlacement, mPhaseIndex);
+    mSparklePeriod = StarPiecePhase::sparklePeriod(mPhase);
+    mSparkleStart = StarPiecePhase::sparkleStart(mPhase) % mSparklePeriod;
+    mSpinSpeed = StarPiecePhase::spinSpeed(mPhase, cSpinSpeed);
+    mRotation.y = MR::repeat(mRotation.y + static_cast< f32 >(StarPiecePhase::spinTurn(mPhase)) * (360.0f / 65536.0f), 0.0f, 360.0f);
 
     if (colorIndex >= 0 && colorIndex < getNumColor()) {
         mColor = cPieceColors[colorIndex];
@@ -941,10 +1069,8 @@ void StarPiece::emitTouchEffect(s32 port, f32 screenSize) {
 }
 
 void StarPiece::emitGettableEffect(f32 screenSize) {
-    f32 effectScale = calcEffectScale(screenSize, cGettableEffectScale, true);
-
     if (isAwayFromCamera()) {
-        MR::emitEffectWithScale(this, "GetAble", effectScale, -1);
+        StarPieceTwinkle::emit(this, calcEffectScale(screenSize, StarPieceTwinkle::cScaleMost, true));
     }
 
     MR::setEffectColor(this, "GetAble", cGettablePrimary, cGettablePrimary, cGettablePrimary, ::lighten(mColor.r), ::lighten(mColor.g),
@@ -957,7 +1083,8 @@ void StarPiece::tryGotJudge() {
         return;
     }
 
-    mGettableEffectStep = (mGettableEffectStep + 1) % cGettableEffectPeriod;
+    // F4: the count starts at this piece's own place and runs at its own period.
+    mGettableEffectStep = mGettableEffectStep < 0 ? mSparkleStart : (mGettableEffectStep + 1) % mSparklePeriod;
 
     if (mGettableEffectStep == cGettableEffectStep) {
         emitGettableEffect(cGettableEffectSize);
@@ -1073,8 +1200,9 @@ bool StarPiece::receiveOtherMsg(u32 msg, HitSensor* pSender, HitSensor* /*pRecei
     }
 
     if (MR::isMsgStartPowerStarGet(msg)) {
-        if ((isNerve(GET_NERVE(StarPiece, HostTypeNrvToTarget)) && mFlags.isGoToPlayer) || isNerve(GET_NERVE(StarPiece, HostTypeNrvSpinDrained)) ||
-            isNerve(GET_NERVE(StarPiece, HostTypeNrvToPlayerEnd))) {
+        // Those still on their way: one in its end effect was counted on touch.
+        if ((isNerve(GET_NERVE(StarPiece, HostTypeNrvToTarget)) && mFlags.isGoToPlayer) ||
+            isNerve(GET_NERVE(StarPiece, HostTypeNrvSpinDrained))) {
             if (MR::gotByPlayer()) {
                 NebulaCoopWorld::noticeStarBitGot(this);
             }
@@ -1163,7 +1291,8 @@ bool StarPiece::tryHitBinded() {
 }
 
 void StarPiece::spin() {
-    mRotation.y += cSpinSpeed;
+    // E2E P1-10: its own speed, 50% to 70% of the console's 15 degrees a step.
+    mRotation.y += mSpinSpeed;
     MR::repeatDegree(&mRotation.y);
 }
 

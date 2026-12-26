@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The Vulkan device every Vulkan object shares: instance and device through volk, one graphics
 // queue, VMA for memory. Every submission gets the next fence value (as D3D12's fence): one timeline semaphore the
@@ -9,19 +10,23 @@
 #include <algorithm>
 #include <volk.h>
 
+#include "galaxy/render/rt/rt_caps.h"
 #include "galaxy/render/video_memory_reading.h"
 #include "galaxy/render/vk/device_quirks_vk.h"
 #include "galaxy/render/vk/shader_compile_vk.h"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct VmaAllocator_T;
@@ -35,6 +40,56 @@ inline constexpr VkFormat kSceneColorFormat = VK_FORMAT_A2B10G10R10_UNORM_PACK32
 inline constexpr VkFormat kTargetColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
 // The effects layer's colour and transmittance (RendererD3D12's kLayerFormat): in the scene target's own encoding.
 inline constexpr VkFormat kLayerFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+// The upscalers' reactive mask (one channel, 0 to 1): a 16-bit float, not R8_UNORM, because Streamline's Vulkan table of
+// formats (sl.chi vulkan.cpp getFormat) has no R8_UNORM. DLSS Ray Reconstruction's bias tagged in R8_UNORM went to it as
+// an undefined format, four refusals a frame ("Cannot have undefined format"). FSR and XeSS read it as they read R8.
+// rt_reactive.hlsl writes it as r16f.
+inline constexpr VkFormat kReactiveFormat = VK_FORMAT_R16_SFLOAT;
+// The visibility buffer's word, the frame list item from 1 and the triangle (galaxy/render/rt/vis_buffer.h kVisFormat,
+// kWaterVisFormat), and the clear layer's first interface's own depth (32-bit, reversed, no stencil).
+inline constexpr VkFormat kVisFormatVk = VK_FORMAT_R32G32_UINT;
+inline constexpr VkFormat kWaterDepthFormatVk = VK_FORMAT_D32_SFLOAT;
+
+// The swap chain's present mode from those the surface offers. VSync on: FIFO. Off: IMMEDIATE, which presents at once and
+// may tear, as Direct3D 12's ALLOW_TEARING does (the lowest latency, and a variable refresh display shows it whole);
+// else MAILBOX (the newest picture replaces a waiting one: no tearing, but the picture waits for the next refresh and the
+// GPU draws pictures that are never shown); else FIFO (the surface presents only at its refresh).
+[[nodiscard]] inline VkPresentModeKHR choose_present_mode(std::span<const VkPresentModeKHR> offered, bool vsync) noexcept {
+    const auto has = [&](VkPresentModeKHR mode) { return std::find(offered.begin(), offered.end(), mode) != offered.end(); };
+    if (vsync) {
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+    return has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
+           : has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR
+                                              : VK_PRESENT_MODE_FIFO_KHR;
+}
+
+// A display's turn that changed alone (the size the same) is followed once it has held this long. A phone's display
+// settling after it is unlocked reports its turn back and forth for a moment (identity, a quarter turn, identity, a quarter
+// turn: game (10).log), and each report made a new swap chain. Meanwhile the compositor turns the picture itself.
+inline constexpr std::int64_t kSurfaceTransformSettleNs = 250'000'000;
+struct SurfaceTransformWatch {
+    bool armed = false;  // the surface's turn differs from the swap chain's
+    VkSurfaceTransformFlagBitsKHR seen = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    std::int64_t since_ns = 0;
+};
+// Whether the swap chain, made for `made`, follows the surface's `current` turn now: once `current` differs and has stayed
+// one turn for kSurfaceTransformSettleNs. A turn back to `made` drops the wait.
+[[nodiscard]] inline bool surface_transform_settled(SurfaceTransformWatch& watch, VkSurfaceTransformFlagBitsKHR current,
+                                                    VkSurfaceTransformFlagBitsKHR made, std::int64_t now_ns) noexcept {
+    if (current == made) {
+        watch.armed = false;
+        return false;
+    }
+    if (!watch.armed || watch.seen != current) {
+        watch.armed = true;
+        watch.seen = current;
+        watch.since_ns = now_ns;
+        return false;
+    }
+    return now_ns - watch.since_ns >= kSurfaceTransformSettleNs;
+}
+
 // A material's constants as a draw's binding sees them: 4096 rows, what Direct3D 12's constant buffer view holds, cut to
 // the device's maxUniformBufferRange where that is less. A dynamic binding's whole range must lie in its buffer at any
 // offset, so every upload buffer has this much room past its end (create_upload_memory).
@@ -114,7 +169,37 @@ public:
                     std::vector<const char*> instance_extensions,
                     const std::function<VkSurfaceKHR(VkInstance)>& create_surface = {},
                     VkSurfaceKHR* surface = nullptr);
-    void shutdown() noexcept;
+    // On Linux a lost device and its instance end before the next are made, and shutdown() waits for a compile still in the
+    // driver: NVIDIA's driver there calls address 0 in the new device's vkCreateSwapchainKHR once the old instance, alive when
+    // the new one was made, has gone (driver 620.85.02).
+#if defined(__linux__) && !defined(__ANDROID__)
+    static constexpr bool kLostDeviceFirst = true;
+#else
+    static constexpr bool kLostDeviceFirst = false;
+#endif
+    // On Windows a lost device ends so long after the next is made. Its end waits in the kernel for threads of the system's,
+    // which starve beside busy processors (0.2 s, once 4.6 s), and the calls that fill the new device waited behind it. With
+    // the first pictures out, the end is half as long and costs one frame of 40 to 90 ms.
+#if defined(_WIN32)
+    static constexpr std::chrono::milliseconds kLostDeviceRest{1500};
+#else
+    static constexpr std::chrono::milliseconds kLostDeviceRest{0};
+#endif
+    // `lost`: a new device is wanted at once. The old one is kept until the next initialize() has made that one, then ends on
+    // a thread of its own (after kLostDeviceRest), as a retired one does (kLostDeviceFirst: at once).
+    void shutdown(bool lost = false) noexcept;
+    // A lost device whose driver still compiles (the tracer's passes: a compile cannot be cut short, 23 s on a cold driver, F-027):
+    // `finish` waits for that and frees what it used, on a thread of its own. The next shutdown() leaves the device, its
+    // pipeline cache and its instance to that thread, which frees them after `finish`, and returns at once (kLostDeviceFirst:
+    // once that is done): the new device is made beside the old one. `finish` calls nothing but functions it holds (volk's
+    // pointers are the new device's by then).
+    void retire_with(std::function<void()> finish);
+    [[nodiscard]] bool retiring() const noexcept { return !finish_retired_.empty(); }
+    void retire_cache(VkPipelineCache cache) { retired_caches_.push_back(cache); }  // while retiring()
+    // Ends every device retired so now, and waits for it (the end: nothing may run in the driver when the process goes).
+    void join_retired() noexcept;
+    // The devices ended so, since the start.
+    [[nodiscard]] std::uint32_t retired_ended() const noexcept { return retired_ended_.load(std::memory_order_acquire); }
     [[nodiscard]] bool bc_textures() const noexcept { return bc_textures_; }
     [[nodiscard]] bool astc_textures() const noexcept { return astc_textures_; }
     [[nodiscard]] bool ready() const noexcept { return device_ != VK_NULL_HANDLE; }
@@ -128,8 +213,21 @@ public:
     [[nodiscard]] VkQueue generation_present_queue() const noexcept { return generation_present_queue_; }
     [[nodiscard]] VkQueue generation_acquire_queue() const noexcept { return generation_acquire_queue_; }
     [[nodiscard]] std::uint32_t queue_family() const noexcept { return queue_family_; }
+    // The graphics family's timestamp bits (timestampValidBits): what a timestamp's interval is masked to.
+    [[nodiscard]] std::uint32_t timestamp_valid_bits() const noexcept { return timestamp_valid_bits_; }
+    // The tracer's async compute queue (rt_backend.h use_async_queue): a second queue of the graphics family where it has
+    // one to spare (null otherwise: the tracer's async steps run on the graphics queue). The next graphics submission
+    // waits for `timeline` to reach `value` (before the compute and ray tracing stages that read the async work) when
+    // wait_next_submit names one.
+    [[nodiscard]] VkQueue async_queue() const noexcept { return async_queue_; }
+    void wait_next_submit(VkSemaphore timeline, std::uint64_t value) noexcept;
     // Frame sync on one timeline semaphore (completed_value reads it, wait waits on it) rather than a fence per submission.
     [[nodiscard]] bool timeline_semaphores() const noexcept { return timeline_ != VK_NULL_HANDLE; }
+    // That semaphore, and the value of the last submission: another queue's work waits for all the graphics queue was given.
+    [[nodiscard]] VkSemaphore timeline(std::uint64_t& last) const noexcept {
+        last = submitted_.load(std::memory_order_acquire);
+        return timeline_;
+    }
     // A queue of a family that only transfers (no graphics or compute), when the device has one and timeline semaphores:
     // textures are copied there beside the frame (texture_backend_vk.cpp). Null otherwise.
     [[nodiscard]] VkQueue transfer_queue() const noexcept { return transfer_queue_; }
@@ -205,6 +303,8 @@ public:
     // Swapchain maintenance 1, enabled with its surface extension on the instance: a swap chain made with a list of present
     // modes takes any of them per present (VkSwapchainPresentModeInfoEXT).
     [[nodiscard]] bool present_mode_switching() const noexcept { return present_mode_switching_; }
+    // VK_AMD_anti_lag with its feature, enabled (render/vendor_latency.h: AMD Anti-Lag 2).
+    [[nodiscard]] bool anti_lag() const noexcept { return anti_lag_; }
     // The surface extension of swapchain maintenance 1 was enabled on the instance (the capability query of a mode's compatible
     // modes needs it).
     [[nodiscard]] bool surface_maintenance() const noexcept { return surface_maintenance_; }
@@ -220,6 +320,13 @@ public:
     // Test only (GALAXY_TEST_DEVICE_LOST): the next submission reports VK_ERROR_DEVICE_LOST without reaching the driver, as a
     // lost device would; no API removes a Vulkan device. The fault report is skipped (the device is not lost).
     void simulate_device_loss() noexcept { simulated_loss_.store(true, std::memory_order_release); }
+    // What the device reports for ray tracing (acceleration structures, ray queries, device addresses on Vulkan 1.2) and
+    // whether it was made with them: `enabled` is set when the device has it all, `shaders` when the build holds the
+    // tracer's SPIR-V. Each extension and feature is asked for only where the device offers it, so a device without
+    // ray tracing is made as before; enabling them allocates nothing (the tracer's back end allocates, and only when
+    // rt_start_allowed() says so). initialize also stores this record as galaxy::render::rt_caps() (rt/rt_caps.h),
+    // which rt_vk_backend.cpp and the gate rt_active() read.
+    [[nodiscard]] const RtCaps& rt_caps() const noexcept { return rt_caps_; }
     // VK_EXT_device_fault was enabled (the device has the extension and its feature).
     [[nodiscard]] bool device_fault() const noexcept { return device_fault_; }
     // After VK_ERROR_DEVICE_LOST (`where` names the call): what vkGetDeviceFaultInfoEXT knows, to the log, once per device.
@@ -252,6 +359,8 @@ public:
     // process's whole use, the driver's own memory too, which the allocator's figures leave out), as
     // "h<heap> <local|host> <used MB>/<budget MB>" joined by " | ". Empty without the extension.
     [[nodiscard]] std::string driver_heaps() const;
+    // The driver's usage figure of the largest device-local heap, asked now (no ten reads a second): 0 where it gives none.
+    [[nodiscard]] std::uint64_t driver_usage_now() const;
 
     // Submits command buffers in order (waiting on `wait_semaphore` at `wait_stage` and signalling `signal_semaphore`
     // when given; `transfer_wait`, when not 0, also waits for the transfer queue to pass that value before the fragment
@@ -341,10 +450,20 @@ private:
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    std::vector<std::function<void()>> finish_retired_;  // retire_with's, until shutdown()
+    std::vector<VkPipelineCache> retired_caches_;
+    std::vector<std::thread> retired_;  // the render thread's
+    std::vector<std::promise<void>> held_;  // one for each of retired_ that still waits for the new device
+    std::vector<std::promise<void>> resting_;  // one for each of retired_: no rest (kLostDeviceRest) any more
+    std::atomic<std::uint32_t> retired_ended_{0u};
+    void let_retired_go() noexcept;
     VkQueue queue_ = VK_NULL_HANDLE;
     VkQueue generation_present_queue_ = VK_NULL_HANDLE;
     VkQueue generation_acquire_queue_ = VK_NULL_HANDLE;
     VkQueue transfer_queue_ = VK_NULL_HANDLE;
+    VkQueue async_queue_ = VK_NULL_HANDLE;
+    VkSemaphore async_wait_ = VK_NULL_HANDLE;  // wait_next_submit's, taken by the next submit (under submit_mutex_)
+    std::uint64_t async_wait_value_ = 0u;
     std::uint32_t transfer_family_ = 0;
     VkSemaphore timeline_ = VK_NULL_HANDLE;           // the graphics queue's submissions, in turn
     VkSemaphore transfer_timeline_ = VK_NULL_HANDLE;  // the transfer queue's
@@ -352,6 +471,7 @@ private:
     PFN_vkWaitSemaphores timeline_wait_ = nullptr;
     std::atomic<std::uint64_t> transfer_submitted_{0};
     std::uint32_t queue_family_ = 0;
+    std::uint32_t timestamp_valid_bits_ = 64;
     VmaAllocator_T* allocator_ = nullptr;
     VkPhysicalDeviceProperties properties_{};
     std::string device_name_;
@@ -381,12 +501,14 @@ private:
     bool surface_capabilities2_ = false;    // VK_KHR_get_surface_capabilities2 on the instance
     bool pipeline_libraries_ = false;       // VK_EXT_graphics_pipeline_library, enabled, fast linking
     bool present_mode_switching_ = false;   // swapchain maintenance 1, enabled
+    bool anti_lag_ = false;                 // VK_AMD_anti_lag, enabled
     bool surface_maintenance_ = false;      // the instance has the surface extension of that kind (decided in initialize)
     bool surface_maintenance_khr_ = false;  // ... in its KHR form (else EXT)
     bool swapchain_colorspace_ = false;     // VK_EXT_swapchain_colorspace, enabled on the instance
     bool hdr_metadata_ = false;             // VK_EXT_hdr_metadata, enabled on the device
     bool host_image_copy_ = false;      // VK_EXT_host_image_copy, enabled, with the layout the textures rest in
     bool device_mapped_memory_ = false; // see device_mapped_memory()
+    RtCaps rt_caps_{};
     bool device_fault_ = false;         // VK_EXT_device_fault, enabled
     bool device_fault_binary_ = false;  // and its vendor binary feature (--diagnostics device-faults)
     std::atomic<bool> fault_reported_{false};

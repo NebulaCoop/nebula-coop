@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The Metal device every Metal object shares: the device, one command queue, and what the device says
 // it has. As vk::Context for Vulkan: every committed command buffer gets the next fence value, objects released while
@@ -36,12 +37,15 @@ enum class Format : std::uint32_t {
     Bgra8 = 80u,
     Rgb10a2 = 90u,   // the scene: 10 bits a channel (Vulkan's A2B10G10R10)
     Bgr10a2 = 94u,
+    R16 = 20u,
     R16f = 25u,
     Rg16f = 65u,
     Rgba16f = 115u,  // the effects layer; an extended-range (HDR) drawable
     R32f = 55u,
     R32u = 53u,
+    Rg32u = 103u,    // the visibility buffer's word (galaxy/render/rt/vis_buffer.h)
     Bc1 = 130u,
+    Bc7 = 152u,      // macOS: Apple silicon and the Macs' AMD and Intel GPUs
     Astc4x4 = 204u,  // LDR; every Apple GPU family
     Depth32fStencil8 = 260u,
     Depth32f = 252u,
@@ -116,6 +120,10 @@ struct DeviceCaps {
     // Arrays of every texture and sampler, read by index (argument buffers tier 2, with resource ids written to a
     // buffer: macOS 13, iOS 16); else each draw binds its own table of sixteen.
     bool texture_arrays = false;
+    // Argument buffers of tier 2 (MTLArgumentBuffersTier2: resource ids an index reaches from one buffer). The tracer's
+    // compute passes read every texture through such an array whatever the draws do (texture_arrays may be off for them
+    // while the GPU has the tier): the texture store keeps the array for it (texture_backend_mtl.h texture_array()).
+    bool argument_buffers_tier2 = false;
     std::uint32_t sampler_array_max = 16u;  // samplers one function reaches through an argument buffer
     bool bc_textures = false;          // BC1 (else the store keeps those textures as RGBA8)
     bool depth24 = false;              // Depth24Unorm_Stencil8 (an Intel Mac's discrete GPUs; never needed)
@@ -124,6 +132,7 @@ struct DeviceCaps {
     bool metalfx_spatial = false;      // MTLFXSpatialScaler
     bool metalfx_temporal = false;     // MTLFXTemporalScaler
     bool metalfx_interpolation = false;  // MTLFXFrameInterpolator (OS 26)
+    bool metalfx_denoised = false;     // MTLFXTemporalDenoisedScaler (OS 26): the ray tracer's denoiser (rt_denoiser.h)
     bool binary_archives = false;      // MTLBinaryArchive: compiled pipelines kept on disk
     bool edr = false;                  // the layer can show values past white (extended dynamic range)
     std::uint64_t max_buffer_bytes = 0u;
@@ -200,6 +209,9 @@ public:
         return {page ? page->slots[id & (kAddressPageSize - 1u)].load(std::memory_order_acquire) : nullptr,
                 address & ((std::uint64_t{1} << kAddressShift) - 1u)};
     }
+    // An address in this space for a buffer made elsewhere (the tracer's own, rt_mtl_backend.mm make_buffer), which
+    // resolve then turns back into it; 0 when no id is left. release_address gives the id back.
+    [[nodiscard]] std::uint64_t register_address(Object buffer);
     void release_address(std::uint64_t address) noexcept;
 
 private:
@@ -209,7 +221,6 @@ private:
     struct AddressPage {
         std::array<std::atomic<Object>, kAddressPageSize> slots{};
     };
-    [[nodiscard]] std::uint64_t register_address(Object buffer);
     std::uint64_t commit_with(Object command_buffer, bool frame);
     void completed(std::uint64_t value, bool failed, std::string what);
     struct Deferred {

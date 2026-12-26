@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // core::Pipelines on Metal (core/pipelines.h; Vulkan's is core/pipelines_vk.cpp, which this follows state for state).
 // A pipeline is a render pipeline state (the two programs, the vertex layout, the blends and the targets' formats),
@@ -386,7 +387,7 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
     const NebulaPipelineDesc& desc = entry.desc;
     const auto* layout = static_cast<const mtl::RenderLayout*>(root_);
     const unsigned samples_log2 = variant & kSceneVariantSamplesMask;
-    const unsigned program = program_variant(desc.pixel, aux, (desc.state & NEBULA_STATE_PIXEL_SHADING) != 0u ? 0u : samples_log2);
+    const unsigned program = program_variant(desc.vertex, desc.pixel, aux, (desc.state & NEBULA_STATE_PIXEL_SHADING) != 0u ? 0u : samples_log2);
     const ProgramBytes vs = program_bytes(desc.vertex, program, false);
     const ProgramBytes ps = program_bytes(desc.pixel, program, true);
     if (vs.size == 0u || ps.size == 0u) {
@@ -396,6 +397,11 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
     }
     if (aux == 3u && !layout->layer_targets) {
         return nullptr;  // the device cannot draw the effects layer: the walker misses this draw
+    }
+    // 7, the clear layer's first interface: the visibility form alone writes its word (none: the draw names nothing).
+    const bool vis_written = aux_vis_form(aux) && program == kProgramVis;
+    if (aux == kAuxFirstInterface && !vis_written) {
+        return nullptr;
     }
     const mtl::Object vertex_function = function_of(vs, false);
     const mtl::Object pixel_function = function_of(ps, true);
@@ -440,7 +446,7 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         if (desc.position_stride == 0u) {
             add(kMatrix, MTLVertexFormatUInt, gpu::kStreamMatrix, 4u, 0u);
         }
-        if (aux == 1u) {
+        if (aux_motion_form(aux)) {
             add(kBefore, MTLVertexFormatFloat3, gpu::kStreamBefore, position_stride, 0u);
         }
         for (const NebulaLayoutInput& input : entry.inputs) {
@@ -490,12 +496,22 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         const mtl::Format color_format = target                                  ? layout->target_color
                                          : (variant & kSceneVariantHdr) != 0u ? layout->wide_color
                                                                                 : layout->scene_color;
+        if (aux == kAuxFirstInterface) {
+            color = Blend{};
+            color.writes = MTLColorWriteMaskNone;
+        }
         apply(descriptor.colorAttachments[0], color, static_cast<MTLPixelFormat>(color_format));
-        // Aux 4: the motion pass's second target is there and left as it is.
-        if (aux == 1u || aux == 4u) {
+        // Aux 4: the motion pass's second target is there and left as it is; 6 its visibility target too. 5 writes the
+        // motion and the word (a program without a visibility form leaves the word), 7 the word alone.
+        if (aux == 1u || aux == 4u || aux_vis(aux) || aux == kAuxFirstInterface) {
             Blend motion;
-            motion.writes = aux == 1u ? MTLColorWriteMaskRed | MTLColorWriteMaskGreen : MTLColorWriteMaskNone;
+            motion.writes = aux == 1u || aux == 5u ? MTLColorWriteMaskRed | MTLColorWriteMaskGreen : MTLColorWriteMaskNone;
             apply(descriptor.colorAttachments[1], motion, static_cast<MTLPixelFormat>(layout->motion));
+            if (aux_vis(aux) || aux == kAuxFirstInterface) {
+                Blend word;
+                word.writes = vis_written ? MTLColorWriteMaskRed | MTLColorWriteMaskGreen : MTLColorWriteMaskNone;
+                apply(descriptor.colorAttachments[2], word, static_cast<MTLPixelFormat>(layout->vis));
+            }
         } else if (aux == 2u || aux == 3u) {
             Blend reactive;
             reactive.enabled = true;
@@ -522,9 +538,11 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
             through.alpha_operation = MTLBlendOperationAdd;
             apply(descriptor.colorAttachments[3], through, static_cast<MTLPixelFormat>(layout->layer));
         }
-        descriptor.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(layout->depth);
-        if (layout->depth == mtl::Format::Depth32fStencil8) {
-            descriptor.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(layout->depth);
+        // The first interface draws over a depth of its own, no stencil.
+        const mtl::Format depth_format = aux == kAuxFirstInterface ? layout->water_depth : layout->depth;
+        descriptor.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(depth_format);
+        if (depth_format == mtl::Format::Depth32fStencil8) {
+            descriptor.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(depth_format);
         }
 
         NSError* error = nil;
@@ -545,7 +563,10 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         }
         auto* const pipeline = new gpu::Pipeline();
         pipeline->state = (__bridge_retained void*)made;
-        pipeline->depth_stencil = depth_state_of(state);
+        // The first interface: the nearest water or glass draw stands (the test the game's "less" is: reversed, greater),
+        // whatever the draw's own test, write or stencil.
+        constexpr std::uint32_t kFirstInterfaceDepth = 1u << 10u | 1u << 11u | 1u << 14u;
+        pipeline->depth_stencil = depth_state_of(aux == kAuxFirstInterface ? kFirstInterfaceDepth : state);
         pipeline->primitive = static_cast<std::uint8_t>(MTLPrimitiveTypeTriangle);
         // Direct3D's winding, which the programs' clip space is written for: clockwise is front. Culling all has no state:
         // the walker draws nothing.
@@ -555,7 +576,10 @@ gpu::Pipeline* Pipelines::build(const PipelineEntry& entry, unsigned variant, un
         case NEBULA_CULL_FRONT: pipeline->cull = static_cast<std::uint8_t>(MTLCullModeFront); break;
         default: pipeline->cull = static_cast<std::uint8_t>(MTLCullModeNone); break;
         }
-        pipeline->depth_clip = static_cast<std::uint8_t>(MTLDepthClipModeClip);
+        // A clamped volume (NEBULA_STENCIL_VOLUME_CLAMPED) clamps its depth, never clipped (a back face past the far
+        // plane still counts); nor is the first interface cut by the near plane (pipelines_d3d12.cpp).
+        pipeline->depth_clip = static_cast<std::uint8_t>(core::stencil_state(state).depth_clamp || aux == kAuxFirstInterface ? MTLDepthClipModeClamp
+                                                                                                                             : MTLDepthClipModeClip);
         pipeline->fill = static_cast<std::uint8_t>(MTLTriangleFillModeFill);
         const std::lock_guard<std::mutex> guard(lock_);
         owned_.push_back(pipeline);

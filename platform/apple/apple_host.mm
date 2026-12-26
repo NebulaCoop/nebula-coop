@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The host on Apple's systems, outside SDL (apple_host.h).
 #include "apple_host.h"
@@ -27,7 +28,7 @@ namespace galaxy::apple {
 
 namespace {
 
-// The game's data (game.pak, 3.7 GB, made again from the disc at any time) is kept out of iCloud and iTunes backups and
+// The game's data (game.pak, 4.2 GB, made again from the disc at any time) is kept out of iCloud and iTunes backups and
 // out of Time Machine (NSURLIsExcludedFromBackupKey on its folder): a backup of a phone holds only what cannot be made
 // again (App Store Review Guideline 2.23). The saves beside it are backed up.
 void exclude_from_backup(const std::filesystem::path& folder) {
@@ -155,7 +156,7 @@ void redirect_output(const fs::path& data) {
     }
 }
 
-// The system's first language as LANG ("fr_CA.UTF-8"), which the game's language follows (runtime_settings.cpp): an app
+// The system's first language as LANG ("fr_CA.UTF-8", "zh_Hant_HK.UTF-8"), which the game's language follows (runtime_settings.cpp): an app
 // has no locale variables of its own.
 void name_language() {
     if (std::getenv("LC_ALL") != nullptr || std::getenv("LANG") != nullptr) {
@@ -171,8 +172,11 @@ void name_language() {
         return;
     }
     NSString* const region = locale.countryCode ?: NSLocale.currentLocale.countryCode;
-    NSString* const lang = region != nil ? [NSString stringWithFormat:@"%@_%@.UTF-8", code, region]
-                                         : [NSString stringWithFormat:@"%@.UTF-8", code];
+    // The script too where the language names one: "zh-Hant" on a device set to the United States is Traditional Chinese.
+    NSString* const script = locale.scriptCode;
+    NSString* const written = script != nil ? [NSString stringWithFormat:@"%@_%@", code, script] : code;
+    NSString* const lang = region != nil ? [NSString stringWithFormat:@"%@_%@.UTF-8", written, region]
+                                         : [NSString stringWithFormat:@"%@.UTF-8", written];
     setenv("LANG", lang.UTF8String, 0);
 }
 

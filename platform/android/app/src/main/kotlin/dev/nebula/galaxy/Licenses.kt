@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy
 
@@ -23,7 +24,7 @@ data class License(val name: Words, val terms: Words, val file: String)
 private fun license(name: String, terms: String, file: String) = License(Words.of(name), Words.of(terms), file)
 
 val licenses = listOf(
-    license("Nebula", "GPL-3.0-only", "GPL-3.0.txt"),
+    license("Nebula \u00a9 2026 keepvaibin", "GPL-3.0-only", "GPL-3.0.txt"),
     License(Words.row(R.string.LicenseNotices), Words.row(R.string.LicenseNoticesTerms), "NOTICES.md"),
     License(Words.row(R.string.LicensePetari), Words.of("CC0-1.0"), "Petari.txt"),
     license("SDL 3.4.18", "Zlib", "SDL.txt"),
@@ -37,7 +38,7 @@ val licenses = listOf(
     license("libarchive 3.8.1", "BSD-2-Clause", "libarchive.txt"),
     license("xz 5.8.1 (liblzma)", "0BSD", "xz.txt"),
     license("zlib 1.3.1", "Zlib", "zlib.txt"),
-    License(Words.row(R.string.LicenseRust, 63), Words.of("MIT, Apache-2.0, BSD, Zlib, Unlicense"), "rust-dependencies-android.txt"),
+    License(Words.row(R.string.LicenseRust, 64), Words.of("MIT, Apache-2.0, BSD, Zlib, Unlicense"), "rust-dependencies-android.txt"),
     License(Words.row(R.string.LicensePair, "AndroidX", "Jetpack Compose"), Words.of("Apache-2.0"), "Apache-2.0.txt"),
     License(Words.row(R.string.LicensePair, "Kotlin", "kotlinx.coroutines"), Words.of("Apache-2.0"), "Apache-2.0.txt"),
 )

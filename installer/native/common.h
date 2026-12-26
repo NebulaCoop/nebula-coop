@@ -105,6 +105,8 @@ wstring FloatR(float value);
 wstring Fixed(double value, int decimals);
 wstring HexLower(const uint8_t* data, size_t size);
 wstring FormatBytes(long long bytes);
+// The same as the text table's column writes it: a decimal comma, and Go, Mo, Ko in French.
+wstring FormatBytesIn(const wstring& column, long long bytes);
 
 // ---- time and identifiers ----------------------------------------------------------------------------------------
 
@@ -127,6 +129,12 @@ wstring TempDirectory();                     // with a trailing separator
 wstring QuoteArg(const wstring& argument);   // CommandLineToArgvW quoting
 wstring JoinArgs(const std::vector<wstring>& arguments);
 std::vector<wstring> CommandLineArgs();      // without the program name
+// nebula: links. Any page or program can send one, and Windows puts it into the command line as the sender wrote it where
+// %1 stands, so a quote in it makes further words. The command starts with --link so that the starter knows them for a link's.
+wstring LinkOpenCommand(const wstring& starter);
+// The starter's own arguments as they go to the game. Of a link's only one mod's name goes on, as --import
+// nebula://<name>: a letter or digit, then letters, digits, - _ . up to 64. A link with anything else opens nothing.
+std::vector<wstring> StarterArguments(std::vector<wstring> passed);
 
 // ---- paths and files ---------------------------------------------------------------------------------------------
 
@@ -293,11 +301,15 @@ struct InstallLayout {
     wstring Versions() const { return PathCombine(root, L"versions"); }
     wstring Current() const { return PathCombine(root, L"current.json"); }
     wstring Content() const { return PathCombine(root, L"content"); }
-    // Content of another format, kept for the version that reads it or to cook from.
-    wstring KeptContent(long long format) const { return PathCombine(root, kKeptContentPrefix + Num(format)); }
-    // The compiler and the source of 1.x installs that compiled the game; an install removes them.
-    wstring Toolchains() const { return PathCombine(root, L"toolchain"); }
-    wstring Sources() const { return PathCombine(root, L"source"); }
+    // A packed game kept for the version that reads it or to cook from, named by its format and the version of its store (0: it has none).
+    // What such a folder holds is read from the folder, not from the name.
+    wstring KeptContent(long long format, unsigned store) const {
+        return PathCombine(root, kKeptContentPrefix + Num(format) + (store == 0 ? L"" : L"-store" + Num(store)));
+    }
+    // The compiler, the source and the disc's files of 1.x installs, which compiled the game; an install removes them.
+    std::vector<wstring> LegacyTools() const {
+        return {PathCombine(root, L"toolchain"), PathCombine(root, L"source"), PathCombine(root, L"game-inputs")};
+    }
     wstring Staging() const { return PathCombine(root, L"staging"); }
     wstring SetupCopy() const { return PathCombine(root, L"Nebula-Setup.exe"); }
     // The Start menu's Nebula: it starts the current version's game (installer/native/start.cpp).

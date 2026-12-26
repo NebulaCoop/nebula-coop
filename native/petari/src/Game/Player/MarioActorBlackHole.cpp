@@ -37,7 +37,7 @@ void MarioActor::initBlackHoleOut() {
     MR::normalizeOrZero(&mBlackHoleRotateAxis);
 
     damageDropThrowMemoSensor();
-    MR::removeAllClingingKarikari();
+    removeClingingKarikari();
 }
 
 void MarioActor::exeGameOverBlackHole2() {

@@ -1,6 +1,8 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 package dev.nebula.galaxy.ui
 
+import dev.nebula.galaxy.ImportGate
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
@@ -50,6 +52,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.Memory
@@ -88,6 +91,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.nebula.galaxy.BuildConfig
+import dev.nebula.galaxy.DirectLaunch
 import dev.nebula.galaxy.DisplayRate
 import dev.nebula.galaxy.GpuDriver
 import dev.nebula.galaxy.GpuDrivers
@@ -217,6 +221,18 @@ fun NebulaApp(model: LauncherModel, onShareLog: () -> Unit) {
                 )
             },
             confirmButton = { TextButton(onClick = { model.modResult = null }) { Text(stringResource(R.string.OK)) } },
+        )
+    }
+    model.sharedSaves?.let { shared ->
+        AlertDialog(
+            onDismissRequest = { model.sharedSaves = null },
+            icon = { Icon(Icons.Rounded.Download, contentDescription = null, tint = Night.Lavender) },
+            title = { Text(stringResource(R.string.ReplaceSavesTitle)) },
+            text = { Text(stringResource(R.string.SharedSavesText, shared.name)) },
+            confirmButton = {
+                TextButton(onClick = { model.sharedSaves = null; model.importSaves(shared.uri) }) { Text(stringResource(R.string.ReplaceSaves)) }
+            },
+            dismissButton = { TextButton(onClick = { model.sharedSaves = null }) { Text(stringResource(R.string.Cancel)) } },
         )
     }
     model.transferResult?.let { result ->
@@ -365,12 +381,13 @@ private fun WelcomeScreen(outdated: Boolean, onChoose: () -> Unit) {
     }
 }
 
-/** The disc's region by its id's fourth letter (E, P, J); null for any other. */
+/** The disc's region by its id's fourth letter (E, P, J, K); null for any other. */
 @Composable
 private fun region(gameId: String): String? = when (gameId.getOrNull(3)) {
     'E' -> stringResource(R.string.RegionE)
     'P' -> stringResource(R.string.RegionP)
     'J' -> stringResource(R.string.RegionJ)
+    'K' -> stringResource(R.string.RegionK)
     else -> null
 }
 
@@ -437,7 +454,7 @@ private fun DiscScreen(model: LauncherModel, onChoose: () -> Unit) {
                     Text(stringResource(R.string.Storage), style = MaterialTheme.typography.titleMedium)
                     Gap(4.dp)
                     Text(
-                        stringResource(R.string.StorageLine, formatBytes(Storage.GAME_BYTES), formatBytes(model.roomBytes)),
+                        stringResource(R.string.StorageLine, formatBytes(Storage.roomNeeded), formatBytes(model.roomBytes)),
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (enough) Night.TextDim else Night.Error,
                     )
@@ -519,7 +536,7 @@ private fun ImportScreen(model: LauncherModel, onPlay: () -> Unit) {
                 Gap(8.dp)
                 Lead(stringResource(R.string.ReadyText))
                 Gap(32.dp)
-                PrimaryAction(stringResource(R.string.Play), Icons.Rounded.PlayArrow, onPlay, Modifier.fillMaxWidth(), tall = true)
+                PrimaryAction(stringResource(R.string.Play), Icons.Rounded.PlayArrow, onPlay, Modifier.fillMaxWidth(), enabled = !ImportGate.busy, tall = true)
                 Gap(12.dp)
                 SecondaryAction(stringResource(R.string.Done), null, { model.importDone(null) }, Modifier.fillMaxWidth())
             }
@@ -543,53 +560,60 @@ private fun ImportScreen(model: LauncherModel, onPlay: () -> Unit) {
     }
 }
 
+private fun backupDate(backup: java.io.File): String =
+    java.text.DateFormat.getDateTimeInstance().format(java.util.Date(backup.lastModified()))
+
 @Composable
 private fun HomeScreen(model: LauncherModel, onPlay: () -> Unit) {
-    val install = model.install
     val controllers = rememberControllers()
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth >= 720.dp && maxWidth > maxHeight * 0.9f
-        val hero: @Composable () -> Unit = {
+        // Portrait: the mark and title at the top, Play in the middle, Settings at the bottom. Landscape: the mark and
+        // title on the left, Play with Settings under it on the right.
+        val wide = maxWidth > maxHeight
+        val title: @Composable () -> Unit = {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Mark(if (wide) 168.dp else 128.dp)
+                Mark(if (wide) 132.dp else 120.dp)
                 Gap(4.dp)
                 Text(stringResource(R.string.GameTitle), style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
-                Gap(4.dp)
-                Text(
-                    listOfNotNull(install?.gameId, install?.format).joinToString(" · ").ifEmpty { stringResource(R.string.Ready) },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Night.TextDim,
-                )
-                Gap(12.dp)
+                Gap(8.dp)
                 InputChip(controllers)
             }
         }
-        val actions: @Composable () -> Unit = {
-            Column(Modifier.fillMaxWidth()) {
-                PrimaryAction(stringResource(R.string.Play), Icons.Rounded.PlayArrow, onPlay, Modifier.fillMaxWidth(), tall = true)
-                Gap(20.dp)
-                GlassCard(Modifier.fillMaxWidth(), padding = androidx.compose.foundation.layout.PaddingValues(vertical = 6.dp)) {
-                    NavigationRow(Icons.Rounded.Tune, stringResource(R.string.Settings), if (BuildConfig.MODS) stringResource(R.string.SettingsHint) else null) { model.screen = Screen.Settings }
-                    HorizontalDivider(color = Night.GlassEdge, modifier = Modifier.padding(horizontal = 20.dp))
-                    NavigationRow(Icons.Rounded.Info, stringResource(R.string.AboutNebula), stringResource(R.string.AboutHint, BuildConfig.VERSION_NAME)) { model.screen = Screen.About }
+        val play: @Composable () -> Unit = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                PrimaryAction(stringResource(R.string.Play), Icons.Rounded.PlayArrow, onPlay, Modifier.widthIn(max = 360.dp).fillMaxWidth(),
+                    enabled = !ImportGate.busy, tall = true)
+                // While an import runs, why Play waits.
+                if (ImportGate.busy) {
+                    Gap(8.dp)
+                    Text(stringResource(R.string.PlayAfterImport), style = MaterialTheme.typography.bodyMedium, color = Night.TextDim,
+                        textAlign = TextAlign.Center)
                 }
             }
         }
+        val settings: @Composable () -> Unit = {
+            SecondaryAction(stringResource(R.string.Settings), Icons.Rounded.Tune, { model.screen = Screen.Settings })
+        }
         if (wide) {
             Row(
-                Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 24.dp),
+                Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(48.dp),
             ) {
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { hero() }
-                Box(Modifier.weight(1f).widthIn(max = 480.dp), contentAlignment = Alignment.Center) { actions() }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { title() }
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                    play()
+                    Gap(16.dp)
+                    settings()
+                }
             }
         } else {
-            Page {
-                Gap(28.dp)
-                hero()
-                Gap(36.dp)
-                actions()
+            Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Gap(40.dp)
+                title()
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { play() }
+                settings()
+                Gap(8.dp)
             }
         }
     }
@@ -654,6 +678,11 @@ private fun SettingsScreen(
     var confirmRemove by remember { mutableStateOf(false) }
     var confirmRemoveDriver by remember { mutableStateOf<GpuDriver?>(null) }
     var confirmImport by remember { mutableStateOf(false) }
+    var confirmPutBack by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { model.refreshSaveBackup() }
+    val context = LocalContext.current
+    var shortcutOpen by remember { mutableStateOf(false) }
+    val shortcutSupported = remember { DirectLaunch.supported(context) }
     LaunchedEffect(model.saveBytes) { model.refreshMiis() }
     Column(Modifier.fillMaxSize()) {
         TopBar(stringResource(R.string.Settings)) { model.back() }
@@ -693,6 +722,13 @@ private fun SettingsScreen(
                             if (model.saveBytes > 0) confirmImport = true else saves.import()
                         }
                     }
+                    model.saveBackup?.let { backup ->
+                        NavigationRow(
+                            Icons.Rounded.Refresh,
+                            stringResource(R.string.PutBackSaves),
+                            stringResource(R.string.PutBackSavesHint, backupDate(backup)),
+                        ) { if (!model.saveBusy) confirmPutBack = true }
+                    }
                 }
 
                 SectionTitle(stringResource(R.string.Miis))
@@ -715,6 +751,11 @@ private fun SettingsScreen(
                         stringResource(R.string.MotionTest),
                         stringResource(R.string.MotionTestHint),
                     ) { model.screen = Screen.MotionTest }
+                    NavigationRow(
+                        Icons.Rounded.TouchApp,
+                        stringResource(R.string.TouchReset),
+                        stringResource(R.string.TouchResetHint),
+                    ) { model.resetTouchControls() }
                 }
 
                 if (BuildConfig.MODS) {
@@ -786,8 +827,45 @@ private fun SettingsScreen(
                     ) { model.updateRecordNextRun(it) }
                     NavigationRow(Icons.Rounded.Share, stringResource(R.string.ShareGameLog), stringResource(R.string.ShareGameLogHint), onShareLog)
                 }
+
+                if (shortcutSupported) {
+                    SectionTitle(stringResource(R.string.HomeScreen))
+                    GlassCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp), padding = androidx.compose.foundation.layout.PaddingValues(vertical = 8.dp)) {
+                        NavigationRow(
+                            Icons.Rounded.AddToHomeScreen,
+                            stringResource(R.string.AddShortcut),
+                            stringResource(R.string.AddShortcutHint),
+                        ) { shortcutOpen = true }
+                    }
+                }
+
+                // About and the licenses: a quiet line at the end.
+                Gap(24.dp)
+                TextButton(onClick = { model.screen = Screen.About }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Icon(Icons.Rounded.Info, contentDescription = null, tint = Night.TextDim, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.AboutLicenses), style = MaterialTheme.typography.bodyMedium, color = Night.TextDim)
+                }
+                Text(
+                    stringResource(R.string.Version, BuildConfig.VERSION_NAME),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Night.TextFaint,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
             }
         }
+    }
+    if (shortcutOpen) ShortcutDialog { shortcutOpen = false }
+    if (confirmPutBack) {
+        val date = model.saveBackup?.let { backupDate(it) }.orEmpty()
+        AlertDialog(
+            onDismissRequest = { confirmPutBack = false },
+            icon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+            title = { Text(stringResource(R.string.PutBackSaves)) },
+            text = { Text(stringResource(R.string.PutBackSavesText, date)) },
+            confirmButton = { TextButton(onClick = { confirmPutBack = false; model.putBackSaves() }) { Text(stringResource(R.string.ReplaceSaves)) } },
+            dismissButton = { TextButton(onClick = { confirmPutBack = false }) { Text(stringResource(R.string.Cancel)) } },
+        )
     }
     if (confirmImport) {
         AlertDialog(
@@ -842,6 +920,8 @@ private fun AboutScreen(model: LauncherModel) {
             Mark(112.dp)
             Text("Nebula", style = MaterialTheme.typography.headlineMedium)
             Text(stringResource(R.string.Version, BuildConfig.VERSION_NAME), style = MaterialTheme.typography.bodyMedium, color = Night.TextDim)
+            // The attribution NOTICE asks every copy to keep: a legal line, the same in every language.
+            Text("Copyright (C) 2026 keepvaibin \u00b7 GPL-3.0-only", style = MaterialTheme.typography.bodySmall, color = Night.TextDim)
             Gap(20.dp)
             Lead(stringResource(R.string.AboutText))
             Gap(24.dp)

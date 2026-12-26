@@ -1,4 +1,7 @@
 # Tests the gate expects to fail (docs/plan/04-GATE-AND-MAIN.md section 4.1). A listed test that passes fails the gate.
 # A line goes in only when main's newest commit fails the same way, or for a new test of an open ledger row;
 # never for what the candidate broke. The commit that closes the row removes its lines.
-check	test	ledger row	first seen	what
+# Every line names who mends it and the day it ends (yyyy-mm-dd), at most 30 days after the day it went in ("first seen" is
+# `<day> <commit>`). From the day after, the line is a problem of the list and the gate refuses to start: mend the test, or
+# say in a new line with a new day why it still waits. 63 lines of one row (M-178) stood here for days without either.
+check	test	ledger row	first seen	ends	owner	what

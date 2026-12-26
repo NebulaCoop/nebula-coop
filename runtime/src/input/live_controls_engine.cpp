@@ -1,9 +1,13 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #include "galaxy/input/live_controls_engine.h"
+#include "galaxy/input/stick_shape.h"
 #include "galaxy/input/mod_actions.h"
 #include "galaxy/luma_input_service.h"
 #include "galaxy/input/host_input.h"
 #include "galaxy/render/present_pointer.h"
+#include "galaxy/display_aspect.h"
+#include "galaxy/switch_controller.h"
 #include "nebula_frame_list.h"
 #include <algorithm>
 #include <array>
@@ -109,6 +113,31 @@ bool read_present(std::uint32_t source, galaxy::render::PresentPointer& out) noe
     return true;
 }
 }  // namespace
+bool pad_gestures_by_motion(const LivePad& pad, const galaxy::input::SchemeTuning& tuning, bool tilting) noexcept {
+    if (!pad.sample.connected) {
+        return false;
+    }
+    if (tilting) {
+        return pad.gravity_valid;
+    }
+    return pad.imu_live && tuning.motion_shake != galaxy::input::MotionShake::Off;
+}
+
+bool gyro_takes_icons(float gyro_x, float gyro_y, float gyro_sensitivity, float aspect, float seconds) noexcept {
+    if (!std::isfinite(gyro_x) || !std::isfinite(gyro_y) || !(seconds > 0.0f)) {
+        return false;
+    }
+    // Pointer units per radian of turn across (switch_controller.cpp: a picture width, 2 units, per 40 degrees at
+    // sensitivity 1); up the same gain times the aspect.
+    const float sensitivity =
+        std::clamp(std::isfinite(gyro_sensitivity) ? gyro_sensitivity : 1.0f, 0.1f, 10.0f);
+    const float per_radian = 2.0f / (galaxy::input::switch_hid::SwitchMotion::kDegreesPerPictureWidth *
+                                     3.14159265f / 180.0f) * sensitivity;
+    const float up = aspect > 0.0f && std::isfinite(aspect) ? gyro_y / aspect : gyro_y;
+    const float radians = std::sqrt(gyro_x * gyro_x + up * up) / per_radian;
+    return radians > kIconGyroRadPerSecond * seconds;
+}
+
 bool pad_has_input(const galaxy::input::PadSample& sample) {
     if (!sample.connected) {
         return false;
@@ -142,7 +171,6 @@ LiveControlsResult LiveControlsEngine::sample(const LiveControlsFrame& frame, Li
     const auto current_frame = frame.game_frame;
     const auto play_context = frame.context;
     const auto tilt_section = frame.tilt_section;
-    const float trigger_threshold = static_cast<float>(kXInputTriggerThreshold) / 255.0f;
     if (s_pad_history.capacity() < live_pads.size()) s_pad_history.reserve(live_pads.size());
     for (auto& history : s_pad_history) history.seen = false;
     // Each scheme's bindings turn its physical inputs into game targets. Pad
@@ -176,11 +204,19 @@ LiveControlsResult LiveControlsEngine::sample(const LiveControlsFrame& frame, Li
     if (use_pads) {
         const LivePad* driving = nullptr;
         const LivePad* first_connected = nullptr;
+        // A3.3: a gyro takes the controls at a hand's turn (gyro_takes_icons, 1 rad/s), not a resting pad's drift.
+        const std::uint64_t motion_now_us = host.now_us();
+        const float motion_seconds = s_motion_clock_us != 0u && motion_now_us > s_motion_clock_us
+                                         ? std::clamp(static_cast<float>(motion_now_us - s_motion_clock_us) * 1e-6f, 0.001f, 0.1f)
+                                         : 1.0f / 60.0f;
+        s_motion_clock_us = motion_now_us;
+        const auto content_aspect = static_cast<float>(galaxy::latched_content_aspect());
         for (const LivePad& pad : live_pads) {
             if (!pad.sample.connected) continue;
             if (first_connected == nullptr) first_connected = &pad;
             const bool motion_moved = pad.shake_remote || pad.shake_nunchuk ||
-                std::fabs(pad.gyro_x) + std::fabs(pad.gyro_y) > 0.003f ||
+                gyro_takes_icons(pad.gyro_x, pad.gyro_y, config.tune(pad.sample.scheme).gyro_sensitivity, content_aspect,
+                                 motion_seconds) ||
                 std::fabs(pad.touch_dx) + std::fabs(pad.touch_dy) > 0.0005f;
             const bool moved = pad_has_input(pad.sample) || (!discard_accumulated_motion && motion_moved);
             if (moved) s_driving_pad = pad_key(pad);
@@ -193,6 +229,10 @@ LiveControlsResult LiveControlsEngine::sample(const LiveControlsFrame& frame, Li
         if (driving != nullptr && driving->gravity_valid) {
             tilt_up_value = driving->gravity;
             tilt_up = &tilt_up_value;
+        }
+        if (driving != nullptr) {
+            result.gestures_by_motion = pad_gestures_by_motion(*driving, config.tune(driving->sample.scheme),
+                                                               tilt_section != galaxy::input::tilt::Section::None);
         }
         for (std::size_t index = 0; index < live_pads.size(); ++index) {
             const LivePad& pad = live_pads[index];
@@ -209,7 +249,7 @@ LiveControlsResult LiveControlsEngine::sample(const LiveControlsFrame& frame, Li
             const bool gyro_pointing = tuning.gyro_pointer && pad.imu_live && !pad.gyro_missing;
             const bool touch_pointing = tuning.touch_pointer && pad.touch_live;
             galaxy::input::LogicalInput pad_logic = galaxy::input::evaluate_pad_bindings(
-                config.table(pad.sample.scheme), pad.sample, trigger_threshold,
+                config.table(pad.sample.scheme), pad.sample, galaxy::input::usable_trigger_threshold(tuning.trigger_threshold),
                 previous->pressed, gyro_pointing || touch_pointing);
             previous->pressed = pad_logic.pressed;
             if (tuning.invert_pointer_y) pad_logic.pointer_y = -pad_logic.pointer_y;
@@ -589,20 +629,26 @@ LiveControlsResult LiveControlsEngine::sample(const LiveControlsFrame& frame, Li
         owner != galaxy::input::PointerSource::Gyro) {
         pointer_active = true;
     }
-    // Still-pointer hiding (pointer_control.h PointerRestHide): a hidden gyro
-    // pointer comes back only with recenter; a stick pointer also with a push
-    // or a move out of the radius.
+    // Still-pointer hiding (pointer_control.h PointerRestHide): a pointer the gyro hid in play comes back only with
+    // recenter; any other (a stick's, one that hid in a menu or before the gyro took it) also with a push or a move out
+    // of the radius. A menu needs its pointer, so nothing waits for recenter there.
     const bool controller_owned = owner == galaxy::input::PointerSource::Stick ||
                                   owner == galaxy::input::PointerSource::Gyro ||
                                   owner == galaxy::input::PointerSource::Touch ||
                                   (owner == galaxy::input::PointerSource::None && use_pads);
+    const bool by_gyro_in_play = owner == galaxy::input::PointerSource::Gyro &&
+                                 play_context == galaxy::input::PlayContext::Play && !frame.host_menu;
+    const bool was_hidden = s_rest_hide.hidden;
     const bool rest_hidden = s_rest_hide.update(
         s_pointer_x, s_pointer_y, now_us, controller_owned,
         recenter.pinned || recenter.released ||
             (owner == galaxy::input::PointerSource::Stick && activity.stick) ||
             (owner == galaxy::input::PointerSource::Touch && activity.touch),
-        owner == galaxy::input::PointerSource::Gyro,
+        by_gyro_in_play && s_hidden_by_gyro_in_play,
         pointer_hide_seconds, pointer_hide_radius);
+    if (rest_hidden && !was_hidden) {
+        s_hidden_by_gyro_in_play = by_gyro_in_play;
+    }
     if (rest_hidden) {
         pointer_active = false;
     }
@@ -664,6 +710,8 @@ LiveControlsResult LiveControlsEngine::sample(const LiveControlsFrame& frame, Li
 
     if (tilt_up == nullptr) {
         tilt_up = frame.device_up;
+        // A phone with no controller in hand makes both gestures with its own sensors (its up steers, its shake spins).
+        if (frame.device_up != nullptr) result.gestures_by_motion = true;
     }
     apply_tilt(snapshot, s_tilt, tilt_section, tilt_up, stick_x, stick_y, recenter.pressed);
 

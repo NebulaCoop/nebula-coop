@@ -23,8 +23,8 @@ bool MarioActor::respawnExtra() {
     }
     // What it holds or rides goes, as forceKill lets it go.
     if (mInRush) {
-        if (mRushSensor != nullptr && !mRushSensor->receiveMessage(ACTMES_RUSH_CANCEL, getSensor("body"))) {
-            mRushSensor->receiveMessage(ACTMES_RUSH_FORCE_CANCEL, getSensor("body"));
+        if (mRushSensor != nullptr && !tellRide(mRushSensor, ACTMES_RUSH_CANCEL)) {
+            tellRide(mRushSensor, ACTMES_RUSH_FORCE_CANCEL);
         }
         if (mInRush) {
             RushEndInfo endInfo(nullptr, RushEndInfo::Mode_Release, Vec3f(0.0f, 0.0f, 0.0f), false, 0);
@@ -114,8 +114,8 @@ void MarioActor::forceKill(u32 type) {
         }
 
         if (mInRush) {
-            if (!mRushSensor->receiveMessage(ACTMES_RUSH_CANCEL, getSensor("body"))) {
-                mRushSensor->receiveMessage(ACTMES_RUSH_FORCE_CANCEL, getSensor("body"));
+            if (!tellRide(mRushSensor, ACTMES_RUSH_CANCEL)) {
+                tellRide(mRushSensor, ACTMES_RUSH_FORCE_CANCEL);
             }
 
             if (mInRush) {

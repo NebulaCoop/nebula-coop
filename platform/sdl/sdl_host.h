@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
@@ -7,6 +8,7 @@
 
 #include "galaxy/controller_roster.h"
 #include "galaxy/input_bindings.h"
+#include "galaxy/menu_pads.h"
 #include "galaxy/render/variable_refresh.h"
 
 #include <array>
@@ -176,9 +178,13 @@ struct InputState {
     galaxy::input::KeyboardMouseLevels keys{};
     // Gamepads, in the unified layout (input_bindings.h).
     std::array<galaxy::input::PadSample, kMaxPads> pads{};
+    // What of them is Nebula's menu's and not the game's (menu_pads.h).
+    galaxy::input::MenuPadHold pad_hold{};
     std::array<std::uint32_t, kMaxPads> pad_ids{};
     // Each pad's button icon model: the DualShock 3's and the GameCube pad's own buttons, else the family's.
     std::array<galaxy::input::ButtonIconModel, kMaxPads> pad_icons{};
+    // Each pad's battery, read about once a second.
+    std::array<galaxy::input::PadBattery, kMaxPads> pad_batteries{};
     // Each pad's motion and touch surface since the game last took them (take_pad_motion).
     std::array<PadMotion, kMaxPads> motion{};
     // The device's own sensors (a phone), when it has them.
@@ -199,6 +205,8 @@ void set_direct_touch(bool direct) noexcept;
 void set_mouse_look(bool hold) noexcept;
 // Rumble on the gamepad with this SDL id (0: none) at `strength` (0..1). Any thread: SDL's thread applies it.
 void rumble(std::uint32_t pad_id, float strength) noexcept;
+// Player 2's (co-star mode) the same way, on its own gamepad; a gamepad both players name runs at the stronger.
+void rumble_second(std::uint32_t pad_id, float strength) noexcept;
 
 
 }  // namespace galaxy::sdl

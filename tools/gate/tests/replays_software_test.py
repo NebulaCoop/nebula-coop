@@ -331,7 +331,7 @@ def the_play_again(check):
     on = {"d3d12": ("ok", True), "d3d11": ("ok", True), "vulkan": ("none", None)}
     code, said, started, _, verdict, _ = whole_run(check, "crash once", on, crash_once={("d3d12", 1)})
     lines = [l for l in said if l.startswith("KIND ")]
-    check(code == 0 and said[-1] == "VERDICT pass", "a crash that passes alone: the run passes: %s" % said[-3:])
+    check(code == 1 and said[-1] == "VERDICT fail", "a crash that passes alone: the run still fails: %s" % said[-3:])
     check(len(lines) == 1 and lines[0].startswith("KIND flake replays/software/d3d12 ") and "failed once, passed alone; the first run: crashed: dump x" in lines[0],
           "the play is a flake and says the first run's cause: %s" % lines)
     check(len(started) == 5 and started[-1][started[-1].index("--work") + 1].endswith("-alone") and "d3d12" in started[-1],
@@ -339,7 +339,7 @@ def the_play_again(check):
     check(any("played again alone" in l for l in said), "it says that it plays the one again")
     code, said, started, _, _, _ = whole_run(check, "hang once", on, hang_once={("d3d11", 0)})
     lines = [l for l in said if l.startswith("KIND ")]
-    check(code == 0 and len(lines) == 1 and lines[0].startswith("KIND flake replays/software/d3d11 ") and "hung" in lines[0], "a hang that passes alone is a flake: %s" % lines)
+    check(code == 1 and len(lines) == 1 and lines[0].startswith("KIND flake replays/software/d3d11 ") and "hung" in lines[0], "a hang that passes alone is a flake: %s" % lines)
     code, said, started, _, _, _ = whole_run(check, "crash twice", on, crash={("d3d12", 1)})
     lines = [l for l in said if l.startswith("KIND ")]
     check(code == 1 and len(started) == 5 and len(lines) == 1 and lines[0].startswith("KIND fail replays/software/d3d12 ")
@@ -389,7 +389,8 @@ def the_history_after_a_remake(check):
     for path, what in (("runtime/src/render/renderer_d3d12.cpp", "Direct3D 12"), ("runtime/src/render/vk/renderer_vk.cpp", "Vulkan"),
                        ("runtime/src/render/mtl/renderer_mtl.mm", "Metal")):
         text = source(path)
-        a = text.index("if (remake_upload_rings(")
+        # The remake at the frame boundary: the call after upload_rings_due (Direct3D 12 keeps its answer in `remade`).
+        a = text.index("remake_upload_rings(", text.index("upload_rings_due("))
         block = text[a:text.index("}", text.index("history_used_ = true;", a))]
         check("history_used_ = true;" in block, "%s: a remake makes the next frame take its own segment" % what)
         check("history_segment_ = 0u" not in block and "history_segment_fence_.fill(0u)" not in block,
