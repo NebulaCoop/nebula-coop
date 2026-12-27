@@ -39,12 +39,59 @@ unsigned next_step(const std::vector<unsigned>& steps, unsigned now, int delta) 
 
 }  // namespace
 
+void auto_graphics(RenderConfig& draft, AutoLevel level, const AutoDevice& device, const Capabilities& can) {
+    const unsigned at = static_cast<unsigned>(level);
+    draft.chosen.look = level >= AutoLevel::High && can.enhanced.runs ? Look::Enhanced : Look::Original;
+    // The resolution unchosen (render/first_start.h resolution_unchosen): the next 3D scene measures it.
+    draft.chosen.upscaler = UpscalerChoice::Off;
+    draft.chosen.render_scale = 100u;
+    draft.internal_height = 0u;
+    draft.chosen.frame_generation = FrameGeneration::Off;
+    // Off while the resolution is measured (it would draw a part of the targets timed); a slow device's measure turns it on
+    // with the PERFORMANCE preset.
+    if (device.dynamic_resolution_offered) draft.dynamic_resolution = false;
+    // MSAA 4 at Ultra where the scene target takes it (2 where 4 is too many), else none.
+    unsigned samples = 1u;
+    if (level == AutoLevel::Ultra) {
+        while (samples * 2u <= std::min(device.msaa_max_samples, 4u)) samples *= 2u;
+    }
+    draft.msaa_samples = samples;
+    // SMAA from Medium, its quality with the level; Low has no anti-aliasing pass, as PERFORMANCE.
+    static constexpr unsigned kSmaaQuality[] = {0u, 1u, 2u, 3u};
+    draft.aa_mode = level == AutoLevel::Low ? 0u : 1u;
+    draft.smaa_quality = kSmaaQuality[at];
+    draft.ambient_occlusion = level >= AutoLevel::High;
+    draft.bloom = level == AutoLevel::Low ? 0u : 100u;
+    static constexpr unsigned kAnisotropy[] = {2u, 8u, 16u, 16u};
+    draft.anisotropic_filtering = kAnisotropy[at];
+    draft.sharpness = 0u;
+    (void)normalize(draft, can);
+}
+
 std::vector<SettingsRow> graphics_page(const RenderConfig& render, const GraphicsPageHost& host) {
     const GraphicsPageState state = host.query(render);
     std::vector<SettingsRow> rows;
     char text[96]{};
-    rows.push_back(button_row("PRESET", {"PERFORMANCE"}, [](RenderConfig& draft, unsigned) { apply_performance_preset(draft); },
-                              "LOWERS THE RESOLUTION AND TURNS OFF OPTIONAL EFFECTS FOR A STEADY FRAME RATE"));
+    {
+        // AUTO: this device's settings as changes to apply (GraphicsPageHost::auto_settings); the row says where they came from
+        // while the draft is still what AUTO left. PERFORMANCE: the lowest, for a steady frame rate.
+        std::string help = "AUTO CHOOSES SETTINGS FOR THIS DEVICE. PERFORMANCE LOWERS THE RESOLUTION AND TURNS OFF OPTIONAL EFFECTS";
+        if (host.picked.from != AutoFrom::None && host.picked.result == render) {
+            help = host.picked.from == AutoFrom::Benchmark
+                       ? "THE SETTINGS THE BENCHMARK RECOMMENDS FOR THIS DEVICE, AS CHANGES TO APPLY"
+                       : "SETTINGS FOR THIS DEVICE, AS CHANGES TO APPLY. THE RESOLUTION IS MEASURED ONCE YOU PLAY";
+        }
+        rows.push_back(button_row("PRESET", {"AUTO", "PERFORMANCE"},
+                                  [&host](RenderConfig& draft, unsigned button) {
+                                      if (button != 0u) {
+                                          apply_performance_preset(draft);
+                                          return;
+                                      }
+                                      const AutoFrom from = host.auto_settings(draft);
+                                      host.picked = from == AutoFrom::None ? AutoPicked{} : AutoPicked{from, draft};
+                                  },
+                                  std::move(help)));
+    }
     const bool traced = look_run(render, state.can) == Look::RayTraced;
     rows.push_back({"PICTURE", {}, nullptr, {}, true});
     {
