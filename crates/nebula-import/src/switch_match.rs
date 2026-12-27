@@ -330,15 +330,33 @@ pub struct Given {
     pub score: Option<f32>,
 }
 
-/// The matcher's judgement with the list's lines over it.
+/// For each picture, the texture it is closest to of those it was compared with (the first on a tie).
+fn closest_texture(judged: &[Judged]) -> HashMap<u64, (f32, usize)> {
+    let mut out: HashMap<u64, (f32, usize)> = HashMap::new();
+    for (n, j) in judged.iter().enumerate() {
+        for c in &j.candidates {
+            let entry = out.entry(c.key).or_insert((c.score, n));
+            if c.score < entry.0 {
+                *entry = (c.score, n);
+            }
+        }
+    }
+    out
+}
+
+/// The matcher's judgement with the list's lines over it. A texture takes its closest picture when that picture is
+/// clearly closest (Judged::taken), or when it is close and the two are each other's closest: a picture of another
+/// texture much like it (another Toad's face) is then the next closest without being a rival.
 pub fn decide(wii: &[WiiTexture], judged: &[Judged], list: &HashMap<String, Option<u64>>) -> Vec<Given> {
+    let closest = closest_texture(judged);
     let mut out = Vec::new();
     for (n, (texture, j)) in wii.iter().zip(judged).enumerate() {
         match list.get(&texture.dolphin_stem()) {
             Some(Some(key)) => out.push(Given { texture: n, key: *key, how: How::Listed, score: None }),
             Some(None) => {}
             None => {
-                if let Some(key) = j.taken() {
+                let mutual = j.candidates.first().filter(|best| best.score <= ACCEPT && closest.get(&best.key).is_some_and(|&(_, t)| t == n));
+                if let Some(key) = j.taken().or(mutual.map(|best| best.key)) {
                     out.push(Given { texture: n, key, how: How::Matched, score: j.candidates.first().map(|c| c.score) });
                 }
             }
@@ -600,6 +618,25 @@ mod tests {
         let html = fs::read_to_string(review.join("index.html")).unwrap();
         assert!(html.contains(&format!("{}\t22", wii[1].dolphin_stem())));
         assert!(review.join("pictures").join("22.png").is_file());
+    }
+
+    #[test]
+    fn takes_a_close_picture_that_is_closest_to_it_too() {
+        let wii = vec![
+            rgba8_texture("a#0", 16, 16, gradient),
+            rgba8_texture("a#1", 16, 16, |x, y| gradient(y, x)),
+            rgba8_texture("a#2", 16, 16, stripes),
+        ];
+        let c = |key, score| Candidate { key, score };
+        let judged = vec![
+            // Close to two pictures, but picture 1 is closest to it and picture 2 to texture 1: each takes its own.
+            Judged { candidates: vec![c(1, 3.0), c(2, 4.0)] },
+            Judged { candidates: vec![c(2, 2.0), c(1, 3.5)] },
+            // Its closest picture is closer to texture 0: not taken.
+            Judged { candidates: vec![c(1, 4.0), c(3, 5.0)] },
+        ];
+        let given = decide(&wii, &judged, &HashMap::new());
+        assert_eq!(given.iter().map(|g| (g.texture, g.key)).collect::<Vec<_>>(), [(0, 1), (1, 2)]);
     }
 
     #[test]
