@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// The benchmark's results window (nebula_game_api.h NEBULA_SETTINGS_STATUS_BENCHMARK_RESULTS): its five pages, and one more
-// for each run beside it, as the host hands them to the game, which draws each page's table in its own font and language.
+// The benchmark's results window (nebula_game_api.h NEBULA_SETTINGS_STATUS_BENCHMARK_RESULTS): its five pages (six with
+// online play's), and one more for each run beside it, as the host hands them to the game, which draws each page's table in its own font and language.
 //
 // A page's table is lines split by '\n' and cells by '\t'. A cell starts with any of these, in this order: '|' the first
 // column of a second group, '*' the shown run's line, or the better of two runs' figures (the game's blue), '#' a heading
@@ -53,8 +53,9 @@ using BenchmarkClock = std::function<std::string(const std::string& created_utc)
 [[nodiscard]] std::string benchmark_outcome(const bench::ResultView& result);
 
 // The pages for `runs[shown]`, `runs` the kept results newest first (bench::kKeptResults at most): summary, stages,
-// where the time goes and the hardware, the settings (the player's and what ran), earlier runs, then the shown run beside
-// each other one it can be compared with (benchmark_compare.h), newest first.
+// where the time goes and the hardware, the settings (the player's and what ran), online play's (a stage with other
+// players and the connection check, benchmark_coop.h; only for a result that has them), earlier runs, then the shown run
+// beside each other one it can be compared with (benchmark_compare.h), newest first.
 [[nodiscard]] std::vector<BenchmarkPage> benchmark_pages(const std::vector<bench::ResultView>& runs, std::size_t shown,
                                                          const BenchmarkClock& clock);
 

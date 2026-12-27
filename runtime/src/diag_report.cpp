@@ -288,12 +288,26 @@ const Rule& benchmark_schema() {
              {"slowest_frames", list(slow_frame, 10)}},
             frames));
         const Rule run = object({
-            {"part", one_of({"yours"})},
+            {"part", one_of({"yours", "players"})},
             {"measured_with", settings},
             {"summary", object(with({{"limiter", limiter}, {"frame_limited", boolean()}, {"limiter_basis", basis},
                                      {"simulation", simulation}, {"display_limited", boolean()}}, frames))},
             {"scenes", list(scene, 16)},
         });
+        // benchmark.cpp write_coop: each players step's room (benchmark_coop.h RoomFigures) and the connection check.
+        const Rule room = object({{"stage", text(64)}, {"scenario", integer()}, {"bots", whole(1.0, 15.0)}, {"open", boolean()},
+                                  {"joined", whole(0.0, 15.0)}, {"failure", text(96)}, {"seconds", n},
+                                  {"shown_average", n}, {"shown_most", integer()}, {"sent_kb_per_s", n},
+                                  {"received_kb_per_s", n}, {"snapshots_sent_per_s", n}, {"snapshots_received_per_s", n},
+                                  {"delivered", nullable(share())}, {"ping_average_ms", n}, {"ping_most_ms", n},
+                                  {"average_fps", n}, {"low_1_fps", n}, {"game_ms", n}, {"alone_average_fps", n},
+                                  {"alone_low_1_fps", n}, {"alone_game_ms", n}});
+        const std::vector<Field> server = {{"asked", boolean()}, {"reached", boolean()}, {"tries", integer()},
+                                           {"answers", integer()}, {"best_ms", n}, {"median_ms", n}, {"worst_ms", n}};
+        const Rule connection = nullable(object(
+            {{"done", boolean()},
+             {"nebulanet", object(with(server, {{"status", whole(0.0, 999.0)}, {"protocol_ok", boolean()}}))},
+             {"stun", object(with(server, {{"port_kept", boolean()}, {"ipv6", boolean()}}))}}));
         const Rule probe_run = object({{"case", text(48)}, {"settings_held", boolean()}, {"pixels", n},
                                        {"gpu_ms", spread}, {"average_fps", n}, {"process_mb", integer()}});
         return object({
@@ -322,6 +336,7 @@ const Rule& benchmark_schema() {
                               {"runs", list(probe_run, 16)},
                               {"fit", object({{"valid", boolean()}, {"fixed_ms", n}, {"ms_per_mpixel", n}})},
                               {"price_ms_per_mpixel", names_to(n, 16)}})},
+            {"coop", object({{"players", list(room, 16)}, {"connection", connection}})},
             {"thermal", nullable(object({{"stage", text(64)}, {"judged", boolean()}, {"gpu_ms_first", n},
                                          {"gpu_ms_last", n}, {"slowdown", n}, {"average_fps_first", n},
                                          {"average_fps_last", n}}))},

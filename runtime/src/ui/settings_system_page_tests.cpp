@@ -196,7 +196,7 @@ int main() {
         bench.send = galaxy::ui::BenchmarkSend::Offer;
         auto offered = bench_page();
         check(row(offered, "LAST RESULT").help == "2026-11-15 01:43: MEETS 60 FPS TARGET", "the last result's time and outcome");
-        check(row(offered, "RUN BENCHMARK").help == "MEASURES THIS DEVICE ON 8 STAGES, FROM THE TITLE SCREEN", "how many stages it measures");
+        check(row(offered, "RUN BENCHMARK").help == "MEASURES THIS DEVICE ON 8 STAGES AND ONE WITH OTHER PLAYERS, FROM THE TITLE SCREEN", "how many stages it measures");
         row(offered, "LAST RESULT").press(config, 0);
         row(offered, "APPLY RECOMMENDED").press(config, 0);
         row(offered, "SEND TO DEVELOPER").press(config, 0);

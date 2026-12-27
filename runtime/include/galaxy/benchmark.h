@@ -11,6 +11,7 @@
 // point leaves the player's files as they were. A start with --benchmark 1 applies no mod; a run in the running game
 // keeps the mods it started with and its result says so (mods_loaded).
 
+#include "galaxy/benchmark_coop.h"
 #include "galaxy/benchmark_live.h"
 #include "galaxy/benchmark_stats.h"
 #include "galaxy/render/gpu_pass_times.h"
@@ -675,14 +676,17 @@ struct Options {
     bool probes = true;
     bool mods_loaded = false;  // mods are loaded in the game the run measures
     void (*ended)(const std::filesystem::path& result) = nullptr;
+    // Online co-op's parts (benchmark_coop.h): the players steps' room and the connection check, the host's. None: the
+    // players steps measure alone, and nothing is asked of the servers.
+    CoopHooks coop;
 };
 
 // The run as the game's run panel shows it (live_state).
-enum class Part : unsigned { Yours, Probe, Again };
+enum class Part : unsigned { Yours, Probe, Again, Players };
 struct LiveState {
     std::uint32_t step = 0u, steps = 0u;  // the step running, from 1, of the run's steps
-    Part part = Part::Yours;              // what the step measures: your settings, one optional pass, or the
-                                          // first stage again (the device warmed up)
+    Part part = Part::Yours;              // what the step measures: your settings, one optional pass, the
+                                          // first stage again (the device warmed up), or a stage with other players
     bool showing = false;                 // the step's stage is on screen: under the cover until play, warming up or measured
                                           // (not loading)
     std::uint32_t cover = 0u;             // black over the game, under the panel, 0 to 255: settings change under it
