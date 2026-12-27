@@ -1,4 +1,5 @@
 #include "Game/Screen/ReplaceTagProcessor.hpp"
+#include "Game/System/NebulaControlText.hpp"
 #include "Game/Util/EventUtil.hpp"
 #include "Game/Util/MessageTag.hpp"
 #include "Game/Util/MessageUtil.hpp"
@@ -44,6 +45,8 @@ namespace ReplaceTagProcessor {
                 pDst->addRecord(rSrc, rTag);
             }
         }
+        // "Shake [remote]" says to press the spin's key or button while one shows for the remote.
+        NebulaControlText::pressForShake(pDst);
     }
 
     void ReplaceNumbers(TextRunBuffer* pDst, const TextRuns& rSrc, const s32* pNumbers, u32 numberNum) {
