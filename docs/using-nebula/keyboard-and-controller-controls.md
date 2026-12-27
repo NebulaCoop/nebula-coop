@@ -108,6 +108,8 @@ A real Wii Remote takes priority on its first button press and yields control wh
 
 Moving the mouse moves the pointer whenever the cursor is inside the game viewport, even if another window has focus. Keyboard keys and mouse buttons still require window focus. The mouse pointer never auto-hides.
 
+**MOUSE SHAKE TO SPIN** (Controls, keyboard and mouse, off by default) makes the mouse do the Wii Remote's shake: move the pointer quickly back and forth, three short strokes in under half a second, and Mario spins as if the remote were shaken. Keep shaking to keep spinning. Aiming and sweeping the pointer over Star Bits are too slow to count. **SHAKE SENSITIVITY** sets how long each stroke must be: at `1` about a fifth of the screen's width, at `3` about a ninth, at `5` about a sixteenth. The spin key works either way.
+
 ### Right stick
 
 Tilting the right stick moves the pointer slowly near the center and up to `pointer_speed` at full deflection. The pointer stops at the edges of the viewport.
@@ -338,13 +340,14 @@ When Nebula loads an older `controls_version`, it migrates entries that still ma
 | `gyro_pointer` | Gyro controllers | `0` or `1` | `1` |
 | `gyro_sensitivity` | Gyro controllers | `0.2` to `5.0` (at `1`, 40 degrees spans one screen width) | `1` |
 | `invert_pointer_y` | All schemes | `0` or `1` | `0` |
+| `mouse_shake` | Keyboard | `0` or `1`: shaking the mouse quickly back and forth is the Wii Remote's shake (a spin) | `0` |
 | `motion` | Gyro controllers | `off`, `remote`, or `nunchuk` (target Wii controller for motion) | `remote` |
 | `pointer_deadzone` | Controllers | `0` to `0.9` of full tilt from center | Xbox: `0.27`; generic controllers: `0.15`; others: `0.12` |
 | `pointer_hide_radius` | Controllers | `0` to `0.5` pointer units (`2` equals one screen width) | `0.12` |
 | `pointer_hide_seconds` | Controllers | `0` to `60` seconds (`0` disables auto-hide) | `4` |
 | `pointer_speed` | All schemes | `0.2` to `6.0` pointer units per second at full tilt (`2` equals one screen width) | Keyboard: `1.6`; controllers: `2.4` |
 | `rumble` | Controllers | `10` to `100` percent, in steps of `10` | `50` |
-| `shake_sensitivity` | Gyro controllers | `1` (hard shake) to `5` (light shake) | `3` |
+| `shake_sensitivity` | Gyro controllers, and the keyboard with `mouse_shake` on | `1` (hard shake) to `5` (light shake) | `3` |
 | `stick_curve` | Controllers | `1` (straight) to `3`: the move stick's response between the dead zone and `stick_outer`, as that share of the travel raised to this power | `1` |
 | `stick_deadzone` | Controllers | `0` to `0.9` of full tilt | Xbox: `0.24`; generic controllers: `0.15`; others: `0.12` |
 | `stick_outer` | Controllers | `0.5` to `1` of full tilt: the push that already counts as full | `1` |

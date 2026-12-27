@@ -716,12 +716,25 @@ LiveControlsResult LiveControlsEngine::sample(const LiveControlsFrame& frame, Li
     apply_tilt(snapshot, s_tilt, tilt_section, tilt_up, stick_x, stick_y, recenter.pressed);
 
     const bool device_shake = !discard_accumulated_motion && frame.device_shake;
+    // MOUSE SHAKE (the keyboard's): the mouse pointer on the picture, shaken back and forth (input/mouse_shake.h). Not
+    // while a mod's look holds the mouse at the picture's middle, nor in the host's menus.
+    const galaxy::input::SchemeTuning& keyboard_tuning = config.tune(galaxy::input::ControlScheme::Keyboard);
+    bool mouse_shake = false;
+    if (keyboard_tuning.mouse_shake && use_keyboard && mouse_visible && !drop_injected_mouse && !look_holding &&
+        !frame.host_menu) {
+        mouse_shake = s_mouse_shake.update(s_mouse_x, s_mouse_y, keyboard_tuning.shake_sensitivity, now_us);
+    } else {
+        s_mouse_shake.reset();
+    }
     const bool shake_pressed =
-        script.shake || held(GameInput::Shake) || motion_shake_remote || device_shake;
+        script.shake || held(GameInput::Shake) || motion_shake_remote || device_shake || mouse_shake;
     if (shake_pressed && !s_previous_shake) {
         // The buffered log (P-288): a shake is a player's action, never a flush of the error stream inside the sample.
         std::clog << "[input-shake] frame=" << current_frame << " source="
-                  << (motion_shake_remote || device_shake ? "motion" : held(GameInput::Shake) ? "binding" : "script")
+                  << (motion_shake_remote || device_shake ? "motion"
+                      : mouse_shake                       ? "mouse"
+                      : held(GameInput::Shake)            ? "binding"
+                                                          : "script")
                   << " tilt-section=" << galaxy::input::tilt::section_name(tilt_section) << '\n';
     }
     s_previous_shake = shake_pressed;

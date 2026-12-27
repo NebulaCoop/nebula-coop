@@ -207,6 +207,9 @@ struct SchemeTuning {
     bool invert_pointer_y = false;
     MotionShake motion_shake = MotionShake::Off;
     std::uint8_t shake_sensitivity = 3;  // 1 (strong shake) .. 5 (light)
+    // The keyboard and mouse: the mouse pointer shaken back and forth is the Wii Remote's shake, a spin
+    // (input/mouse_shake.h), at shake_sensitivity. Off by default; the keyboard's alone.
+    bool mouse_shake = false;
     bool gyro_pointer = false;
     float gyro_sensitivity = 1.0f;  // 1: a picture width per 40 degrees of turn
     // The touch surface (scheme_has_touch) moves the pointer as a finger moves on it: the surface's width

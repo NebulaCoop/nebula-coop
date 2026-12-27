@@ -282,6 +282,8 @@ galaxy_test(galaxy_pad_battery_tests SOURCES ${rt}/pad_battery_tests.cpp)
 galaxy_test(galaxy_colour_assist_tests SOURCES ${rt}/render/colour_assist_tests.cpp
     ARGS ${galaxy_root}/runtime/src/render/post_process.hlsl)
 galaxy_test(galaxy_spin_hold_tests SOURCES ${rt}/input/spin_hold_tests.cpp)
+# The mouse pointer shaken is a spin (MOUSE SHAKE, header-only).
+galaxy_test(galaxy_mouse_shake_tests SOURCES ${rt}/input/mouse_shake_tests.cpp)
 galaxy_test(galaxy_settings_general_page_tests SOURCES ${rt}/ui/settings_general_page_tests.cpp
     ${rt}/ui/settings_general_page.cpp ${rt}/ui/settings_model.cpp)
 galaxy_test(galaxy_settings_display_page_tests SOURCES ${rt}/ui/settings_display_page_tests.cpp

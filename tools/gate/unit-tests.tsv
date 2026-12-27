@@ -120,6 +120,7 @@ unit/windows	galaxy_model_sections_tests
 unit/windows	galaxy_mods_tests
 unit/windows	galaxy_mouse_look_hold_tests
 unit/windows	galaxy_mouse_projection_tests
+unit/windows	galaxy_mouse_shake_tests
 unit/windows	galaxy_movie_playback_tests
 unit/windows	galaxy_movie_upscale_tests
 unit/windows	galaxy_movie_video_tests
