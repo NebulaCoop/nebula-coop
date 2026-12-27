@@ -32,6 +32,7 @@ enum class ControlsRow {
     Vibration,
     VibrationStrength,
     MotionShake,
+    MouseShake,  // the keyboard's: the mouse pointer shaken is a spin (input/mouse_shake.h)
     ShakeSensitivity,
     Pointer,
     GyroSensitivity,
@@ -85,6 +86,10 @@ inline std::vector<ControlsRow> controls_tail_rows(input::ControlScheme scheme, 
     if (have.sensors) {
         rows.push_back(ControlsRow::MotionShake);
         rows.push_back(ControlsRow::ShakeSensitivity);
+    } else if (scheme == input::ControlScheme::Keyboard) {
+        // The mouse makes the Wii Remote's shake; its sensitivity while it does.
+        rows.push_back(ControlsRow::MouseShake);
+        if (tuning.mouse_shake) rows.push_back(ControlsRow::ShakeSensitivity);
     }
     rows.push_back(ControlsRow::Reset);
     return rows;
@@ -127,6 +132,7 @@ inline bool change_tuning(ControlsRow row, input::SchemeTuning& tuning, const Co
     case ControlsRow::MotionShake:
         tuning.motion_shake = static_cast<input::MotionShake>(step(static_cast<unsigned>(tuning.motion_shake), 3u));
         return true;
+    case ControlsRow::MouseShake: tuning.mouse_shake = !tuning.mouse_shake; return true;
     case ControlsRow::ShakeSensitivity:
         tuning.shake_sensitivity =
             static_cast<std::uint8_t>(step(tuning.shake_sensitivity - 1u, input::kShakeSensitivitySteps) + 1u);

@@ -163,6 +163,9 @@ void AudSystem::setSpeakerResource(AssetFolder* pArchive) {
 }
 
 void AudSystem::frameWork() {
+    if (mSoundArchive != nullptr) {
+        mSoundArchive->updateWaveReads();  // wave groups read into memory since the last frame start playing
+    }
     SoundSystem::frame();
     updateHomeButtonMenu();
     updatePauseMenu();

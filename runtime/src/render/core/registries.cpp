@@ -1074,6 +1074,12 @@ std::vector<Registries::MadeSurface> Registries::acquire_pictures([[maybe_unused
     if (nebula_model_view(file, header.size, &view).fault != NEBULA_MODEL_FINE) {
         return out;  // model_register says why
     }
+    // Only the Ray Traced look reads a finished picture (clean_pictures.h: the Original and Enhanced looks draw the disc's), and
+    // each is a read of the game file on the thread that registers the model, the game's: with ray tracing off a stage's
+    // load read dozens of them off the drive for nothing, a hard drive's seek each (PRELOAD GAME FILES, host_main.cpp).
+    // Off, the record stays the drawn one, as for a picture the file does not give: a model registered then keeps it when
+    // ray tracing is turned on later, until it is registered again (its stage's next load).
+    const bool traced = rt::rt_wanted();
     for (std::uint32_t material = 0u; material < view.material_count; ++material) {
         MaterialMaps maps;
         if (!material_maps(file, view, material, maps)) {
@@ -1086,7 +1092,7 @@ std::vector<Registries::MadeSurface> Registries::acquire_pictures([[maybe_unused
         MadeSurface one;
         one.material = material;
         const RtRecordUse plain = rt_surfaces().use_of(maps.model ^ kRtPlainModel, material, maps.images);
-        if (!pictures_.acquire(found.picture)) {
+        if (!traced || !pictures_.acquire(found.picture)) {
             one.surface = plain;  // the drawn picture, as before there was a finished one
             out.push_back(one);
             continue;

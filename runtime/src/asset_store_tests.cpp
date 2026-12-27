@@ -6,6 +6,7 @@
 #include "galaxy/test_temp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -200,6 +201,10 @@ int main() {
     passed &= expect(table.map(0, 4) != nullptr && std::memcmp(table.map(0, 4), "NBST", 4) == 0,
                      "read ahead on a store in memory: nothing changes");
     passed &= expect(table.residency(0, bytes.size()).pages == 0u, "a store in memory has no pages to count");
+    {
+        const std::atomic<bool> go{false};
+        passed &= expect(table.warm_file_cache(go) == 0u, "the preload of a store in memory reads nothing");
+    }
     // From a file: every byte where the store says it is, and the mapping gone with the store.
     const auto path = galaxy::test_temp_path("nebula_asset_store_test.pak");
     {
@@ -216,6 +221,15 @@ int main() {
         from_file.read_ahead(bytes.size() - 1, 2);
         from_file.read_ahead(bytes.size() + 4096, 1);
         from_file.read_ahead(0, 0);
+        // PRELOAD GAME FILES: every byte once, in chunks that need not divide the file, and none once stopped.
+        {
+            const std::atomic<bool> go{false};
+            const std::atomic<bool> stopped{true};
+            passed &= expect(from_file.warm_file_cache(go) == bytes.size() && from_file.warm_file_cache(go, 7u) == bytes.size() &&
+                                 from_file.warm_file_cache(go, bytes.size() + 1u) == bytes.size() &&
+                                 from_file.warm_file_cache(stopped) == 0u && from_file.warm_file_cache(go, 0u) == 0u,
+                             "the preload reads the whole file, whatever its chunk, and stops when told");
+        }
         const std::uint8_t* const again = from_file.map(0, bytes.size());
         std::uint8_t* const own = from_file.map_private(0, bytes.size());
         std::uint8_t head[4] = {};

@@ -16,13 +16,18 @@ python -X utf8 -I tools/gate/tests/release_workflow_test.py
   keeps it beside its package, and installer/sign-release.ps1 signs it.
 - No package job adds to the release: the "check" job alone does, after tools/release_check.ps1 passed the package, and it
   takes every artifact the package jobs keep. Each way round that is planted and must be refused.
+- The Mac app does not hold a release up: the check job's "What there is to check" step is run by bash for each package and
+  each result of its job. A package that was built is checked; one that was not fails its leg, but the Mac app (it comes
+  later, release-mac-later.yml) and, in a run for the Mac app alone, the other packages. tools/release_upload.sh adds a file
+  a published release does not have (the Mac app that came later) and refuses one it has.
 - The Linux package holds the ray tracer: the rt-spirv job makes its shaders, the Linux job waits, builds with -r and
   NEBULA_REQUIRE_RT, and build_linux.sh stops before it builds anything when the tracer's shaders are not there.
 - The Mac app holds the tracer's shaders (release.yml and apple.yml): the rt-spirv job compiles them on Windows
   (.github/actions/rt-spirv), the Mac job waits for it, builds with -R on its artifact and has check_macos_app.py look for every
   one in the program. Each link of that is taken away in turn, which must be refused.
 - The denoiser jobs build, test and keep the plug-in's three archives and add nothing to the release. The step that looks at the
-  release's archives is run by bash on planted ones: the table's pass; one that is missing, or has other bytes, is refused.
+  release's archives is run by bash on planted ones: the table's pass; one that is missing, or has other bytes, is refused. It looks on
+  the repository the table's addresses name (upstream's), not this run's.
 Exit 0 when every case holds.
 """
 import os
@@ -339,17 +344,20 @@ def release_faults(workflow):
         bad.append("the check job goes on past a failure")
     download = [i for i, s in enumerate(all_steps) if "actions/download-artifact@" in s and "pattern: ${{ matrix.package }}*" in s
                 and "merge-multiple: true" in s and "path: ${{ runner.temp }}/dist\n" in s]
+    built = [i for i, s in enumerate(all_steps) if s.startswith("name: What there is to check\n") and "id: built\n" in s]
     checked = [i for i, s in enumerate(all_steps) if re.search(
         r"\.\\tools\\release_check\.ps1 -Path \(Join-Path \$env:RUNNER_TEMP 'dist'\) -SkipDefender -NoPrivateTerms\n\s+exit \$LASTEXITCODE\n", s)
-        and not re.search(r"(?m)^\s+if:", s) and "shell: powershell" in s]
+        and re.findall(r"(?m)^\s+if: (.*)$", s) == ["steps.built.outputs.check == 'true'"] and "shell: powershell" in s]
     uploads = [i for i, s in enumerate(all_steps) if "tools/release_upload.sh" in s]
+    if built != [0]:
+        bad.append("the check job does not first say whether its package was built")
     if len(download) != 1:
         bad.append("the check job does not take the package's artifact")
     if len(checked) != 1:
         bad.append("the check job does not run the release check on it, failing with it")
     if len(uploads) != 1 or not checked or not uploads[0] > checked[0]:
         bad.append("the package is not added to the release after its check")
-    elif re.findall(r"(?m)^\s+if: (.*)$", all_steps[uploads[0]]) != ["needs.release.outputs.publish == 'true'"]:
+    elif re.findall(r"(?m)^\s+if: (.*)$", all_steps[uploads[0]]) != ["needs.release.outputs.publish == 'true' && steps.built.outputs.check == 'true'"]:
         bad.append("the upload does not wait for the check's success")
     return bad
 
@@ -362,6 +370,9 @@ for what, taken, given in (
         ("a check whose failure is dropped", "          exit $LASTEXITCODE\n      - name: Add it to the release",
          "          exit 0\n      - name: Add it to the release"),
         ("a check that may be skipped", "      - name: Release check\n", "      - name: Release check\n        if: false\n"),
+        ("a check that is skipped when the package was built", "      - name: Release check\n        if: steps.built.outputs.check == 'true'\n",
+         "      - name: Release check\n        if: steps.built.outputs.check == 'false'\n"),
+        ("a check job that does not say what was built", "      - name: What there is to check\n", "      - name: Something\n"),
         ("an upload that goes on after a failed check", "      - name: Add it to the release\n        if: needs",
          "      - name: Add it to the release\n        if: always() && needs"),
         ("a check job that does not wait for the Linux package", "needs: [release, windows-setup, linux, macos, android]",
@@ -482,6 +493,65 @@ with tempfile.TemporaryDirectory(prefix="release-upload-") as folder:
     check(code == 0 and len(sent) == 1 and all(n in sent[0] for n in ("Nebula-Linux-x64.tar.gz", "Nebula-Linux-x86_64.AppImage", "Nebula-Setup.exe")),
           "the check job adds every file of the artifact: %d %r %s" % (code, sent, out[-300:]))
 
+# The check job's "What there is to check" step, for each package and each end of its job: (exit code, check=...).
+def built_step(package, result, only=""):
+    with tempfile.TemporaryDirectory(prefix="release-built-") as folder:
+        out = pathlib.Path(folder) / "outputs.txt"
+        env = dict(os.environ, GITHUB_OUTPUT=str(out), PACKAGE=package, BUILT=result, ONLY=only)
+        done = subprocess.run([bash(), "-e", "-c", step_script("What there is to check")], env=env, capture_output=True, text=True)
+        said = out.read_text(encoding="utf-8") if out.is_file() else ""
+        return done.returncode, said.strip(), done.stdout + done.stderr
+
+
+for package in ("windows-setup", "linux-x64", "macos-universal", "android"):
+    code, said, out = built_step(package, "success")
+    check(code == 0 and said == "check=true", "a %s that was built is checked: %d %r %s" % (package, code, said, out))
+    code, said, out = built_step(package, "success", "mac")
+    check(code == 0 and said == "check=true", "in a run for the Mac app alone, a %s that was built is checked: %d %r" % (package, code, said))
+for package in ("windows-setup", "linux-x64", "android"):
+    for result in ("failure", "cancelled", "skipped"):
+        code, said, out = built_step(package, result)
+        check(code == 1 and said == "check=false", "planted: a %s that was not built (%s) fails its leg: %d %r" % (package, result, code, said))
+    code, said, out = built_step(package, "skipped", "mac")
+    check(code == 0 and said == "check=false", "a run for the Mac app alone does not check the %s: %d %r" % (package, code, said))
+for result in ("cancelled", "failure", "skipped"):
+    for only in ("", "mac"):
+        code, said, out = built_step("macos-universal", result, only)
+        check(code == 0 and said == "check=false" and "::warning::" in out,
+              "a Mac app that was not built (%s, %r) comes later, with a warning: %d %r %s" % (result, only, code, said, out))
+built_env = job_text("check").partition("- name: What there is to check")[2].partition("run: |")[0]
+for package, job in (("windows-setup", "windows-setup"), ("linux-x64", "linux"), ("macos-universal", "macos")):
+    check("matrix.package == '%s' && needs.%s.result" % (package, job) in built_env, "the check job takes the %s job's result for %s" % (job, package))
+check(re.search(r"\|\| needs\.android\.result \}\}", built_env), "the check job takes the android job's result for the app")
+# The signing does not wait for the Mac app: it runs when the check job passed, says the Mac app may come later, and in a run for
+# the Mac app alone signs only when it was built.
+sign_head = job_text("sign").partition("\n    steps:\n")[0]
+check("needs: [release, check, macos]" in sign_head and "!cancelled()" in sign_head and "needs.check.result == 'success'" in sign_head
+      and "(needs.release.outputs.only != 'mac' || needs.macos.result == 'success')" in sign_head,
+      "the sign job runs after a passed check, the Mac app or not: %r" % sign_head)
+check('-Later "$env:PREFIX-macOS.zip"' in job_text("sign"), "the sign job lets the Mac app come later")
+check(re.search(r"\[string\[\]\]\$Later = @\(\)", signing) and "$Later -contains ($name -replace '\\.manifest$', '')" in signing,
+      "sign-release.ps1 signs without what -Later names, and its manifest")
+# A run for the Mac app alone: never a dry run, needs the tag, and builds nothing else (the jobs the others need are skipped).
+what = step_script("What this run builds")
+for env, right in (({"MAC_ONLY": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUT_TAG": "v2.0.0", "DRY_RUN": "false"}, True),
+                   ({"MAC_ONLY": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUT_TAG": "", "DRY_RUN": "false"}, False),
+                   ({"MAC_ONLY": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUT_TAG": "v2.0.0", "DRY_RUN": "true"}, False),
+                   ({"MAC_ONLY": "", "GITHUB_EVENT_NAME": "workflow_dispatch", "INPUT_TAG": "v2.0.0", "DRY_RUN": "false"}, None)):
+    with tempfile.TemporaryDirectory(prefix="release-what-") as folder:
+        out = pathlib.Path(folder) / "outputs.txt"
+        done = subprocess.run([bash(), "-e", "-c", what], env=dict(os.environ, GITHUB_OUTPUT=str(out), **env), capture_output=True, text=True)
+        said = out.read_text(encoding="utf-8") if out.is_file() else ""
+        if right is None:
+            check(done.returncode == 0 and "only=" not in said and "publish=true" in said, "a release by hand builds everything: %r" % said)
+        else:
+            check((done.returncode == 0) == right and (("only=mac" in said and "publish=true" in said) if right else "only=" not in said),
+                  "mac_only %r: %d %r" % (env, done.returncode, said))
+for job in ("ffx-shaders", "windows-hosts", "windows-game", "denoiser-windows"):
+    check("if: needs.release.outputs.only != 'mac'" in job_text(job).partition("\n    steps:\n")[0], "a run for the Mac app alone skips the %s job" % job)
+check("if: needs.release.outputs.only != 'mac'" not in job_text("rt-spirv") + job_text("macos") + job_text("macos-intel"),
+      "a run for the Mac app alone builds what the Mac app needs")
+
 DENOISER_JOBS = ("denoiser-windows", "denoiser", "denoiser-check")
 
 
@@ -532,9 +602,11 @@ with tempfile.TemporaryDirectory(prefix="release-denoiser-") as folder:
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(data)
     step = step_script("The release's archives")
-    # The stand-in gh takes a file of the planted release v9.8.7: gh release download TAG --repo R --pattern NAME --dir DIR.
-    head = ('python3() { "%s" "$@"; }\ngh() { [ "$1 $2 $3" = "release download v9.8.7" ] && mkdir -p "$9" && cp "release/$7" "$9/"; }\n'
-            % pathlib.Path(sys.executable).as_posix())
+    # The stand-in gh takes a file of the planted release v9.8.7 of the repository the table's addresses name, not this run's
+    # (NebulaCoop's table names upstream's release): gh release download TAG --repo R --pattern NAME --dir DIR.
+    named = pack.ADDRESS.removeprefix("https://github.com/").removesuffix("/releases/download")
+    head = ('python3() { "%s" "$@"; }\ngh() { [ "$1 $2 $3 $4 $5" = "release download v9.8.7 --repo %s" ] && mkdir -p "$9" && cp "release/$7" "$9/"; }\n'
+            % (pathlib.Path(sys.executable).as_posix(), named))
     other = pack.zipped("macos", {"libnebula_nrd.dylib": heads["macos"] + b"another build", "NRD-LICENSE.txt": b"NVIDIA RTX SDKs LICENSE",
                                   "NOTICE-NVIDIA.txt": pack.SENTENCE})
     for what, release, right in (("the table's archives", archives, True), ("no archive for Linux", {**archives, "linux64": None}, False),
@@ -555,8 +627,18 @@ upload = 'sh tools/release_upload.sh "$TAG" dist/Nebula-Setup.exe'
 code, asked, _ = with_gh(upload, "draft")
 check(code == 0 and "release upload v2.0.0 dist/Nebula-Setup.exe --repo owner/repo --clobber" in asked and "delete-asset" not in asked,
       "release_upload.sh adds files to a draft: %d %r" % (code, asked))
-code, asked, _ = with_gh(upload, "published")
-check(code == 1 and "release upload" not in asked, "planted: release_upload.sh refuses a published release: %d %r" % (code, asked))
+code, asked, _ = with_gh(upload, "published", ("Nebula-Setup.exe", "Nebula-Setup.exe.sig", "SHA256SUMS"))
+check(code == 1 and "release upload" not in asked and "delete-asset" not in asked,
+      "planted: release_upload.sh refuses a file a published release has: %d %r" % (code, asked))
+# The Mac app that came later: a published release takes the files it does not have, replaces nothing and takes nothing away.
+code, asked, _ = with_gh('sh tools/release_upload.sh "$TAG" dist/Nebula-macOS.zip dist/Nebula-macOS.zip.manifest', "published",
+                         ("Nebula-Setup.exe", "Nebula-Setup.exe.sig", "SHA256SUMS"))
+check(code == 0 and "release upload v2.0.0 dist/Nebula-macOS.zip dist/Nebula-macOS.zip.manifest --repo owner/repo\n" in asked
+      and "--clobber" not in asked and "delete-asset" not in asked,
+      "release_upload.sh adds the Mac app to a published release that has none: %d %r" % (code, asked))
+code, asked, _ = with_gh('sh tools/release_upload.sh "$TAG" dist/Nebula-macOS.zip dist/Nebula-macOS.zip.manifest', "published",
+                         ("Nebula-Setup.exe", "Nebula-macOS.zip.manifest"))
+check(code == 1 and "release upload" not in asked, "planted: one file a published release has refuses them all: %d %r" % (code, asked))
 code, asked, _ = with_gh(upload, "none")
 check(code == 1 and "release upload" not in asked, "planted: release_upload.sh refuses a release that is not there: %d %r" % (code, asked))
 # A draft signed before: what was signed over the files put there again goes first, the rest stays.

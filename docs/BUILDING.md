@@ -120,6 +120,13 @@ Unlike upstream's betas, ours keep mod support. Each package is started once on 
 Then `installer/sign-release.ps1` signs the draft (below), and the release is published by hand on GitHub. The
 `Nebula.pdb` files are kept as the run's `release-symbols-*` downloads for 90 days.
 
+The Mac app never holds a release up. GitHub's Mac runners are often all taken, and a Mac job that gets none is cancelled
+after about 15 minutes. The release is then signed without the Mac app and can be published. Every hour,
+`.github/workflows/release-mac-later.yml` (**Mac app later**) looks for a release of the last 7 days that has no Mac app,
+and runs **Release** again for its tag with **mac_only**, which builds, checks, adds and signs only the Mac app. A
+published release takes the new files, and nothing on it is replaced. Mac players get the update once it is there. If the
+Mac build itself fails, nothing retries it: fix it, then **Run workflow** with the tag and **mac_only**.
+
 **Actions** > **Release** > **Run workflow** with **dry run** builds every package from a branch and keeps them as the
 run's downloads (no tag, no release); its **version** builds as that version (and needs its notes). A pull request
 that changes how a release is built runs a dry run too.

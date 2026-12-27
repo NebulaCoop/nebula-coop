@@ -120,6 +120,7 @@ unit/windows	galaxy_model_sections_tests
 unit/windows	galaxy_mods_tests
 unit/windows	galaxy_mouse_look_hold_tests
 unit/windows	galaxy_mouse_projection_tests
+unit/windows	galaxy_mouse_shake_tests
 unit/windows	galaxy_movie_playback_tests
 unit/windows	galaxy_movie_upscale_tests
 unit/windows	galaxy_movie_video_tests
@@ -309,6 +310,7 @@ unit/game	native_blue_noise_tests
 unit/game	native_camera_frame_tests
 unit/game	native_category_list_tests
 unit/game	native_collision_index_tests
+unit/game	native_control_text_tests
 unit/game	native_cpu_level_tests
 unit/game	native_cutscene_skip_bound_tests
 unit/game	native_display_shape_tests

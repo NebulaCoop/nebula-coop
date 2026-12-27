@@ -87,6 +87,7 @@ SETTING_CONFIG(Bloom, render.bloom, "bloom", Whole(0u, kMaxBloom, 10u), Graphics
 SETTING_CONFIG(TexturePacks, render.texture_packs, "texture_packs", Bool(), Graphics, TexturePacks, Now, "-yy", "Texture packs", "one choice with texture_pack_preload")
 SETTING_CONFIG(TexturePackPreload, render.texture_pack_preload, "texture_pack_preload", Bool(), Graphics, TexturePacks, Now, "-yy", "Texture packs", "one choice with texture_packs")
 SETTING_CONFIG(TextureDump, render.texture_dump, "texture_dump", Bool(), Graphics, TextureDump, Now, "-yy", "Dump textures", "")
+SETTING_CONFIG(PreloadGameFiles, render.preload_game_files, "preload_game_files", Bool(), Graphics, PreloadGameFiles, Now, "-yy", "Preload game files", "")
 
 // ---- config.ini: read from the file and on no page
 SETTING_CONFIG(TexturePackBudget, render.texture_pack_budget_mb, "texture_pack_budget_mb", Whole(64u, 65536u, 64u), None, None, Now, "---", "-", "")
@@ -205,7 +206,8 @@ SETTING_TUNE(TouchSensitivity, touch_sensitivity, "touch_sensitivity", Number(0.
 SETTING_TUNE(PointerHideSeconds, pointer_hide_seconds, "pointer_hide_seconds", Number(0.0f, 30.0f, 1.0f, 0.0f, 60.0f), Controls, PointerHide, Now, "-yy", "Hide idle pointer (s)", "a controller")
 SETTING_TUNE(PointerHideRadius, pointer_hide_radius, "pointer_hide_radius", Number(0.0f, 0.5f, 0.01f), None, None, Now, "---", "-", "a controller")
 SETTING_TUNE(MotionShake, motion_shake, "motion", Named(kMotionShakeNames), Controls, MotionShake, Now, "-yy", "Motion", "the pad has motion sensors")
-SETTING_TUNE(ShakeSensitivity, shake_sensitivity, "shake_sensitivity", Whole(1u, 5u, 1u), Controls, ShakeSensitivity, Now, "-yy", "Shake sensitivity", "the pad has motion sensors")
+SETTING_TUNE(ShakeSensitivity, shake_sensitivity, "shake_sensitivity", Whole(1u, 5u, 1u), Controls, ShakeSensitivity, Now, "-yy", "Shake sensitivity", "the pad has motion sensors; the keyboard while mouse_shake is on")
+SETTING_TUNE(MouseShake, mouse_shake, "mouse_shake", Bool(), Controls, MouseShake, Now, "-yy", "Mouse shake", "the keyboard and mouse")
 SETTING_TUNE(Vibration, vibration, "vibration", Bool(), Controls, Vibration, Now, "-yy", "Vibration", "the pad vibrates")
 SETTING_TUNE(VibrationStrength, rumble, "rumble", Whole(10u, 100u, 10u), Controls, VibrationStrength, Now, "-yy", "Vibration strength", "the pad vibrates")
 

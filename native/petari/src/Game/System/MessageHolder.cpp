@@ -8,6 +8,7 @@
 #include "Game/Util/SystemUtil.hpp"
 #include "Game/System/NebulaText.hpp"
 #include "Game/System/NebulaLuigiText.hpp"
+#include "Game/System/NebulaControlText.hpp"
 #include <cstring>
 #include "Game/System/AssetFolder.hpp"
 #include "Game/System/Arenas.hpp"
@@ -34,7 +35,7 @@ bool MessageData::getMessageDirect(TalkMessageInfo* pMessageInfo, const char* pM
         if (talkIndex < 0 || !getMessage(pMessageInfo, static_cast< u32 >(talkIndex))) {
             *pMessageInfo = TalkMessageInfo();
         }
-        pMessageInfo->mText = words;
+        pMessageInfo->mText = NebulaControlText::keepRemote(*this, findMessageIndex(pMessage), words);
         return true;
     }
 
@@ -74,6 +75,7 @@ bool MessageData::getMessage(TalkMessageInfo* pMessageInfo, u32 index) const {
     pMessageInfo->mAlreadyReadId = rRecord.mAlreadyReadId;
     pMessageInfo->mBalloonType = rRecord.mBalloonType;
     pMessageInfo->mText = NebulaLuigiText::fit(*this, index, pMessageInfo->mText);
+    pMessageInfo->mText = NebulaControlText::keepRemote(*this, static_cast< s32 >(index), pMessageInfo->mText);
 
     return true;
 }

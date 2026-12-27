@@ -452,6 +452,30 @@ void AssetStore::read_ahead(std::uint64_t position, std::size_t size) const {
 #endif
 }
 
+std::uint64_t AssetStore::warm_file_cache(const std::atomic<bool>& stop, std::size_t chunk) const {
+    std::uint64_t done = 0u;
+    if (image_ == nullptr && size_ != 0u && chunk != 0u) {
+        // Plain reads of the file's handle: the system's cache serves the view and the private views of the same file, so
+        // what goes through it here is what they find. Front to back, so a hard drive reads without seeking.
+        std::vector<std::uint8_t> buffer(chunk);
+        for (std::uint64_t at = 0u; at < size_ && !stop.load(std::memory_order_relaxed);) {
+            const std::size_t length = static_cast<std::size_t>(std::min<std::uint64_t>(chunk, size_ - at));
+            unsigned long error = 0;
+            if (!read_from_drive(file_, at, length, buffer.data(), &error)) {
+                std::fprintf(stderr, "[store] the preload's read of %zu bytes at %llu failed (error %lu): it stops there\n", length,
+                             static_cast<unsigned long long>(at), error);
+                return done;
+            }
+            at += length;
+            done += length;
+        }
+    }
+    if (const AssetStore* const mods = over(); mods != nullptr && !stop.load(std::memory_order_relaxed)) {
+        done += mods->warm_file_cache(stop, chunk);
+    }
+    return done;
+}
+
 AssetStore::Residency AssetStore::residency(std::uint64_t position, std::size_t size) const {
     if (position >= kOverlayPosition) {
         return over() != nullptr ? over()->residency(position - kOverlayPosition, size) : Residency{};
