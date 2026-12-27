@@ -1207,6 +1207,7 @@ enum {
     NEBULA_BENCHMARK_PART_YOURS = 0, /* the player's settings */
     NEBULA_BENCHMARK_PART_PROBE,     /* one optional pass, alone, to price it */
     NEBULA_BENCHMARK_PART_AGAIN,     /* the first stage again, the device warmed up */
+    NEBULA_BENCHMARK_PART_PLAYERS,   /* a stage with other players on it (online co-op's room, simulated) */
 };
 
 /* The run panel's line and bars (galaxy/benchmark_live.h, which the host checks these against): the line's pieces, and

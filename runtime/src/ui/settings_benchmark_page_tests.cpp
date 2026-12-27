@@ -375,6 +375,56 @@ int main() {
             check(ui::benchmark_pages(two, 0u, clock).size() == 5u, "a stopped run is not compared");
         }
 
+        // Online: a stage with other players beside the same stage alone, and the connection check; after the settings.
+        {
+            std::vector<bench::ResultView> one = {runs[0]};
+            bench::RoomView room;
+            room.stage = "CosmosGardenGalaxy";
+            room.bots = 15u;
+            room.joined = 15u;
+            room.open = true;
+            room.shown_average = 14.96;
+            room.average_fps = 120.0;
+            room.low_1_fps = 90.0;
+            room.alone_average_fps = 140.0;
+            room.alone_low_1_fps = 100.0;
+            room.sent_kb_per_s = 1090.4;
+            room.received_kb_per_s = 71.0;
+            room.delivered = 1.0;
+            room.ping_ms = 2.0;
+            one[0].rooms.push_back(room);
+            std::vector<ui::BenchmarkPage> online = ui::benchmark_pages(one, 0u, clock);
+            check(online.size() == 6u && online[4].title == "ONLINE" && online[5].title == "EARLIER RUNS", "the online page");
+            const std::string& t = online[4].table;
+            check(t.find("OTHER PLAYERS\t15\n") != std::string::npos, "how many joined");
+            check(t.find("AVERAGE ALONE\t140 FPS\nAVERAGE WITH THEM\t120 FPS\n") != std::string::npos, "alone beside with them");
+            check(t.find("SENT A SECOND\t1090 KB\n") != std::string::npos && t.find("SNAPSHOTS DELIVERED\t100%\n") != std::string::npos,
+                  "what the room sent and delivered");
+            check(t.find("SIMULATED ON THIS DEVICE") != std::string::npos, "the players are said to be simulated");
+            one[0].rooms[0].joined = 12u;
+            check(ui::benchmark_pages(one, 0u, clock)[4].table.find("OTHER PLAYERS\t12 OF 15\n") != std::string::npos,
+                  "fewer joined than were asked");
+            one[0].rooms[0].open = false;
+            const std::string closed = ui::benchmark_pages(one, 0u, clock)[4].table;
+            check(closed.find("THE ROOM DID NOT OPEN") != std::string::npos && closed.find("SENT A SECOND") == std::string::npos,
+                  "a room that did not open has no traffic");
+
+            one[0].rooms.clear();
+            one[0].connection.known = true;
+            one[0].connection.nebulanet_asked = true;
+            one[0].connection.stun_asked = true;
+            one[0].connection.stun_reached = true;
+            one[0].connection.port_kept = true;
+            one[0].connection.stun_ms = 18.0;
+            const std::string c = ui::benchmark_pages(one, 0u, clock)[4].table;
+            check(c.find("\"NebulaNet\tNOT REACHED\n") != std::string::npos && c.find("STUN SERVER\tANSWERED\n") != std::string::npos &&
+                      c.find("ROUTER KEEPS THE PORT\tYES") != std::string::npos && c.find("CHECK\tNOT FINISHED") != std::string::npos,
+                  "the connection check");
+            check(c.find("SIMULATED") == std::string::npos, "no room, no note about its players");
+            one[0].connection = {};
+            check(ui::benchmark_pages(one, 0u, clock).size() == 5u, "neither: no online page");
+        }
+
         // Outcomes.
         bench::ResultView r = runs[0];
         r.status = "aborted";

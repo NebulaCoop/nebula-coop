@@ -463,6 +463,7 @@ struct Window {
     bool moved = false;                     // the settings, or what ran of them, changed inside the window
     Observed seen;                          // what ran, as the window ended
     ShareSum share;                         // dynamic resolution's share of the scene's size, picture by picture
+    RoomFigures room;                       // a players step's room over the window (benchmark_coop.h)
 };
 
 // Reset: a run in the running game waits for the game's reset to its title (reset_done).
@@ -517,6 +518,7 @@ struct Run {
     Counters warm_seen;
     bool restarted = false;           // the scene started again inside a window (scene_started)
     std::string failure;
+    bool room_open = false;           // a players step's room is open (Options::coop)
 
     bool configured = false;
     bool settings_held = false;     // the run's settings in use (hold_settings), the player's kept in `chosen`
@@ -746,6 +748,7 @@ render::RenderConfig item_config(const Item& item) {
         return probe_config(g_run.yours, item.probe);
     case Kind::Scene:
     case Kind::Thermal:
+    case Kind::Players:
         break;
     }
     return g_run.yours;
@@ -1571,6 +1574,100 @@ RateLimits rate_limits(double refresh_hz) {
 // With g_run_mutex held.
 const char* item_label(const Item& item);
 
+// Online co-op's parts (benchmark_coop.h): each players step's room beside the same stage measured alone, and the
+// connection check.
+void write_coop(JsonWriter& j, const std::vector<Analysis>& analyses) {
+    const Run& run = g_run;
+    j.begin_object("coop");
+    j.begin_array("players");
+    for (std::size_t i = 0; i < analyses.size(); ++i) {
+        const Item& item = run.items[i];
+        if (item.kind != Kind::Players) continue;
+        const RoomFigures& room = run.windows[i].room;
+        j.begin_object();
+        j.text("stage", item.stage.id);
+        j.whole("scenario", item.stage.scenario);
+        j.whole("bots", item.stage.bots);
+        j.boolean("open", room.open);
+        j.whole("joined", room.joined);
+        j.text("failure", room.failure, 96u);
+        j.number("seconds", room.seconds);
+        j.number("shown_average", room.shown_average);
+        j.whole("shown_most", room.shown_most);
+        j.number("sent_kb_per_s", room.sent_kb_per_s);
+        j.number("received_kb_per_s", room.received_kb_per_s);
+        j.number("snapshots_sent_per_s", room.snapshots_sent_per_s);
+        j.number("snapshots_received_per_s", room.snapshots_received_per_s);
+        j.number("delivered", room.delivered);
+        j.number("ping_average_ms", room.ping_average_ms);
+        j.number("ping_most_ms", room.ping_most_ms);
+        j.number("average_fps", analyses[i].frames.average_fps);
+        j.number("low_1_fps", analyses[i].frames.low_1_fps);
+        j.known("game_ms", analyses[i].game.count != 0u ? analyses[i].game.average : -1.0);
+        // The same stage at the same settings, alone: the first window that measured it.
+        const Analysis* alone = nullptr;
+        for (std::size_t k = 0; k < analyses.size() && alone == nullptr; ++k) {
+            if (run.items[k].kind == Kind::Scene && same_scene(run.items[k].stage, item.stage)) alone = &analyses[k];
+        }
+        if (alone != nullptr) {
+            j.number("alone_average_fps", alone->frames.average_fps);
+            j.number("alone_low_1_fps", alone->frames.low_1_fps);
+            j.known("alone_game_ms", alone->game.count != 0u ? alone->game.average : -1.0);
+        } else {
+            j.null("alone_average_fps");
+            j.null("alone_low_1_fps");
+            j.null("alone_game_ms");
+        }
+        j.end_object();
+        std::printf("[benchmark] %s with %u other players: %u let in, %.1f drawn a frame (most %u), host sent %.1f KB/s and "
+                    "got %.1f KB/s, %.0f snapshots out and %.0f in a second, %.1f%% delivered, round trip %.1f ms (most %.1f)%s%s\n",
+                    item.stage.id.c_str(), item.stage.bots, room.joined, room.shown_average, room.shown_most, room.sent_kb_per_s,
+                    room.received_kb_per_s, room.snapshots_sent_per_s, room.snapshots_received_per_s, room.delivered * 100.0,
+                    room.ping_average_ms, room.ping_most_ms, room.failure.empty() ? "" : "; ", room.failure.c_str());
+    }
+    j.end_array();
+    const ConnectionResult c = run.options.coop.check_result != nullptr ? run.options.coop.check_result() : ConnectionResult{};
+    if (!c.asked) {
+        j.null("connection");
+    } else {
+        const auto server = [&j](std::string_view key, const ServerCheck& s) {
+            j.begin_object(key);
+            j.boolean("asked", s.asked);
+            j.boolean("reached", s.reached);
+            j.whole("tries", s.tries);
+            j.whole("answers", s.answers);
+            if (s.reached) {
+                j.number("best_ms", s.best_ms);
+                j.number("median_ms", s.median_ms);
+                j.number("worst_ms", s.worst_ms);
+            } else {
+                j.null("best_ms");
+                j.null("median_ms");
+                j.null("worst_ms");
+            }
+        };
+        j.begin_object("connection");
+        j.boolean("done", c.done);
+        server("nebulanet", c.nebulanet);
+        j.whole("status", static_cast<unsigned>(std::max(c.status, 0)));
+        j.boolean("protocol_ok", c.protocol_ok);
+        j.end_object();
+        server("stun", c.stun);
+        j.boolean("port_kept", c.port_kept);
+        j.boolean("ipv6", c.ipv6);
+        j.end_object();
+        j.end_object();
+        std::printf("[benchmark] connection: NebulaNet %s (%u of %u answered, median %.0f ms%s), STUN %s (%u of %u, median %.0f ms%s)%s\n",
+                    !c.nebulanet.asked ? "not asked" : c.nebulanet.reached ? "reached" : "not reached", c.nebulanet.answers,
+                    c.nebulanet.tries, c.nebulanet.median_ms, c.nebulanet.reached && !c.protocol_ok ? ", another protocol" : "",
+                    !c.stun.asked ? "not asked" : c.stun.reached ? "answered" : "no answer", c.stun.answers, c.stun.tries,
+                    c.stun.median_ms, c.stun.reached ? (c.port_kept ? ", port kept" : ", port moved") : "",
+                    c.done ? "" : "; the check had not finished");
+    }
+    j.end_object();
+    std::fflush(stdout);
+}
+
 void write_result(bool complete) {
     Run& run = g_run;
     if (run.finished) return;
@@ -1658,6 +1755,11 @@ void write_result(bool complete) {
         if (run.items[i].kind == Kind::Scene) yours.push_back(&analyses[i]);
     }
     const PartTotals yours_totals = part_totals(yours, limits);
+    // The stages measured with other players (benchmark_coop.h): a part of their own, never in the verdict.
+    std::vector<const Analysis*> players;
+    for (std::size_t i = 0; i < analyses.size(); ++i) {
+        if (run.items[i].kind == Kind::Players) players.push_back(&analyses[i]);
+    }
     const auto note = [&j](std::string_view line) { j.text({}, line, kNoteBytes); };
     j.begin_array("limits");
     if (as_played) {
@@ -1691,6 +1793,10 @@ void write_result(bool complete) {
     if (!alike) {
         note("what the renderer ran (observed) was not the same in every stage: there is no verdict and no recommendation");
     }
+    if (!players.empty()) {
+        note("the players part's other players are simulated in this game's process, over its own sockets: their sessions' "
+             "work counts against the device, and their round trip is this machine's own, not the internet's");
+    }
     if (yours_totals.display_limited) {
         note("the frame rate stood at a rate it cannot pass (the display's refresh rate, the frame rate limit, or the "
              "game's own 60 where the renderer makes no frames between them): the device has more to give than measured");
@@ -1717,6 +1823,7 @@ void write_result(bool complete) {
         j.end_object();
     };
     write_part("yours", Kind::Scene, run.yours, yours_totals);
+    if (!players.empty()) write_part("players", Kind::Players, run.yours, part_totals(players, limits));
     j.end_array();
 
     const Measured m = measured_inputs(analyses);
@@ -1771,6 +1878,8 @@ void write_result(bool complete) {
     } else {
         j.null("thermal");
     }
+
+    write_coop(j, analyses);
 
     const Recommendation rec = complete && one_configuration ? recommend(m) : Recommendation{};
     if (!rec.valid) {
@@ -1906,8 +2015,17 @@ void configure_once() {
     render::set_gpu_timing(true);
 }
 
+// A players step's room, closed as its step is over or the run ends (the next step's settings change under black).
+void close_players_room() {
+    Run& r = g_run;
+    if (!r.room_open) return;
+    r.room_open = false;
+    if (r.options.coop.close_room != nullptr) r.options.coop.close_room();
+}
+
 void finish(bool complete) {
     Run& r = g_run;
+    close_players_room();
     g_arrival.call_off();
     g_measuring.store(false, std::memory_order_relaxed);
     g_arrive_deadline_ns.store(0, std::memory_order_relaxed);
@@ -1991,6 +2109,7 @@ void faded_in(Run& r) {
 // panel, and finish() runs under full black (Phase::End). From the command line the game quits at once.
 void end_run(bool complete, std::int64_t now) {
     Run& r = g_run;
+    close_players_room();
     if (!r.options.here) {
         finish(complete);
         return;
@@ -2009,6 +2128,8 @@ const char* item_label(const Item& item) {
         return kProbeNames[static_cast<std::size_t>(item.probe)];
     case Kind::Thermal:
         return "again";
+    case Kind::Players:
+        return "with other players";
     case Kind::Scene:
         break;
     }
@@ -2050,6 +2171,13 @@ void next_item() {
     Run& r = g_run;
     // A run that set no settings of its own sets none now: the player's stand, and are checked to (config_holds).
     const Item& item = r.items[r.index];
+    // A players step opens its room now, under black, for the travel to come: the stage makes its copies of the other
+    // players as it starts. Any other step closes the last one's.
+    close_players_room();
+    if (item.kind == Kind::Players && r.options.coop.open_room != nullptr) {
+        r.room_open = r.options.coop.open_room(item.stage.bots);
+        if (!r.room_open) std::printf("[benchmark] the players step's room did not open: %s measures alone\n", item.stage.id.c_str());
+    }
     r.expected = item_config(item);
     if (r.settings_set || item.kind == Kind::Probe) {
         r.settings_set = true;
@@ -2063,6 +2191,7 @@ void next_item() {
 // What the last run in this game left (Options::here), before another starts: its run, its samples and counters, its
 // saves. The threads' clocks are taken again (their handles closed) as the new run first meets each thread.
 void clear_last_run() {
+    close_players_room();
     g_run = Run{};
     g_arrival.call_off();
     for (ThreadSlot* slot : {&g_game, &g_render, &g_audio}) {
@@ -2147,6 +2276,8 @@ bool start(const Options& options) {
     g_queue_spans_hook.store(on_queue_spans, std::memory_order_release);
     g_audio_hook.store(on_audio, std::memory_order_release);
     g_running.store(true, std::memory_order_release);
+    // The connection check asks its servers on its own thread while the stages run; the result takes what it found.
+    if (options.coop.start_check != nullptr) options.coop.start_check();
     // Running first: the reset's saves are the run's blank ones.
     if (options.here) g_resets_asked.store(1u, std::memory_order_release);
     std::printf("[benchmark] %zu steps%s\n", r.items.size(), options.here ? ", in the running game" : "");
@@ -2235,8 +2366,12 @@ int scene_frame(std::string_view current_stage, char* stage, std::uint32_t capac
         break;
     case Phase::Pipelines:
         if (render::pipeline_progress().left_for_benchmark() == 0u || r.phase_frames >= kPipelineFrames) {
-            // On the stage the step measures already: no travel, only the settings changed.
-            if (r.here_known && same_scene(r.here, r.items[r.index].stage) && current_stage == r.here.id) {
+            const bool players = r.items[r.index].kind == Kind::Players;
+            // A players step's room lets its players in first (it gives up by itself after kRoomJoinWaitNs).
+            if (players && r.room_open && r.options.coop.room_settled != nullptr && !r.options.coop.room_settled()) break;
+            // On the stage the step measures already: no travel, only the settings changed. A players step always
+            // travels: the stage makes its copies of the room's players as it starts.
+            if (!players && r.here_known && same_scene(r.here, r.items[r.index].stage) && current_stage == r.here.id) {
                 r.windows.emplace_back();
                 fade_cover(r, 0u, now);
                 enter_warm();
@@ -2319,6 +2454,7 @@ int scene_frame(std::string_view current_stage, char* stage, std::uint32_t capac
             window.steps.reserve(static_cast<std::size_t>(item.stage.seconds) *
                                  static_cast<std::size_t>(kGameStepsPerSecond) * 5u / 4u + 64u);
             begin_window(window, static_cast<std::size_t>(expected));
+            if (item.kind == Kind::Players && r.room_open && r.options.coop.mark_room != nullptr) r.options.coop.mark_room();
             enter(Phase::Measure);
         }
         break;
@@ -2335,6 +2471,16 @@ int scene_frame(std::string_view current_stage, char* stage, std::uint32_t capac
         if (now - r.windows.back().start_ns >= std::int64_t{r.items[r.index].stage.seconds} * 1'000'000'000) {
             r.windows.back().game_frames = r.phase_frames;
             end_window(r.windows.back());
+            if (r.items[r.index].kind == Kind::Players) {
+                RoomFigures& room = r.windows.back().room;
+                if (r.options.coop.room_figures != nullptr) {
+                    room = r.options.coop.room_figures();
+                } else {
+                    room.asked = true;
+                    room.failure = "this game has no online play";
+                }
+                room.bots = r.items[r.index].stage.bots;
+            }
             if (++r.index == r.items.size()) {
                 end_run(true, now);
                 return NEBULA_GALAXY_TRAVEL_NONE;
@@ -2384,6 +2530,7 @@ void at_exit() noexcept {
     try {
         const std::lock_guard<std::mutex> lock(g_run_mutex);
         Run& r = g_run;
+        close_players_room();
         if (r.phase == Phase::End) {
             // Every window was measured, or the run had failed, before the game was closed under the last fade.
             if (!r.ending_complete) r.phase = Phase::Failed;
@@ -2414,8 +2561,9 @@ bool live_state(LiveState& out) {
     const Item& item = r.items[index];
     out.step = static_cast<std::uint32_t>(index + 1u);
     out.steps = static_cast<std::uint32_t>(r.items.size());
-    out.part = item.kind == Kind::Probe  ? Part::Probe
+    out.part = item.kind == Kind::Probe     ? Part::Probe
                : item.kind == Kind::Thermal ? Part::Again
+               : item.kind == Kind::Players ? Part::Players
                                             : Part::Yours;
     out.showing = r.phase == Phase::Leave || (r.phase == Phase::Arrive && r.arrived) || r.phase == Phase::Warm ||
                   r.phase == Phase::Drain || r.phase == Phase::Measure || r.phase == Phase::End || over;

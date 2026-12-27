@@ -223,7 +223,7 @@ Address local_address() {
 
 UdpSocket::~UdpSocket() { close(); }
 
-bool UdpSocket::open(std::uint16_t port, bool ipv6) {
+bool UdpSocket::open(std::uint16_t port, bool ipv6, bool loopback) {
     close();
     if (!start_sockets()) return false;
     const auto make = [](int family) {
@@ -249,7 +249,7 @@ bool UdpSocket::open(std::uint16_t port, bool ipv6) {
         setsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buffer), sizeof(buffer));
         return socket;
     };
-    if (ipv6) {
+    if (ipv6 && !loopback) {
         Native socket = make(AF_INET6);
         if (socket != kNone) {
             int only = 0;
@@ -269,7 +269,7 @@ bool UdpSocket::open(std::uint16_t port, bool ipv6) {
     if (socket == kNone) return false;
     sockaddr_in any{};
     any.sin_family = AF_INET;
-    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    any.sin_addr.s_addr = htonl(loopback ? INADDR_LOOPBACK : INADDR_ANY);
     any.sin_port = htons(port);
     if (bind(socket, reinterpret_cast<const sockaddr*>(&any), sizeof(any)) != 0) {
         close_native(socket);
