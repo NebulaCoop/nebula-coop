@@ -7012,6 +7012,8 @@ std::string controls_row_text(const ControlsRowInfo& info, const std::vector<gal
         static constexpr const char* kMotion[] = {"OFF", "WII REMOTE", "NUNCHUK"};
         return std::string("MOTION SHAKE: ") + kMotion[static_cast<unsigned>(tuning.motion_shake) % 3u];
     }
+    case ControlsRow::MouseShake:
+        return std::string("MOUSE SHAKE TO SPIN: ") + on_off(tuning.mouse_shake);
     case ControlsRow::ShakeSensitivity:
         std::snprintf(text, sizeof(text), "SHAKE SENSITIVITY: %u", static_cast<unsigned>(tuning.shake_sensitivity));
         return text;
@@ -8559,6 +8561,7 @@ NativeSettingsView build_native_settings_view() {
                 case ControlsRow::TouchSize:
                     view.help = "SAVED FOR EACH SCREEN SIZE AND ORIENTATION. AUTO SIZES THE BUTTONS FOR THIS SCREEN";
                     break;
+                case ControlsRow::MouseShake: view.help = "SHAKE THE MOUSE QUICKLY BACK AND FORTH TO SPIN, AS WITH A WII REMOTE"; break;
                 case ControlsRow::TouchOpacity: view.help = "HOW OPAQUE THE BUTTONS ARE"; break;
                 case ControlsRow::TouchVibration: view.help = "A SHORT BUZZ WHEN A BUTTON IS PRESSED"; break;
                 case ControlsRow::TouchPlaces:

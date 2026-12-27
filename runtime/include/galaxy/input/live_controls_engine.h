@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include "galaxy/input/controls_engine.h"
+#include "galaxy/input/mouse_shake.h"
 #include "galaxy/controller_roster.h"
 #include "galaxy/host_pointer_events.h"
 #include "galaxy/input_bindings.h"
@@ -164,6 +165,7 @@ private:
     bool s_hidden_by_gyro_in_play = false;  // what hid it, while it is hidden
     galaxy::input::MouseRestHide s_mouse_rest_hide{};
     galaxy::input::tilt::Tilt s_tilt{};
+    galaxy::input::MouseShake s_mouse_shake{};
     bool s_previous_shake = false;
     bool s_device_input_suspended = false;
     std::uint64_t s_motion_clock_us = 0u;  // the last sample's time: a gyro's motion over it is a rate (gyro_takes_icons)

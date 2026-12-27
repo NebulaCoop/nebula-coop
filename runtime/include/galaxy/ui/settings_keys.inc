@@ -205,7 +205,8 @@ SETTING_TUNE(TouchSensitivity, touch_sensitivity, "touch_sensitivity", Number(0.
 SETTING_TUNE(PointerHideSeconds, pointer_hide_seconds, "pointer_hide_seconds", Number(0.0f, 30.0f, 1.0f, 0.0f, 60.0f), Controls, PointerHide, Now, "-yy", "Hide idle pointer (s)", "a controller")
 SETTING_TUNE(PointerHideRadius, pointer_hide_radius, "pointer_hide_radius", Number(0.0f, 0.5f, 0.01f), None, None, Now, "---", "-", "a controller")
 SETTING_TUNE(MotionShake, motion_shake, "motion", Named(kMotionShakeNames), Controls, MotionShake, Now, "-yy", "Motion", "the pad has motion sensors")
-SETTING_TUNE(ShakeSensitivity, shake_sensitivity, "shake_sensitivity", Whole(1u, 5u, 1u), Controls, ShakeSensitivity, Now, "-yy", "Shake sensitivity", "the pad has motion sensors")
+SETTING_TUNE(ShakeSensitivity, shake_sensitivity, "shake_sensitivity", Whole(1u, 5u, 1u), Controls, ShakeSensitivity, Now, "-yy", "Shake sensitivity", "the pad has motion sensors; the keyboard while mouse_shake is on")
+SETTING_TUNE(MouseShake, mouse_shake, "mouse_shake", Bool(), Controls, MouseShake, Now, "-yy", "Mouse shake", "the keyboard and mouse")
 SETTING_TUNE(Vibration, vibration, "vibration", Bool(), Controls, Vibration, Now, "-yy", "Vibration", "the pad vibrates")
 SETTING_TUNE(VibrationStrength, rumble, "rumble", Whole(10u, 100u, 10u), Controls, VibrationStrength, Now, "-yy", "Vibration strength", "the pad vibrates")
 

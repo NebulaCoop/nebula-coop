@@ -236,7 +236,7 @@ bool state(const Descriptor& setting) { return std::string_view(setting.id) == "
 bool scheme_has(const Descriptor& setting, std::size_t of) {
     const auto scheme = static_cast<input::ControlScheme>(of);
     input::SchemeTuning pointing{};
-    pointing.gyro_pointer = pointing.touch_pointer = true;
+    pointing.gyro_pointer = pointing.touch_pointer = pointing.mouse_shake = true;
     const ControlsSensors have{input::scheme_has_motion(scheme), input::scheme_has_motion(scheme), input::scheme_has_touch(scheme)};
     const std::string_view id = setting.id;
     if (id == "GyroPointer") return have.gyro;
@@ -254,6 +254,7 @@ bool scheme_has(const Descriptor& setting, std::size_t of) {
                                  : row == ControlsRow::Vibration         ? "Vibration"
                                  : row == ControlsRow::VibrationStrength ? "VibrationStrength"
                                  : row == ControlsRow::MotionShake       ? "MotionShake"
+                                 : row == ControlsRow::MouseShake        ? "MouseShake"
                                  : row == ControlsRow::ShakeSensitivity  ? "ShakeSensitivity"
                                  : row == ControlsRow::GyroSensitivity   ? "GyroSensitivity"
                                  : row == ControlsRow::TouchSensitivity  ? "TouchSensitivity"
