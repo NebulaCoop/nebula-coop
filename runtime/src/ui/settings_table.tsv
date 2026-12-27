@@ -56,6 +56,7 @@ bloom	config	render.bloom	int	0..200/10	100	Graphics	Bloom	now	-	y	y	-	Bloom
 texture_packs	config	render.texture_packs	bool	0|1	1	Graphics	TexturePacks	now	-	y	y	one choice with texture_pack_preload	Texture packs
 texture_pack_preload	config	render.texture_pack_preload	bool	0|1	0	Graphics	TexturePacks	now	-	y	y	one choice with texture_packs	Texture packs
 texture_dump	config	render.texture_dump	bool	0|1	0	Graphics	TextureDump	now	-	y	y	-	Dump textures
+preload_game_files	config	render.preload_game_files	bool	0|1	0	Graphics	PreloadGameFiles	now	-	y	y	-	Preload game files
 texture_pack_budget_mb	config	render.texture_pack_budget_mb	int	64..65536/64	2048	-	-	now	-	-	-	-	-
 texture_lod_bias	config	render.texture_lod_bias	int	0..8	0	-	-	now	-	-	-	read by every renderer (Metal before macOS 26 and iOS 26: by the programs, the settings part only)	-
 wide_scene	config	render.wide_scene	bool	0|1	1	-	-	now	-	-	-	-	-
