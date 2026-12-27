@@ -93,9 +93,11 @@ jobs:
                 lumalink) game=true; android=true ;;
                 # The tools the builds run (the row generator, the shader compilers, the text packer and the
                 # rest the CMake files and build scripts name) are the game's; the one Setup's compile runs is its.
+                # The list of unit tests the host's and game's ctest checks (unit_list.py) is the game's too: a test
+                # added in one commit and listed in the next would otherwise keep the first commit's failure.
                 tools/lumacore/* | tools/dev/* | tools/ci/* | tools/package_text.py | tools/check_platform_items.py | \
                 tools/compile_metallib.py | tools/programs_msl.cpp | tools/utility_msl.cpp | tools/msl_check.mm | \
-                tools/narrow_float_audit.py)
+                tools/narrow_float_audit.py | tools/gate/unit_list.py | tools/gate/unit-tests.tsv)
                   game=true; android=true ;;
                 tools/enter_msvc_environment.ps1) installer=true ;;
                 # A submodule's new commit shows as its path alone: nebulanet and web are never built here.
