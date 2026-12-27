@@ -84,6 +84,7 @@ add_library(galaxy_net STATIC
     ${galaxy_rt}/coop_commands.cpp
     ${galaxy_rt}/coop_popups.cpp
     ${galaxy_rt}/coop_snapshot.cpp
+    ${galaxy_rt}/benchmark_coop.cpp
     ${galaxy_rt}/coop_teleport.cpp
     ${galaxy_rt}/coop_world.cpp)
 # NebulaNet's web calls: WinHTTP on Windows, the system's libcurl (loaded when first used) elsewhere.

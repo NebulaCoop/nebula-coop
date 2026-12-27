@@ -57,6 +57,7 @@ struct LobbyConfig {
     std::string host_name;
     std::string password;     // empty: none
     unsigned max_members = 8u;  // the host included
+    bool loopback = false;      // on 127.0.0.1 alone, joined from this machine only (the benchmark's room)
 };
 
 // A host name or IP and a port.
@@ -74,6 +75,7 @@ struct JoinConfig {
     std::vector<Endpoint> alternates;
     // How long the join tries before NetError::LobbyNotFound; 0: the transport's own.
     std::chrono::milliseconds timeout{0};
+    bool loopback = false;  // a socket on 127.0.0.1 alone, for a host on this machine (the benchmark's room)
 };
 
 struct TransportCallbacks {

@@ -105,6 +105,29 @@ struct RecommendationRow {
     unsigned current = 0u, recommended = 0u;
 };
 
+// A players step's room (benchmark_coop.h; the result's coop.players), beside the same stage measured alone.
+struct RoomView {
+    std::string stage;
+    unsigned bots = 0u, joined = 0u;
+    bool open = false;
+    double shown_average = 0.0;               // other players drawn a frame, on average
+    double average_fps = 0.0, low_1_fps = 0.0;
+    double alone_average_fps = -1.0, alone_low_1_fps = -1.0;  // < 0: the stage was not measured alone
+    double sent_kb_per_s = 0.0, received_kb_per_s = 0.0;
+    double delivered = 0.0;                   // 0 to 1
+    double ping_ms = 0.0;
+};
+
+// The connection check (the result's coop.connection).
+struct ConnectionView {
+    bool known = false;  // the run checked the connection
+    bool done = false;
+    bool nebulanet_asked = false, nebulanet_reached = false, protocol_ok = false;
+    double nebulanet_ms = 0.0;  // median
+    bool stun_asked = false, stun_reached = false, port_kept = false;
+    double stun_ms = 0.0;
+};
+
 struct ResultView {
     std::string created_utc;  // 2026-11-15T07:00:00Z
     std::string status;       // complete, aborted, failed
@@ -125,6 +148,8 @@ struct ResultView {
     std::vector<RecommendationRow> recommendation;
     bool thermal_judged = false;
     double thermal_slowdown = 1.0;  // the GPU's time at the end over its time at the start
+    std::vector<RoomView> rooms;    // online co-op's players steps, in order
+    ConnectionView connection;
 };
 // The result in `file` (schema 3); false for a file that cannot be read or is not one.
 [[nodiscard]] bool read_result(const std::filesystem::path& file, ResultView& out);

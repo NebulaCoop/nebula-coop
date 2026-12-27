@@ -68,20 +68,22 @@ std::string steps_of(const std::vector<bench::Item>& items) {
         if (item.stage.grand) out += "+grand6";
         if (item.kind == bench::Kind::Probe) out += "+probe" + std::to_string(static_cast<unsigned>(item.probe));
         if (item.kind == bench::Kind::Thermal) out += "+again";
+        if (item.kind == bench::Kind::Players) out += "+players" + std::to_string(item.stage.bots);
     }
     return out;
 }
 
 void plan_tests() {
     const std::string built_in = "AstroGalaxy+grand6 CosmosGardenGalaxy HeavenlyBeachGalaxy SandClockGalaxy OceanFloaterLandGalaxy "
-                                 "IceVolcanoGalaxy BattleShipGalaxy HoneyBeeKingdomGalaxy";
-    // The menu's run: the eight stages in order and no probe, whatever lies beside the pak.
+                                 "IceVolcanoGalaxy BattleShipGalaxy HoneyBeeKingdomGalaxy CosmosGardenGalaxy+players15";
+    // The menu's run: the eight stages in order, no probe, then Gusty Garden with a full room of other players, whatever
+    // lies beside the pak.
     const std::string file = "CosmosGardenGalaxy 1 stage 5\nBattleShipGalaxy 1 probe 3\nCosmosGardenGalaxy 1 again 5\n";
     for (const std::optional<std::string>& beside : {std::optional<std::string>(), std::optional<std::string>(file), std::optional<std::string>("")}) {
         const bench::ChosenList menu = bench::choose_stages(false, beside);
         check(!menu.from_file && !menu.file_refused, "the menu's run takes no file");
         check(steps_of(bench::plan_steps(menu.list, false)) == built_in, "the menu's steps: " + steps_of(bench::plan_steps(menu.list, false)));
-        check(bench::plan_steps(menu.list, false).size() == bench::kBuiltInStageCount, "as many as it says");
+        check(bench::plan_steps(menu.list, false).size() == bench::kBuiltInStageCount + 1u, "as many as it says, and the players step");
     }
     // The command line's: the file where one names a stage, its probe and its stage again; else the built-in stages and probe.
     const bench::ChosenList own = bench::choose_stages(true, file);
@@ -92,11 +94,12 @@ void plan_tests() {
     const bench::ChosenList malformed = bench::choose_stages(true, "no such stage\nBattleShipGalaxy 1 probe 3\n");
     check(malformed.file_refused && !malformed.from_file, "a file that names no stage is refused");
     const std::vector<bench::Item> whole = bench::plan_steps(malformed.list, true);
-    check(whole.size() == 15u, "and the built-in stages run with the probe");
+    check(whole.size() == 16u, "and the built-in stages run with the probe");
     // The probe follows its own stage, so no travel parts them; Honeyhive stays last.
     check(whole[6].stage.id == "BattleShipGalaxy" && whole[6].kind == bench::Kind::Scene && whole[7].kind == bench::Kind::Probe &&
-              whole[13].kind == bench::Kind::Probe && whole[14].stage.id == "HoneyBeeKingdomGalaxy",
-          "the probe right after its stage");
+              whole[13].kind == bench::Kind::Probe && whole[14].stage.id == "HoneyBeeKingdomGalaxy" &&
+              whole[15].kind == bench::Kind::Players,
+          "the probe right after its stage, the players step last");
     // One row, a row written twice, and a list with no probe row.
     check(steps_of(bench::plan_steps(bench::parse_stages("SandClockGalaxy 1 stage 5\n"), true)) == "SandClockGalaxy", "one row, no probe");
     const bench::StageList twice = bench::parse_stages("BattleShipGalaxy 1 stage 5\nBattleShipGalaxy 1 stage 5\nBattleShipGalaxy 1 probe 3\n");

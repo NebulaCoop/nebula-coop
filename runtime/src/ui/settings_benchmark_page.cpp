@@ -437,6 +437,58 @@ BenchmarkPage settings_page(const bench::ResultView& r) {
     return page;
 }
 
+// Online co-op's (benchmark_coop.h): each stage measured with other players beside it alone, and the connection check.
+// A result with neither has no such page.
+BenchmarkPage online_page(const bench::ResultView& r) {
+    BenchmarkPage page{"ONLINE", {}, false};
+    Group room;
+    for (const bench::RoomView& with : r.rooms) {
+        room.push_back({heading("WITH OTHER PLAYERS"), ""});
+        room.push_back({"STAGE", stage_cell(with.stage)});
+        if (!with.open) {
+            room.push_back({"OTHER PLAYERS", "THE ROOM DID NOT OPEN"});
+        } else {
+            room.push_back({"OTHER PLAYERS", with.joined == with.bots ? std::to_string(with.bots)
+                                                                      : std::to_string(with.joined) + " OF " + std::to_string(with.bots)});
+        }
+        if (with.alone_average_fps >= 0.0) room.push_back({"AVERAGE ALONE", fps(with.alone_average_fps)});
+        room.push_back({"AVERAGE WITH THEM", fps(with.average_fps)});
+        if (with.alone_low_1_fps >= 0.0) room.push_back({"1% LOW ALONE", fps(with.alone_low_1_fps)});
+        room.push_back({"1% LOW WITH THEM", fps(with.low_1_fps)});
+        if (!with.open) continue;
+        room.push_back({"PLAYERS DRAWN A FRAME", fixed(with.shown_average, 1u)});
+        room.push_back({"SENT A SECOND", fixed(with.sent_kb_per_s, 0u) + " KB"});
+        room.push_back({"RECEIVED A SECOND", fixed(with.received_kb_per_s, 0u) + " KB"});
+        room.push_back({"SNAPSHOTS DELIVERED", fixed(with.delivered * 100.0, 0u) + "%"});
+        room.push_back({"ROUND TRIP ON THIS DEVICE", ms(with.ping_ms)});
+    }
+    Group check;
+    if (const bench::ConnectionView& c = r.connection; c.known) {
+        check.push_back({heading("CONNECTION"), ""});
+        const char* nebulanet = !c.nebulanet_asked     ? "NOT CHECKED"
+                                : !c.nebulanet_reached ? "NOT REACHED"
+                                : !c.protocol_ok       ? "ANOTHER VERSION"
+                                                       : "REACHED";
+        check.push_back({"\"NebulaNet", nebulanet});
+        if (c.nebulanet_reached) check.push_back({"ITS ROUND TRIP", ms(c.nebulanet_ms)});
+        check.push_back({"STUN SERVER", !c.stun_asked ? "NOT CHECKED" : c.stun_reached ? "ANSWERED" : "NO ANSWER"});
+        if (c.stun_reached) {
+            check.push_back({"ITS ROUND TRIP", ms(c.stun_ms)});
+            check.push_back({"ROUTER KEEPS THE PORT", c.port_kept ? "YES" : "NO"});
+        }
+        if (!c.done) check.push_back({"CHECK", "NOT FINISHED"});
+    }
+    if (room.empty()) {
+        for (const auto& row : check) line(page.table, {row[0], row[1]});
+    } else if (check.empty()) {
+        for (const auto& row : room) line(page.table, {row[0], row[1]});
+    } else {
+        two_groups(page.table, room, check);
+    }
+    if (!room.empty()) line(page.table, {"THE OTHER PLAYERS ARE SIMULATED ON THIS DEVICE"});
+    return page;
+}
+
 BenchmarkPage runs_page(const std::vector<bench::ResultView>& runs, std::size_t shown, const BenchmarkClock& clock) {
     BenchmarkPage page{"EARLIER RUNS", {}, false};
     line(page.table, {heading("DATE"), left_heading("RENDERER"), left_heading("TEST MODE"), heading("AVERAGE"), heading("10% LOW"),
@@ -572,6 +624,7 @@ std::vector<BenchmarkPage> benchmark_pages(const std::vector<bench::ResultView>&
     pages.push_back(stages_page(r));
     pages.push_back(time_page(r));
     pages.push_back(settings_page(r));
+    if (!r.rooms.empty() || r.connection.known) pages.push_back(online_page(r));
     pages.push_back(runs_page(runs, shown, clock));
     for (std::size_t other = 0u; other < runs.size() && other < bench::kKeptResults; ++other) {
         if (other != shown && bench::can_compare(r, runs[other])) pages.push_back(compare_page(runs, shown, other, clock));
