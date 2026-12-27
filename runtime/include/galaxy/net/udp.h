@@ -62,8 +62,10 @@ public:
     UdpSocket& operator=(const UdpSocket&) = delete;
 
     // A socket on `port` (0: any the system gives) for every address: IPv6 taking IPv4 too where the system can,
-    // else IPv4 only. `ipv6` false: IPv4 only. False when it can't be opened (the port taken, no network).
-    bool open(std::uint16_t port, bool ipv6 = true);
+    // else IPv4 only. `ipv6` false: IPv4 only. `loopback`: on 127.0.0.1 alone, reached from this machine only (the
+    // benchmark's own room, benchmark_coop.h), so the system's firewall asks nothing. False when it can't be opened (the
+    // port taken, no network).
+    bool open(std::uint16_t port, bool ipv6 = true, bool loopback = false);
     void close() noexcept;
     [[nodiscard]] bool is_open() const noexcept { return handle_ != kInvalid; }
     // The port it is on (the one the system chose for 0).

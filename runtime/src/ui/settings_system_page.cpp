@@ -109,7 +109,7 @@ void benchmark_rows(std::vector<SettingsRow>& rows, const BenchmarkView& view) {
         const std::function<void()> run = view.run;
         static_assert(bench::kBuiltInStageCount == 8u, "the row's help names how many stages the menu's run measures");
         rows.push_back(button_row("RUN BENCHMARK", {"RUN"}, [run](RenderConfig&, unsigned) { if (run) run(); },
-                                  "MEASURES THIS DEVICE ON 8 STAGES, FROM THE TITLE SCREEN"));
+                                  "MEASURES THIS DEVICE ON 8 STAGES AND ONE WITH OTHER PLAYERS, FROM THE TITLE SCREEN"));
     }
     if (!view.has_result) {
         rows.push_back({"LAST RESULT", "NONE", nullptr, "RUN THE BENCHMARK TO SEE HOW THIS DEVICE RUNS THE GAME"});

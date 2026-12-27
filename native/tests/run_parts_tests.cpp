@@ -18,7 +18,8 @@ namespace {
 }  // namespace
 
 int main() {
-    expect(strcmp(NebulaRunParts::name(NEBULA_BENCHMARK_PART_AGAIN), "FIRST STAGE AGAIN") == 0, "the last part's name");
+    expect(strcmp(NebulaRunParts::name(NEBULA_BENCHMARK_PART_AGAIN), "FIRST STAGE AGAIN") == 0, "the heat check's name");
+    expect(strcmp(NebulaRunParts::name(NEBULA_BENCHMARK_PART_PLAYERS), "WITH OTHER PLAYERS") == 0, "the last part's name");
     bool distinct = true;
     for (u32 a = 0; a < NebulaRunParts::cCount; a++) {
         for (u32 b = a + 1; b < NebulaRunParts::cCount; b++) {

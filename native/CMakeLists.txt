@@ -576,7 +576,7 @@ add_executable(nebula_native_host host/host_main.cpp ../runtime/src/whole_lines.
     ../runtime/src/luma.cpp ../runtime/src/dev_session.cpp ../runtime/src/mods.cpp ../runtime/src/mod_consent.cpp ../runtime/src/texture_categories.cpp ../runtime/src/dolphin_pack.cpp ../runtime/src/mod_xml.cpp ../runtime/src/atomic_file.cpp ../runtime/src/save_files.cpp ../runtime/src/asset_store.cpp ../runtime/src/async_read.cpp
     ../runtime/src/crash_report.cpp ../runtime/src/discord_presence.cpp ../runtime/src/mii_import.cpp
     ../runtime/src/mii_formats.cpp ../runtime/src/pointer_control.cpp ../runtime/src/coop_menu.cpp ../runtime/src/coop_saves.cpp ../runtime/src/coop_mods.cpp
-    ../runtime/src/coop_session.cpp ../runtime/src/coop_snapshot.cpp ../runtime/src/coop_chat.cpp
+    ../runtime/src/coop_session.cpp ../runtime/src/coop_snapshot.cpp ../runtime/src/benchmark_coop.cpp ../runtime/src/coop_chat.cpp
     ../runtime/src/coop_commands.cpp ../runtime/src/coop_teleport.cpp ../runtime/src/coop_popups.cpp ../runtime/src/coop_world.cpp ../runtime/src/runtime_settings.cpp
     ../runtime/src/input_bindings.cpp ../runtime/src/net/udp.cpp ../runtime/src/net/link.cpp
     ../runtime/src/net/direct_transport.cpp ../runtime/src/net/stun.cpp ../runtime/src/net/turn.cpp

@@ -404,6 +404,43 @@ bool parse_result(std::string_view text, ResultView& out) {
         out.thermal_judged = bool_at(thermal, "judged");
         out.thermal_slowdown = number_at(thermal, "slowdown", 1.0);
     }
+    // Online co-op's (benchmark.cpp write_coop): absent from a result written before it.
+    if (const Value* coop = root.find("coop"); coop != nullptr && coop->type == Value::Object) {
+        if (const Value* rooms = coop->find("players"); rooms != nullptr && rooms->type == Value::Array) {
+            for (const Value& room : rooms->items) {
+                RoomView view;
+                view.stage = text_at(&room, "stage");
+                view.bots = whole_at(&room, "bots");
+                view.joined = whole_at(&room, "joined");
+                view.open = bool_at(&room, "open");
+                view.shown_average = number_at(&room, "shown_average");
+                view.average_fps = number_at(&room, "average_fps");
+                view.low_1_fps = number_at(&room, "low_1_fps");
+                view.alone_average_fps = number_at(&room, "alone_average_fps", -1.0);
+                view.alone_low_1_fps = number_at(&room, "alone_low_1_fps", -1.0);
+                view.sent_kb_per_s = number_at(&room, "sent_kb_per_s");
+                view.received_kb_per_s = number_at(&room, "received_kb_per_s");
+                view.delivered = number_at(&room, "delivered");
+                view.ping_ms = number_at(&room, "ping_average_ms");
+                out.rooms.push_back(std::move(view));
+            }
+        }
+        if (const Value* check = coop->find("connection"); check != nullptr && check->type == Value::Object) {
+            ConnectionView& c = out.connection;
+            c.known = true;
+            c.done = bool_at(check, "done");
+            const Value* nebulanet = check->find("nebulanet");
+            c.nebulanet_asked = bool_at(nebulanet, "asked");
+            c.nebulanet_reached = bool_at(nebulanet, "reached");
+            c.protocol_ok = bool_at(nebulanet, "protocol_ok");
+            c.nebulanet_ms = number_at(nebulanet, "median_ms");
+            const Value* stun = check->find("stun");
+            c.stun_asked = bool_at(stun, "asked");
+            c.stun_reached = bool_at(stun, "reached");
+            c.port_kept = bool_at(stun, "port_kept");
+            c.stun_ms = number_at(stun, "median_ms");
+        }
+    }
     return out.status == "complete" || out.status == "aborted" || out.status == "failed";
 }
 
