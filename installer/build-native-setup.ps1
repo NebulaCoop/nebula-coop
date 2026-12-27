@@ -53,7 +53,8 @@ param(
     [switch]$NoMods,
     [string]$OutputDirectory = '',
     [string]$SetupName = '',
-    [string]$Repository = 'keepvaibin/nebula',
+    # NebulaCoop: the repository Setup and the Windows install's updater ask for releases (release.yml passes its own).
+    [string]$Repository = 'NebulaCoop/nebula-coop',
     # Test builds only: Setup opens its first window off screen, saves it as setup-choose.bmp beside itself and exits.
     [switch]$UiSnapshots,
     # The release key's private half (RSA XML). Updates run only a Setup it signed; the default is the release key's
