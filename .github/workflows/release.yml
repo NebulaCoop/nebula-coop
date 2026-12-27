@@ -40,24 +40,10 @@ run-name: ${{ inputs.mac_only && format('Mac app for {0}', inputs.tag) || '' }}
 on:
   push:
     tags: ['v*']
+  # Every pull request, so that the Release result check always reports and can be required. The Changes job below decides
+  # whether a pull request changes how a release is built (the files it lists); one that doesn't builds nothing, and its
+  # Release result passes at once.
   pull_request:
-    paths:
-      - .github/workflows/release.yml
-      - .github/actions/**
-      - installer/build-native-setup.ps1
-      - installer/package-linux.sh
-      - installer/linux/**
-      - installer/sign-release.ps1
-      - platform/linux/build_linux.sh
-      - platform/apple/build_macos.sh
-      - platform/android/build_apk.ps1
-      - native/build.ps1
-      - tools/enter_msvc_environment.ps1
-      - tools/release_check.ps1
-      - tools/release_check_allow.txt
-      - tools/release_guard.py
-      - tools/release_manifest.py
-      - tools/release_upload.sh
   workflow_dispatch:
     inputs:
       tag:
@@ -108,8 +94,46 @@ env:
   APPIMAGE_RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
 jobs:
+  # Whether this run builds: a tag, a run by hand, or a pull request that changes how a release is built (a dry run).
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.filter.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: github.event_name == 'pull_request'
+        with:
+          # The pull request's merge commit and the base branch it was merged onto (the first parent).
+          fetch-depth: 2
+      - name: Whether this run builds
+        id: filter
+        shell: bash
+        run: |
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            build=false
+            # The files that make a release (they were this workflow's pull_request paths): * takes / too.
+            while IFS= read -r file; do
+              case "$file" in
+                .github/workflows/release.yml | .github/actions/* | installer/build-native-setup.ps1 | \
+                installer/package-linux.sh | installer/linux/* | installer/sign-release.ps1 | platform/linux/build_linux.sh | \
+                platform/apple/build_macos.sh | platform/android/build_apk.ps1 | native/build.ps1 | \
+                tools/enter_msvc_environment.ps1 | tools/release_check.ps1 | tools/release_check_allow.txt | \
+                tools/release_guard.py | tools/release_manifest.py | tools/release_upload.sh)
+                  build=true ;;
+              esac
+            done < <(git diff --name-only HEAD^1 HEAD)
+          fi
+          echo "Builds the release's packages: $build."
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   release:
     name: Release
+    needs: changes
+    if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-24.04
     outputs:
       publish: ${{ steps.what.outputs.publish }}
@@ -1311,3 +1335,44 @@ jobs:
         if: always()
         shell: pwsh
         run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:USERPROFILE '.nebula-release-key')
+
+  # The one check to require before merging (Release result). A run that builds nothing (a pull request that doesn't change
+  # how a release is built) passes. Otherwise it fails when any job of the run failed or was cancelled, and passes when each
+  # passed or was skipped. The Mac jobs (named "Mac app ..." or "... (macos)" / "... (macos-universal)") are left out, and
+  # it doesn't wait for the Mac app: GitHub often has no Mac runner free, and the Mac app may come after the rest.
+  result:
+    name: Release result
+    if: ${{ !cancelled() }}
+    needs: [changes, release, ffx-shaders, windows-hosts, windows-game, lumakit, windows-setup, rt-spirv, linux, android,
+            denoiser-windows, denoiser, denoiser-check, check, sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      # Reads this run's jobs.
+      actions: read
+    steps:
+      - name: Whether this run built
+        if: needs.changes.result != 'success'
+        run: |
+          echo "The Changes job did not finish, so nothing says what this run had to build."
+          exit 1
+      - name: Every job but the Mac ones passed
+        if: needs.changes.outputs.build == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Each finished job's latest attempt, "conclusion name". This job is still going, so it isn't there.
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+                   --jq '.jobs[] | select(.status == "completed") | "\(.conclusion) \(.name)"')
+          bad=
+          while read -r conclusion name; do
+            case "$name" in
+              "" | "Mac app"* | *"(macos)" | *"(macos-universal)") continue ;;
+            esac
+            echo "$conclusion: $name"
+            case "$conclusion" in
+              success | skipped | neutral) ;;
+              *) bad="$bad; $conclusion: $name" ;;
+            esac
+          done <<< "$jobs"
+          [ -z "$bad" ] || { echo "Not passed: ${bad#; }"; exit 1; }

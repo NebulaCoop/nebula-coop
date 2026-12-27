@@ -674,6 +674,42 @@ check(code == 0 and "release create" not in asked, "the draft step uses a draft 
 code, asked, _ = with_gh(draft_step, "published")
 check(code == 1 and "release create" not in asked, "planted: the draft step refuses a published release: %d %r" % (code, asked))
 
+# Release result, the check main can require: every pull request runs this workflow, and the Changes job says whether it
+# builds. It builds on a tag or a run by hand, and on a pull request only when one of the files that make a release changed.
+changes_step = step_script("Whether this run builds")
+with tempfile.TemporaryDirectory(prefix="release-changes-") as folder:
+    for what, event, files, builds in (("a tag", "push", "", "true"), ("a run by hand", "workflow_dispatch", "", "true"),
+                                       ("release.yml", "pull_request", "README.md\n.github/workflows/release.yml", "true"),
+                                       ("an action", "pull_request", ".github/actions/rt-spirv/action.yml", "true"),
+                                       ("the Linux installer", "pull_request", "installer/linux/nebulacoop-launch", "true"),
+                                       ("game code", "pull_request", "runtime/src/vendor_download.cpp\ndocs/BUILDING.md", "false"),
+                                       ("Build's workflow", "pull_request", ".github/workflows/build.yml", "false")):
+        out = pathlib.Path(folder) / "out"
+        out.write_text("")
+        head = 'git() { [ "$*" = "diff --name-only HEAD^1 HEAD" ] && printf "%s\\n" "$FILES"; }\n'
+        env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(out), FILES=files)
+        done = subprocess.run([bash(), "-e", "-o", "pipefail", "-c", head + changes_step], cwd=folder, env=env, capture_output=True, text=True)
+        check(done.returncode == 0 and out.read_text().strip() == "build=" + builds,
+              "Changes on %s says build=%s: %d %r %s" % (what, builds, done.returncode, out.read_text(), done.stderr[-200:]))
+result_job = job_text("result")
+needs = re.search(r"needs: \[([^\]]*)\]", result_job)
+needs = {n.strip() for n in needs.group(1).split(",")} if needs else set()
+jobs = set(re.findall(r"^  ([a-z0-9-]+):\n", WORKFLOW.split("\njobs:\n", 1)[1], flags=re.M)) - {"result"}
+check("name: Release result\n" in result_job and "if: ${{ !cancelled() }}" in result_job,
+      "the result job is Release result and reports unless the run was cancelled")
+check(needs == jobs - {"macos", "macos-intel"}, "Release result waits for every job but the Mac app's: %s" % sorted(needs ^ (jobs - {"macos", "macos-intel"})))
+judge = step_script("Every job but the Mac ones passed")
+for what, listed, right in (("every job passed", "success Release\nskipped Sign the draft\nsuccess Release check (linux-x64)", True),
+                            ("a Mac job failed", "success Release\nfailure Mac app\ncancelled Mac app on an Intel Mac\n"
+                             "failure Denoiser plug-in (macos)\nfailure Release check (macos-universal)", True),
+                            ("a Windows job failed", "success Release\nfailure Windows Setup", False),
+                            ("a check was cancelled", "cancelled Release check (android)", False),
+                            ("the Linux denoiser failed", "failure Denoiser plug-in (linux64)", False)):
+    head = 'gh() { printf "%s\\n" "$JOBS"; }\n'
+    env = dict(os.environ, JOBS=listed, GITHUB_REPOSITORY="owner/repo", GITHUB_RUN_ID="1", GH_TOKEN="x")
+    done = subprocess.run([bash(), "-e", "-o", "pipefail", "-c", head + judge], env=env, capture_output=True, text=True)
+    check((done.returncode == 0) == right, "Release result when %s: %d %s" % (what, done.returncode, (done.stdout + done.stderr)[-300:]))
+
 if failures:
     print("release_workflow_test.py: FAILED:\n  " + "\n  ".join(failures))
     sys.exit(1)
