@@ -2306,6 +2306,7 @@ void RenderCore::enforce_video_memory() {
     if (const std::uint64_t asked = galaxy::extensions::vram_budget_bytes(); asked != 0u) {
         budget = asked;
     }
+    set_device_video_budget(budget);
     texture_store_.enforce_budget(usage, budget);
     // Looked at once a second and reported once an hour (game frames), or when the budget or what it left out changes.
     const std::uint64_t game_frame = list_serial_;
@@ -2914,6 +2915,10 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
     } else {
         note_list_undrawn();
     }
+    // The GRAPHICS page's AUTO, applied: the resolution measured as on a first start, once the menu is closed.
+    if (calibration_.stage == 0u && !native_settings_overlay_visible() && take_resolution_measure_request()) [[unlikely]] {
+        arm_asked_measure();
+    }
     if (calibration_.stage != 0u) [[unlikely]] {
         calibrate_first_start((list.flags & NEBULA_FRAME_HAS_SCENE) != 0u,
                               static_cast<double>(galaxy::qpc_now() - walk_began) * 1000.0 / static_cast<double>(galaxy::qpc_frequency()));
@@ -3022,6 +3027,23 @@ void RenderCore::arm_first_start(unsigned width, unsigned lines) {
     c.first_height = true;
     std::fprintf(stderr, "[settings] first start: %s memory, %ux%u: internal height %u until measured\n",
                  c.shared ? "shared" : "dedicated", width, lines, c.start);
+}
+
+// The GRAPHICS page's AUTO asked for the resolution to be measured: the first start's calibration again, for the window as it
+// is now, where the applied settings still leave the resolution unchosen (the player may have changed it since) and no
+// benchmark runs. What it keeps is written and saved as a first start's is (end_first_start_calibration).
+void RenderCore::arm_asked_measure() {
+    const RenderConfig chosen = get_render_config_chosen();
+    if (!resolution_unchosen(chosen) || galaxy::bench::running()) {
+        std::fprintf(stderr, "[settings] auto: the resolution was chosen since, nothing measured\n");
+        return;
+    }
+    const galaxy::ContentViewport content = window_content(host_window::backbuffer_width, host_window::backbuffer_height);
+    calibration_ = {};
+    calibration_.shared = device_unified_memory();
+    calibration_.stage = 1u;
+    std::fprintf(stderr, "[settings] auto: measuring the internal resolution in the next 3D scene\n");
+    arm_first_start(static_cast<unsigned>(std::max(content.width, 0)), static_cast<unsigned>(std::max(content.height, 0)));
 }
 
 // The heights timed again from the first: the pictures so far were another size's or another setting's. False where none

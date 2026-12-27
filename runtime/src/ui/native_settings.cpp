@@ -26,6 +26,8 @@
 #include "galaxy/controller_hid.h"
 
 #include "galaxy/render/display_modes.h"
+#include "galaxy/render/device_memory.h"
+#include "galaxy/render/first_start.h"
 #include "galaxy/render/os_hdr.h"
 #include "galaxy/render/galaxy_select.h"
 #include "galaxy/render/post_process_settings.h"
@@ -1264,6 +1266,7 @@ void set_native_settings_visible(bool visible);
 // The draft starts over (the menu opened or closed, Cancel, an Apply landed): a change one GRAPHICS row made to another is
 // no longer the player's to undo or be told of.
 void forget_graphics_link();
+void note_auto_applied();
 
 // The end of an Apply whose files are written: published, or said why not. `wait`: for the write too (the menu closes or
 // opens). The menu looks here at every key and every drawn frame.
@@ -1275,6 +1278,7 @@ void settle_settings_apply(bool wait) {
     const bool confirmed = s_transaction.confirming();
     const Outcome outcome = s_transaction.finish(s_settings_host);
     if (outcome == Outcome::Applied) {
+        note_auto_applied();
         forget_graphics_link();
         galaxy::note_runtime_settings_written(get_runtime_settings());
         if (s_transaction.confirming() && (!confirmed || !settings_display_confirming())) {
@@ -2384,9 +2388,49 @@ public:
     void open_folder(ui::GraphicsFolder folder) const override {
         open_folder_in_explorer(folder == ui::GraphicsFolder::TextureDumps ? texture_dump_directory() : movie_directory());
     }
+    // PRESET's AUTO: the newest benchmark result's recommendation where it is this GPU's and renderer's (SYSTEM >
+    // BENCHMARK's APPLY RECOMMENDED); otherwise a level from the device's own facts, the resolution measured once applied
+    // (note_auto_applied).
+    ui::AutoFrom auto_settings(RenderConfig& draft) const override {
+        const RenderFeatureCaps caps = get_render_feature_caps();
+        bool recommended = false;
+        const ui::BenchmarkView measured = ui::benchmark_menu::rows(draft, caps.adapter_description.data(), [&](const RenderConfig& r) {
+            draft = r;
+            recommended = true;
+        });
+        if (measured.apply == ui::BenchmarkApply::Offer && measured.recommend) measured.recommend();
+        if (recommended || measured.apply == ui::BenchmarkApply::InUse) {
+            sanitize_settings_draft(draft);
+            std::cerr << "[settings] auto: the benchmark's recommendation\n";
+            return ui::AutoFrom::Benchmark;
+        }
+        ui::AutoDevice device;
+        device.unified_memory = device_unified_memory();
+        device.video_budget = device_video_budget();
+        device.vendor_id = caps.adapter_vendor_id;
+        device.cpu_threads = std::thread::hardware_concurrency();
+        device.msaa_max_samples = caps.msaa_max_samples != 0u ? caps.msaa_max_samples : 1u;
+        device.dynamic_resolution_offered = dynamic_resolution_offered();
+        const ui::AutoLevel level = ui::auto_level(device);
+        ui::auto_graphics(draft, level, device, query(draft).can);
+        sanitize_settings_draft(draft);
+        std::cerr << "[settings] auto: " << ui::kAutoLevelNames[static_cast<unsigned>(level)] << " ("
+                  << (device.unified_memory ? "shared" : "dedicated") << " memory, " << (device.video_budget >> 20u)
+                  << " MB budget, " << device.cpu_threads << " threads)\n";
+        return ui::AutoFrom::Device;
+    }
 };
 
 const WindowGraphicsPageHost s_graphics_page_host;
+
+// An Apply that landed with what AUTO chose from the device: the resolution it left unchosen is measured in the next 3D
+// scene (RenderCore's first start calibration), unless the player chose one since.
+void note_auto_applied() {
+    const ui::AutoPicked& picked = s_graphics_page_host.picked;
+    if (picked.from != ui::AutoFrom::Device) return;
+    const RenderConfig chosen = get_render_config_chosen();
+    if (resolution_unchosen(chosen) && same_resolution(chosen, picked.result)) request_resolution_measure();
+}
 
 std::vector<SettingsRow> graphics_page(const RenderConfig& render) { return ui::graphics_page(render, s_graphics_page_host); }
 
