@@ -410,6 +410,25 @@ pub fn texels(image: &Image) -> Result<Vec<[u8; 4]>> {
     Ok(out)
 }
 
+/// The first level of a disc image as RGBA texels, its palette applied (entries past the palette's end read as clear
+/// black, as the cook reads them), with nothing filtered: the image as the console draws it, for comparing pictures.
+pub fn first_level_rgba(image: &Image) -> Result<Vec<[u8; 4]>> {
+    let count = texel_count(image.width, image.height)?;
+    if held_levels(image) == 0 {
+        bail!("a {}x{} {:?} image without its first level", image.width, image.height, image.format);
+    }
+    let mut palette = Vec::new();
+    if image.format.indexed() {
+        let Some((bytes, format)) = image.palette else { bail!("a colour-indexed image without its palette") };
+        palette = (0..image.format.palette_entries())
+            .map(|e| if e * 2 + 1 < bytes.len() { colour(be16(bytes, e * 2), format) } else { [0, 0, 0, 0] })
+            .collect();
+    }
+    let mut out = vec![[0u8; 4]; count];
+    decode_level(image, image.data, image.width, image.height, &palette, &mut out);
+    Ok(out)
+}
+
 /// The record of a font sheet made into distance fields (cook::distance): one level, L8 with one field, LA8 with two.
 /// It was never a disc image, so no texture pack names it.
 pub fn field_record(width: u32, height: u32, two: bool, texels: Vec<[u8; 4]>) -> Result<Vec<u8>> {

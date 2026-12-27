@@ -1,5 +1,5 @@
 // Nebula-Setup.exe [--update [--yes] | --apply-update [--launch] | --uninstall | --rollback] [--input PATH] [--root PATH]
-//   [--portable] [--desktop-shortcut] [--no-denoiser] [--unattended] [--remove-user-data]
+//   [--portable] [--desktop-shortcut] [--no-denoiser] [--switch-textures ROMFS-FOLDER] [--unattended] [--remove-user-data]
 // Nebula-Setup.exe --finish-uninstall PID --root PATH (the temporary copy that removes Setup after an uninstall)
 //
 // --update checks GitHub for a newer release, downloads its Setup, checks its signature and version and runs it with
@@ -112,6 +112,7 @@ private:
          modeRestore_ = nullptr, modeUninstall_ = nullptr, modeInstall_ = nullptr, modePortable_ = nullptr, step_ = nullptr,
          elapsed_ = nullptr, overall_ = nullptr, stepBar_ = nullptr, start_ = nullptr, cancelButton_ = nullptr, launch_ = nullptr,
          openLog_ = nullptr, openFolder_ = nullptr;
+    HWND switchTextures_ = nullptr;  // the Switch release's extracted romfs folder, for its HD textures (optional)
     std::unique_ptr<CancelToken> cancel_;
     std::unique_ptr<InstallEngine> engine_;
     std::atomic<bool> working_{false};
@@ -344,9 +345,19 @@ void SetupForm::BuildChoosePage() {
         y += 26;
     }
 
+    // Optional: the HD pictures of the Nintendo Switch release, from a romfs folder the player extracted from their own
+    // copy (Setup never opens an NSP, XCI or NCA), made into a texture pack in the mods folder.
+    Add(choose_, Label(form, Of(L"Switch HD textures (optional):"), 20, y + 4, 310, 22));
+    switchTextures_ = Add(choose_, Edit(form, L"", 334, y, 280, 26));
+    Add(choose_, Button(form, Of(L"Folder…"), 620, y - 1, 116, 28, [this] {
+        auto folder = FolderDialog(this, Of(L"Choose the romfs folder you extracted from your Super Mario Galaxy for Nintendo Switch"));
+        if (folder) SetText(switchTextures_, *folder);
+    }));
+    y += 38;
+
     Add(choose_, Label(form, Of(L"Requires Windows 7 SP1 or later (64-bit), 4 GB of RAM and {0} of free space.",
                                 {text::Size(InstallEngine::RequiredFreeBytes(true))}),
-                       20, y, 720, std::max(40, 470 - y)));
+                       20, y, 720, std::max(22, 470 - y)));
     start_ = Add(choose_, Button(form, Of(L"Install"), 530, 476, 100, 32, [this] { OnStart(); }));
     Add(choose_, Button(form, Of(L"Close"), 640, 476, 100, 32, [this] { Close(); }));
 }
@@ -471,6 +482,16 @@ void SetupForm::StartWork(InstallMode mode) {
         Warn(Of(L"The selected game was not found: {0}", {*game}));
         return;
     }
+    std::optional<wstring> switchTextures;
+    if (switchTextures_) {
+        wstring path = Trim(GetText(switchTextures_));
+        if (!path.empty()) switchTextures = path;
+    }
+    if (switchTextures && !DirExists(*switchTextures)) {
+        Warn(FileExists(*switchTextures) ? Of(L"Choose the romfs folder you extracted from the Switch game. Setup does not open NSP, XCI or NCA files.")
+                                         : Of(L"The Switch HD textures folder was not found: {0}", {*switchTextures}));
+        return;
+    }
     // The drive is checked where the folder will be: its parent when the folder does not exist yet.
     auto problems = InstallEngine::CheckRequirements(layout_.root.size() > 3 && !DirName(layout_.root).empty() ? DirName(layout_.root) : layout_.root,
                                                      InstallEngine::PacksTheGame(layout_, game));
@@ -491,6 +512,7 @@ void SetupForm::StartWork(InstallMode mode) {
         request.ImportData = true;
     }
     request.Older = older_;
+    request.SwitchTextures = switchTextures;
 
     ShowChoose(false);
     cancel_ = std::make_unique<CancelToken>();
@@ -532,6 +554,7 @@ void SetupForm::Finished(std::optional<wstring> failure, bool canceled) {
         Visible(launch_, true);
         SetAccept(launch_);
         SetFocus(launch_);
+        if (engine_ && engine_->Notice) Message(this, *engine_->Notice, (wstring(paths::kProductName) + L" Setup"), MB_OK | MB_ICONWARNING);
         if (Has(options_, L"launch") && StartNebula(layout_)) Close();
         return;
     }
@@ -731,6 +754,7 @@ static int Unattended(const Options& options) {
         if (Has(options, L"apply-update") && request.Mode != InstallMode::Update)
             Fail(ErrorKind::InvalidOperation, L"--apply-update needs a package newer than the installed Nebula.");
         if (Has(options, L"input")) request.GameInput = options.at(L"input");
+        if (Has(options, L"switch-textures")) request.SwitchTextures = options.at(L"switch-textures");
         request.InstallRoot = layout.root;
         request.DesktopShortcut = Has(options, L"desktop-shortcut");
         // A first install gets the denoiser; an update or repair keeps what is there.
@@ -768,7 +792,7 @@ static int Main() {
         const wstring& arg = args[i];
         if (!StartsWith(arg, L"--")) continue;
         wstring key = ToLower(arg.substr(2));
-        bool takesValue = key == L"input" || key == L"root" || key == L"finish-uninstall";
+        bool takesValue = key == L"input" || key == L"root" || key == L"finish-uninstall" || key == L"switch-textures";
         bool hasValue = takesValue && i + 1 < args.size() && !StartsWith(args[i + 1], L"--");
         options[key] = hasValue ? args[++i] : L"";
     }

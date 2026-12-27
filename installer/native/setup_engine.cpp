@@ -888,6 +888,36 @@ struct InstallEngine::Impl {
         if (code != 0) Fail(ErrorKind::InvalidOperation, Of(L"Could not pack the game (error {0}). See the Setup log.", {Num(code)}));
     }
 
+    // The Switch release's HD pictures, as a texture-only mod the game loads (crates/nebula-import/src/switch_match.rs).
+    // The install is already in place: a failure is told in Notice and the install stands.
+    void MakeSwitchTextures() {
+        if (!request.SwitchTextures) return;
+        Stage(0.97, 0.03, Of(L"Making the Switch HD texture pack"));
+        const wstring pack = PathCombine(paths::DataRoot(), L"mods", L"switch-hd-textures");
+        std::vector<wstring> lines;
+        auto onLine = ImportLines();
+        try {
+            CreateDirs(DirName(pack));
+            int code = RunTool({L"switch-textures", *request.SwitchTextures, L"--output", pack},
+                               [&](const wstring& line) {
+                                   lines.push_back(line);
+                                   onLine(line);
+                               });
+            if (code == 0) {
+                Log(L"The Switch HD texture pack is in " + pack);
+                return;
+            }
+            // The importer's last line says why (a packed file chosen, no pictures in the folder).
+            wstring why;
+            for (auto it = lines.rbegin(); it != lines.rend() && why.empty(); ++it)
+                if (!StartsWith(*it, L"PROGRESS ") && !StartsWith(*it, L"STEP ")) why = *it;
+            owner.Notice = Of(L"Nebula is installed, but the Switch HD textures could not be made: {0}", {why.empty() ? L"nebula-import exit code " + Num(code) : why});
+        } catch (const std::exception& error) {
+            owner.Notice = Of(L"Nebula is installed, but the Switch HD textures could not be made: {0}", {ErrorText(error)});
+        }
+        Log(*owner.Notice);
+    }
+
     void RememberSource(const wstring& input) {
         try {
             bool folder = DirExists(input);
@@ -1020,6 +1050,7 @@ struct InstallEngine::Impl {
         RemoveRecompiledGame();
         auto installed = InstalledInfo::Read(layout);
         PruneKeptContent(installed ? installed->Previous : std::nullopt);
+        MakeSwitchTextures();
         progress.Report(1.0, Of(L"Nebula {0} is installed.", {build::kVersion}), 1);
         ULONGLONG seconds = (GetTickCount64() - started) / 1000;
         Log(L"Completed in " + Num(static_cast<long long>(seconds / 60)) + L" min " + Num(static_cast<long long>(seconds % 60)) + L" s.");

@@ -1,0 +1,9 @@
+# Switch release HD pictures checked by hand: which picture replaces which Wii texture, for the ones picture matching
+# (src/switch_match.rs) gets wrong or cannot decide. Only names and numbers: no picture is kept here.
+#
+# Each line: the Wii texture's Dolphin name (tex1_<w>x<h>_<hash>[_<palette hash>]_<format>, as the review page shows
+# it), a tab, then the number of the Switch picture that replaces it (the name of its file in
+# data/ondemand_texture_replace/MarioGalaxy, or its key in a .hix), or - for none.
+#
+# The review page (nebula-import switch-textures FOLDER --output MOD --review REVIEW) lists the near misses with the
+# line to copy here.

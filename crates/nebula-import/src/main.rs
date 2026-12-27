@@ -13,9 +13,11 @@
 //!       Cooks a content folder packed before cooking (an update's migration, D-07), with the same output lines.
 //!   nebula-import movie <AV1 WebM or IVF> [<WAV, FLAC or Ogg Vorbis>] <name>.nmov
 //!       A replacement movie for the movies folder, played on every system in place of the game's movie <name>.
-//!   nebula-import switch-textures <extracted romfs folder>
-//!       One JSON line (SwitchTextures::to_json): the HD pictures the Switch release's romfs folder holds. Never opens an
-//!       NSP, XCI or NCA.
+//!   nebula-import switch-textures <extracted romfs folder> [--output <mod folder>] [--review <folder>] [--list <file>]
+//!       Alone: one JSON line (SwitchTextures::to_json), the HD pictures the Switch release's romfs folder holds. With
+//!       --output: the texture pack of them (switch_match.rs) written as a texture-only mod, with `STEP` and `PROGRESS`
+//!       lines, then one JSON line of what it made; --review writes the page of textures to check by hand, --list adds a
+//!       hand-checked list to the one kept with the importer. Never opens an NSP, XCI or NCA.
 //!   nebula-import luma-target <luma folder> <Nebula version> [--no-dev-mode]
 //!       Writes target.json and capabilities.json into a package's luma folder (its self-description, services list
 //!       and SDK already there), as LumaLink reads them to match this Nebula (CONTRACT-M1-M2 2).
@@ -34,6 +36,76 @@ fn print_progress(reported: &mut u64, done: u64, total: u64) {
         println!("PROGRESS {done} {total}");
         *reported = done;
     }
+}
+
+/// `switch-textures` (this file's head).
+fn switch_textures(input: &Path, options: &[OsString]) -> Result<ExitCode> {
+    use nebula_import::{switch_match, switch_textures::SwitchTextures, switch_wii};
+    let (mut output, mut review, mut list) = (None, None, None);
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        let slot = match option.to_str() {
+            Some("--output") => &mut output,
+            Some("--review") => &mut review,
+            Some("--list") => &mut list,
+            _ => bail!("{} is not an option of switch-textures\n{USAGE}", option.to_string_lossy()),
+        };
+        let Some(value) = rest.next() else { bail!("{} needs a path", option.to_string_lossy()) };
+        *slot = Some(Path::new(value));
+    }
+    let found = SwitchTextures::open(input)?;
+    let Some(output) = output else {
+        if review.is_some() || list.is_some() {
+            bail!("--review and --list need --output");
+        }
+        println!("{}", found.to_json());
+        return Ok(ExitCode::SUCCESS);
+    };
+    let mut wanted = switch_match::parse_list(switch_match::KEPT_LIST)?;
+    if let Some(list) = list {
+        let text = std::fs::read_to_string(list).map_err(|e| anyhow::anyhow!("{}: {e}", list.display()))?;
+        wanted.extend(switch_match::parse_list(&text).map_err(|e| anyhow::anyhow!("{}: {e}", list.display()))?);
+    }
+    println!("STEP 1/5 Reading the Wii textures");
+    let mut reported = 0;
+    let wii = switch_wii::wii_textures(&switch_wii::romfs_of(&found.data), &mut |done, total| {
+        print_progress(&mut reported, done as u64, total as u64)
+    })?;
+    // The matcher's passes are steps 2 to 4.
+    let step = std::sync::Mutex::new((String::new(), 0u64));
+    let progress = |name: &str, done: usize, total: usize| {
+        let mut at = step.lock().unwrap();
+        if at.0 != name {
+            let number = match name {
+                n if n.starts_with("Reading") => 2,
+                n if n.starts_with("Comparing") => 3,
+                _ => 4,
+            };
+            println!("STEP {number}/5 {name}");
+            *at = (name.to_string(), 0);
+        }
+        print_progress(&mut at.1, done as u64, total as u64);
+    };
+    let judged = switch_match::Matcher::judge(&switch_match::PictureMatcher, &wii, &found, &progress)?;
+    let given = switch_match::decide(&wii, &judged, &wanted);
+    println!("STEP 5/5 Writing the texture pack");
+    let made = switch_match::write_pack(output, &wii, &found, &given)?;
+    let reviewed = match review {
+        Some(review) => switch_match::write_review(review, &wii, &found, &judged, &given)?,
+        None => 0,
+    };
+    let listed = given.iter().filter(|g| g.how == switch_match::How::Listed).count();
+    let indexed = wii.iter().filter(|t| t.palette.is_some()).count();
+    let indexed_given = given.iter().filter(|g| wii[g.texture].palette.is_some()).count();
+    println!(
+        "{{\"wii_textures\":{},\"indexed\":{indexed},\"indexed_given\":{indexed_given},\"pictures\":{},\"textures\":{},\"matched\":{},\"listed\":{listed},\"files\":{},\"to_review\":{reviewed}}}",
+        wii.len(),
+        found.pictures.len(),
+        made.textures,
+        made.textures.saturating_sub(listed),
+        made.files
+    );
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
@@ -59,7 +131,9 @@ Usage: nebula-import COMMAND
   cook FOLDER --output FOLDER             cooks a game.pak's files for Nebula
   overlay PLAN --output FILE              cooks the mods a start's plan lists
   movie VIDEO [SOUND] NAME.nmov           an AV1 WebM or IVF video (and its sound) as a Nebula movie
-  switch-textures ROMFS-FOLDER            lists the HD pictures of the Switch release's extracted romfs (JSON)
+  switch-textures ROMFS-FOLDER [--output MOD-FOLDER] [--review FOLDER] [--list FILE]
+                                          lists the HD pictures of the Switch release's extracted romfs (JSON), or
+                                          with --output makes a texture pack of them
   luma-target LUMA-FOLDER VERSION [--no-dev-mode]
                                           writes target.json and capabilities.json for LumaLink in LUMA-FOLDER
   --help                                  prints this
@@ -139,11 +213,7 @@ fn run(arguments: &[OsString]) -> Result<ExitCode> {
             println!("collision models proved: {models}, octree leaves agreeing: {leaves}");
             Ok(ExitCode::SUCCESS)
         }
-        [command, input] if command == "switch-textures" => {
-            let found = nebula_import::switch_textures::SwitchTextures::open(Path::new(input))?;
-            println!("{}", found.to_json());
-            Ok(ExitCode::SUCCESS)
-        }
+        [command, input, options @ ..] if command == "switch-textures" => switch_textures(Path::new(input), options),
         [command, luma, version] if command == "luma-target" => luma_target(luma, version, true),
         [command, luma, version, option] if command == "luma-target" && option == "--no-dev-mode" => luma_target(luma, version, false),
         [command, input, output] if command == "movie" => movie(input, None, output),

@@ -43,6 +43,10 @@ struct InstallRequest {
     // The ray tracing denoiser (NVIDIA NRD) goes in beside the program, downloaded where no folder here has it: the player saw its
     // licence notice. Without this, an install that has one keeps it, and no other gets it.
     bool Denoiser = false;
+    // The romfs folder the player extracted from their own copy of the Nintendo Switch release (never an NSP, XCI or NCA):
+    // its HD pictures are made into a texture pack in the mods folder (nebula-import switch-textures) once the
+    // install is in place. A failure there does not undo the install: it is said in Notice.
+    std::optional<wstring> SwitchTextures;
 };
 
 class Progress {
@@ -83,6 +87,8 @@ public:
 
     wstring LogPath;
     std::optional<wstring> InstalledVersionDir;
+    // Something the player should be told once Run has finished without failing (the Switch HD textures not made).
+    std::optional<wstring> Notice;
 
     static std::vector<wstring> CheckRequirements(const wstring& installRoot, bool packs);
     // The version the folder holds: current.json's, or with that unreadable the newest complete version folder's.
