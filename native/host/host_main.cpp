@@ -4273,6 +4273,18 @@ bool host_settings_open() {
 #endif
 }
 
+// A benchmark in the running game: the co-op main menu waiting at the title is hidden and gets no input from the run's
+// start to the reset at its end. The run travels from the title to its stages without the file select letting go of
+// the menu, which the game draws over everything (upstream's title is part of the scene and goes with it). Its results
+// then open over the title, and the menu shows again once they close.
+bool coop_menu_held_by_benchmark() {
+#if defined(NEBULA_HOST_RENDERER)
+    return galaxy::bench::running();
+#else
+    return false;
+#endif
+}
+
 void fill_coop_menu_view(NebulaSettingsView* view, uint32_t input) {
 #if defined(NEBULA_HOST_RENDERER)
     // What the keyboard typed into a text row; while one is edited the window's keys type instead of playing.
@@ -4315,7 +4327,7 @@ void svc_settings_view(void*, NebulaSettingsView* view) {
     std::memset(view, 0, sizeof(*view));
 #if defined(NEBULA_HOST_RENDERER)
     const galaxy::render::NativeSettingsView source = galaxy::render::native_settings_view();
-    if (!source.open && gCoopMenu.is_open()) {
+    if (!source.open && gCoopMenu.is_open() && !coop_menu_held_by_benchmark()) {
         // The hints show what the player last used (or the chosen button icons), as the settings' do: a controller's
         // buttons, not the keyboard's keys, once a controller moves the menu.
         fill_coop_menu_view(view, source.input);
@@ -4432,6 +4444,7 @@ int32_t svc_benchmark_state(void*, NebulaBenchmarkState* state) {
 // The pointer's input to the settings menu: NEBULA_SETTINGS_* are galaxy::render::NativeSettingsInput's values.
 void svc_settings_input(void*, uint32_t action, int32_t arg) {
     if (gCoopMenu.is_open() && !host_settings_open()) {
+        if (coop_menu_held_by_benchmark()) return;  // hidden under the run (coop_menu_held_by_benchmark)
         switch (action) {
         case NEBULA_SETTINGS_SELECT_PAGE: gCoopMenu.select_page(static_cast<unsigned>(std::max(arg, 0))); break;
         case NEBULA_SETTINGS_SELECT_ROW: gCoopMenu.select_row(static_cast<unsigned>(std::max(arg, 0))); break;
