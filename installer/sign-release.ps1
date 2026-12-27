@@ -40,8 +40,10 @@ as it is: signing it now would break that signature. The programs inside Setup a
 
 What the release already has signed is checked: a signature that is not its file's as it is now (the workflow put a package
 there again after an earlier signing) is made again, and an unsigned app beside a signed one replaces it. A release that
-lacks a package or manifest is named and the script ends with an error: run it again once the workflow adds it. The
-release stays a draft: publish it on GitHub, or with gh release edit <tag> --repo NebulaCoop/nebula-coop --draft=false. A beta's files are named Nebula-Beta-...
+lacks a package or manifest is named and the script ends with an error: run it again once the workflow adds it. A package
+named in -Later (the release workflow passes the Mac app, which comes later when no Mac runner was free) and its manifest
+may be missing: they are named, and the rest is signed without an error. Run again on a published release (the workflow's run
+that adds the Mac app later), it signs what was added and writes SHA256SUMS again. The release stays a draft: publish it on GitHub, or with gh release edit <tag> --repo NebulaCoop/nebula-coop --draft=false. A beta's files are named Nebula-Beta-...
 
 Requires PowerShell 5.1 or later, the GitHub CLI (gh, signed in to GitHub) and the Android SDK's build-tools (apksigner,
 from ANDROID_HOME or the default SDK folder).
@@ -58,6 +60,8 @@ param(
     [switch]$SkipDefender,
     # The app signing key: a properties file as platform/android/app/build.gradle.kts's nebula.signing reads it.
     [string]$AndroidSigning = '',
+    # Packages that may be missing yet (each with its .manifest): the release is signed without them, and they after.
+    [string[]]$Later = @(),
     # The release key's private half (RSA XML).
     [string]$SigningKey = (Join-Path $env:USERPROFILE '.nebula-release-key\nebula-release-private.xml'),
     # A code-signing certificate's SHA-1 thumbprint, and its authority's RFC 3161 time-stamp server.
@@ -254,7 +258,10 @@ try {
             # NebulaCoop: left unsigned above (no -AndroidSigning); the release PC signs it.
             Write-Warning "$apk is not signed yet: run this again with -AndroidSigning before publishing"; continue
         }
-        if ($assets -notcontains $name) { Write-Host "Not on $Tag yet (run this again once the release workflow adds it): $name"; $missing += $name; continue }
+        if ($assets -notcontains $name) {
+            if ($Later -contains ($name -replace '\.manifest$', '')) { Write-Warning "Not on $Tag yet, and it comes later (-Later): $name"; continue }
+            Write-Host "Not on $Tag yet (run this again once the release workflow adds it): $name"; $missing += $name; continue
+        }
         $local = Join-Path $folder $name
         if (-not (Test-Path -LiteralPath $local)) {
             Invoke-Checked gh @('release', 'download', $Tag, '--repo', $Repository, '--pattern', $name, '--dir', $folder) | Out-Null

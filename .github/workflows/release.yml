@@ -32,6 +32,13 @@ name: Release
 # their SHA-256, from the release the table names. NebulaCoop's table names upstream's (keepvaibin/nebula) release, so players
 # download upstream's archives and NebulaCoop's releases need none of their own. The last of these jobs fails when the release the
 # table names has no such archive, or another one.
+# The Mac app never holds a release up. GitHub's Mac runners are often all taken, and a job that gets none is cancelled after
+# about 15 minutes ("not acquired by Runner"). Then the Mac leg of the check job passes with a warning, the draft is signed
+# without the Mac app (installer/sign-release.ps1 -Later) and can be published. .github/workflows/release-mac-later.yml
+# looks every hour and runs this workflow again with "mac_only" for that tag: it builds and checks only the Mac app, adds it
+# to the release (a published one too: tools/release_upload.sh adds new files to it, and never replaces one) and signs it.
+# A Mac build that ran and failed is not tried again by itself: the job says why, and Run workflow with mac_only tries again.
+run-name: ${{ inputs.mac_only && format('Mac app for {0}', inputs.tag) || '' }}
 on:
   push:
     tags: ['v*']
@@ -51,6 +58,10 @@ on:
       version:
         description: A dry run's version (2.0.0-beta.1; empty is CMakeLists.txt's)
         required: false
+      mac_only:
+        description: Only add the Mac app to the tag's release (it was not built when the release was)
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -133,6 +144,8 @@ jobs:
       prefix: ${{ steps.version.outputs.prefix }}
       suffix: ${{ steps.version.outputs.suffix }}
       ref: ${{ steps.what.outputs.ref }}
+      # "mac": a run that builds only the Mac app, for a release that was made without it (release-mac-later.yml).
+      only: ${{ steps.what.outputs.only }}
     steps:
       - name: What this run builds
         id: what
@@ -140,7 +153,14 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           DRY_RUN: ${{ inputs.dry_run }}
+          MAC_ONLY: ${{ inputs.mac_only }}
         run: |
+          # The Mac app alone, for the release of a tag that is there already: never a dry run.
+          if [ "$MAC_ONLY" = true ]; then
+            [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$DRY_RUN" != true ] && [ -n "$INPUT_TAG" ] ||
+              { echo "mac_only adds the Mac app to a release: it needs the release's tag, and no dry run"; exit 1; }
+            echo "only=mac" >> "$GITHUB_OUTPUT"
+          fi
           # A release: a pushed tag, or a run by hand with a tag and without "dry run". Anything else builds only.
           tag=
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -206,7 +226,7 @@ jobs:
           ./tools/release_check.ps1 -ReleaseNotes ".github/release-notes/$env:VERSION.md"
           exit $LASTEXITCODE
       - name: The draft release
-        if: steps.what.outputs.publish == 'true'
+        if: steps.what.outputs.publish == 'true' && steps.what.outputs.only != 'mac'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -223,10 +243,27 @@ jobs:
           case $VERSION in *-*) prerelease=--prerelease ;; esac
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "Nebula $VERSION" \
             $prerelease --notes-file ".github/release-notes/$VERSION.md"
+      # A run for the Mac app alone: the release is there (a draft or published) and has no Mac app yet.
+      - name: The release the Mac app goes on
+        if: steps.what.outputs.only == 'mac'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.what.outputs.tag }}
+          PREFIX: ${{ steps.version.outputs.prefix }}
+        run: |
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name') ||
+            { echo "There is no release $TAG: the Mac app is added only to a release that was made"; exit 1; }
+          if printf '%s\n' "$assets" | grep -qxF "$PREFIX-macOS.zip"; then
+            echo "$TAG has $PREFIX-macOS.zip already: nothing to add"; exit 1
+          fi
+          echo "Building the Mac app for $TAG alone"
 
   ffx-shaders:
     name: FSR 3 shaders (Windows)
     needs: release
+    # Not in a run for the Mac app alone (what needs it is skipped too).
+    if: needs.release.outputs.only != 'mac'
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
@@ -245,6 +282,7 @@ jobs:
   windows-hosts:
     name: Windows programs (${{ matrix.level }})
     needs: release
+    if: needs.release.outputs.only != 'mac'
     runs-on: windows-2022
     timeout-minutes: 300
     env:
@@ -308,6 +346,7 @@ jobs:
   windows-game:
     name: Windows game module
     needs: release
+    if: needs.release.outputs.only != 'mac'
     runs-on: windows-2022
     timeout-minutes: 300
     env:
@@ -765,7 +804,8 @@ jobs:
     needs: [release, lumakit, rt-spirv]
     if: ${{ !cancelled() && needs.release.result == 'success' && needs.rt-spirv.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
     runs-on: macos-15
-    timeout-minutes: 300
+    # It builds in about 40 minutes; the check job waits for it, so a Mac that hangs does not hold the release up for hours.
+    timeout-minutes: 120
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       HOMEBREW_NO_INSTALL_CLEANUP: '1'
@@ -1041,6 +1081,7 @@ jobs:
   denoiser-windows:
     name: Denoiser plug-in (win64)
     needs: release
+    if: needs.release.outputs.only != 'mac'
     runs-on: windows-2022
     timeout-minutes: 60
     steps:
@@ -1177,6 +1218,8 @@ jobs:
   # else in this workflow adds to it, so a package that was not checked, or was refused, is not handed out. Each package on
   # its own: one that did not build (its artifact is not there) does not hold back the others. The personal terms are on the
   # release PC alone, where installer/sign-release.ps1 runs the check again with them and with Defender, before it signs.
+  # A package whose job did not build it fails its leg, but the Mac app's: it comes later (release-mac-later.yml), and the
+  # release does not wait for it. In a run for the Mac app alone, the other legs have nothing to check.
   check:
     name: Release check (${{ matrix.package }})
     needs: [release, windows-setup, linux, macos, android]
@@ -1188,21 +1231,42 @@ jobs:
       matrix:
         package: [windows-setup, linux-x64, macos-universal, android]
     steps:
+      - name: What there is to check
+        id: built
+        shell: bash
+        env:
+          PACKAGE: ${{ matrix.package }}
+          ONLY: ${{ needs.release.outputs.only }}
+          BUILT: >-
+            ${{ matrix.package == 'windows-setup' && needs.windows-setup.result || matrix.package == 'linux-x64' && needs.linux.result
+            || matrix.package == 'macos-universal' && needs.macos.result || needs.android.result }}
+        run: |
+          if [ "$BUILT" = success ]; then echo "check=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "check=false" >> "$GITHUB_OUTPUT"
+          if [ "$ONLY" = mac ] && [ "$PACKAGE" != macos-universal ]; then echo "This run builds the Mac app alone."; exit 0; fi
+          if [ "$PACKAGE" = macos-universal ]; then
+            echo "::warning::The Mac app was not built ($BUILT): the release goes on without it, and release-mac-later.yml adds it later."
+            exit 0
+          fi
+          echo "The $PACKAGE package was not built ($BUILT)"; exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        if: steps.built.outputs.check == 'true'
         with:
           ref: ${{ needs.release.outputs.ref }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        if: steps.built.outputs.check == 'true'
         with:
           pattern: ${{ matrix.package }}*
           merge-multiple: true
           path: ${{ runner.temp }}/dist
       - name: Release check
+        if: steps.built.outputs.check == 'true'
         shell: powershell
         run: |
           .\tools\release_check.ps1 -Path (Join-Path $env:RUNNER_TEMP 'dist') -SkipDefender -NoPrivateTerms
           exit $LASTEXITCODE
       - name: Add it to the release
-        if: needs.release.outputs.publish == 'true'
+        if: needs.release.outputs.publish == 'true' && steps.built.outputs.check == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1215,9 +1279,11 @@ jobs:
     # NebulaCoop: every package is on the draft. installer/sign-release.ps1 signs what the keys here can sign (the release
     # key: each update signature and SHA256SUMS; the app signing key, when the NEBULA_ANDROID_* secrets are set: the Android
     # app) and names what it cannot, for the release PC. NebulaCoop has no fleet tests, so it runs without -Evidence.
+    # Without the Mac app when it was not built (-Later): it is signed when release-mac-later.yml's run adds it, a run that
+    # signs only when it did.
     name: Sign the draft
-    needs: [release, check]
-    if: needs.release.outputs.publish == 'true'
+    needs: [release, check, macos]
+    if: ${{ !cancelled() && needs.release.outputs.publish == 'true' && needs.check.result == 'success' && (needs.release.outputs.only != 'mac' || needs.macos.result == 'success') }}
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -1268,7 +1334,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release.outputs.tag }}
           ANDROID_SIGNING: ${{ steps.keys.outputs.android }}
-        run: .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING -SkipDefender -SkipEvidence
+          PREFIX: ${{ needs.release.outputs.prefix }}
+        run: .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING -SkipDefender -SkipEvidence -Later "$env:PREFIX-macOS.zip"
       - name: Remove the keys
         if: always()
         shell: pwsh
