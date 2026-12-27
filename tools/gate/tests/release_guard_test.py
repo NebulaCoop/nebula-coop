@@ -8,7 +8,8 @@ tools/release_guard.judge with GitHub's answers made up:
 - a commit with no Build result check, or only red, cancelled or unfinished ones, is refused; one green run among red ones is
   enough (a run started again);
 - a failed question to GitHub refuses, naming it.
-And release.yml: its first job runs the guard, and every package job needs that job.
+And release.yml: its release job runs the guard, and every job but it and the Changes job in front of it (which builds
+nothing, only says whether the run builds) needs that job.
 Exit 0 when every case holds.
 """
 import json
@@ -67,13 +68,19 @@ if release_guard is not None:
 text = (TREE / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 jobs = text.split("\njobs:\n", 1)[1]
 names = [l[2:-1] for l in jobs.splitlines() if l.startswith("  ") and not l.startswith("   ") and l.endswith(":")]
-check("tools/release_guard.py" in jobs.split("\n  %s:\n" % names[1])[0] if len(names) > 1 else False,
-      "release.yml's first job runs the guard")
-for name in names[1:]:
+guarded = jobs.split("\n  release:\n", 1)[1] if "\n  release:\n" in jobs else ""
+check("tools/release_guard.py" in guarded.split("\n  %s:\n" % names[names.index("release") + 1])[0] if guarded else False,
+      "release.yml's release job runs the guard")
+check("tools/release_guard.py --repo" not in jobs.split("\n  release:\n", 1)[0] and
+      "needs: changes\n" in guarded and "needs.changes.outputs.build == 'true'" in guarded,
+      "release.yml's only job before the guard is Changes, which the release job waits for")
+for name in names:
+    if name in ("changes", "release"):
+        continue
     body = jobs.split("\n  %s:\n" % name, 1)[1]
     needs = next((l for l in body.splitlines() if l.startswith("    needs:")), "")
     check("release" in needs.replace("[", " ").replace("]", " ").replace(",", " ").split(),
-          "the package job %s needs the guarded first job: %s" % (name, needs.strip()))
+          "the package job %s needs the guarded release job: %s" % (name, needs.strip()))
 
 if failures:
     print("release_guard_test.py: FAILED:\n  " + "\n  ".join(failures))

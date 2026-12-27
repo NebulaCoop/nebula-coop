@@ -17,7 +17,7 @@ name: Release
 # Unlike upstream Nebula's betas, NebulaCoop's keep mod support (NEBULA_MODS stays ON) in every release: co-op's built-in mods
 # (lumalink submodule) and .lumacoop mods need it. tools/gate/tests/release_workflow_test.py runs both rules.
 # A release is built only from a commit main holds whose Build result check (build.yml; NebulaCoop has no check.yml) passed:
-# the first job asks GitHub (tools/release_guard.py) and every package job needs it; a dry run only reports the answer. Each
+# the release job asks GitHub (tools/release_guard.py) and every package job needs it; a dry run only reports the answer. Each
 # package job ends with the start check upstream's check.yml runs, on the package as built (P-023).
 # No package job adds to the release. Each keeps its package as the run's artifact, and the "check" job alone puts it on the
 # release, after tools/release_check.ps1 passed it (private paths and secrets, test switches and test parts, Nintendo file
