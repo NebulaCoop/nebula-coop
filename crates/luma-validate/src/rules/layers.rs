@@ -125,21 +125,20 @@ pub fn cooked_source(lower: &str) -> bool {
         || (lower.ends_with(".json") && lower.contains(".arc/jmp/"))
 }
 
-/// A model source outside any archive (`objectdata/rosalina.glb`) is cooked into an archive of its own
-/// (`objectdata/rosalina.arc/rosalina.bmd`, nebula-import cook::overlay::model_place): the archive it makes, so that it
-/// may be new as an archive the game finds by name is (a mod character's model, CHARACTERS.md). None for any other file.
+/// A model source directly in ObjectData, outside any archive (`objectdata/rosalina.glb`), is cooked into an object
+/// archive of its own (`objectdata/rosalina.arc/rosalina.bmd`, nebula-import cook::overlay::model_place): the archive
+/// it makes, so that it may be new as an object's archive is (a mod character's model, CHARACTERS.md). None for any
+/// other file, a model in another folder included: only ObjectData's archives are found by a character's name.
 fn new_model_archive(lower: &str) -> Option<String> {
-    if lower.contains(".arc/") {
-        return None;
-    }
     let stem = lower.strip_suffix(".glb").or_else(|| lower.strip_suffix(".gltf"))?;
     let stem = stem.strip_suffix(".bdl").or_else(|| stem.strip_suffix(".bmd")).unwrap_or(stem);
-    let name = stem.rsplit('/').next()?;
-    if name.is_empty() || name.contains('.') {
-        // `.anim.`, `.kcl.`, `.canm.` and the like: not a model of its own.
+    let name = stem.strip_prefix("objectdata/")?;
+    if name.is_empty() || name.contains('/') || name.contains('.') {
+        // In a folder or an archive (`rosalina.arc/`), or `.anim.`, `.kcl.`, `.canm.` and the like: not a model of
+        // its own.
         return None;
     }
-    Some(format!("{stem}.arc"))
+    Some(format!("objectdata/{name}.arc"))
 }
 
 /// The game path a file at `layers/<l>/files/<path>` stands at, as kept for L305: lowercase, and a source form with
@@ -347,5 +346,8 @@ mod new_model_tests {
         assert_eq!(new_model_archive("objectdata/walk.anim.glb"), None);
         assert_eq!(new_model_archive("objectdata/floor.kcl.glb"), None);
         assert_eq!(new_model_archive("objectdata/rosalina.png"), None);
+        // Only ObjectData's own models: another folder, or a folder inside ObjectData, is not where a character is found.
+        assert_eq!(new_model_archive("layoutdata/rosalina.glb"), None);
+        assert_eq!(new_model_archive("objectdata/extra/rosalina.glb"), None);
     }
 }
