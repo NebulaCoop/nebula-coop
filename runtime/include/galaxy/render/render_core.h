@@ -1082,6 +1082,7 @@ private:
     EvenRate even_rate_;
     void choose_even_first_rate();
     void arm_first_start(unsigned width, unsigned lines);
+    void arm_asked_measure();
     bool restart_first_start_timing(unsigned height_now);
     void calibrate_first_start(bool scene, double walk_ms);
     // G10.13 (list_still.h): the runs of the same picture, for the pacing record. Render thread.

@@ -785,10 +785,102 @@ void folder_rows() {
     host.folders = false;
     rows = graphics_page(config, host);
     check(!has(rows, "MOVIES FOLDER") && !has(rows, "MOVIES") && !has(rows, "TEXTURE DUMPS FOLDER"), "no folder rows where none opens");
-    row(rows, "PRESET").press(config, 0u);
+    check(row(rows, "PRESET").buttons == std::vector<std::string>{"AUTO", "PERFORMANCE"}, "PRESET: AUTO, then PERFORMANCE");
+    row(rows, "PRESET").press(config, 1u);
     check(config.chosen.upscaler == UpscalerChoice::Off && config.internal_height == 480u && config.chosen.look == Look::Original &&
               config.bloom == 0u,
           "PERFORMANCE");
+}
+
+// PRESET's AUTO: the level a device's facts give, what each level sets, and the row's help while the draft is AUTO's.
+void auto_rows() {
+    constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+    const auto level_of = [](bool unified, std::uint64_t budget, std::uint32_t vendor, unsigned threads) {
+        AutoDevice d;
+        d.unified_memory = unified;
+        d.video_budget = budget;
+        d.vendor_id = vendor;
+        d.cpu_threads = threads;
+        return auto_level(d);
+    };
+    check(level_of(false, 0u, 0x10DEu, 16u) == AutoLevel::Medium, "auto: a budget not told is Medium");
+    check(level_of(false, kGiB, 0x10DEu, 8u) == AutoLevel::Low, "auto: a 1 GB card is Low");
+    check(level_of(false, 2u * kGiB, 0x1002u, 8u) == AutoLevel::Medium, "auto: a 2 GB card is Medium");
+    check(level_of(false, 3584ull * 1024u * 1024u, 0x10DEu, 8u) == AutoLevel::High, "auto: a 4 GB card (3.5 GB budget) is High");
+    check(level_of(false, 7372ull * 1024u * 1024u, 0x10DEu, 12u) == AutoLevel::Ultra, "auto: an 8 GB card is Ultra");
+    check(level_of(false, 11u * kGiB, 0x10DEu, 6u) == AutoLevel::High, "auto: Ultra needs 8 threads");
+    check(level_of(false, 11u * kGiB, 0x10DEu, 2u) == AutoLevel::Medium, "auto: 2 threads keep it at Medium");
+    check(level_of(true, 8u * kGiB, 0x8086u, 8u) == AutoLevel::Low, "auto: integrated graphics are Low");
+    check(level_of(true, 5u * kGiB, 0x106Bu, 8u) == AutoLevel::Medium, "auto: an Apple GPU is Medium");
+    check(level_of(true, 12u * kGiB, 0x106Bu, 10u) == AutoLevel::High, "auto: a large Apple GPU is High");
+
+    AutoDevice device;
+    device.msaa_max_samples = 8u;
+    device.dynamic_resolution_offered = true;
+    RenderConfig config = config_of(UpscalerChoice::Dlss, Look::RayTraced);
+    config.internal_height = 720u;
+    config.dynamic_resolution = true;
+    config.max_fps = 144.0f;
+    auto_graphics(config, AutoLevel::Ultra, device, nvidia_pc());
+    check(config.chosen.look == Look::Enhanced && config.chosen.upscaler == UpscalerChoice::Off && config.upscaler == 0u &&
+              config.internal_height == 0u && config.chosen.render_scale == 100u && !config.dynamic_resolution,
+          "auto Ultra: enhanced, never ray traced, the resolution left to measure");
+    check(config.msaa_samples == 4u && config.aa_mode == 1u && config.smaa_quality == 3u && config.ambient_occlusion &&
+              config.bloom == 100u && config.anisotropic_filtering == 16u,
+          "auto Ultra: MSAA 4, SMAA ultra, occlusion, bloom, 16x filtering");
+    check(config.max_fps == 144.0f, "auto: the frame rate stays the player's");
+    device.msaa_max_samples = 2u;
+    auto_graphics(config, AutoLevel::Ultra, device, nvidia_pc());
+    check(config.msaa_samples == 2u, "auto Ultra: MSAA as many as the target takes, up to 4");
+    Capabilities plain = plain_pc();
+    plain.enhanced = no("NEEDS NEWER GPU FEATURES");
+    auto_graphics(config, AutoLevel::High, device, plain);
+    check(config.chosen.look == Look::Original && config.msaa_samples == 1u && config.ambient_occlusion,
+          "auto High: no enhanced look where it does not run");
+    auto_graphics(config, AutoLevel::Medium, device, plain_pc());
+    check(config.chosen.look == Look::Original && config.aa_mode == 1u && config.smaa_quality == 1u && !config.ambient_occlusion &&
+              config.bloom == 100u,
+          "auto Medium: original, SMAA low, no occlusion");
+    auto_graphics(config, AutoLevel::Low, device, plain_pc());
+    check(config.aa_mode == 0u && config.bloom == 0u && config.internal_height == 0u, "auto Low: no extra passes, resolution to measure");
+
+    // The row: what the host chose is said while the draft is still that; any other change takes it back to the plain help.
+    class AutoHost final : public GraphicsPageHost {
+    public:
+        Host inner;
+        AutoFrom from = AutoFrom::Device;
+        GraphicsPageState query(const RenderConfig& render) const override { return inner.query(render); }
+        void open_folder(GraphicsFolder) const override {}
+        AutoFrom auto_settings(RenderConfig& draft) const override {
+            if (from == AutoFrom::Device) auto_graphics(draft, AutoLevel::High, AutoDevice{}, inner.can);
+            return from;
+        }
+    };
+    AutoHost host;
+    const auto help = [&host](const RenderConfig& now) {
+        auto shown = graphics_page(now, host);
+        return row(shown, "PRESET").help;
+    };
+    config = config_of(UpscalerChoice::Auto);
+    check(help(config).rfind("AUTO CHOOSES SETTINGS FOR THIS DEVICE", 0) == 0, "auto: the row's help");
+    auto rows = graphics_page(config, host);
+    row(rows, "PRESET").press(config, 0u);
+    check(config.chosen.look == Look::Enhanced && host.picked.from == AutoFrom::Device, "auto: the host's settings in the draft");
+    check(help(config).find("THE RESOLUTION IS MEASURED ONCE YOU PLAY") != std::string::npos,
+          "auto: the row says the resolution is measured");
+    rows = graphics_page(config, host);
+    row(rows, "LOOK").change(config, -1);
+    check(help(config).rfind("AUTO CHOOSES", 0) == 0, "auto: another change, the plain help");
+    host.from = AutoFrom::Benchmark;
+    rows = graphics_page(config, host);
+    row(rows, "PRESET").press(config, 0u);
+    check(help(config).rfind("THE SETTINGS THE BENCHMARK RECOMMENDS", 0) == 0, "auto: the benchmark's");
+    host.forget_link();
+    check(host.picked.from == AutoFrom::None, "auto: forgotten with the draft");
+    host.from = AutoFrom::None;
+    rows = graphics_page(config, host);
+    row(rows, "PRESET").press(config, 0u);
+    check(host.picked.from == AutoFrom::None, "auto: a host with no facts chooses nothing");
 }
 }  // namespace
 
@@ -945,6 +1037,7 @@ int main() {
         anti_aliasing_rows();
         frame_rows();
         folder_rows();
+        auto_rows();
         far_scenery_rows();
         std::cout << "graphics page: passed\n";
         return 0;
