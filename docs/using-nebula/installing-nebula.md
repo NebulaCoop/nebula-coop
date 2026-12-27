@@ -31,6 +31,9 @@ Download Nebula from the [latest Nebula release](https://github.com/keepvaibin/n
 | macOS | `Nebula-macOS.zip` | macOS 12 or later on Apple silicon or Intel. |
 | Android | `Nebula-Android.apk` | Android 8 or later, 64-bit ARM, and Vulkan 1.1. Qualcomm Adreno GPUs are verified and supported; ARM Mali GPUs are currently experimental. |
 
+> [!TIP]
+> Install Nebula on an SSD if you can. On a hard drive, loading a stage waits for the drive, which can pause the game for a few seconds, and longer when the drive has gone to sleep. If the game has to stay on a hard drive, turn on **Preload game files** under **Settings** > **Graphics**: after the start, Nebula reads the whole game file (about 4 GB) into memory in the background, so later loads don't wait for the drive. It needs that much free memory and is skipped when there isn't enough.
+
 > [!NOTE]
 > Nebula is not distributed on the Apple App Store. To play on iPhone or iPad, build Nebula on a Mac and sideload it. For instructions, see [Nebula on iPhone and iPad](ios.md).
 

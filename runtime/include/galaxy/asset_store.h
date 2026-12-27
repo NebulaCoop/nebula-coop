@@ -60,6 +60,15 @@ public:
     // them does not wait for the drive. It waits for nothing itself beyond asking the system, and changes no byte any
     // view or read gives. Out of range: nothing.
     void read_ahead(std::uint64_t position, std::size_t size) const;
+    // PRELOAD GAME FILES (RenderConfig::preload_game_files): the whole store, and a mods' store over it, read once from
+    // its start to its end into the system's file cache, `chunk` bytes at a time, so a later read, map or map_private of
+    // any of it does not wait for the drive (a hard drive's seek, or its spin-up after it slept). The bytes go through a
+    // buffer of the caller's thread and are not kept by this process: the system keeps them while it has the memory, and
+    // drops them first when it needs it. Stops between chunks once `stop` is set, and at a read the drive refuses. The
+    // bytes read; a store loaded whole reads none.
+    std::uint64_t warm_file_cache(const std::atomic<bool>& stop, std::size_t chunk = std::size_t{8} << 20u) const;
+    // The store's bytes, a mods' store over it left out.
+    [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
     // How many of the pages under `size` bytes at `position` are not in memory now (a read of them goes to the drive), and
     // how many pages that is in all: Linux and Android (mincore); 0 of 0 elsewhere, and for a store loaded whole. A look
     // only (--diagnostics file-reads, N-1083): it reads nothing.

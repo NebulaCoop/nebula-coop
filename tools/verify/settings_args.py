@@ -33,7 +33,7 @@ RENDER = [
     ("GALAXY_PAPER_WHITE", "paper_white"), ("GALAXY_TEN_BIT_OUTPUT", "ten_bit_output"),
     ("GALAXY_TEXTURE_PACKS", "texture_packs"),
     ("GALAXY_TEXTURE_PACK_PRELOAD", "texture_pack_preload"), ("GALAXY_TEXTURE_DUMP", "texture_dump"),
-    ("GALAXY_TEXTURE_PACK_BUDGET_MB", "texture_pack_budget_mb"), ("GALAXY_WINDOW_WIDTH", "window_width"),
+    ("GALAXY_TEXTURE_PACK_BUDGET_MB", "texture_pack_budget_mb"), ("GALAXY_PRELOAD_GAME_FILES", "preload_game_files"), ("GALAXY_WINDOW_WIDTH", "window_width"),
     ("GALAXY_WINDOW_HEIGHT", "window_height"), ("GALAXY_DISPLAY_MODE", "display_mode"),
     ("GALAXY_MONITOR", "monitor"), ("GALAXY_GPU", "gpu"), ("GALAXY_ASPECT", "aspect"),
     ("GALAXY_RAY_TRACING", "ray_tracing_enabled"), ("GALAXY_RAY_TRACING_QUALITY", "ray_tracing_quality"),

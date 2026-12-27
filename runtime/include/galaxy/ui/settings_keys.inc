@@ -87,6 +87,7 @@ SETTING_CONFIG(Bloom, render.bloom, "bloom", Whole(0u, kMaxBloom, 10u), Graphics
 SETTING_CONFIG(TexturePacks, render.texture_packs, "texture_packs", Bool(), Graphics, TexturePacks, Now, "-yy", "Texture packs", "one choice with texture_pack_preload")
 SETTING_CONFIG(TexturePackPreload, render.texture_pack_preload, "texture_pack_preload", Bool(), Graphics, TexturePacks, Now, "-yy", "Texture packs", "one choice with texture_packs")
 SETTING_CONFIG(TextureDump, render.texture_dump, "texture_dump", Bool(), Graphics, TextureDump, Now, "-yy", "Dump textures", "")
+SETTING_CONFIG(PreloadGameFiles, render.preload_game_files, "preload_game_files", Bool(), Graphics, PreloadGameFiles, Now, "-yy", "Preload game files", "")
 
 // ---- config.ini: read from the file and on no page
 SETTING_CONFIG(TexturePackBudget, render.texture_pack_budget_mb, "texture_pack_budget_mb", Whole(64u, 65536u, 64u), None, None, Now, "---", "-", "")
