@@ -157,7 +157,7 @@ void DirectTransport::send_routed(Remote& remote, Channel channel, std::uint8_t 
 
 bool DirectTransport::lobby_create(const LobbyConfig& config) {
     lobby_leave();
-    if (!socket_.open(config.port)) return false;
+    if (!socket_.open(config.port, true, config.loopback)) return false;
     config_ = config;
     config_.max_members = std::clamp(config.max_members, 1u, 64u);
     host_ = true;
@@ -193,7 +193,7 @@ bool DirectTransport::lobby_join(const JoinConfig& config) {
     };
     add(config.address, config.port);
     for (const Endpoint& alternate : config.alternates) add(alternate.address, alternate.port);
-    if (addresses.empty() || (!prepared && !socket_.open(0u, ipv6))) {
+    if (addresses.empty() || (!prepared && !socket_.open(0u, ipv6, config.loopback))) {
         if (prepared) close_now();
         if (callbacks_.on_error) callbacks_.on_error(NetError::LobbyJoinFailed, kNoPeer);
         return false;

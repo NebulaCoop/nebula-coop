@@ -39,6 +39,7 @@
 #include "galaxy/coop_saves.h"
 #include "galaxy/coop_session.h"
 #include "galaxy/coop_snapshot.h"
+#include "galaxy/benchmark_coop.h"
 #include "galaxy/coop_teleport.h"
 #include "galaxy/coop_world.h"
 #include "galaxy/luma_assets_service.h"
@@ -3511,24 +3512,9 @@ bool coop_player_changed(const NebulaCoopPlayer& now, const NebulaCoopPlayer& se
     return std::memcmp(&same, &sent, sizeof(same)) != 0;
 }
 
-// This player's snapshot to the others in its instance (the game's last report of it): as sm64coopdx's
-// network_update_player, when it changed, at most kSnapshotInterval apart, and otherwise kSnapshotIdleInterval apart.
-void send_coop_snapshot() {
-    const auto now = std::chrono::steady_clock::now();
-    if (now - gCoopSnapshotSent < galaxy::coop::kSnapshotInterval) return;
-    NebulaCoopPlayer local{};
-    {
-        const std::lock_guard<std::mutex> lock(gCoopLock);
-        if (!gCoopLocalValid) return;
-        local = gCoopLocal;
-    }
-    if (now - gCoopSnapshotSent < galaxy::coop::kSnapshotIdleInterval && !coop_player_changed(local, gCoopSnapshotLast)) {
-        return;
-    }
-    gCoopSnapshotSent = now;
-    gCoopSnapshotLast = local;
+// The game's report of this player as a snapshot (its sequence the sender's).
+galaxy::coop::PlayerSnapshot coop_snapshot_of(const NebulaCoopPlayer& local) {
     galaxy::coop::PlayerSnapshot snapshot;
-    snapshot.sequence = ++gCoopSnapshotSequence;
     snapshot.stage = local.stage;
     snapshot.scenario = local.scenario;
     for (std::size_t i = 0; i < 3u; ++i) {
@@ -3555,7 +3541,42 @@ void send_coop_snapshot() {
         snapshot.platform_front[i] = local.platform_front[i];
         snapshot.platform_up[i] = local.platform_up[i];
     }
+    return snapshot;
+}
+
+// This player's snapshot to the others in its instance (the game's last report of it): as sm64coopdx's
+// network_update_player, when it changed, at most kSnapshotInterval apart, and otherwise kSnapshotIdleInterval apart.
+void send_coop_snapshot() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - gCoopSnapshotSent < galaxy::coop::kSnapshotInterval) return;
+    NebulaCoopPlayer local{};
+    {
+        const std::lock_guard<std::mutex> lock(gCoopLock);
+        if (!gCoopLocalValid) return;
+        local = gCoopLocal;
+    }
+    if (now - gCoopSnapshotSent < galaxy::coop::kSnapshotIdleInterval && !coop_player_changed(local, gCoopSnapshotLast)) {
+        return;
+    }
+    gCoopSnapshotSent = now;
+    gCoopSnapshotLast = local;
+    galaxy::coop::PlayerSnapshot snapshot = coop_snapshot_of(local);
+    snapshot.sequence = ++gCoopSnapshotSequence;
     (void)galaxy::coop::send_snapshot(gCoopSession, snapshot);
+}
+
+// The benchmark's players step (galaxy/benchmark_coop.h): while its room is open, the local player as the game last
+// reported it, for the simulated players to run round and the room's host to send them. Each game scene frame.
+void pump_benchmark_room() {
+    const std::shared_ptr<galaxy::bench::PlayersRoom> room = galaxy::bench::players_room();
+    if (!room) return;
+    NebulaCoopPlayer local{};
+    {
+        const std::lock_guard<std::mutex> lock(gCoopLock);
+        if (!gCoopLocalValid) return;
+        local = gCoopLocal;
+    }
+    room->local(coop_snapshot_of(local));
 }
 
 void set_coop_notice(std::string text) {
@@ -4406,7 +4427,8 @@ int32_t svc_benchmark_state(void*, NebulaBenchmarkState* state) {
 #if defined(NEBULA_HOST_RENDERER)
     static_assert(static_cast<uint32_t>(galaxy::bench::Part::Yours) == NEBULA_BENCHMARK_PART_YOURS &&
                       static_cast<uint32_t>(galaxy::bench::Part::Probe) == NEBULA_BENCHMARK_PART_PROBE &&
-                      static_cast<uint32_t>(galaxy::bench::Part::Again) == NEBULA_BENCHMARK_PART_AGAIN,
+                      static_cast<uint32_t>(galaxy::bench::Part::Again) == NEBULA_BENCHMARK_PART_AGAIN &&
+                      static_cast<uint32_t>(galaxy::bench::Part::Players) == NEBULA_BENCHMARK_PART_PLAYERS,
                   "the benchmark's parts are numbered alike");
     galaxy::bench::LiveState live;
     if (state == nullptr || !galaxy::bench::live_state(live)) return 0;
@@ -4571,6 +4593,7 @@ int32_t svc_coop_menu(void*, uint32_t what) {
         return (gCoopSession.is_host() ? gCoopSession.room() : gCoopMenu.room()).save_lives ? 1 : 0;
     case NEBULA_COOP_MENU_LEAVE:
         // Each game scene frame: the room's news, the chat's line, and the room ending under the player.
+        pump_benchmark_room();
         pump_coop_session();
         handle_discord_join(false);
 #if defined(NEBULA_HOST_RENDERER)
@@ -4726,10 +4749,13 @@ void add_coop_cheat_commands() {
 // The player list (Tab or the controller's Share held): the room's players by number, each one's place and round trip.
 uint32_t svc_coop_list(void*, NebulaCoopListPlayer* players, uint32_t capacity, uint32_t* room_size) {
     if (room_size != nullptr) *room_size = 0u;
-    const galaxy::coop::SessionState state = gCoopSession.state();
+    // The benchmark's players step plays in its own room (galaxy/benchmark_coop.h) while it is open.
+    const std::shared_ptr<galaxy::bench::PlayersRoom> bench_room = galaxy::bench::players_room();
+    galaxy::coop::Session& session = bench_room ? bench_room->session() : gCoopSession;
+    const galaxy::coop::SessionState state = session.state();
     if (state != galaxy::coop::SessionState::Hosting && state != galaxy::coop::SessionState::Joined) return 0u;
-    const std::vector<galaxy::coop::SessionPlayer> list = gCoopSession.players();
-    const galaxy::RuntimeCoopSettings room = gCoopSession.room();
+    const std::vector<galaxy::coop::SessionPlayer> list = session.players();
+    const galaxy::RuntimeCoopSettings room = session.room();
     if (room_size != nullptr) *room_size = room.max_players;
     const std::size_t count = std::min<std::size_t>(list.size(), players != nullptr ? capacity : 0u);
     for (std::size_t i = 0; i < count; ++i) {
@@ -4998,7 +5024,12 @@ int svc_coop_popup_take(void*, NebulaCoopPopup* popup) {
 // The other players in this player's instance, for their copies: as they were kSnapshotDelay ago, by number. Who
 // left the room is forgotten.
 uint32_t svc_coop_remote(void*, NebulaCoopRemotePlayer* players, uint32_t capacity) {
-    const galaxy::coop::SessionState state = gCoopSession.state();
+    // The benchmark's players step plays in its own room (galaxy/benchmark_coop.h) while it is open: its players'
+    // copies, and no pop-ups.
+    const std::shared_ptr<galaxy::bench::PlayersRoom> bench_room = galaxy::bench::players_room();
+    galaxy::coop::Session& session = bench_room ? bench_room->session() : gCoopSession;
+    galaxy::coop::RemotePlayers& others = bench_room ? bench_room->remote() : gCoopRemote;
+    const galaxy::coop::SessionState state = session.state();
     if (state != galaxy::coop::SessionState::Hosting && state != galaxy::coop::SessionState::Joined) return 0u;
     std::string stage;
     int scenario = 0;
@@ -5008,15 +5039,16 @@ uint32_t svc_coop_remote(void*, NebulaCoopRemotePlayer* players, uint32_t capaci
         stage = gCoopLocal.stage;
         scenario = gCoopLocal.scenario;
     }
-    const std::vector<galaxy::coop::SessionPlayer> room = gCoopSession.players();
-    std::vector<galaxy::coop::RemotePlayer> remote = gCoopRemote.sample(stage, scenario);
+    const std::vector<galaxy::coop::SessionPlayer> room = session.players();
+    std::vector<galaxy::coop::RemotePlayer> remote = others.sample(stage, scenario);
     std::erase_if(remote, [&](const galaxy::coop::RemotePlayer& player) {
         const bool here = std::any_of(room.begin(), room.end(), [&](const galaxy::coop::SessionPlayer& in) {
             return in.id == player.id && !in.local;
         });
-        if (!here) gCoopRemote.remove(player.id);
+        if (!here) others.remove(player.id);
         return !here;
     });
+    if (bench_room) bench_room->shown(static_cast<unsigned>(std::min<std::size_t>(remote.size(), players != nullptr ? capacity : 0u)));
     // Who died here since the last frame, for the pop-ups.
     std::vector<galaxy::coop::InstancePlayer> instance;
     instance.reserve(remote.size());
@@ -5024,7 +5056,7 @@ uint32_t svc_coop_remote(void*, NebulaCoopRemotePlayer* players, uint32_t capaci
         instance.push_back({player.id, player.name, player.character,
                             (player.snapshot.flags & NEBULA_COOP_PLAYER_DEAD) != 0u});
     }
-    gCoopPopups.update_instance(instance, galaxy::coop::chat_clock_ms());
+    if (!bench_room) gCoopPopups.update_instance(instance, galaxy::coop::chat_clock_ms());
     const std::size_t count = std::min<std::size_t>(remote.size(), players != nullptr ? capacity : 0u);
     for (std::size_t i = 0; i < count; ++i) {
         const galaxy::coop::RemotePlayer& from = remote[i];
@@ -5078,7 +5110,7 @@ uint32_t svc_coop_remote(void*, NebulaCoopRemotePlayer* players, uint32_t capaci
         for (std::size_t j = 0; j < 3u; ++j) to.attack_offset[j] = from.latest_offset[j];
         const auto them = std::find_if(room.begin(), room.end(),
                                        [&](const galaxy::coop::SessionPlayer& in) { return in.id == from.id; });
-        const bool both_joiners = !gCoopSession.is_host() && them != room.end() && !them->host;
+        const bool both_joiners = !session.is_host() && them != room.end() && !them->host;
         const unsigned round_trip = them != room.end() ? them->ping_ms * (both_joiners ? 2u : 1u) : 0u;
         to.rewind_ms = round_trip + static_cast<unsigned>(galaxy::coop::kSnapshotDelay.count());
     }
@@ -5089,9 +5121,11 @@ uint32_t svc_coop_remote(void*, NebulaCoopRemotePlayer* players, uint32_t capaci
 void svc_coop_rules(void*, NebulaCoopRules* rules) {
     if (rules == nullptr) return;
     *rules = {};
-    const galaxy::coop::SessionState state = gCoopSession.state();
+    const std::shared_ptr<galaxy::bench::PlayersRoom> bench_room = galaxy::bench::players_room();
+    galaxy::coop::Session& session = bench_room ? bench_room->session() : gCoopSession;
+    const galaxy::coop::SessionState state = session.state();
     if (state != galaxy::coop::SessionState::Hosting && state != galaxy::coop::SessionState::Joined) return;
-    const galaxy::RuntimeCoopSettings room = gCoopSession.room();
+    const galaxy::RuntimeCoopSettings room = session.room();
     static_assert(static_cast<unsigned>(galaxy::CoopPlayerInteraction::Solid) == NEBULA_COOP_INTERACTION_SOLID &&
                   static_cast<unsigned>(galaxy::CoopPlayerInteraction::FriendlyFire) == NEBULA_COOP_INTERACTION_FRIENDLY_FIRE &&
                   static_cast<unsigned>(galaxy::CoopPvpMode::Revamped) == NEBULA_COOP_PVP_REVAMPED);
@@ -7336,6 +7370,16 @@ void start_achievement_hook() {
 // menu opens on its result. It measures the built-in stages as the player plays them, and nothing else: no probe, and no
 // benchmark.tsv that may lie beside the pak.
 std::filesystem::path gPakFolder;
+
+// The benchmark's online parts (galaxy/benchmark_coop.h): the players step's room of simulated players, unless the
+// player is in a room of their own (it then measures alone), and the connection check of the servers rooms use.
+galaxy::bench::CoopHooks benchmark_coop_hooks() {
+    galaxy::bench::set_check_servers(coop_nebulanet_server(), galaxy::net::stun::kDefaultServer,
+                                     galaxy::net::stun::kDefaultPort);
+    galaxy::bench::allow_players_room(!gCoopSession.active());
+    return galaxy::bench::coop_hooks();
+}
+
 bool start_benchmark_here() {
     // A mod's live pause holds: the benchmark would measure a game the mod keeps playing (luma_system.h set_live_pause).
     if (galaxy::live_pause::active()) {
@@ -7349,6 +7393,7 @@ bool start_benchmark_here() {
     options.probes = false;
     options.stage_file = false;
     options.mods_loaded = !galaxy::mods::session_mods().active.empty();
+    options.coop = benchmark_coop_hooks();
     options.ended = [](const std::filesystem::path& result) {
         log_line("host:", "the benchmark ended: its results open at the title");
         {
@@ -10228,6 +10273,7 @@ int main(int argc, char** argv) {
         options.pak_folder = pak.parent_path();
         options.stage_file = true;
         options.out_file = benchmark_out;
+        options.coop = benchmark_coop_hooks();
         (void)galaxy::bench::start(options);
     }
     gPakFolder = pak.parent_path();

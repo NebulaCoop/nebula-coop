@@ -5,6 +5,7 @@
 // What a benchmark run measures, step by step (benchmark.cpp runs it): the stage list, read from the built-in one or a
 // benchmark.tsv, and the steps made of it. Kept apart from the run so it is tested on its own (benchmark_tests.cpp).
 
+#include "galaxy/benchmark_coop.h"
 #include "galaxy/render/galaxy_select.h"
 
 #include <cstdint>
@@ -21,7 +22,11 @@ namespace galaxy::bench {
 // more at the end for the heat check. In this order: the Comet Observatory whole (the hub), Gusty Garden (open
 // planets), Beach Bowl (water), Dusty Dune (sand and particles), Buoy Base (water, far view), Freezeflame (ice and
 // lava), Battlerock (the most objects; the probe's), Honeyhive (foliage) last. The probe's row is measured only by a run
-// that asks for the probe (plan_steps).
+// that asks for the probe (plan_steps). Then Gusty Garden once more with a full room of other players running round the
+// player (benchmark_coop.h): the same stage alone and with them.
+//
+// A players row (online co-op's) may give its players after its seconds: "CosmosGardenGalaxy 1 players 13 7" measures
+// with 7 others (1 to kMostBots); without the number, kPlayersBots.
 inline constexpr const char* kBuiltInStages =
     "AstroGalaxy\t1\tgrand6\t13\n"
     "CosmosGardenGalaxy\t1\tstage\t13\n"
@@ -31,7 +36,8 @@ inline constexpr const char* kBuiltInStages =
     "IceVolcanoGalaxy\t1\tstage\t13\n"
     "BattleShipGalaxy\t1\tstage\t13\n"
     "HoneyBeeKingdomGalaxy\t1\tstage\t12\n"
-    "BattleShipGalaxy\t1\tprobe\t3\n";
+    "BattleShipGalaxy\t1\tprobe\t3\n"
+    "CosmosGardenGalaxy\t1\tplayers\t13\n";
 // The stages of the built-in list, each measured once at the player's settings.
 inline constexpr unsigned kBuiltInStageCount = 8u;
 
@@ -40,17 +46,19 @@ struct Stage {
     std::uint32_t scenario = 1u;
     bool grand = false;
     std::uint32_t seconds = 15u;  // each window's measured time
+    unsigned bots = 0u;           // a players row's other players (benchmark_coop.h); 0 for any other row
 };
 
 [[nodiscard]] inline bool same_scene(const Stage& a, const Stage& b) {
     return a.id == b.id && a.scenario == b.scenario && a.grand == b.grand;
 }
 
-// What a list names: the stages in order; the probe's stage (`probe`, empty where the list has no probe row); whether
-// the first stage is measured again at the end.
+// What a list names: the stages in order; the probe's stage (`probe`, empty where the list has no probe row); the
+// stages measured with other players (`players`, in order); whether the first stage is measured again at the end.
 struct StageList {
     std::vector<Stage> stages;
     Stage probe;
+    std::vector<Stage> players;
     bool again = false;
     [[nodiscard]] bool has_probe() const noexcept { return !probe.id.empty(); }
     // At least one stage to measure: anything less is no list.
@@ -80,6 +88,16 @@ struct StageList {
         }
         if (kind == "probe") {
             list.probe = s;
+        } else if (kind == "players") {
+            unsigned bots = kPlayersBots;
+            if (std::string more; row >> more) {
+                // A number of players, or the row is not written as one is.
+                std::istringstream number(more);
+                if (!(number >> bots) || !number.eof() || bots < 1u || bots > kMostBots) continue;
+                if (std::string rest; row >> rest) continue;
+            }
+            s.bots = bots;
+            list.players.push_back(s);
         } else if (kind == "again") {
             list.again = true;
         } else if (kind == "stage" || kind == "grand6") {
@@ -111,8 +129,9 @@ struct ChosenList {
     return chosen;
 }
 
-// A step: a stage at the player's settings, one probe configuration, or the first stage again for the heat check.
-enum class Kind { Scene, Probe, Thermal };
+// A step: a stage at the player's settings, one probe configuration, the first stage again for the heat check, or a
+// stage at the player's settings with other players on it (benchmark_coop.h).
+enum class Kind { Scene, Probe, Thermal, Players };
 // A probe configuration: the optional passes off at a height, or one pass on alone.
 enum class ProbeCase : unsigned { Small, Large, Ao, Msaa, Smaa, Bloom, Enhanced, Count };
 
@@ -123,8 +142,9 @@ struct Item {
 };
 
 // The steps: each stage at the player's settings in the list's order; with `probes` and a probe row, the probe right after
-// the first measuring of the stage it measures on (no travel: only the settings change), else after the last; the first
-// stage again at the end where the list asks for it. A stage listed twice is measured twice, the probe once.
+// the first measuring of the stage it measures on (no travel: only the settings change), else after the last; the players
+// rows, each travelled to afresh (their room's copies are made as a stage starts); the first stage again at the end where
+// the list asks for it. A stage listed twice is measured twice, the probe once.
 [[nodiscard]] inline std::vector<Item> plan_steps(const StageList& list, bool probes) {
     std::vector<Item> items;
     if (!list.usable()) return items;
@@ -140,6 +160,7 @@ struct Item {
         if (owed && same_scene(s, list.probe)) add_probe();
     }
     if (owed) add_probe();
+    for (const Stage& s : list.players) items.push_back({Kind::Players, s, ProbeCase::Small});
     if (list.again) items.push_back({Kind::Thermal, list.stages.front(), ProbeCase::Small});
     return items;
 }
