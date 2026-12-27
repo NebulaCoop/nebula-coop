@@ -29,7 +29,9 @@ name: Release
 # job takes them (.github/actions/ffx-vk-shaders). Each package is checked to hold it (tools/check_fsr3_package.py).
 # The denoiser jobs build the ray tracing denoiser's plug-in for each system (tools/nrd_plugin) and keep the archives as the run's
 # artifacts. They add nothing to the release: the program takes only the archives runtime/include/galaxy/nrd_packages.h names, by
-# their SHA-256, and a person puts those on the draft by hand. The last of these jobs fails until they are there.
+# their SHA-256, from the release the table names. NebulaCoop's table names upstream's (keepvaibin/nebula) release, so players
+# download upstream's archives and NebulaCoop's releases need none of their own. The last of these jobs fails when the release the
+# table names has no such archive, or another one.
 on:
   push:
     tags: ['v*']
@@ -1160,11 +1162,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # NebulaCoop: the table's addresses name the release players download from (upstream's), which need not be this
+          # repository's, so each archive is looked for on the repository its address names.
           for system in win64 linux64 macos; do
             read -r address _ < <(python3 -X utf8 -I tools/nrd_plugin/pack.py list "$system")
             name=${address##*/}; at=${address%/*}; at=${at##*/}
-            gh release download "$at" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$RUNNER_TEMP/asked" ||
-              { echo "The release $at has no $name. Add the archive nrd_packages.h names to it by hand, then run this job again."; exit 1; }
+            repo=${address#https://github.com/}; repo=${repo%%/releases/download/*}
+            gh release download "$at" --repo "$repo" --pattern "$name" --dir "$RUNNER_TEMP/asked" ||
+              { echo "The release $at of $repo has no $name, which nrd_packages.h names. Players could not download the denoiser."; exit 1; }
           done
           python3 -X utf8 -I tools/nrd_plugin/pack.py check "$RUNNER_TEMP/asked"
 
