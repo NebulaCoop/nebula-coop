@@ -10,7 +10,7 @@ class SoundNameTable;
 class SoundTable;
 
 // What the sound system plays from: the cooked sound archive (tables, effect programs, banks, wave banks) mapped from the
-// store for the process's life, and the music programs of the sequence archive. Its own lookups give the archive's static
+// store for the process's life (the wave groups' bytes read into memory: WaveCopy), and the music programs of the sequence archive. Its own lookups give the archive's static
 // sequences and the music; the effect programs answer for the effect manager.
 class SoundArchive : public SeqSource {
 public:
@@ -32,6 +32,8 @@ public:
     // The groups `groups` names, a bit each, of a wave bank: playable or not.
     // A wave group of a wave bank, by its number, loaded (live) or let go (P-192: once a 32-bit mask of the first 32).
     void setWaveGroup(u32 waveBank, u32 group, bool live);
+    // Game thread, each frame: the wave groups whose bytes have come in from the drive are given to the engine.
+    void updateWaveReads();
 
     SeqSource* getEffectSource() {
         return mEffects.mFile != nullptr ? &mEffects : nullptr;
@@ -57,7 +59,25 @@ private:
         const SeqFile* mFile = nullptr;
     };
 
+    // A wave group's bytes in the game's memory, read once by the host's reader and kept for the process's life. The
+    // mixer reads waves on the audio device's thread: a mapped view's page that is not in memory then (first played, or
+    // dropped by the system while the game sat in the background) made that thread wait for the drive, every sound with
+    // it (18 s on a hard drive after a death, Dec 2026). A group goes to the engine once its read is done.
+    struct WaveCopy {
+        u8* mData;
+        u32 mBytes;
+        s32 mEntry;
+        s32 mStatus;    // the host's read: NEBULA_READ_PENDING, NEBULA_READ_BUSY (asked again), FAILED, or the bytes read
+        bool mWanted;   // live asked and not yet given to the engine
+    };
+    WaveCopy* waveCopy(u32 waveBank, u32 group);
+    void sendWaveGroup(u32 waveBank, u32 group, const u8* pData, u32 bytes, bool live);
+    void sendReadGroup(u32 waveBank, u32 group, const WaveCopy& rCopy, s32 status);
+
     NebulaArena* mArena;
+    WaveCopy** mWaveCopies = nullptr;  // by wave bank, then group
+    u32 mWaveReadsWaiting = 0;
+    u64 mWaveReadsBegan = 0;
     AssetFolder* mSeqArchive = nullptr;
     const SoundArchiveFile* mFile = nullptr;
     const SoundStatic* mStatics = nullptr;
