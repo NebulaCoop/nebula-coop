@@ -137,7 +137,7 @@ void NebulaNametags::init(const TableIter& rIter) {
     }
 
     const Kits kits = {&p->mText, &p->mWindow, nullptr};
-    p->mRoot = makeGroup(pRoot, "NbTags");
+    p->mRoot = makeScreenRoot(pRoot, "NbTags");
     if (p->mRoot == nullptr) {
         return;
     }

@@ -185,7 +185,7 @@ void NebulaSelectPlayers::init(const TableIter& rIter) {
     }
 
     const Kits kits = {&p->mText, &p->mWindow, nullptr};
-    p->mRoot = makeGroup(pRoot, "NbSel");
+    p->mRoot = makeScreenRoot(pRoot, "NbSel");
     if (p->mRoot == nullptr) {
         return;
     }
