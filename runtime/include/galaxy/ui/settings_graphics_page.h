@@ -62,6 +62,56 @@ struct GraphicsPageState {
 
 enum class GraphicsFolder { TextureDumps, Movies };
 
+// ---- PRESET's AUTO: settings for this device, as changes to apply. The newest benchmark result's recommendation where it
+// is this GPU's and renderer's (it measured them); otherwise a level from what the device says of itself, with the
+// resolution left to be measured in the next 3D scene, as a first start measures it (render/first_start.h).
+
+// What the device says of itself.
+struct AutoDevice {
+    bool unified_memory = false;       // the GPU shares the system's memory (render::device_unified_memory)
+    std::uint64_t video_budget = 0u;   // bytes the system gives the game on the GPU (0: not told)
+    std::uint32_t vendor_id = 0u;      // PCI vendor (0x106B Apple)
+    unsigned cpu_threads = 0u;         // hardware threads (0: not told)
+    unsigned msaa_max_samples = 1u;    // the most samples the scene target takes
+    bool dynamic_resolution_offered = false;
+};
+enum class AutoLevel : std::uint8_t { Low, Medium, High, Ultra };
+inline constexpr const char* kAutoLevelNames[] = {"low", "medium", "high", "ultra"};
+
+// The level a device's own facts put it at. Video memory stands for the GPU's class: a dedicated card's budget (what the
+// system gives one game, a little under the card's memory), and on shared memory only Apple's GPUs above the lowest. Fewer
+// than 4 hardware threads keep it at Medium at most.
+[[nodiscard]] constexpr AutoLevel auto_level(const AutoDevice& d) noexcept {
+    constexpr std::uint64_t kMiB = 1024ull * 1024ull;
+    AutoLevel level = AutoLevel::Medium;  // a budget not told: the middle
+    if (d.unified_memory) {
+        constexpr std::uint32_t kApple = 0x106Bu;
+        level = d.vendor_id != kApple ? AutoLevel::Low
+                : d.video_budget >= 10240u * kMiB && d.cpu_threads >= 8u ? AutoLevel::High
+                                                                         : AutoLevel::Medium;
+    } else if (d.video_budget != 0u) {
+        level = d.video_budget >= 7168u * kMiB   ? AutoLevel::Ultra   // 8 GB cards and up
+                : d.video_budget >= 3328u * kMiB ? AutoLevel::High    // 4 to 6 GB
+                : d.video_budget >= 1536u * kMiB ? AutoLevel::Medium  // 2 to 3 GB
+                                                 : AutoLevel::Low;
+        if (level == AutoLevel::Ultra && d.cpu_threads != 0u && d.cpu_threads < 8u) level = AutoLevel::High;
+    }
+    if (d.cpu_threads != 0u && d.cpu_threads < 4u && level > AutoLevel::Medium) level = AutoLevel::Medium;
+    return level;
+}
+
+// The level's settings over `draft`: the look (never ray traced: the player's to choose), anti-aliasing, occlusion, bloom and
+// filtering; no upscaler, frame generation or dynamic resolution, and the resolution unchosen (the output's lines, scale
+// 100) so that it can be measured. Display, frame rate, HDR and everything else stay the player's.
+void auto_graphics(render::RenderConfig& draft, AutoLevel level, const AutoDevice& device, const Capabilities& can);
+
+// Where AUTO's last choice came from, kept while the menu is open (GraphicsPageHost::picked) so that the row says it.
+enum class AutoFrom : std::uint8_t { None, Benchmark, Device };
+struct AutoPicked {
+    AutoFrom from = AutoFrom::None;
+    render::RenderConfig result{};  // the draft as AUTO left it
+};
+
 // The host outlives the rows and supplies device facts and desktop actions.
 class GraphicsPageHost {
 public:
@@ -71,7 +121,17 @@ public:
     // The change one row last made to another row's choice (graphics_rules.h GraphicsLink): said by the rows while it
     // holds, undone by a step past it. The menu forgets it whenever its draft starts over (opened, Cancel, Apply).
     mutable GraphicsLink link{};
-    void forget_link() const noexcept { link = {}; }
+    // PRESET's AUTO: `draft` set for this device, and where from (None: nothing changed). A host with no device facts sets
+    // nothing. Kept in `picked` until the draft starts over, as `link` is.
+    virtual AutoFrom auto_settings(render::RenderConfig& draft) const {
+        (void)draft;
+        return AutoFrom::None;
+    }
+    mutable AutoPicked picked{};
+    void forget_link() const noexcept {
+        link = {};
+        picked = {};
+    }
 };
 
 std::vector<SettingsRow> graphics_page(const RenderConfig& render, const GraphicsPageHost& host);
