@@ -964,6 +964,14 @@ public:
         return state;
     }
     void open_folder(GraphicsFolder) const override {}
+    // PRESET's AUTO at its highest: every field it sets is a setting a row shows and Apply takes.
+    AutoFrom auto_settings(render::RenderConfig& draft) const override {
+        AutoDevice device;
+        device.msaa_max_samples = 8u;
+        device.dynamic_resolution_offered = true;
+        auto_graphics(draft, AutoLevel::Ultra, device, everything());
+        return AutoFrom::Device;
+    }
 };
 class General final : public GeneralPageHost {
 public:
