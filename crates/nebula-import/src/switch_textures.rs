@@ -13,7 +13,7 @@
 //! <data> is the romfs folder's `data` folder. The index: "HIDX", a little-endian u32 entry count, then 17-byte entries:
 //! u64 key, u8 level (0 the full picture, 1 its half-size level, ...), u32 offset and u32 size in the archive's pictures,
 //! all little-endian. The archive: "HARC", u32 entry count (the index's), u32 length of the pictures, then the pictures;
-//! offsets count from byte 12. The 2025 release holds 1,974 textures' pictures (461 in its sets, 1,511 ondemand).
+//! offsets count from byte 12. The 2025 release holds 1,974 textures' pictures (463 in its sets, 1,511 ondemand).
 //!
 //! How the key is made from a Wii texture is not known yet (it is no plain XXH64, XXH3, MD5 or SHA-1 of the texture's
 //! bytes), so this module only reads what the folder holds; matching the pictures to the game's textures and writing
