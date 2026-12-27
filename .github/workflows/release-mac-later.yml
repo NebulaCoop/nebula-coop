@@ -1,0 +1,42 @@
+name: Mac app later
+
+# A release does not wait for its Mac app (release.yml): when no GitHub Mac runner was free, the release is signed and can be
+# published without it. Every hour, and when a tag's Release run ends, tools/release_mac_later.py looks for a release of the
+# last 7 days that has the Windows Setup and no Mac app, and runs release.yml again for that tag with mac_only (it builds,
+# checks, adds and signs only the Mac app). It waits while a Release run is going, and does not ask again by itself after a
+# Mac build that ran and failed. Run by hand, it looks at once.
+on:
+  schedule:
+    - cron: '41 * * * *'
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  # Drafts are listed only to a token that may write the repository's contents; nothing here writes them.
+  contents: write
+  # Reading the Release runs and their jobs, and starting release.yml.
+  actions: write
+
+concurrency:
+  group: release-mac-later
+  cancel-in-progress: false
+
+jobs:
+  later:
+    name: The Mac app a release waits for
+    # After a tag's own run; a run for the Mac app alone that got no runner is asked for again by the next hour's.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          sparse-checkout: tools/release_mac_later.py
+          sparse-checkout-cone-mode: false
+      - name: Ask for it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN: ${{ github.event.repository.default_branch || 'main' }}
+        run: python3 -X utf8 -I tools/release_mac_later.py --repo "$GITHUB_REPOSITORY" --dispatch "$MAIN"
