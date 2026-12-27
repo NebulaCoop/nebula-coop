@@ -13,6 +13,9 @@
 //!       Cooks a content folder packed before cooking (an update's migration, D-07), with the same output lines.
 //!   nebula-import movie <AV1 WebM or IVF> [<WAV, FLAC or Ogg Vorbis>] <name>.nmov
 //!       A replacement movie for the movies folder, played on every system in place of the game's movie <name>.
+//!   nebula-import switch-textures <extracted romfs folder>
+//!       One JSON line (SwitchTextures::to_json): the HD pictures the Switch release's romfs folder holds. Never opens an
+//!       NSP, XCI or NCA.
 //!   nebula-import luma-target <luma folder> <Nebula version> [--no-dev-mode]
 //!       Writes target.json and capabilities.json into a package's luma folder (its self-description, services list
 //!       and SDK already there), as LumaLink reads them to match this Nebula (CONTRACT-M1-M2 2).
@@ -56,6 +59,7 @@ Usage: nebula-import COMMAND
   cook FOLDER --output FOLDER             cooks a game.pak's files for Nebula
   overlay PLAN --output FILE              cooks the mods a start's plan lists
   movie VIDEO [SOUND] NAME.nmov           an AV1 WebM or IVF video (and its sound) as a Nebula movie
+  switch-textures ROMFS-FOLDER            lists the HD pictures of the Switch release's extracted romfs (JSON)
   luma-target LUMA-FOLDER VERSION [--no-dev-mode]
                                           writes target.json and capabilities.json for LumaLink in LUMA-FOLDER
   --help                                  prints this
@@ -133,6 +137,11 @@ fn run(arguments: &[OsString]) -> Result<ExitCode> {
         [command, input] if command == "collision-proof" => {
             let (models, leaves) = cook::kcl::prove_disc(Path::new(input))?;
             println!("collision models proved: {models}, octree leaves agreeing: {leaves}");
+            Ok(ExitCode::SUCCESS)
+        }
+        [command, input] if command == "switch-textures" => {
+            let found = nebula_import::switch_textures::SwitchTextures::open(Path::new(input))?;
+            println!("{}", found.to_json());
             Ok(ExitCode::SUCCESS)
         }
         [command, luma, version] if command == "luma-target" => luma_target(luma, version, true),

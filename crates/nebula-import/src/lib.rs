@@ -25,6 +25,7 @@ mod jni;
 pub mod patch_c;
 pub mod post_c;
 pub mod store_view;
+pub mod switch_textures;
 pub mod validate_c;
 #[cfg(all(windows, target_env = "msvc"))]
 pub mod windows7;
