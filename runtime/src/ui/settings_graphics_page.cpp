@@ -599,6 +599,13 @@ std::vector<SettingsRow> graphics_page(const RenderConfig& render, const Graphic
         rows.back().slider_steps = static_cast<std::uint16_t>(kMaxBloom / 10u);
         rows.back().slider_at = static_cast<std::uint16_t>(value / 10u);
     }
+    // The game file read into memory once after the start (RenderConfig::preload_game_files): no load then waits for the
+    // drive. Turned on, it starts at once; turned off, what was read stays until the system wants the memory.
+    rows.push_back({"LOADING", {}, nullptr, {}, true});
+    rows.push_back({"PRELOAD GAME FILES", render.preload_game_files ? "ON" : "OFF",
+                    [](RenderConfig& draft, int) { draft.preload_game_files = !draft.preload_game_files; },
+                    "READS THE WHOLE GAME INTO MEMORY IN THE BACKGROUND AFTER THE START, SO LOADING A STAGE NEVER WAITS FOR THE "
+                    "DRIVE. FOR A GAME ON A HARD DRIVE. NEEDS AS MUCH FREE MEMORY AS THE GAME FILE'S SIZE"});
     // Texture packs (the enabled mods') apply with the settings above; the folders of dumped textures and movies.
     rows.push_back({"TEXTURE PACKS", {}, nullptr, {}, true});
     rows.push_back({"TEXTURE PACKS", !render.texture_packs ? "OFF" : render.texture_pack_preload ? "PRELOAD" : "ON",

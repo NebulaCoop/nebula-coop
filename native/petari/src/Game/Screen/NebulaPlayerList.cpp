@@ -366,7 +366,7 @@ void NebulaPlayerList::init(const TableIter& rIter) {
     }
 
     const Kits kits = listKits(p);
-    p->mRoot = makeGroup(pRoot, "NbPlList");
+    p->mRoot = makeScreenRoot(pRoot, "NbPlList");
     if (p->mRoot == nullptr) {
         return;
     }

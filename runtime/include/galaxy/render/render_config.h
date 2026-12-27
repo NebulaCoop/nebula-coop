@@ -311,6 +311,10 @@ struct RenderConfig {
     bool     texture_pack_preload = false;
     bool     texture_dump        = false;
     unsigned texture_pack_budget_mb = 2048;
+    // PRELOAD GAME FILES: after the start, a background thread reads the whole game file (and the mods' store) once into
+    // the system's file cache (assets::AssetStore::warm_file_cache), so a load never waits for the drive. For a game on a
+    // hard drive; skipped while the system has too little memory free for it.
+    bool     preload_game_files  = false;
 
     // Back-buffer size (the present blit scales the scene target to it): in windowed mode the client size, limited to the
     // monitor's work area.

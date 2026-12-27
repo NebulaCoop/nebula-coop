@@ -788,6 +788,8 @@ bool apply_controls_setting(ControlsConfig& config, std::string_view key_text, s
     } else if (name == "shake_sensitivity" && parse_float_c(value, number)) {
         tuning.shake_sensitivity = static_cast<std::uint8_t>(
             std::clamp(static_cast<int>(std::lround(number)), 1, int{kShakeSensitivitySteps}));
+    } else if (name == "mouse_shake" && parse_bool(value, flag)) {
+        tuning.mouse_shake = flag;
     } else if (name == "motion") {
         const std::string_view text = trim(value);
         for (std::size_t i = 0; i < std::size(kMotionNames); ++i) {
@@ -836,6 +838,7 @@ ControlsConfig sanitize_controls_config(ControlsConfig config) noexcept {
             tuning.gyro_pointer = false;
             tuning.gyro_sensitivity = defaults.gyro_sensitivity;
         }
+        if (static_cast<ControlScheme>(s) != ControlScheme::Keyboard) tuning.mouse_shake = false;
         if (!scheme_has_touch(static_cast<ControlScheme>(s))) {
             tuning.touch_pointer = false;
             tuning.touch_sensitivity = defaults.touch_sensitivity;
@@ -867,6 +870,10 @@ std::string format_controls_settings(const ControlsConfig& config) {
         }
         text += "tune." + prefix + "pointer_speed=" + format_float_c(tuning.pointer_speed) + "\n";
         text += "tune." + prefix + "invert_pointer_y=" + (tuning.invert_pointer_y ? "1" : "0") + "\n";
+        if (scheme == ControlScheme::Keyboard) {
+            text += "tune." + prefix + "mouse_shake=" + (tuning.mouse_shake ? "1" : "0") + "\n";
+            text += "tune." + prefix + "shake_sensitivity=" + std::to_string(tuning.shake_sensitivity) + "\n";
+        }
         if (scheme_has_motion(scheme)) {
             text += "tune." + prefix + "motion=" +
                     kMotionNames[static_cast<std::size_t>(tuning.motion_shake) % 3u] + "\n";

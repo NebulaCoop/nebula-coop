@@ -1150,6 +1150,70 @@ void name_thread(const wchar_t* name) {
 #endif
 }
 
+#if defined(NEBULA_HOST_RENDERER)
+// PRELOAD GAME FILES (RenderConfig::preload_game_files): the game file read once into the system's file cache on a thread
+// of its own, so a stage's load never waits for the drive. On a hard drive a mission's load read dozens of small files
+// off it one by one (the surfaces' finished pictures, rt_pictures.h, on the game thread), each a seek or, after the drive
+// slept, its spin-up: freezes of seconds, once 18 s (the watchdog's hang report). Started by the host's loop once the
+// setting is on (follow_preload_setting), once a run; turning it off later keeps what was read.
+std::atomic<bool> gPreloadStarted{false};
+std::atomic<bool> gPreloadStop{false};  // never set: what warm_file_cache stops on; the preload runs to its end
+
+// The memory the system has for the preload: Windows' available physical memory (its standby file cache counted); free
+// pages on Linux; elsewhere the whole memory, as no cheap call gives what is free.
+std::uint64_t preload_memory_bytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? status.ullAvailPhys : 0u;
+#else
+#if defined(__linux__)
+    const long pages = sysconf(_SC_AVPHYS_PAGES);
+#else
+    const long pages = sysconf(_SC_PHYS_PAGES);
+#endif
+    const long page = sysconf(_SC_PAGESIZE);
+    return pages > 0 && page > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page) : 0u;
+#endif
+}
+
+void follow_preload_setting() {
+    if (gPreloadStarted.load(std::memory_order_relaxed) || !galaxy::render::get_render_config().preload_game_files) {
+        return;
+    }
+    gPreloadStarted.store(true, std::memory_order_relaxed);
+    // Room for the file and 1 GB beside it: the system's cache would drop the file's first pages to keep its last, and
+    // other programs would lose theirs, for no load the faster.
+    const std::uint64_t file = gPak.store.size();
+    const std::uint64_t memory = preload_memory_bytes();
+    constexpr std::uint64_t kBeside = std::uint64_t{1} << 30u;
+    if (memory < file + kBeside) {
+        char text[200];
+        std::snprintf(text, sizeof(text), "not started: the game file is %llu MB and %llu MB of memory are free (it needs %llu MB)",
+                      static_cast<unsigned long long>(file >> 20u), static_cast<unsigned long long>(memory >> 20u),
+                      static_cast<unsigned long long>((file + kBeside) >> 20u));
+        log_line("preload:", text);
+        return;
+    }
+    // Never joined: the process ends without its threads' ends, and a start-again's hand-over stops every thread before
+    // the store lets go of its files.
+    std::thread([] {
+        name_thread(L"Nebula Preload");
+#if defined(_WIN32)
+        // The lowest CPU and drive priority: the game's own reads go first, and the preload takes the drive between them.
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+#endif
+        const auto began = std::chrono::steady_clock::now();
+        const std::uint64_t read = gPak.store.warm_file_cache(gPreloadStop);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+        char text[160];
+        std::snprintf(text, sizeof(text), "%llu MB of the game files read into memory in %lld ms",
+                      static_cast<unsigned long long>(read >> 20u), static_cast<long long>(ms));
+        log_line("preload:", text);
+    }).detach();
+}
+#endif
+
 // A worker thread taking jobs in order.
 class Worker {
 public:
@@ -11209,6 +11273,11 @@ int main(int argc, char** argv) {
         // The sound output's opening, fill and under-runs, said here rather than on its thread.
         if (const std::string note = gAudio->take_output_note(); !note.empty()) {
             log_line("host:", ("audio " + note).c_str());
+        }
+        // PRELOAD GAME FILES: after the first frame, so the start reads what it needs first; the setting is looked at
+        // each second, so turning it on in the menu starts it.
+        if (first_frame) {
+            follow_preload_setting();
         }
 #endif
         if (frames != reported) {

@@ -26,7 +26,8 @@ python -X utf8 -I tools/gate/tests/release_workflow_test.py
   (.github/actions/rt-spirv), the Mac job waits for it, builds with -R on its artifact and has check_macos_app.py look for every
   one in the program. Each link of that is taken away in turn, which must be refused.
 - The denoiser jobs build, test and keep the plug-in's three archives and add nothing to the release. The step that looks at the
-  release's archives is run by bash on planted ones: the table's pass; one that is missing, or has other bytes, is refused.
+  release's archives is run by bash on planted ones: the table's pass; one that is missing, or has other bytes, is refused. It looks on
+  the repository the table's addresses name (upstream's), not this run's.
 Exit 0 when every case holds.
 """
 import os
@@ -601,9 +602,11 @@ with tempfile.TemporaryDirectory(prefix="release-denoiser-") as folder:
         (folder / name).parent.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(data)
     step = step_script("The release's archives")
-    # The stand-in gh takes a file of the planted release v9.8.7: gh release download TAG --repo R --pattern NAME --dir DIR.
-    head = ('python3() { "%s" "$@"; }\ngh() { [ "$1 $2 $3" = "release download v9.8.7" ] && mkdir -p "$9" && cp "release/$7" "$9/"; }\n'
-            % pathlib.Path(sys.executable).as_posix())
+    # The stand-in gh takes a file of the planted release v9.8.7 of the repository the table's addresses name, not this run's
+    # (NebulaCoop's table names upstream's release): gh release download TAG --repo R --pattern NAME --dir DIR.
+    named = pack.ADDRESS.removeprefix("https://github.com/").removesuffix("/releases/download")
+    head = ('python3() { "%s" "$@"; }\ngh() { [ "$1 $2 $3 $4 $5" = "release download v9.8.7 --repo %s" ] && mkdir -p "$9" && cp "release/$7" "$9/"; }\n'
+            % (pathlib.Path(sys.executable).as_posix(), named))
     other = pack.zipped("macos", {"libnebula_nrd.dylib": heads["macos"] + b"another build", "NRD-LICENSE.txt": b"NVIDIA RTX SDKs LICENSE",
                                   "NOTICE-NVIDIA.txt": pack.SENTENCE})
     for what, release, right in (("the table's archives", archives, True), ("no archive for Linux", {**archives, "linux64": None}, False),

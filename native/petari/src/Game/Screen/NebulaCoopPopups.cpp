@@ -162,7 +162,7 @@ void NebulaCoopPopups::init(const TableIter& rIter) {
         it->SetVisible(false);
     }
     const Kits kits = {&p->mText, &p->mWindow, nullptr};
-    p->mRoot = makeGroup(pLayoutRoot, "NpPopups");
+    p->mRoot = makeScreenRoot(pLayoutRoot, "NpPopups");
     if (p->mRoot == nullptr) {
         delete p;
         return;

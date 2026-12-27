@@ -56,6 +56,7 @@ bloom	config	render.bloom	int	0..200/10	100	Graphics	Bloom	now	-	y	y	-	Bloom
 texture_packs	config	render.texture_packs	bool	0|1	1	Graphics	TexturePacks	now	-	y	y	one choice with texture_pack_preload	Texture packs
 texture_pack_preload	config	render.texture_pack_preload	bool	0|1	0	Graphics	TexturePacks	now	-	y	y	one choice with texture_packs	Texture packs
 texture_dump	config	render.texture_dump	bool	0|1	0	Graphics	TextureDump	now	-	y	y	-	Dump textures
+preload_game_files	config	render.preload_game_files	bool	0|1	0	Graphics	PreloadGameFiles	now	-	y	y	-	Preload game files
 texture_pack_budget_mb	config	render.texture_pack_budget_mb	int	64..65536/64	2048	-	-	now	-	-	-	-	-
 texture_lod_bias	config	render.texture_lod_bias	int	0..8	0	-	-	now	-	-	-	read by every renderer (Metal before macOS 26 and iOS 26: by the programs, the settings part only)	-
 wide_scene	config	render.wide_scene	bool	0|1	1	-	-	now	-	-	-	-	-
@@ -138,7 +139,8 @@ tune.*.touch_sensitivity	runtime	touch_sensitivity	float	0.200000003..5/0.100000
 tune.*.pointer_hide_seconds	runtime	pointer_hide_seconds	float	0..30/1	scheme	Controls	PointerHide	now	-	y	y	a controller	Hide idle pointer (s)
 tune.*.pointer_hide_radius	runtime	pointer_hide_radius	float	0..0.5/0.00999999978	scheme	-	-	now	-	-	-	a controller	-
 tune.*.motion	runtime	motion_shake	enum	off|remote|nunchuk	scheme	Controls	MotionShake	now	-	y	y	the pad has motion sensors	Motion
-tune.*.shake_sensitivity	runtime	shake_sensitivity	int	1..5	scheme	Controls	ShakeSensitivity	now	-	y	y	the pad has motion sensors	Shake sensitivity
+tune.*.shake_sensitivity	runtime	shake_sensitivity	int	1..5	scheme	Controls	ShakeSensitivity	now	-	y	y	the pad has motion sensors; the keyboard while mouse_shake is on	Shake sensitivity
+tune.*.mouse_shake	runtime	mouse_shake	bool	0|1	scheme	Controls	MouseShake	now	-	y	y	the keyboard and mouse	Mouse shake
 tune.*.vibration	runtime	vibration	bool	0|1	scheme	Controls	Vibration	now	-	y	y	the pad vibrates	Vibration
 tune.*.rumble	runtime	rumble	int	10..100/10	scheme	Controls	VibrationStrength	now	-	y	y	the pad vibrates	Vibration strength
 bind.*.*	runtime	-	text	-	-	Controls	-	-	-	y	y	one line for each input of each scheme, and for each mod action the player changed	Bound to
