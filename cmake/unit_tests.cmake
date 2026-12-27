@@ -121,6 +121,8 @@ galaxy_test(galaxy_coop_popups_tests SOURCES ${rt}/coop_popups_tests.cpp LIBS ga
 galaxy_test(galaxy_coop_snapshot_tests SOURCES ${rt}/coop_snapshot_tests.cpp LIBS galaxy_net)
 galaxy_test(galaxy_coop_teleport_tests SOURCES ${rt}/coop_teleport_tests.cpp LIBS galaxy_net)
 galaxy_test(galaxy_coop_world_tests SOURCES ${rt}/coop_world_tests.cpp LIBS galaxy_net)
+# The benchmark's players step (a room of simulated players on this machine) and its connection check.
+galaxy_test(galaxy_benchmark_coop_tests SOURCES ${rt}/benchmark_coop_tests.cpp LIBS galaxy_net)
 galaxy_test(galaxy_achievements_tests SOURCES ${rt}/achievements_tests.cpp LIBS galaxy_runtime_settings)
 galaxy_test(galaxy_achievement_hook_tests SOURCES ${rt}/achievement_hook_tests.cpp LIBS galaxy_runtime_settings)
 galaxy_test(galaxy_live_pause_tests SOURCES ${rt}/live_pause_tests.cpp LIBS galaxy_runtime_settings)

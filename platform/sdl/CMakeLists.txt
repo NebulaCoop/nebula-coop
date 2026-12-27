@@ -230,6 +230,7 @@ add_library(galaxy_render_vk STATIC
     ${rt}/coop_commands.cpp
     ${rt}/coop_popups.cpp
     ${rt}/coop_snapshot.cpp
+    ${rt}/benchmark_coop.cpp
     ${rt}/coop_teleport.cpp
     ${rt}/coop_world.cpp
     ${rt}/net/udp.cpp

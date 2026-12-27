@@ -18,6 +18,7 @@ unit/windows	galaxy_audio_limiter_tests
 unit/windows	galaxy_audio_mixer_tests
 unit/windows	galaxy_background_writers_tests
 unit/windows	galaxy_benchmark_compare_tests
+unit/windows	galaxy_benchmark_coop_tests
 unit/windows	galaxy_benchmark_live_tests
 unit/windows	galaxy_benchmark_menu_tests
 unit/windows	galaxy_benchmark_panel_tests
