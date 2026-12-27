@@ -62,6 +62,8 @@ native_test(native_formatted_name_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/forma
 native_test(native_name_index_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/name_index_tests.cpp" "${game_src}/Util/HashUtil.cpp")
 # Luigi's lines: the pages of a talk that name Luigi dropped for a Luigi player (header only).
 native_test(native_luigi_text_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/luigi_text_tests.cpp")
+# The Wii Remote's shake said as a press of the spin's key or button, the words around kept (header only).
+native_test(native_control_text_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/control_text_tests.cpp")
 # The game's arenas, on the host's address services as the host gives them.
 native_test(native_arena_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/arena_tests.cpp" "${CMAKE_CURRENT_LIST_DIR}/arena_test_host.c"
     "${game_src}/System/NebulaArena.cpp")
