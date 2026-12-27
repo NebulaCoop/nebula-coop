@@ -146,7 +146,7 @@ void NebulaCoopChat::init(const TableIter& rIter) {
         it->SetVisible(false);
     }
     const Kits kits = {&p->mText, &p->mWindow, nullptr};
-    p->mRoot = makeGroup(pLayoutRoot, "NcChat");
+    p->mRoot = makeScreenRoot(pLayoutRoot, "NcChat");
     if (p->mRoot == nullptr) {
         delete p;
         return;
