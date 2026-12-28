@@ -610,10 +610,62 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  linux:
-    name: Linux package
-    needs: [release, lumakit, ffx-shaders, rt-spirv]
-    if: ${{ !cancelled() && needs.release.result == 'success' && needs.ffx-shaders.result == 'success' && needs.rt-spirv.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
+  # The Linux package is built on three machines: its game module for x86-64-v2 (linux-baseline) and everything else
+  # (linux-build) at once, from the start of the run, then packed and checked (linux) once the LumaKit check has passed.
+  # One machine built both halves one after the other, after that check: an hour, started some 40 minutes into the run.
+  linux-baseline:
+    name: Linux game module (x86-64-v2)
+    needs: release
+    if: needs.release.outputs.only != 'mac'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
+      - name: Built-in mods
+        run: git submodule update --init --depth 1 lumalink
+      - name: Diagnostics address
+        shell: bash
+        env:
+          NEBULA_DIAG_ENDPOINT: ${{ vars.NEBULA_DIAG_ENDPOINT }}
+          NEBULA_DIAG_PUBLIC_KEY: ${{ vars.NEBULA_DIAG_PUBLIC_KEY }}
+        run: bash tools/diag_endpoint_local.sh
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ninja-build
+      - name: LLVM
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o llvm.tar.xz \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-X64.tar.xz"
+          echo "$LLVM_SHA256_LINUX  llvm.tar.xz" | shasum -a 256 -c -
+          mkdir llvm
+          tar -xJf llvm.tar.xz -C llvm --strip-components=1
+          rm llvm.tar.xz
+          llvm/bin/clang --version
+      - name: Build the game module for x86-64-v2
+        # The game module reads none of the host's dependencies: -d names an empty folder.
+        run: |
+          mkdir -p "$RUNNER_TEMP/deps"
+          sh platform/linux/build_linux.sh -d "$RUNNER_TEMP/deps" -l "$RUNNER_TEMP/llvm" -w "$RUNNER_TEMP/work" -c x86-64-v2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: linux-game-x86-64-v2
+          path: |
+            ${{ runner.temp }}/work/game-x86-64-v2/libsmg_game.so
+            ${{ runner.temp }}/work/game-x86-64-v2/libsmg_game_plain.so
+          retention-days: 1
+          if-no-files-found: error
+
+  linux-build:
+    name: Linux build (x86-64-v3)
+    needs: [release, ffx-shaders, rt-spirv]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.ffx-shaders.result == 'success' && needs.rt-spirv.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -667,7 +719,57 @@ jobs:
           path: ${{ runner.temp }}/rt-header
       - name: Build Nebula
         # NEBULA_REQUIRE_FSR3 and NEBULA_REQUIRE_RT are read by the script and by CMake: without the shader headers, FSR 3's or the tracer's, the build stops.
-        run: sh platform/linux/build_linux.sh -d "$RUNNER_TEMP/deps" -l "$RUNNER_TEMP/llvm" -w "$RUNNER_TEMP/work" -s "$RUNNER_TEMP/ffx-vk-shaders" -r "$RUNNER_TEMP/rt-header"
+        # -c x86-64-v3: all but the x86-64-v2 game module, which the linux-baseline job builds at the same time.
+        run: sh platform/linux/build_linux.sh -d "$RUNNER_TEMP/deps" -l "$RUNNER_TEMP/llvm" -w "$RUNNER_TEMP/work" -s "$RUNNER_TEMP/ffx-vk-shaders" -r "$RUNNER_TEMP/rt-header" -c x86-64-v3
+      # The program folder, as one tar: it keeps the programs' modes and links (libSDL3.so's), and luma/ is thousands of files.
+      - name: The program folder
+        run: tar -C "$RUNNER_TEMP/work" -cf "$RUNNER_TEMP/linux-bin.tar" bin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: linux-bin
+          path: ${{ runner.temp }}/linux-bin.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  linux:
+    name: Linux package
+    needs: [release, lumakit, linux-build, linux-baseline]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.linux-build.result == 'success' && needs.linux-baseline.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      # The system libraries the program's start checks load, as on the machine that built it.
+      - name: SDL's system libraries
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxtst-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libdecor-0-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev libdbus-1-dev libudev-dev libdrm-dev libgbm-dev
+      # The program folder (linux-build) and the x86-64-v2 game module beside it (linux-baseline), as build_linux.sh
+      # lays them out when one machine builds both.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: linux-bin
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: linux-game-x86-64-v2
+          path: ${{ runner.temp }}/x86-64-v2
+      - name: The program folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/work"
+          tar -C "$RUNNER_TEMP/work" -xf "$RUNNER_TEMP/linux-bin.tar"
+          bin="$RUNNER_TEMP/work/bin"
+          [ ! -e "$bin/x86-64-v2" ] || { echo "the x86-64-v3 build's program folder already has an x86-64-v2 folder"; exit 1; }
+          mkdir "$bin/x86-64-v2"
+          cp "$RUNNER_TEMP/x86-64-v2/libsmg_game.so" "$RUNNER_TEMP/x86-64-v2/libsmg_game_plain.so" "$bin/x86-64-v2/"
+          ls -l "$bin" "$bin/x86-64-v2"
       - name: appimagetool and the AppImage runtime (pinned, their SHA-256 checked)
         run: |
           cd "$RUNNER_TEMP"
@@ -987,12 +1089,18 @@ jobs:
 
   # The release app is arm64 only and no runner starts it; its code is the test app's, which check.yml's emulator job
   # starts (--start-check through tools/lumacore/luma_test_android.py).
-  android:
-    name: Android app
-    needs: [release, windows-hosts, lumakit]
-    if: ${{ !cancelled() && needs.release.result == 'success' && needs.windows-hosts.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
+  # The Android app's native libraries, one machine for each ABI at once (build_apk.ps1 -JniOnly), then the app made from
+  # them (android). One machine built the two ABIs one after the other: some 95 minutes.
+  android-native:
+    name: Android libraries (${{ matrix.abi }})
+    needs: [release, windows-hosts]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.windows-hosts.result == 'success' }}
     runs-on: windows-2022
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
     env:
       NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
       NEBULA_REQUIRE_FSR3: 'ON'
@@ -1009,14 +1117,10 @@ jobs:
           NEBULA_DIAG_ENDPOINT: ${{ vars.NEBULA_DIAG_ENDPOINT }}
           NEBULA_DIAG_PUBLIC_KEY: ${{ vars.NEBULA_DIAG_PUBLIC_KEY }}
         run: bash tools/diag_endpoint_local.sh
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6
-        with:
-          distribution: temurin
-          java-version: '17'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: ${{ matrix.abi == 'arm64-v8a' && 'aarch64-linux-android' || 'x86_64-linux-android' }}
       - name: Android NDK
         shell: pwsh
         run: |
@@ -1041,6 +1145,55 @@ jobs:
         with:
           name: windows-hosts-avx2
           path: ${{ runner.temp }}/avx2
+      - name: Build the libraries
+        shell: pwsh
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          $temp = $env:RUNNER_TEMP
+          .\platform\android\build_apk.ps1 -Deps (Join-Path $temp 'deps') -Work (Join-Path $temp 'apk') `
+            -HostTools (Join-Path $temp 'avx2\host-tools') -Abis $env:ABI -JniOnly
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: android-jni-${{ matrix.abi }}
+          path: ${{ runner.temp }}/apk/jni
+          retention-days: 1
+          if-no-files-found: error
+
+  android:
+    name: Android app
+    needs: [release, lumakit, android-native]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.android-native.result == 'success' && (needs.lumakit.result == 'success' || needs.lumakit.result == 'skipped') }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      NEBULA_VERSION_SUFFIX: ${{ needs.release.outputs.suffix }}
+      NEBULA_REQUIRE_FSR3: 'ON'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      # build_apk.ps1 looks for the NDK it builds with, though nothing is compiled here.
+      - name: Android NDK
+        shell: pwsh
+        run: |
+          'y' | & "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" --install "ndk;$env:ANDROID_NDK" | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem "$env:ANDROID_HOME\ndk" | ForEach-Object Name
+      # SDL's Java half and the license texts the app shows.
+      - name: Dependencies
+        shell: bash
+        run: sh tools/fetch_build_deps.sh "$RUNNER_TEMP/deps" android
+      # Each ABI's libraries (android-native), as <ABI>\ folders beside the placement facts.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: android-jni-*
+          path: ${{ runner.temp }}/jni
+          merge-multiple: true
       - name: Build the app
         shell: pwsh
         run: |
@@ -1049,7 +1202,7 @@ jobs:
           New-Item -ItemType Directory -Force $shipped | Out-Null
           Copy-Item installer\lumakit\lumakit.luma $shipped
           .\platform\android\build_apk.ps1 -Deps (Join-Path $temp 'deps') -Work (Join-Path $temp 'apk') `
-            -HostTools (Join-Path $temp 'avx2\host-tools') -ShippedMods $shipped -Unsigned -ReleaseKey ''
+            -HostTools (Join-Path $temp 'avx2\host-tools') -JniFrom (Join-Path $temp 'jni') -ShippedMods $shipped -Unsigned -ReleaseKey ''
       - name: Name it
         shell: bash
         env:
@@ -1452,8 +1605,9 @@ jobs:
   result:
     name: Release result
     if: ${{ !cancelled() }}
-    needs: [changes, release, ffx-shaders, windows-hosts, windows-game, lumakit, windows-setup, rt-spirv, linux, android,
-            denoiser-windows, denoiser, denoiser-check, check-windows, check-linux, check-android, sign, sign-linux, sign-android]
+    needs: [changes, release, ffx-shaders, windows-hosts, windows-game, lumakit, windows-setup, rt-spirv, linux-baseline, linux-build,
+            linux, android-native, android, denoiser-windows, denoiser, denoiser-check, check-windows, check-linux, check-android,
+            sign, sign-linux, sign-android]
     runs-on: ubuntu-24.04
     permissions:
       # Reads this run's jobs.

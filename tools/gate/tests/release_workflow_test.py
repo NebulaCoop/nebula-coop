@@ -22,8 +22,11 @@ python -X utf8 -I tools/gate/tests/release_workflow_test.py
   is to check" step is run by bash for each package and each result of its job: a package that was built is checked; one
   that was not fails, but the Mac app (it comes later, release-mac-later.yml). tools/release_upload.sh adds a file a
   published release does not have (a package that came later) and refuses one it has.
-- The Linux package holds the ray tracer: the rt-spirv job makes its shaders, the Linux job waits, builds with -r and
+- The Linux package holds the ray tracer: the rt-spirv job makes its shaders, the Linux build job waits, builds with -r and
   NEBULA_REQUIRE_RT, and build_linux.sh stops before it builds anything when the tracer's shaders are not there.
+- The Linux package and the Android app are built on several machines at once and packed by the linux and android jobs:
+  linux-build (-c x86-64-v3) and linux-baseline (-c x86-64-v2), android-native for each ABI (-JniOnly) and android
+  (-JniFrom). The packing jobs wait for every half and take each one's artifact; each link taken away must be refused.
 - The Mac app holds the tracer's shaders (release.yml and apple.yml): the rt-spirv job compiles them on Windows
   (.github/actions/rt-spirv), the Mac job waits for it, builds with -R on its artifact and has check_macos_app.py look for every
   one in the program. Each link of that is taken away in turn, which must be refused.
@@ -410,7 +413,8 @@ def linux_tracer_faults(workflow):
         match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(name), workflow, flags=re.S | re.M)
         return match.group(1) if match else ""
 
-    makes, linux, bad = job("rt-spirv"), job("linux"), []
+    # The Linux package's program is built by the linux-build job (the x86-64-v2 game module beside it by linux-baseline).
+    makes, linux, bad = job("rt-spirv"), job("linux-build"), []
     head = linux.partition("\n    steps:\n")[0]
     if not re.search(r'compile_rt_shaders\.py spirv "\$RUNNER_TEMP/dxc/bin/x64/dxc\.exe" "\$RUNNER_TEMP/rt-header/rt_shaders_spirv\.h"', makes):
         bad.append("nothing makes the tracer's shaders for Linux")
@@ -428,9 +432,56 @@ def linux_tracer_faults(workflow):
 
 
 check(not linux_tracer_faults(WORKFLOW), "release.yml: %s" % linux_tracer_faults(WORKFLOW))
+
+
+# The Linux package and the Android app, built in halves at once and packed once every half is there.
+def split_build_faults(workflow):
+    def job(name):
+        match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(name), workflow, flags=re.S | re.M)
+        return match.group(1) if match else ""
+
+    def head(name):
+        return job(name).partition("\n    steps:\n")[0]
+
+    bad = []
+    if not re.search(r'sh platform/linux/build_linux\.sh [^\n]*-c x86-64-v3\n', job("linux-build")):
+        bad.append("the Linux build job does not leave the x86-64-v2 module to another machine")
+    if not re.search(r'sh platform/linux/build_linux\.sh [^\n]*-c x86-64-v2\n', job("linux-baseline")):
+        bad.append("no job builds the x86-64-v2 module")
+    if "if: needs.release.outputs.only != 'mac'" not in head("linux-baseline"):
+        bad.append("a run for the Mac app alone builds the Linux x86-64-v2 module")
+    for needed, artifact in (("linux-build", "linux-bin"), ("linux-baseline", "linux-game-x86-64-v2")):
+        if "name: %s\n" % artifact not in job(needed):
+            bad.append("the %s job keeps no %s" % (needed, artifact))
+        if not re.search(r"needs: \[[^\]]*\b%s\b[^\]]*\]" % needed, head("linux")) or "needs.%s.result == 'success'" % needed not in head("linux"):
+            bad.append("the Linux package does not wait for the %s job" % needed)
+        if not re.search(r"download-artifact@[^\n]*\n\s+with:\n\s+name: %s\n" % artifact, job("linux")):
+            bad.append("the Linux package does not take %s" % artifact)
+    native = job("android-native")
+    if "abi: [arm64-v8a, x86_64]" not in native or not re.search(r"build_apk\.ps1 [^\n]*`\n[^\n]*-Abis \$env:ABI -JniOnly\n", native):
+        bad.append("the Android libraries are not built for each ABI by its own job")
+    if "name: android-jni-${{ matrix.abi }}\n" not in native:
+        bad.append("the Android library jobs keep nothing")
+    if not re.search(r"needs: \[[^\]]*\bandroid-native\b[^\]]*\]", head("android")) or "needs.android-native.result == 'success'" not in head("android"):
+        bad.append("the Android app does not wait for its libraries")
+    if "pattern: android-jni-*\n" not in job("android") or "-JniFrom (Join-Path $temp 'jni')" not in job("android"):
+        bad.append("the Android app is not made from its libraries")
+    return bad
+
+
+check(not split_build_faults(WORKFLOW), "release.yml: %s" % split_build_faults(WORKFLOW))
+for what, taken, given in (
+        ("the Linux build's -c", " -r \"$RUNNER_TEMP/rt-header\" -c x86-64-v3", " -r \"$RUNNER_TEMP/rt-header\""),
+        ("the wait for the x86-64-v2 module", "needs: [release, lumakit, linux-build, linux-baseline]", "needs: [release, lumakit, linux-build]"),
+        ("the x86-64-v2 module's artifact", "name: linux-game-x86-64-v2\n          path: ${{ runner.temp }}/x86-64-v2", "name: other\n          path: x"),
+        ("an ABI's job", "abi: [arm64-v8a, x86_64]", "abi: [arm64-v8a]"),
+        ("the wait for the libraries", "needs: [release, lumakit, android-native]", "needs: [release, lumakit]"),
+        ("-JniFrom", " -JniFrom (Join-Path $temp 'jni')", "")):
+    planted = WORKFLOW.replace(taken, given)
+    check(planted != WORKFLOW and split_build_faults(planted), "planted: %s taken away is refused" % what)
 for what, taken, given in (
         ("the shaders' compile", "compile_rt_shaders.py spirv", "compile_rt_shaders.py query"),
-        ("the wait for them", "needs: [release, lumakit, ffx-shaders, rt-spirv]", "needs: [release, lumakit, ffx-shaders]"),
+        ("the wait for them", "needs: [release, ffx-shaders, rt-spirv]", "needs: [release, ffx-shaders]"),
         ("their artifact", "name: rt-spirv-linux\n          path: ${{ runner.temp }}/rt-header\n", "name: other\n          path: x\n"),
         ("the requirement", "NEBULA_REQUIRE_RT: 'ON'", "NEBULA_REQUIRE_RT: 'OFF'"),
         ("-r", ' -r "$RUNNER_TEMP/rt-header"', "")):

@@ -33,6 +33,10 @@
 #                 [-Unsigned: Nebula-unsigned.apk, a release build with no signature (and no .sig), which
 #                  installer/sign-release.ps1 signs with the release key; the release workflow builds this]
 #                 [-UnitTests: also the launcher's JVM tests (app/src/test), in the same Gradle run]
+#                 [-JniOnly: step 1 alone, for one machine per ABI (release.yml's Android jobs): <Work>\jni\<ABI> holds what the
+#                  app carries for each ABI of -Abis, <Work>\jni\smg_game.luma-placement.json the placement facts; no APK]
+#                 [-JniFrom <folder>: steps 2 and 3 alone, with the native libraries of -JniOnly builds: <folder>\<ABI> for each
+#                  ABI of -Abis, and <folder>\smg_game.luma-placement.json (-HostTools is then not used)]
 #   A release publishes the two as Nebula-Android.apk and Nebula-Android.apk.sig (a beta: Nebula-Beta-Android.apk).
 param(
     [Parameter(Mandatory = $true)][string]$Deps,
@@ -55,7 +59,9 @@ param(
     [string]$ShippedMods = "",
     [switch]$NoMods,
     [switch]$Unsigned,
-    [switch]$UnitTests
+    [switch]$UnitTests,
+    [switch]$JniOnly,
+    [string]$JniFrom = ""
 )
 $ErrorActionPreference = "Stop"
 # Windows PowerShell 5.1 has no $IsWindows: it runs on Windows only.
@@ -75,6 +81,8 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 # A test build is its own app (dev.nebula.galaxy.test, app/build.gradle.kts): only a debuggable build gets that id, so
 # a harness build that is not debuggable would replace the player's game.
 if ($Harness -ne "" -and -not $Debuggable) { throw "-Harness needs -Debuggable: a test build is its own app beside the game" }
+if ($JniOnly -and $JniFrom -ne "") { throw "-JniOnly and -JniFrom exclude each other" }
+if (($JniOnly -or $JniFrom -ne "") -and $Harness -ne "") { throw "-JniOnly and -JniFrom are a release's: a test build (-Harness) builds in one run" }
 $android = Join-Path $root "platform/android"
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($onWindows) { Join-Path $env:LOCALAPPDATA "Android/Sdk" } else { Join-Path $userFolder "Android/Sdk" }
 $ndk = Join-Path $sdk "ndk/28.2.13676358"
@@ -150,7 +158,20 @@ function Clear-OtherApiBuild([string]$Folder) {
 function Set-ApiStamp([string]$Folder) {
     Set-Content -Encoding ascii -NoNewline -Path (Join-Path $Folder "nebula-android-api.txt") -Value "$minimumApi"
 }
-foreach ($abi in $Abis -split ",") {
+if ($JniFrom -ne "") {
+    # The libraries other machines built (-JniOnly), in place of building them here.
+    foreach ($abi in $Abis -split ",") {
+        $from = Join-Path $JniFrom $abi
+        if (-not (Test-Path -LiteralPath (Join-Path $from "libmain.so"))) { throw "-JniFrom: $from holds no libmain.so (a -JniOnly build for $abi)" }
+        $dest = Join-Path $jni $abi
+        if (Test-Path -LiteralPath $dest) { Remove-Item -Recurse -Force -LiteralPath $dest }
+        New-Item -ItemType Directory -Force $dest | Out-Null
+        Copy-Item (Join-Path $from "*") $dest -Force
+        "== $abi (built already: $from)"
+    }
+    if ($rowsModule) { $placementFacts = Join-Path $JniFrom "smg_game.luma-placement.json" }
+}
+foreach ($abi in $(if ($JniFrom -ne "") { @() } else { $Abis -split "," })) {
     $triple = @{ "arm64-v8a" = "aarch64-linux-android"; "x86_64" = "x86_64-linux-android" }[$abi]
     if (-not $triple) { throw "unknown ABI $abi" }
     "== $abi"
@@ -237,6 +258,22 @@ foreach ($abi in $Abis -split ",") {
         Copy-Item "$module/luma_types/luma_types.json", "$module/luma_types/luma_functions.json", `
             "$module/luma_types/luma_numbers.json", "$module/smg_game.luma-placement.json" $testNames -Force
     }
+}
+
+if ($JniOnly) {
+    # What each ABI's machine hands on: the libraries the app carries for it, and the placement facts.
+    $out = Join-Path $Work "jni"
+    if (Test-Path -LiteralPath $out) { Remove-Item -Recurse -Force -LiteralPath $out }
+    New-Item -ItemType Directory -Force $out | Out-Null
+    foreach ($abi in $Abis -split ",") {
+        Copy-Item -Recurse -LiteralPath (Join-Path $jni $abi) -Destination (Join-Path $out $abi)
+    }
+    if ($rowsModule) {
+        if (-not $placementFacts -or -not (Test-Path -LiteralPath $placementFacts)) { throw "The module build made no smg_game.luma-placement.json" }
+        Copy-Item -LiteralPath $placementFacts -Destination $out
+    }
+    "jni: $out"
+    return
 }
 
 # The game's placement facts (GameFiles.lumaFacts): the same for every ABI, from the game's source.
