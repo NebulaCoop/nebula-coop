@@ -1,0 +1,90 @@
+name: Sign the release
+description: >-
+  installer/sign-release.ps1 on the release: it signs what the keys here can sign (the release key: each update signature and
+  SHA256SUMS; the app signing key, when the NEBULA_ANDROID_* secrets are given and `android` is true: the Android app) and names
+  what it cannot, for the release PC. Every package may be missing (-Later): release.yml signs the release once the Windows
+  Setup is on it, and again as each other package comes (a published release too). NebulaCoop has no fleet tests, so it runs
+  without -Evidence. Only one of these runs at a time for a tag (the jobs' concurrency group), so two never sign at once.
+inputs:
+  tag:
+    description: The release's tag.
+    required: true
+  prefix:
+    description: The packages' prefix (Nebula, or Nebula-Beta for a pre-release).
+    required: true
+  android:
+    description: "'true' signs the Android app here when the app signing key is given (the Android job's signing alone)."
+    default: 'false'
+  token:
+    description: A token that may write the repository's releases.
+    required: true
+  release-key:
+    description: The release key's private half (RSA XML), secrets.NEBULA_RELEASE_KEY.
+    default: ''
+  android-keystore:
+    description: secrets.NEBULA_ANDROID_KEYSTORE (base64).
+    default: ''
+  android-store-password:
+    default: ''
+  android-key-alias:
+    default: ''
+  android-key-password:
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Keys
+      id: keys
+      shell: pwsh
+      env:
+        NEBULA_RELEASE_KEY: ${{ inputs.release-key }}
+        NEBULA_ANDROID_KEYSTORE: ${{ inputs.android == 'true' && inputs.android-keystore || '' }}
+        NEBULA_ANDROID_STORE_PASSWORD: ${{ inputs.android-store-password }}
+        NEBULA_ANDROID_KEY_ALIAS: ${{ inputs.android-key-alias }}
+        NEBULA_ANDROID_KEY_PASSWORD: ${{ inputs.android-key-password }}
+        ANDROID: ${{ inputs.android }}
+      run: |
+        if (-not $env:NEBULA_RELEASE_KEY) {
+            Write-Output "::warning::No NEBULA_RELEASE_KEY secret: sign the draft on the release PC with installer/sign-release.ps1."
+            "release=false" >> $env:GITHUB_OUTPUT
+            exit 0
+        }
+        $folder = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE '.nebula-release-key')
+        [IO.File]::WriteAllText((Join-Path $folder 'nebula-release-private.xml'), $env:NEBULA_RELEASE_KEY)
+        # The release check sign-release.ps1 runs reads the personal terms from here: none on a runner.
+        [IO.File]::WriteAllText((Join-Path $folder 'private-terms.txt'), '')
+        "release=true" >> $env:GITHUB_OUTPUT
+        $android = ''
+        if ($env:NEBULA_ANDROID_KEYSTORE) {
+            # The keystore (base64) and its properties as platform/android/app/build.gradle.kts's nebula.signing reads them.
+            $store = Join-Path $folder 'android.keystore'
+            [IO.File]::WriteAllBytes($store, [Convert]::FromBase64String($env:NEBULA_ANDROID_KEYSTORE))
+            $escape = { param($s) $s.Replace('\', '\\').Replace(':', '\:').Replace('=', '\=') }
+            $properties = @(
+                "storeFile=$(& $escape $store)",
+                "storePassword=$(& $escape $env:NEBULA_ANDROID_STORE_PASSWORD)",
+                "keyAlias=$(& $escape $env:NEBULA_ANDROID_KEY_ALIAS)",
+                "keyPassword=$(& $escape $env:NEBULA_ANDROID_KEY_PASSWORD)")
+            $android = Join-Path $folder 'signing.properties'
+            [IO.File]::WriteAllLines($android, $properties)
+        } elseif ($env:ANDROID -eq 'true') {
+            Write-Output "::warning::No NEBULA_ANDROID_KEYSTORE secret: the Android app is left unsigned for the release PC."
+        }
+        "android=$android" >> $env:GITHUB_OUTPUT
+    - name: Sign
+      if: steps.keys.outputs.release == 'true'
+      shell: pwsh
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TAG: ${{ inputs.tag }}
+        ANDROID_SIGNING: ${{ steps.keys.outputs.android }}
+        PREFIX: ${{ inputs.prefix }}
+      run: |
+        # Every package may be missing yet: each comes when its job ends, and is signed then.
+        $later = @('Setup.exe', 'Linux-x64.tar.gz', 'Linux-x86_64.AppImage', 'macOS.zip', 'Android.apk') | ForEach-Object { "$env:PREFIX-$_" }
+        .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING -SkipDefender -SkipEvidence -Later $later
+        exit $LASTEXITCODE
+    - name: Remove the keys
+      if: always()
+      shell: pwsh
+      run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:USERPROFILE '.nebula-release-key')

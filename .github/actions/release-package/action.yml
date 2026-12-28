@@ -1,0 +1,69 @@
+name: A package on the release
+description: >-
+  The release check (tools/release_check.ps1) on one package, as its job kept it, and only then the package goes on the
+  release (tools/release_upload.sh): a package that was not checked, or was refused, is not handed out. A package whose job
+  did not build it fails, but the Mac app: GitHub's Mac runners are often all taken, and it comes later
+  (release-mac-later.yml). Each package has its own job in release.yml, so none waits for another.
+inputs:
+  package:
+    description: The package's artifact name (windows-setup, linux-x64, macos-universal, android); its artifacts start with it.
+    required: true
+  built:
+    description: The result of the job that builds it (needs.<job>.result).
+    required: true
+  publish:
+    description: "'true' in a release run: the checked package is added to the release."
+    required: true
+  tag:
+    description: The release's tag.
+    default: ''
+  token:
+    description: A token that may write the repository's releases.
+    required: true
+outputs:
+  added:
+    description: "'true' when the package was checked and put on the release."
+    value: ${{ steps.added.outputs.added }}
+runs:
+  using: composite
+  steps:
+    - name: What there is to check
+      id: built
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        BUILT: ${{ inputs.built }}
+      run: |
+        if [ "$BUILT" = success ]; then echo "check=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+        echo "check=false" >> "$GITHUB_OUTPUT"
+        if [ "$PACKAGE" = macos-universal ]; then
+          echo "::warning::The Mac app was not built ($BUILT): the release goes on without it, and release-mac-later.yml adds it later."
+          exit 0
+        fi
+        echo "The $PACKAGE package was not built ($BUILT)"; exit 1
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+      if: steps.built.outputs.check == 'true'
+      with:
+        pattern: ${{ inputs.package }}*
+        merge-multiple: true
+        path: ${{ runner.temp }}/dist
+    - name: Release check
+      if: steps.built.outputs.check == 'true'
+      shell: powershell
+      run: |
+        .\tools\release_check.ps1 -Path (Join-Path $env:RUNNER_TEMP 'dist') -SkipDefender -NoPrivateTerms
+        exit $LASTEXITCODE
+    - name: Add it to the release
+      if: inputs.publish == 'true' && steps.built.outputs.check == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        TAG: ${{ inputs.tag }}
+      run: |
+        mapfile -d '' files < <(find "$(cygpath -u "$RUNNER_TEMP")/dist" -type f -print0 | sort -z)
+        bash tools/release_upload.sh "$TAG" "${files[@]}"
+    - name: Added
+      id: added
+      if: inputs.publish == 'true' && steps.built.outputs.check == 'true'
+      shell: bash
+      run: echo "added=true" >> "$GITHUB_OUTPUT"
