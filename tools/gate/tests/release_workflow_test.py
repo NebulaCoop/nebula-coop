@@ -14,12 +14,14 @@ python -X utf8 -I tools/gate/tests/release_workflow_test.py
 - Every package the game's update check asks for (runtime/src/update: Nebula-Setup.exe, the Linux tar.gz and AppImage, the Mac zip) gets its
   <package>.manifest in its job (the Windows job's "The update manifest" step is run by bash on a planted Setup), the job
   keeps it beside its package, and installer/sign-release.ps1 signs it.
-- No package job adds to the release: the "check" job alone does, after tools/release_check.ps1 passed the package, and it
-  takes every artifact the package jobs keep. Each way round that is planted and must be refused.
-- The Mac app does not hold a release up: the check job's "What there is to check" step is run by bash for each package and
-  each result of its job. A package that was built is checked; one that was not fails its leg, but the Mac app (it comes
-  later, release-mac-later.yml) and, in a run for the Mac app alone, the other packages. tools/release_upload.sh adds a file
-  a published release does not have (the Mac app that came later) and refuses one it has.
+- No package job adds to the release: its check job alone does (.github/actions/release-package), after tools/release_check.ps1
+  passed the package, and the check jobs take every artifact the package jobs keep. Each way round that is planted and must
+  be refused.
+- No package waits for another: each check job waits only for its own package job, the signing of the Windows Setup only
+  for its check, and each other package is signed when its check added it, one signing at a time. The action's "What there
+  is to check" step is run by bash for each package and each result of its job: a package that was built is checked; one
+  that was not fails, but the Mac app (it comes later, release-mac-later.yml). tools/release_upload.sh adds a file a
+  published release does not have (a package that came later) and refuses one it has.
 - The Linux package holds the ray tracer: the rt-spirv job makes its shaders, the Linux job waits, builds with -r and
   NEBULA_REQUIRE_RT, and build_linux.sh stops before it builds anything when the tracer's shaders are not there.
 - The Mac app holds the tracer's shaders (release.yml and apple.yml): the rt-spirv job compiles them on Windows
@@ -41,6 +43,8 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 TREE = HERE.parents[2]
 WORKFLOW = (TREE / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+PACKAGE_ACTION = (TREE / ".github" / "actions" / "release-package" / "action.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+SIGN_ACTION = (TREE / ".github" / "actions" / "sign-release" / "action.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
 failures = []
 
 
@@ -49,9 +53,9 @@ def check(ok, what):
         failures.append(what)
 
 
-def step_script(name):
-    """The run: block of the step with this name."""
-    lines = WORKFLOW.split("\n")
+def step_script(name, text=None):
+    """The run: block of the step with this name (in release.yml, or in `text`)."""
+    lines = (WORKFLOW if text is None else text).split("\n")
     at = next(i for i, line in enumerate(lines) if line.strip() == "- name: " + name)
     run = next(i for i in range(at, len(lines)) if lines[i].strip() == "run: |")
     indent = len(lines[run]) - len(lines[run].lstrip())
@@ -312,52 +316,62 @@ check('"Nebula-Setup.exe"' in windows_asset and '"Nebula-Beta-Setup.exe"' in win
 check("gh release upload" not in WORKFLOW.replace(step_script("The draft release"), ""), "no job uploads but through release_upload.sh")
 
 PACKAGE_JOBS = ("windows-setup", "linux", "macos", "android")
+# Each package's check job: (the package, its artifacts' first name; the job that builds it).
+CHECK_JOBS = {"check-windows": ("windows-setup", "windows-setup"), "check-linux": ("linux-x64", "linux"),
+              "check-mac": ("macos-universal", "macos"), "check-android": ("android", "android")}
+USES_PACKAGE = "uses: ./.workflow/.github/actions/release-package\n"
 
 
-def release_faults(workflow):
-    """What lets `workflow` hand out a package tools/release_check.ps1 did not pass."""
+def release_faults(workflow, action=PACKAGE_ACTION):
+    """What lets `workflow` (with its release-package `action`) hand out a package tools/release_check.ps1 did not pass."""
     def job(name):
         match = re.search(r"^  %s:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)" % re.escape(name), workflow, flags=re.S | re.M)
         return match.group(1) if match else ""
 
-    def steps(text):
-        return re.split(r"(?m)^      - ", text.partition("\n    steps:\n")[2])[1:]
-
     names = re.findall(r"(?m)^  ([a-z0-9-]+):$", workflow.partition("\njobs:\n")[2])
     bad = ["the %s job adds to the release itself" % n for n in names
-           if n != "check" and re.search(r"(?m)^ *[^#\n]*(?:bash|sh) +tools/release_upload\.sh", job(n))]
-    check_job = job("check")
-    head = check_job.partition("\n    steps:\n")[0]
-    needs = re.search(r"needs: \[([^\]]*)\]", head)
-    if not needs or not {"release", *PACKAGE_JOBS} <= {n.strip() for n in needs.group(1).split(",")}:
-        bad.append("the check job does not wait for every package job")
-    if "runs-on: windows-" not in head:
-        bad.append("the check job is not on Windows")
-    matrix = re.search(r"package: \[([^\]]*)\]", head)
-    taken = [n.strip() for n in matrix.group(1).split(",")] if matrix else []
-    for package_job in PACKAGE_JOBS:
+           if re.search(r"(?m)^ *[^#\n]*(?:bash|sh) +tools/release_upload\.sh", job(n))]
+    bad += ["the %s job uses the release-package action, not being a check job" % n for n in names
+            if n not in CHECK_JOBS and USES_PACKAGE in job(n)]
+    for check_name, (package, package_job) in CHECK_JOBS.items():
+        text = job(check_name)
+        head = text.partition("\n    steps:\n")[0]
+        needs = re.search(r"needs: \[([^\]]*)\]", head)
+        if not text:
+            bad.append("no %s job" % check_name)
+            continue
+        if not needs or {n.strip() for n in needs.group(1).split(",")} != {"release", package_job}:
+            bad.append("the %s job does not wait for the %s job alone" % (check_name, package_job))
+        if "runs-on: windows-" not in head:
+            bad.append("the %s job is not on Windows" % check_name)
+        if "continue-on-error" in text:
+            bad.append("the %s job goes on past a failure" % check_name)
+        given = text.partition(USES_PACKAGE)[2]
+        if (USES_PACKAGE not in text or "package: %s\n" % package not in given
+                or "built: ${{ needs.%s.result }}\n" % package_job not in given or "path: .workflow\n" not in text):
+            bad.append("the %s job does not check the %s package as its job built it" % (check_name, package))
         for artifact in re.findall(r"upload-artifact@[^\n]*\n\s+with:\n\s+name: (\S+)", job(package_job)):
-            if not any(artifact.startswith(prefix) for prefix in taken):
+            if not artifact.startswith(package):
                 bad.append("the %s artifact of the %s job is not checked" % (artifact, package_job))
-    all_steps = steps(check_job)
-    if "continue-on-error" in check_job:
-        bad.append("the check job goes on past a failure")
-    download = [i for i, s in enumerate(all_steps) if "actions/download-artifact@" in s and "pattern: ${{ matrix.package }}*" in s
-                and "merge-multiple: true" in s and "path: ${{ runner.temp }}/dist\n" in s]
+    all_steps = re.split(r"(?m)^    - ", action.partition("\n  steps:\n")[2])[1:]
+    if "continue-on-error" in action:
+        bad.append("the release-package action goes on past a failure")
     built = [i for i, s in enumerate(all_steps) if s.startswith("name: What there is to check\n") and "id: built\n" in s]
+    download = [i for i, s in enumerate(all_steps) if "actions/download-artifact@" in s and "pattern: ${{ inputs.package }}*" in s
+                and "merge-multiple: true" in s and "path: ${{ runner.temp }}/dist\n" in s]
     checked = [i for i, s in enumerate(all_steps) if re.search(
         r"\.\\tools\\release_check\.ps1 -Path \(Join-Path \$env:RUNNER_TEMP 'dist'\) -SkipDefender -NoPrivateTerms\n\s+exit \$LASTEXITCODE\n", s)
         and re.findall(r"(?m)^\s+if: (.*)$", s) == ["steps.built.outputs.check == 'true'"] and "shell: powershell" in s]
     uploads = [i for i, s in enumerate(all_steps) if "tools/release_upload.sh" in s]
     if built != [0]:
-        bad.append("the check job does not first say whether its package was built")
+        bad.append("the action does not first say whether its package was built")
     if len(download) != 1:
-        bad.append("the check job does not take the package's artifact")
+        bad.append("the action does not take the package's artifact")
     if len(checked) != 1:
-        bad.append("the check job does not run the release check on it, failing with it")
+        bad.append("the action does not run the release check on it, failing with it")
     if len(uploads) != 1 or not checked or not uploads[0] > checked[0]:
         bad.append("the package is not added to the release after its check")
-    elif re.findall(r"(?m)^\s+if: (.*)$", all_steps[uploads[0]]) != ["needs.release.outputs.publish == 'true' && steps.built.outputs.check == 'true'"]:
+    elif re.findall(r"(?m)^\s+if: (.*)$", all_steps[uploads[0]]) != ["inputs.publish == 'true' && steps.built.outputs.check == 'true'"]:
         bad.append("the upload does not wait for the check's success")
     return bad
 
@@ -366,23 +380,28 @@ check(not release_faults(WORKFLOW), "release.yml: %s" % release_faults(WORKFLOW)
 for what, taken, given in (
         ("a package job that uploads itself", "      - name: Keep it\n",
          "      - name: Add it now\n        run: bash tools/release_upload.sh \"$TAG\" dist/*\n      - name: Keep it\n"),
-        ("no run of the release check", ".\\tools\\release_check.ps1 -Path", "Write-Output"),
-        ("a check whose failure is dropped", "          exit $LASTEXITCODE\n      - name: Add it to the release",
-         "          exit 0\n      - name: Add it to the release"),
-        ("a check that may be skipped", "      - name: Release check\n", "      - name: Release check\n        if: false\n"),
-        ("a check that is skipped when the package was built", "      - name: Release check\n        if: steps.built.outputs.check == 'true'\n",
-         "      - name: Release check\n        if: steps.built.outputs.check == 'false'\n"),
-        ("a check job that does not say what was built", "      - name: What there is to check\n", "      - name: Something\n"),
-        ("an upload that goes on after a failed check", "      - name: Add it to the release\n        if: needs",
-         "      - name: Add it to the release\n        if: always() && needs"),
-        ("a check job that does not wait for the Linux package", "needs: [release, windows-setup, linux, macos, android]",
-         "needs: [release, windows-setup, macos, android]"),
-        ("a package the check does not take", "package: [windows-setup, linux-x64, macos-universal, android]",
-         "package: [windows-setup, macos-universal, android]"),
-        ("a check job that goes on past a failure", "    name: Release check (${{ matrix.package }})\n",
-         "    name: Release check (${{ matrix.package }})\n    continue-on-error: true\n")):
+        ("a check job that does not wait for the Linux package", "    name: Release check (linux-x64)\n    needs: [release, linux]\n",
+         "    name: Release check (linux-x64)\n    needs: [release]\n"),
+        ("a check job that waits for another package", "    name: Release check (windows-setup)\n    needs: [release, windows-setup]\n",
+         "    name: Release check (windows-setup)\n    needs: [release, windows-setup, android]\n"),
+        ("a package the checks do not take", "          package: linux-x64\n", "          package: linux\n"),
+        ("a check of another job's result", "          built: ${{ needs.android.result }}\n", "          built: success\n"),
+        ("a check job that goes on past a failure", "    name: Release check (android)\n",
+         "    name: Release check (android)\n    continue-on-error: true\n")):
     planted = WORKFLOW.replace(taken, given, 1)
     check(planted != WORKFLOW and release_faults(planted), "planted: %s is refused" % what)
+for what, taken, given in (
+        ("no run of the release check", ".\\tools\\release_check.ps1 -Path", "Write-Output"),
+        ("a check whose failure is dropped", "        exit $LASTEXITCODE\n    - name: Add it to the release",
+         "        exit 0\n    - name: Add it to the release"),
+        ("a check that may be skipped", "    - name: Release check\n", "    - name: Release check\n      if: false\n"),
+        ("a check that is skipped when the package was built", "    - name: Release check\n      if: steps.built.outputs.check == 'true'\n",
+         "    - name: Release check\n      if: steps.built.outputs.check == 'false'\n"),
+        ("an action that does not say what was built", "    - name: What there is to check\n", "    - name: Something\n"),
+        ("an upload that goes on after a failed check", "    - name: Add it to the release\n      if: inputs",
+         "    - name: Add it to the release\n      if: always() && inputs")):
+    planted = PACKAGE_ACTION.replace(taken, given, 1)
+    check(planted != PACKAGE_ACTION and release_faults(WORKFLOW, planted), "planted: %s is refused" % what)
 
 
 # The Linux package's ray tracer, and each link of the way there taken away.
@@ -483,8 +502,7 @@ with tempfile.TemporaryDirectory(prefix="release-upload-") as folder:
         path = pathlib.Path(folder) / "dist" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
-    step = job_text("check").partition("- name: Add it to the release")[2]
-    script = "\n".join(line[10:] for line in step.partition("run: |\n")[2].split("\n")) or "echo no check job"
+    script = step_script("Add it to the release", PACKAGE_ACTION)
 
 
     code, asked, out = with_gh('command -v cygpath >/dev/null || cygpath() { echo "$2"; }; export RUNNER_TEMP="%s"\n' % pathlib.Path(folder).as_posix()
@@ -493,12 +511,12 @@ with tempfile.TemporaryDirectory(prefix="release-upload-") as folder:
     check(code == 0 and len(sent) == 1 and all(n in sent[0] for n in ("Nebula-Linux-x64.tar.gz", "Nebula-Linux-x86_64.AppImage", "Nebula-Setup.exe")),
           "the check job adds every file of the artifact: %d %r %s" % (code, sent, out[-300:]))
 
-# The check job's "What there is to check" step, for each package and each end of its job: (exit code, check=...).
-def built_step(package, result, only=""):
+# The release-package action's "What there is to check" step, for each package and each end of its job: (exit code, check=...).
+def built_step(package, result):
     with tempfile.TemporaryDirectory(prefix="release-built-") as folder:
         out = pathlib.Path(folder) / "outputs.txt"
-        env = dict(os.environ, GITHUB_OUTPUT=str(out), PACKAGE=package, BUILT=result, ONLY=only)
-        done = subprocess.run([bash(), "-e", "-c", step_script("What there is to check")], env=env, capture_output=True, text=True)
+        env = dict(os.environ, GITHUB_OUTPUT=str(out), PACKAGE=package, BUILT=result)
+        done = subprocess.run([bash(), "-e", "-c", step_script("What there is to check", PACKAGE_ACTION)], env=env, capture_output=True, text=True)
         said = out.read_text(encoding="utf-8") if out.is_file() else ""
         return done.returncode, said.strip(), done.stdout + done.stderr
 
@@ -506,30 +524,41 @@ def built_step(package, result, only=""):
 for package in ("windows-setup", "linux-x64", "macos-universal", "android"):
     code, said, out = built_step(package, "success")
     check(code == 0 and said == "check=true", "a %s that was built is checked: %d %r %s" % (package, code, said, out))
-    code, said, out = built_step(package, "success", "mac")
-    check(code == 0 and said == "check=true", "in a run for the Mac app alone, a %s that was built is checked: %d %r" % (package, code, said))
 for package in ("windows-setup", "linux-x64", "android"):
     for result in ("failure", "cancelled", "skipped"):
         code, said, out = built_step(package, result)
-        check(code == 1 and said == "check=false", "planted: a %s that was not built (%s) fails its leg: %d %r" % (package, result, code, said))
-    code, said, out = built_step(package, "skipped", "mac")
-    check(code == 0 and said == "check=false", "a run for the Mac app alone does not check the %s: %d %r" % (package, code, said))
+        check(code == 1 and said == "check=false", "planted: a %s that was not built (%s) fails its check: %d %r" % (package, result, code, said))
 for result in ("cancelled", "failure", "skipped"):
-    for only in ("", "mac"):
-        code, said, out = built_step("macos-universal", result, only)
-        check(code == 0 and said == "check=false" and "::warning::" in out,
-              "a Mac app that was not built (%s, %r) comes later, with a warning: %d %r %s" % (result, only, code, said, out))
-built_env = job_text("check").partition("- name: What there is to check")[2].partition("run: |")[0]
-for package, job in (("windows-setup", "windows-setup"), ("linux-x64", "linux"), ("macos-universal", "macos")):
-    check("matrix.package == '%s' && needs.%s.result" % (package, job) in built_env, "the check job takes the %s job's result for %s" % (job, package))
-check(re.search(r"\|\| needs\.android\.result \}\}", built_env), "the check job takes the android job's result for the app")
-# The signing does not wait for the Mac app: it runs when the check job passed, says the Mac app may come later, and in a run for
-# the Mac app alone signs only when it was built.
-sign_head = job_text("sign").partition("\n    steps:\n")[0]
-check("needs: [release, check, macos]" in sign_head and "!cancelled()" in sign_head and "needs.check.result == 'success'" in sign_head
-      and "(needs.release.outputs.only != 'mac' || needs.macos.result == 'success')" in sign_head,
-      "the sign job runs after a passed check, the Mac app or not: %r" % sign_head)
-check('-Later "$env:PREFIX-macOS.zip"' in job_text("sign"), "the sign job lets the Mac app come later")
+    code, said, out = built_step("macos-universal", result)
+    check(code == 0 and said == "check=false" and "::warning::" in out,
+          "a Mac app that was not built (%s) comes later, with a warning: %d %r %s" % (result, code, said, out))
+for name in CHECK_JOBS:
+    head = job_text(name).partition("\n    steps:\n")[0]
+    alone = "needs.release.outputs.only != 'mac'" in head
+    check(alone == (name != "check-mac"), "a run for the Mac app alone runs check-mac and skips the other check jobs (%s)" % name)
+    check("added: ${{ steps.package.outputs.added }}" in head, "the %s job says whether it added its package" % name)
+# The signing: the Windows Setup's once it is on the release, without waiting for any other package; each other package's when
+# its check added it, after the Windows signing; one at a time for a tag; the app signing key only in the Android app's.
+SIGN_JOBS = {"sign": ("check-windows", "Sign the draft"), "sign-linux": ("check-linux", "Sign the draft (linux-x64)"),
+             "sign-mac": ("check-mac", "Sign the draft (macos-universal)"), "sign-android": ("check-android", "Sign the draft (android)")}
+for name, (check_job, title) in SIGN_JOBS.items():
+    text = job_text(name)
+    head = text.partition("\n    steps:\n")[0]
+    needs = re.search(r"needs: \[([^\]]*)\]", head)
+    needs = {n.strip() for n in needs.group(1).split(",")} if needs else set()
+    check(needs == ({"release", check_job} | ({"sign"} if name != "sign" else set())),
+          "the %s job waits for %s%s alone: %s" % (name, check_job, "" if name == "sign" else " and the Windows signing", sorted(needs)))
+    check("name: %s\n" % title in head and "!cancelled()" in head and "needs.release.outputs.publish == 'true'" in head
+          and "needs.%s.outputs.added == 'true'" % check_job in head, "the %s job signs when its package was added: %r" % (name, head))
+    check("group: release-sign-${{ needs.release.outputs.tag }}\n      cancel-in-progress: false\n" in head,
+          "the %s job signs one at a time for its tag" % name)
+    check("uses: ./.workflow/.github/actions/sign-release\n" in text and "release-key: ${{ secrets.NEBULA_RELEASE_KEY }}" in text,
+          "the %s job signs through the sign-release action" % name)
+    check(("android: 'true'" in text) == (name == "sign-android"), "the app signing key signs only in the Android app's signing (%s)" % name)
+later = step_script("Sign", SIGN_ACTION)
+check("@('Setup.exe', 'Linux-x64.tar.gz', 'Linux-x86_64.AppImage', 'macOS.zip', 'Android.apk')" in later and "-Later $later" in later
+      and "-SkipEvidence" in later, "the sign-release action lets every package come later")
+check("inputs.android == 'true' && inputs.android-keystore || ''" in SIGN_ACTION, "the action takes the app signing key only when asked")
 check(re.search(r"\[string\[\]\]\$Later = @\(\)", signing) and "$Later -contains ($name -replace '\\.manifest$', '')" in signing,
       "sign-release.ps1 signs without what -Later names, and its manifest")
 # A run for the Mac app alone: never a dry run, needs the tag, and builds nothing else (the jobs the others need are skipped).
@@ -575,7 +604,7 @@ def denoiser_faults(workflow):
         bad.append("an archive is not kept under its name")
     if "if: needs.release.outputs.publish == 'true'\n" not in jobs["denoiser-check"]:
         bad.append("the release's archives are not looked at in a release")
-    if [n for n in PACKAGE_JOBS + ("check",) if "denoiser" in job(n).split("runs-on")[0]]:
+    if [n for n in PACKAGE_JOBS + tuple(CHECK_JOBS) if "denoiser" in job(n).split("runs-on")[0]]:
         bad.append("a package waits for the denoiser")
     return bad
 
@@ -700,7 +729,8 @@ needs = {n.strip() for n in needs.group(1).split(",")} if needs else set()
 jobs = set(re.findall(r"^  ([a-z0-9-]+):\n", WORKFLOW.split("\njobs:\n", 1)[1], flags=re.M)) - {"result"}
 check("name: Release result\n" in result_job and "if: ${{ !cancelled() }}" in result_job,
       "the result job is Release result and reports unless the run was cancelled")
-check(needs == jobs - {"macos", "macos-intel"}, "Release result waits for every job but the Mac app's: %s" % sorted(needs ^ (jobs - {"macos", "macos-intel"})))
+MAC_JOBS = {"macos", "macos-intel", "check-mac", "sign-mac"}
+check(needs == jobs - MAC_JOBS, "Release result waits for every job but the Mac app's: %s" % sorted(needs ^ (jobs - MAC_JOBS)))
 judge = step_script("Every job but the Mac ones passed")
 for what, listed, right in (("every job passed", "success Release\nskipped Sign the draft\nsuccess Release check (linux-x64)", True),
                             ("a Mac job failed", "success Release\nfailure Mac app\ncancelled Mac app on an Intel Mac\n"

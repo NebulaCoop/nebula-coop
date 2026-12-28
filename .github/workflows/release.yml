@@ -1,13 +1,15 @@
 name: Release
 
 # Pushing a tag v<version> (or running this workflow with one) makes the draft release "Nebula <version>" and builds
-# every package (the last job puts them on it, below): the Windows Setup (installer/build-native-setup.ps1), the Linux package
+# every package (each package's check job puts it on it, below): the Windows Setup (installer/build-native-setup.ps1), the Linux package
 # (platform/linux/build_linux.sh, installer/package-linux.sh), the Mac app (platform/apple/build_macos.sh) and the
 # Android app (platform/android/build_apk.ps1). Nothing a package job builds is signed. NebulaCoop: with the repository secret
-# NEBULA_RELEASE_KEY, the "sign" job at the end runs installer/sign-release.ps1 here once the "check" job has put every package on
-# the draft (the release key's update signatures and SHA256SUMS; with the NEBULA_ANDROID_* secrets the Android app too). What has
-# no key here is finished on the release PC with installer/sign-release.ps1 (docs/BUILDING.md, "Releases"). The release stays a
-# draft and is published by hand.
+# NEBULA_RELEASE_KEY, the "sign" job runs installer/sign-release.ps1 here once the Windows Setup is on the draft (the release key's
+# update signatures and SHA256SUMS), and the sign-linux, sign-mac and sign-android jobs again as each of those comes (with the
+# NEBULA_ANDROID_* secrets the Android app too). The draft can be published once the Windows Setup is signed: the other packages
+# are added to the published release as they finish, and each update (runtime/src/update, the Android app's Updates.kt) takes a
+# release only once its own package and signature are on it. What has no key here is finished on the release PC with
+# installer/sign-release.ps1 (docs/BUILDING.md, "Releases"). The release stays a draft and is published by hand.
 # Run by hand with "dry run", it builds every package from the chosen branch and keeps them as the run's artifacts:
 # no tag, no release. Its "version" says which release it builds as (v2.0.0-beta.1's: 2.0.0-beta.1); without it the
 # version is CMakeLists.txt's.
@@ -19,7 +21,7 @@ name: Release
 # A release is built only from a commit main holds whose Build result check (build.yml; NebulaCoop has no check.yml) passed:
 # the release job asks GitHub (tools/release_guard.py) and every package job needs it; a dry run only reports the answer. Each
 # package job ends with the start check upstream's check.yml runs, on the package as built (P-023).
-# No package job adds to the release. Each keeps its package as the run's artifact, and the "check" job alone puts it on the
+# No package job adds to the release. Each keeps its package as the run's artifact, and its check job alone puts it on the
 # release, after tools/release_check.ps1 passed it (private paths and secrets, test switches and test parts, Nintendo file
 # names, the ray tracer in the Windows and Linux programs): a package that was not checked is not handed out.
 # The Windows Setup, the Linux package and the Mac app hold the ray tracer; its shaders are compiled where the DirectX
@@ -33,8 +35,8 @@ name: Release
 # download upstream's archives and NebulaCoop's releases need none of their own. The last of these jobs fails when the release the
 # table names has no such archive, or another one.
 # The Mac app never holds a release up. GitHub's Mac runners are often all taken, and a job that gets none is cancelled after
-# about 15 minutes ("not acquired by Runner"). Then the Mac leg of the check job passes with a warning, the draft is signed
-# without the Mac app (installer/sign-release.ps1 -Later) and can be published. .github/workflows/release-mac-later.yml
+# about 15 minutes ("not acquired by Runner"). Then the check-mac job passes with a warning, and the rest goes on without the
+# Mac app (installer/sign-release.ps1 -Later). .github/workflows/release-mac-later.yml
 # looks every hour and runs this workflow again with "mac_only" for that tag: it builds and checks only the Mac app, adds it
 # to the release (a published one too: tools/release_upload.sh adds new files to it, and never replaces one) and signs it.
 # A Mac build that ran and failed is not tried again by itself: the job says why, and Run workflow with mac_only tries again.
@@ -1214,132 +1216,234 @@ jobs:
           done
           python3 -X utf8 -I tools/nrd_plugin/pack.py check "$RUNNER_TEMP/asked"
 
-  # The release check (tools/release_check.ps1) on every package, and only then the package goes on the release: nothing
-  # else in this workflow adds to it, so a package that was not checked, or was refused, is not handed out. Each package on
-  # its own: one that did not build (its artifact is not there) does not hold back the others. The personal terms are on the
-  # release PC alone, where installer/sign-release.ps1 runs the check again with them and with Defender, before it signs.
-  # A package whose job did not build it fails its leg, but the Mac app's: it comes later (release-mac-later.yml), and the
-  # release does not wait for it. In a run for the Mac app alone, the other legs have nothing to check.
-  check:
-    name: Release check (${{ matrix.package }})
-    needs: [release, windows-setup, linux, macos, android]
+  # The release check (tools/release_check.ps1) on each package, and only then the package goes on the release
+  # (.github/actions/release-package): nothing else in this workflow adds to it, so a package that was not checked, or was
+  # refused, is not handed out. Each package has its own job, which waits only for the job that builds it: the Windows Setup
+  # goes on the release (and is signed, below) without waiting for the others, and each of those is added when it is built.
+  # A package that was not built fails its job, but the Mac app: it comes later (release-mac-later.yml). In a run for the
+  # Mac app alone only check-mac runs. The personal terms are on the release PC alone, where installer/sign-release.ps1 runs
+  # the check again with them and with Defender, before it signs. Each job takes this workflow's own actions (.workflow), and
+  # the tools of the commit it builds.
+  check-windows:
+    name: Release check (windows-setup)
+    needs: [release, windows-setup]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.only != 'mac' }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      added: ${{ steps.package.outputs.added }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: .workflow
+          sparse-checkout: .github/actions
+      - id: package
+        uses: ./.workflow/.github/actions/release-package
+        with:
+          package: windows-setup
+          built: ${{ needs.windows-setup.result }}
+          publish: ${{ needs.release.outputs.publish }}
+          tag: ${{ needs.release.outputs.tag }}
+          token: ${{ github.token }}
+
+  check-linux:
+    name: Release check (linux-x64)
+    needs: [release, linux]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.only != 'mac' }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      added: ${{ steps.package.outputs.added }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: .workflow
+          sparse-checkout: .github/actions
+      - id: package
+        uses: ./.workflow/.github/actions/release-package
+        with:
+          package: linux-x64
+          built: ${{ needs.linux.result }}
+          publish: ${{ needs.release.outputs.publish }}
+          tag: ${{ needs.release.outputs.tag }}
+          token: ${{ github.token }}
+
+  check-mac:
+    name: Release check (macos-universal)
+    needs: [release, macos]
     if: ${{ !cancelled() && needs.release.result == 'success' }}
     runs-on: windows-2022
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [windows-setup, linux-x64, macos-universal, android]
+    outputs:
+      added: ${{ steps.package.outputs.added }}
     steps:
-      - name: What there is to check
-        id: built
-        shell: bash
-        env:
-          PACKAGE: ${{ matrix.package }}
-          ONLY: ${{ needs.release.outputs.only }}
-          BUILT: >-
-            ${{ matrix.package == 'windows-setup' && needs.windows-setup.result || matrix.package == 'linux-x64' && needs.linux.result
-            || matrix.package == 'macos-universal' && needs.macos.result || needs.android.result }}
-        run: |
-          if [ "$BUILT" = success ]; then echo "check=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          echo "check=false" >> "$GITHUB_OUTPUT"
-          if [ "$ONLY" = mac ] && [ "$PACKAGE" != macos-universal ]; then echo "This run builds the Mac app alone."; exit 0; fi
-          if [ "$PACKAGE" = macos-universal ]; then
-            echo "::warning::The Mac app was not built ($BUILT): the release goes on without it, and release-mac-later.yml adds it later."
-            exit 0
-          fi
-          echo "The $PACKAGE package was not built ($BUILT)"; exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
-        if: steps.built.outputs.check == 'true'
         with:
           ref: ${{ needs.release.outputs.ref }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
-        if: steps.built.outputs.check == 'true'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          pattern: ${{ matrix.package }}*
-          merge-multiple: true
-          path: ${{ runner.temp }}/dist
-      - name: Release check
-        if: steps.built.outputs.check == 'true'
-        shell: powershell
-        run: |
-          .\tools\release_check.ps1 -Path (Join-Path $env:RUNNER_TEMP 'dist') -SkipDefender -NoPrivateTerms
-          exit $LASTEXITCODE
-      - name: Add it to the release
-        if: needs.release.outputs.publish == 'true' && steps.built.outputs.check == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: |
-          mapfile -d '' files < <(find "$(cygpath -u "$RUNNER_TEMP")/dist" -type f -print0 | sort -z)
-          bash tools/release_upload.sh "$TAG" "${files[@]}"
+          path: .workflow
+          sparse-checkout: .github/actions
+      - id: package
+        uses: ./.workflow/.github/actions/release-package
+        with:
+          package: macos-universal
+          built: ${{ needs.macos.result }}
+          publish: ${{ needs.release.outputs.publish }}
+          tag: ${{ needs.release.outputs.tag }}
+          token: ${{ github.token }}
 
+  check-android:
+    name: Release check (android)
+    needs: [release, android]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.only != 'mac' }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      added: ${{ steps.package.outputs.added }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: .workflow
+          sparse-checkout: .github/actions
+      - id: package
+        uses: ./.workflow/.github/actions/release-package
+        with:
+          package: android
+          built: ${{ needs.android.result }}
+          publish: ${{ needs.release.outputs.publish }}
+          tag: ${{ needs.release.outputs.tag }}
+          token: ${{ github.token }}
+
+  # The signing (.github/actions/sign-release): once the Windows Setup is on the release, the draft is signed and can be
+  # published; each other package is signed when its check job adds it, a published release too. A signing signs everything
+  # on the release that the keys here can sign, so a later one also signs what an earlier one could not yet. The Android app
+  # is signed with the app signing key in its own signing alone.
   sign:
-    # NebulaCoop: every package is on the draft. installer/sign-release.ps1 signs what the keys here can sign (the release
-    # key: each update signature and SHA256SUMS; the app signing key, when the NEBULA_ANDROID_* secrets are set: the Android
-    # app) and names what it cannot, for the release PC. NebulaCoop has no fleet tests, so it runs without -Evidence.
-    # Without the Mac app when it was not built (-Later): it is signed when release-mac-later.yml's run adds it, a run that
-    # signs only when it did.
     name: Sign the draft
-    needs: [release, check, macos]
-    if: ${{ !cancelled() && needs.release.outputs.publish == 'true' && needs.check.result == 'success' && (needs.release.outputs.only != 'mac' || needs.macos.result == 'success') }}
+    needs: [release, check-windows]
+    if: ${{ !cancelled() && needs.release.outputs.publish == 'true' && needs.check-windows.outputs.added == 'true' }}
+    # One signing at a time for a tag: two would sign and write SHA256SUMS over each other.
+    concurrency:
+      group: release-sign-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
-      - name: Keys
-        id: keys
-        shell: pwsh
-        env:
-          NEBULA_RELEASE_KEY: ${{ secrets.NEBULA_RELEASE_KEY }}
-          NEBULA_ANDROID_KEYSTORE: ${{ secrets.NEBULA_ANDROID_KEYSTORE }}
-          NEBULA_ANDROID_STORE_PASSWORD: ${{ secrets.NEBULA_ANDROID_STORE_PASSWORD }}
-          NEBULA_ANDROID_KEY_ALIAS: ${{ secrets.NEBULA_ANDROID_KEY_ALIAS }}
-          NEBULA_ANDROID_KEY_PASSWORD: ${{ secrets.NEBULA_ANDROID_KEY_PASSWORD }}
-        run: |
-          if (-not $env:NEBULA_RELEASE_KEY) {
-              Write-Output "::warning::No NEBULA_RELEASE_KEY secret: sign the draft on the release PC with installer/sign-release.ps1."
-              "release=false" >> $env:GITHUB_OUTPUT
-              exit 0
-          }
-          $folder = New-Item -ItemType Directory -Force (Join-Path $env:USERPROFILE '.nebula-release-key')
-          [IO.File]::WriteAllText((Join-Path $folder 'nebula-release-private.xml'), $env:NEBULA_RELEASE_KEY)
-          # The release check sign-release.ps1 runs reads the personal terms from here: none on a runner.
-          [IO.File]::WriteAllText((Join-Path $folder 'private-terms.txt'), '')
-          "release=true" >> $env:GITHUB_OUTPUT
-          $android = ''
-          if ($env:NEBULA_ANDROID_KEYSTORE) {
-              # The keystore (base64) and its properties as platform/android/app/build.gradle.kts's nebula.signing reads them.
-              $store = Join-Path $folder 'android.keystore'
-              [IO.File]::WriteAllBytes($store, [Convert]::FromBase64String($env:NEBULA_ANDROID_KEYSTORE))
-              $escape = { param($s) $s.Replace('\', '\\').Replace(':', '\:').Replace('=', '\=') }
-              $properties = @(
-                  "storeFile=$(& $escape $store)",
-                  "storePassword=$(& $escape $env:NEBULA_ANDROID_STORE_PASSWORD)",
-                  "keyAlias=$(& $escape $env:NEBULA_ANDROID_KEY_ALIAS)",
-                  "keyPassword=$(& $escape $env:NEBULA_ANDROID_KEY_PASSWORD)")
-              $android = Join-Path $folder 'signing.properties'
-              [IO.File]::WriteAllLines($android, $properties)
-          } else {
-              Write-Output "::warning::No NEBULA_ANDROID_KEYSTORE secret: the Android app is left unsigned for the release PC."
-          }
-          "android=$android" >> $env:GITHUB_OUTPUT
-      - name: Sign
-        if: steps.keys.outputs.release == 'true'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-          ANDROID_SIGNING: ${{ steps.keys.outputs.android }}
-          PREFIX: ${{ needs.release.outputs.prefix }}
-        run: .\installer\sign-release.ps1 -Tag $env:TAG -Repository $env:GITHUB_REPOSITORY -AndroidSigning $env:ANDROID_SIGNING -SkipDefender -SkipEvidence -Later "$env:PREFIX-macOS.zip"
-      - name: Remove the keys
-        if: always()
-        shell: pwsh
-        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $env:USERPROFILE '.nebula-release-key')
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: .workflow
+          sparse-checkout: .github/actions
+      - uses: ./.workflow/.github/actions/sign-release
+        with:
+          tag: ${{ needs.release.outputs.tag }}
+          prefix: ${{ needs.release.outputs.prefix }}
+          token: ${{ github.token }}
+          release-key: ${{ secrets.NEBULA_RELEASE_KEY }}
+          android-keystore: ${{ secrets.NEBULA_ANDROID_KEYSTORE }}
+          android-store-password: ${{ secrets.NEBULA_ANDROID_STORE_PASSWORD }}
+          android-key-alias: ${{ secrets.NEBULA_ANDROID_KEY_ALIAS }}
+          android-key-password: ${{ secrets.NEBULA_ANDROID_KEY_PASSWORD }}
+
+  sign-linux:
+    name: Sign the draft (linux-x64)
+    needs: [release, sign, check-linux]
+    if: ${{ !cancelled() && needs.release.outputs.publish == 'true' && needs.check-linux.outputs.added == 'true' }}
+    # One signing at a time for a tag: two would sign and write SHA256SUMS over each other.
+    concurrency:
+      group: release-sign-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: .workflow
+          sparse-checkout: .github/actions
+      - uses: ./.workflow/.github/actions/sign-release
+        with:
+          tag: ${{ needs.release.outputs.tag }}
+          prefix: ${{ needs.release.outputs.prefix }}
+          token: ${{ github.token }}
+          release-key: ${{ secrets.NEBULA_RELEASE_KEY }}
+          android-keystore: ${{ secrets.NEBULA_ANDROID_KEYSTORE }}
+          android-store-password: ${{ secrets.NEBULA_ANDROID_STORE_PASSWORD }}
+          android-key-alias: ${{ secrets.NEBULA_ANDROID_KEY_ALIAS }}
+          android-key-password: ${{ secrets.NEBULA_ANDROID_KEY_PASSWORD }}
+
+  sign-mac:
+    name: Sign the draft (macos-universal)
+    needs: [release, sign, check-mac]
+    if: ${{ !cancelled() && needs.release.outputs.publish == 'true' && needs.check-mac.outputs.added == 'true' }}
+    # One signing at a time for a tag: two would sign and write SHA256SUMS over each other.
+    concurrency:
+      group: release-sign-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: .workflow
+          sparse-checkout: .github/actions
+      - uses: ./.workflow/.github/actions/sign-release
+        with:
+          tag: ${{ needs.release.outputs.tag }}
+          prefix: ${{ needs.release.outputs.prefix }}
+          token: ${{ github.token }}
+          release-key: ${{ secrets.NEBULA_RELEASE_KEY }}
+          android-keystore: ${{ secrets.NEBULA_ANDROID_KEYSTORE }}
+          android-store-password: ${{ secrets.NEBULA_ANDROID_STORE_PASSWORD }}
+          android-key-alias: ${{ secrets.NEBULA_ANDROID_KEY_ALIAS }}
+          android-key-password: ${{ secrets.NEBULA_ANDROID_KEY_PASSWORD }}
+
+  sign-android:
+    name: Sign the draft (android)
+    needs: [release, sign, check-android]
+    if: ${{ !cancelled() && needs.release.outputs.publish == 'true' && needs.check-android.outputs.added == 'true' }}
+    # One signing at a time for a tag: two would sign and write SHA256SUMS over each other.
+    concurrency:
+      group: release-sign-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          path: .workflow
+          sparse-checkout: .github/actions
+      - uses: ./.workflow/.github/actions/sign-release
+        with:
+          tag: ${{ needs.release.outputs.tag }}
+          prefix: ${{ needs.release.outputs.prefix }}
+          token: ${{ github.token }}
+          android: 'true'
+          release-key: ${{ secrets.NEBULA_RELEASE_KEY }}
+          android-keystore: ${{ secrets.NEBULA_ANDROID_KEYSTORE }}
+          android-store-password: ${{ secrets.NEBULA_ANDROID_STORE_PASSWORD }}
+          android-key-alias: ${{ secrets.NEBULA_ANDROID_KEY_ALIAS }}
+          android-key-password: ${{ secrets.NEBULA_ANDROID_KEY_PASSWORD }}
 
   # The one check to require before merging (Release result). A run that builds nothing (a pull request that doesn't change
   # how a release is built) passes. Otherwise it fails when any job of the run failed or was cancelled, and passes when each
@@ -1349,7 +1453,7 @@ jobs:
     name: Release result
     if: ${{ !cancelled() }}
     needs: [changes, release, ffx-shaders, windows-hosts, windows-game, lumakit, windows-setup, rt-spirv, linux, android,
-            denoiser-windows, denoiser, denoiser-check, check, sign]
+            denoiser-windows, denoiser, denoiser-check, check-windows, check-linux, check-android, sign, sign-linux, sign-android]
     runs-on: ubuntu-24.04
     permissions:
       # Reads this run's jobs.

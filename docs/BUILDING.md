@@ -120,6 +120,13 @@ Unlike upstream's betas, ours keep mod support. Each package is started once on 
 Then `installer/sign-release.ps1` signs the draft (below), and the release is published by hand on GitHub. The
 `Nebula.pdb` files are kept as the run's `release-symbols-*` downloads for 90 days.
 
+No package waits for another. Each one is checked and put on the release as soon as its own build ends, and signed right
+after. The Windows Setup is usually first, about an hour and a quarter in, and once it is signed ("Sign the draft") the
+draft can be published. Linux, the Mac app and Android are added to the release when they finish, a published release too,
+and signed then ("Sign the draft (linux-x64)" and so on, one signing at a time). Each update takes a release only once its
+own package and signature are on it, so players on a platform whose package is not there yet see no update until it is.
+A Linux or Android build that fails is not tried again by itself.
+
 The Mac app never holds a release up. GitHub's Mac runners are often all taken, and a Mac job that gets none is cancelled
 after about 15 minutes. The release is then signed without the Mac app and can be published. Every hour,
 `.github/workflows/release-mac-later.yml` (**Mac app later**) looks for a release of the last 7 days that has no Mac app,
