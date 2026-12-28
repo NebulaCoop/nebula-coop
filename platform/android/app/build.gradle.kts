@@ -269,7 +269,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // The JVM tests (src/test): android.jar's org.json is a stub there.
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.json:json:20261213")
 }
 
 // Some JVM tests read the app's own files (the manifest, the sources: ConfigChangesTest, ProcessFilesTest), which Gradle
