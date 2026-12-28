@@ -6,6 +6,7 @@
 # libsmg_game_plain.so) and its self-description, and the game importer (nebula-import, libnebula_import.so).
 #
 #   platform/linux/build_linux.sh -d <deps> -l <llvm> -w <work folder> [-s <FSR 3 shaders>] [-r <SPIR-V headers>] [-j <jobs>] [-n]
+#                                 [-c x86-64-v3 | x86-64-v2]
 #
 #   <deps>   the dependency checkouts platform/sdl/CMakeLists.txt names (SDL3, glslang-src, Vulkan-Headers, volk,
 #            VulkanMemoryAllocator)
@@ -22,6 +23,10 @@
 #   -j       how many compiles run at once (default: the build tool's own choice)
 #   -n       a build with no mod support (CMake NEBULA_MODS=OFF; the environment variable NEBULA_MODS=OFF does the same): only
 #            the plain game module (libsmg_game_plain.so), no function rows, no self-description
+#   -c       one CPU level's half of an x86-64 build, for two machines that build at once (release.yml's Linux jobs):
+#            x86-64-v2 builds only the game module for x86-64-v2, into <work>/game-x86-64-v2 (no host, importer or program
+#            folder); x86-64-v3 builds everything else, and its program folder has no x86-64-v2 folder: the other machine's
+#            libsmg_game.so and libsmg_game_plain.so go into <work>/bin/x86-64-v2 before the package is made
 #
 # The program folder is <work>/bin. The host and the game module are the players' builds, with ThinLTO
 # (platform/sdl/CMakeLists.txt NEBULA_HOST_IPO), the module with the Itanium ABI's profile (native/CMakeLists.txt
@@ -38,8 +43,9 @@ jobs=
 shaders=
 spirv=
 nomods=
+level=
 [ "${NEBULA_MODS:-}" = OFF ] && nomods=1
-while getopts "d:l:w:s:r:j:n" option; do
+while getopts "d:l:w:s:r:j:nc:" option; do
     case "$option" in
     d) deps=$OPTARG ;;
     l) llvm=$OPTARG ;;
@@ -48,11 +54,20 @@ while getopts "d:l:w:s:r:j:n" option; do
     r) spirv=$OPTARG ;;
     j) jobs="--parallel $OPTARG" ;;
     n) nomods=1 ;;
-    *) sed -n '7,24p' "$0" >&2; exit 2 ;;
+    c) level=$OPTARG ;;
+    *) sed -n '7,29p' "$0" >&2; exit 2 ;;
     esac
 done
 if [ -z "$deps" ] || [ -z "$llvm" ] || [ -z "$work" ]; then
-    sed -n '7,24p' "$0" >&2
+    sed -n '7,29p' "$0" >&2
+    exit 2
+fi
+case "$level" in
+"" | x86-64-v3 | x86-64-v2) ;;
+*) echo "build_linux.sh: -c takes x86-64-v3 or x86-64-v2, not $level" >&2; exit 2 ;;
+esac
+if [ -n "$level" ] && [ "$(uname -m)" != x86_64 ]; then
+    echo "build_linux.sh: -c is for an x86-64 build" >&2
     exit 2
 fi
 # Every CMake project reads this (cmake/nebula_options.cmake).
@@ -93,11 +108,11 @@ work=$(cd "$work" && pwd)
 # The tracer's programs: the folder -r names, else made here by a dxc that writes SPIR-V.
 if [ -n "$spirv" ]; then
     spirv=$(cd "$spirv" && pwd)
-elif command -v dxc >/dev/null 2>&1; then
+elif [ "$level" != x86-64-v2 ] && command -v dxc >/dev/null 2>&1; then
     spirv="$work/spirv"
     mkdir -p "$spirv"
     python3 -X utf8 -I "$root/tools/dev/compile_rt_shaders.py" spirv "$(command -v dxc)" "$spirv/rt_shaders_spirv.h"
-else
+elif [ "$level" != x86-64-v2 ]; then
     echo "build_linux.sh: no -r and no dxc on PATH: this build holds no ray tracer" >&2
 fi
 
@@ -108,6 +123,25 @@ python3 "$root/platform/sdl/check_sdl_sources.py" "$root"
 
 export NEBULA_LLVM="$llvm"
 toolchain="-DCMAKE_TOOLCHAIN_FILE=$here/llvm-toolchain.cmake"
+
+# The game module for x86-64-v2 alone (-c x86-64-v2): the other half of the build is on another machine.
+build_baseline() {
+    # shellcheck disable=SC2086
+    cmake -S "$root/native" -B "$1" -G Ninja -DCMAKE_BUILD_TYPE=Release $toolchain -DNEBULA_PGO=ON \
+        -DNEBULA_CPU_LEVEL=x86-64-v2 -DNEBULA_NATIVE_TESTS=OFF
+    if [ -n "$nomods" ]; then
+        # shellcheck disable=SC2086
+        cmake --build "$1" --target smg_game_plain $jobs
+    else
+        # shellcheck disable=SC2086
+        cmake --build "$1" --target smg_game smg_game_plain $jobs
+    fi
+}
+if [ "$level" = x86-64-v2 ]; then
+    build_baseline "$work/game-x86-64-v2"
+    echo "$work/game-x86-64-v2"
+    exit 0
+fi
 
 # The host: the SDL program, which makes its shader tools first (platform/sdl/CMakeLists.txt NEBULA_HOST_TOOLS).
 # shellcheck disable=SC2086
@@ -129,18 +163,10 @@ else
     cmake --build "$work/game" --target smg_game smg_game_plain luma_self_description luma_services_file $jobs
 fi
 baseline=
-if [ "$(uname -m)" = x86_64 ]; then
+# -c x86-64-v3: the x86-64-v2 module comes from the machine that builds it (-c x86-64-v2).
+if [ "$(uname -m)" = x86_64 ] && [ -z "$level" ]; then
     baseline="$work/game-x86-64-v2"
-    # shellcheck disable=SC2086
-    cmake -S "$root/native" -B "$baseline" -G Ninja -DCMAKE_BUILD_TYPE=Release $toolchain -DNEBULA_PGO=ON \
-        -DNEBULA_CPU_LEVEL=x86-64-v2 -DNEBULA_NATIVE_TESTS=OFF
-    if [ -n "$nomods" ]; then
-        # shellcheck disable=SC2086
-        cmake --build "$baseline" --target smg_game_plain $jobs
-    else
-        # shellcheck disable=SC2086
-        cmake --build "$baseline" --target smg_game smg_game_plain $jobs
-    fi
+    build_baseline "$baseline"
 fi
 
 # The importer: the program Setup's import runs and the library the game cooks mods' files with. The source paths it
