@@ -22,21 +22,24 @@ game's own Luigi code. The character gives:
 
 ## In luma.json
 
-A layer's `characters` adds them, and the mod says `"requires": ["characters"]` (Nebula without characters refuses it):
+A layer's `characters` adds them, under `pre_standard` as the layer's player numbers are:
 
 ```json
 {
-  "requires": ["characters"],
-  "layers": [{
-    "path": "layers/base",
-    "characters": [
-      { "id": "wario", "name": "WARIO", "like": "mario", "archive": "Wario" },
-      { "id": "waluigi", "like": "luigi" }
-    ],
-    "player_constants": {
-      "wario": { "mJumpHeight": [20.0, null, 30.0] }
+  "layers": [{ "name": "base" }],
+  "pre_standard": {
+    "layers": {
+      "base": {
+        "characters": [
+          { "id": "wario", "name": "WARIO", "like": "mario", "archive": "Wario" },
+          { "id": "waluigi", "like": "luigi" }
+        ],
+        "player_constants": {
+          "wario": { "mJumpHeight": [20.0, null, 30.0] }
+        }
+      }
     }
-  }]
+  }
 }
 ```
 
@@ -48,7 +51,7 @@ A layer's `characters` adds them, and the mod says `"requires": ["characters"]` 
 | `archive` | The model's archive in ObjectData, without `.arc`; the id with a capital first letter when left out (`waluigi` reads `Waluigi.arc`) |
 | `palette` | The colours its model's textures are painted in, by part (see [Colours](#colours)): `{"cap": "5a22a0", "overalls": "202020"}`. A part left out is its base's |
 
-The layer's `files/ObjectData/` holds the archives. An id another mod already took is refused and named in the log. A
+The layer's `files/ObjectData/` holds the models: `ObjectData/Wario.glb` is cooked into `ObjectData/Wario.arc` with its model `Wario`, and `ObjectData/WarioFace.glb` into `WarioFace.arc` (`lumalink add character MODEL.glb MOD --replaces mario` binds a model to Mario's skeleton first). An id another mod already took is refused and named in the log. A
 `player_constants` key that isn't `mario`, `luigi` or `both` is a character's id: its numbers are set once the
 character is added (by this mod or another one running).
 
