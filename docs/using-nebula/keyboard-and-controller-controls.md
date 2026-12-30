@@ -418,7 +418,7 @@ All edits—including audio mix and text speed—remain staged until you select 
 
 ### Pages
 
-The Settings menu contains eight pages: **DISPLAY** (with the HUD's shape, size and margin and the controller battery sign), **GRAPHICS**, **CONTROLS**, **AUDIO**, **GENERAL** (text speed, button icons, the FPS display, the screenshot key and folder, language, Discord integration, and Miis), **MODS**, **SYSTEM**, and **ACCESSIBILITY**. Texture packs, texture dumping, and the movies folder are located under **GRAPHICS**. A ninth page, **ADVANCED** (any galaxy and star, the Grand Stars), is a testing tool: it appears only when Nebula is started with `--mod-dev`, never in a normal release.
+The Settings menu contains ten pages: **DISPLAY** (with the HUD's shape, size and margin and the controller battery sign), **GRAPHICS**, **CONTROLS**, **AUDIO**, **GENERAL** (text speed, button icons, the FPS display, the screenshot key and folder, language, Discord integration, and Miis), **MODS**, **SYSTEM**, **ACCESSIBILITY**, and NebulaCoop's **ONLINE** (the co-op room) and **PLAYER** (your name, character, colours and pop-ups). Texture packs, texture dumping, and the movies folder are located under **GRAPHICS**. A ninth page, **ADVANCED** (any galaxy and star, the Grand Stars), is a testing tool: it appears only when Nebula is started with `--mod-dev`, never in a normal release.
 
 ### The ACCESSIBILITY page
 

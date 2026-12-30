@@ -183,7 +183,6 @@ private:
     bool s_hidden_by_gyro_in_play = false;  // what hid it, while it is hidden
     galaxy::input::MouseRestHide s_mouse_rest_hide{};
     galaxy::input::tilt::Tilt s_tilt{};
-    galaxy::input::MouseShake s_mouse_shake{};
     bool s_previous_shake = false;
     galaxy::input::WheelNotches s_wheel{};
     galaxy::input::ImpulseHold s_wheel_up{}, s_wheel_down{}, s_shake_hold{};
