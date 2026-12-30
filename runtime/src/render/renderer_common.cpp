@@ -260,6 +260,18 @@ std::string_view layer_start_shader_source() noexcept {
     return std::string_view{kLayerStartPs, sizeof(kLayerStartPs) - 1u};
 }
 
+namespace {
+bool g_test_wide_scene = false;
+}  // namespace
+
+void set_test_wide_scene(bool wide) noexcept {
+    g_test_wide_scene = wide;
+}
+
+bool test_wide_scene() noexcept {
+    return g_test_wide_scene;
+}
+
 SceneConversionShaderConstants make_scene_conversion_constants(std::uint8_t channels, float src_x, float src_y,
                                                                float step_x, float step_y, float limit_x,
                                                                float limit_y) noexcept {
@@ -480,6 +492,7 @@ namespace {
 }  // namespace
 
 bool RefreshAnswer::update(double mode_hz, bool can_vary, bool ask, RefreshKind system, double shortest_s) {
+    g_display_mode_hz.store(mode_hz > 1.0 ? mode_hz : 0.0, std::memory_order_relaxed);
     question_.told(system, shortest_s);
     if (ask || std::abs(mode_hz - asked_mode_hz_) >= 0.5) {
         // A new question, and point 2's margin measured again on the display it is now on.

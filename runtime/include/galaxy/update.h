@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Nebula's update check and install on the desktop hosts (Windows, Linux, macOS): the check starts as the process
 // starts, a start takes its answer within kFreshBudgetMs or else the last kept answer, offline ends the wait at once, within an
-// hour of an answer no request is made, a skipped version is offered again only when a newer one comes, a beta install
-// takes betas only and a release releases only, and a package is installed only when its signed manifest (the release
-// key) names this release's version, newer than the running one, and the package's size and SHA-256.
+// hour of an answer no request is made, a start never offers a skipped version again, only a newer one (the settings show
+// it still), a beta install takes betas only and a release releases only, and a package is installed only when its signed
+// manifest (the release key) names this release's version, newer than the running one, and the package's size and SHA-256.
 //
-// Threading: every function may be called from any thread. begin, poll, skip, can_install, install_progress and
+// Threading: every function may be called from any thread. begin, poll, found, skip, can_install, install_progress and
 // cancel_install never block; offer blocks at most its budget; finish at most the check's timeout (15 s).
 #pragma once
 
@@ -27,7 +27,7 @@ inline constexpr int kFreshBudgetMs = 400;
 
 struct Release {
     std::string version;  // "2.1.0" or "2.1.0-beta.3"
-    std::string notes;    // plain text, UTF-8, at most 1500 bytes
+    std::string notes;    // plain text, UTF-8, at most 1500 UTF-16 units (plain_notes)
     std::string tag;
     std::string package_url;
     std::string manifest_url;
@@ -48,8 +48,12 @@ void begin(std::string_view installed_version);
 // As offer(0): never waits.
 [[nodiscard]] std::optional<Release> poll();
 
-// Offers nothing up to and including `version` again.
-void skip(std::string_view version);
+// As poll, a skipped version too: what the settings show and install, where the player looks for an update themselves.
+[[nodiscard]] std::optional<Release> found();
+
+// Offers nothing up to and including `version` again. False when update-check.json is held by another program or cannot be
+// written: the next start then offers it again.
+[[nodiscard]] bool skip(std::string_view version);
 
 // Whether a start checks for updates ("update_check" in update-check.json; on unless turned off). Turning it off
 // leaves a check that runs to its end.
@@ -71,7 +75,7 @@ struct CheckFile {
 bool check_now(std::string_view installed_version);
 
 enum class CheckState : unsigned { Unavailable, Idle, Checking, UpToDate, Available, Failed };
-// The check as the settings show it: Available when offer(0) has a release, Failed when this session's last check got
+// The check as the settings show it: Available when found() has a release, Failed when this session's last check got
 // no listing, UpToDate after a check (this session's or the kept one) that found nothing newer.
 [[nodiscard]] CheckState check_state();
 
@@ -121,7 +125,8 @@ bool start_setup_update();
 [[nodiscard]] bool takes(std::string_view installed, std::string_view version) noexcept;
 // RSA PKCS#1 v1.5 with SHA-256 over `data`, against the Nebula release key.
 [[nodiscard]] bool verify_signature(std::string_view data, std::string_view signature_base64) noexcept;
-// Release notes as GitHub holds them (Markdown) as plain text, cut at a line end before `limit` bytes.
-[[nodiscard]] std::string plain_notes(std::string_view markdown, std::size_t limit);
+// A release's body as GitHub holds it (Markdown) as plain text: its summary block, `<!-- nebula-summary -->` to
+// `<!-- /nebula-summary -->`, or all of it without one; longer than `limit` UTF-16 units, cut as ui::notice_notes cuts.
+[[nodiscard]] std::string plain_notes(std::string_view body, std::size_t limit);
 
 }  // namespace galaxy::update

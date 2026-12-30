@@ -2,6 +2,7 @@
 #include "Game/Mii/MiiParts.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/TypedDraw.hpp"
+#include "Game/System/NebulaHost.hpp"
 #include "Game/Render/GameTexture.hpp"
 #include <ModelFileNumbers.h>
 #include <string.h>
@@ -39,8 +40,8 @@ namespace {
         SubstanceGlasses = 4
     };
 
-    // A shape placed for one Mii: scaled, mirrored across x when `flip`, then moved to `place`.
-    SiteMesh< VertexPNT >* placeShape(const Mii::Shape* pShape, f32 scale, const f32* place, bool flip) {
+    // A shape placed for one Mii: scaled, mirrored across x when `flip`, then moved to `place`; `standing`: kept by the tracer.
+    SiteMesh< VertexPNT >* placeShape(const Mii::Shape* pShape, f32 scale, const f32* place, bool flip, bool standing) {
         if (pShape == nullptr) {
             return nullptr;
         }
@@ -56,7 +57,11 @@ namespace {
                             side * v.nx, v.ny, v.nz, v.s, v.t};
         }
         memcpy(pIndices, pShape->indices(), pShape->indexCount * sizeof(u32));
-        pMesh->send();
+        if (standing) {
+            pMesh->sendStanding();
+        } else {
+            pMesh->send();
+        }
         return pMesh;
     }
 
@@ -90,16 +95,20 @@ namespace Mii {
             delete mParts[i].mesh;
             mParts[i].mesh = nullptr;
             mParts[i].present = false;
+            freeFaceTexture(mFinished[i]);
+            mFinished[i] = nullptr;
         }
         for (u32 e = 0; e < ExpressionCount; e++) {
-            delete mFaceTextures[e];
+            freeFaceTexture(mFaceTextures[e]);
             mFaceTextures[e] = nullptr;
         }
         mBuilt = false;
     }
 
-    bool Head::build(const Character& rMii, u32 expressions, u32 faceSize) {
-        const Parts* pParts = parts();
+    bool Head::build(const Character& rMii, u32 expressions, u32 faceSize, const Parts* pParts) {
+        if (pParts == nullptr) {
+            pParts = parts();
+        }
 
         release();
         if (pParts == nullptr) {
@@ -149,7 +158,7 @@ namespace Mii {
         for (u32 i = 0; i < PartCount; i++) {
             Part& rPart = mParts[i];
             const Plan& rPlan = plans[i];
-            rPart.mesh = placeShape(pParts->shape(rPlan.kind, rPlan.file), rPlan.scale, rPlan.place, rPlan.flip);
+            rPart.mesh = placeShape(pParts->shape(rPlan.kind, rPlan.file), rPlan.scale, rPlan.place, rPlan.flip, mInWorld);
             rPart.present = rPart.mesh != nullptr;
             rPart.form = rPlan.form;
             rPart.cull = rPlan.cull;
@@ -177,6 +186,9 @@ namespace Mii {
             } else if (skins[i].part == PartCap || skins[i].part == PartNoseLine) {
                 rPart.present = rPart.present && pTexture != nullptr;
             }
+            if (mInWorld && rPart.present && pTexture != nullptr && skins[i].part != PartCap) {
+                mFinished[skins[i].part] = makePartPicture(*pTexture, rPart.form, rPart.color);
+            }
         }
 
         mExpressions = 0;
@@ -184,14 +196,36 @@ namespace Mii {
             if ((expressions & (1u << e)) == 0) {
                 continue;
             }
-            mFaceTextures[e] = makeFaceTexture(rMii, static_cast< Expression >(e), faceSize);
+            mFaceTextures[e] = makeFaceTexture(rMii, static_cast< Expression >(e), faceSize, pParts);
             if (mExpressions == 0) {
                 mExpression = static_cast< Expression >(e);
             }
             mExpressions |= 1u << e;
         }
+        mMii = rMii;
+        mPartsFile = pParts;
+        mFaceSize = faceSize;
+        mDevice = NebulaHost::option(NEBULA_OPTION_DEVICES_REMADE);
         mBuilt = true;
         return true;
+    }
+
+    void Head::refreshPictures() {
+        const u32 device = NebulaHost::option(NEBULA_OPTION_DEVICES_REMADE);
+        if (!mBuilt || device == mDevice) {
+            return;
+        }
+        mDevice = device;
+        for (u32 i = 0; i < PartCount; i++) {
+            if (mFinished[i] != nullptr) {
+                redrawPartPicture(*mFinished[i], *mParts[i].texture, mParts[i].form, mParts[i].color);
+            }
+        }
+        for (u32 e = 0; e < ExpressionCount; e++) {
+            if (mFaceTextures[e] != nullptr) {
+                redrawFaceTexture(*mFaceTextures[e], mMii, e, mFaceSize, mPartsFile);
+            }
+        }
     }
 
     void Head::setExpression(Expression expression) {
@@ -204,10 +238,24 @@ namespace Mii {
         NebulaMtxCopy(viewMtx, mPosMtx);
     }
 
+    PartShown Head::shown(u32 part) const {
+        return mLooks == nullptr ? partShown(mOpacity) : partShown(partAlpha(mLooks[part], mOpacity));
+    }
+
+    const GameTexture* Head::expressionFace() const {
+        return mOwnFace != nullptr ? mOwnFace : hasExpression(mExpression) ? mFaceTextures[mExpression] : nullptr;
+    }
+
     void Head::drawPart(const Part& rPart, const Style& rStyle, const GameTexture* pTexture) const {
         if (!rPart.present) {
             return;
         }
+        const u32 index = static_cast< u32 >(&rPart - mParts);
+        if (shown(index) == PartHidden) {
+            return;
+        }
+        // A faded part is no part of the tracer's scene: it is blended over the traced picture (rt_mii.h).
+        const bool faded = shown(index) == PartFaded;
         // The light function's forms as the material shaders take them (channel_light: attenuation 1 specular, 2 none
         // (directional), 3 spot; diffuse 0 under specular attenuation).
         const u32 atten = rStyle.atten == MODEL_FILE_ATTEN_SPECULAR ? 1 : rStyle.atten == MODEL_FILE_ATTEN_SPOT ? 3 : 2;
@@ -225,17 +273,22 @@ namespace Mii {
         material.constants[4] = static_cast< f32 >(rPart.form);
         material.constants[5] = static_cast< f32 >(rStyle.chain);
         material.constants[6] = static_cast< f32 >(rStyle.alphaTest);
-        material.constants[7] = static_cast< f32 >(rPart.substance);
+        material.constants[7] = static_cast< f32 >(rStyle.ownHair && rPart.substance == SubstanceHair ? SubstanceCloth : rPart.substance);
         material.setColor(8, rStyle.material.r, rStyle.material.g, rStyle.material.b, rStyle.material.a);
         material.setColor(12, rStyle.ambient.r, rStyle.ambient.g, rStyle.ambient.b, rStyle.ambient.a);
         material.constants[16] = static_cast< f32 >(rStyle.lightMask);
         material.constants[17] = static_cast< f32 >(diffuse);
         material.constants[18] = static_cast< f32 >(atten);
+        material.constants[19] = mInWorld && !faded ? 1.0f : 0.0f;  // the tracer's scene has it
+        lookConstants(mLooks != nullptr ? mLooks[index] : PartLook(), mOpacity, &material.constants[20]);
         if (pTexture != nullptr) {
             material.setTexture(0, pTexture);
         }
+        if (const GameTexture* const pFinished = mFinished[&rPart - mParts]) {
+            material.setTexture(1, pFinished);
+        }
 
-        TypedDraw site = TypedDraw::eyeSpace(material, mPosMtx);
+        TypedDraw site = mInWorld ? TypedDraw(material, mPosMtx) : TypedDraw::eyeSpace(material, mPosMtx);
         site.setNormalsScaled();
         rPart.mesh->draw(site);
     }
@@ -247,21 +300,81 @@ namespace Mii {
         // A part that is not there (drawPart returns) does not renumber the parts after it.
         const u32 first = Frame::nextPart();
         for (u32 i = PartBeard; i <= PartFace; i++) {
+            if (shown(i) == PartFaded) {
+                continue;
+            }
             Frame::setPart(first + i);
             drawPart(mParts[i], rStyle, mParts[i].texture);
         }
     }
 
     void Head::drawXlu(const Style& rStyle) const {
-        if (!mBuilt) {
+        if (!mBuilt || isFaded()) {
             return;
         }
         const u32 first = Frame::nextPart();
         Frame::setPart(first + PartMask);
-        drawPart(mParts[PartMask], rStyle, hasExpression(mExpression) ? mFaceTextures[mExpression] : nullptr);
+        drawPart(mParts[PartMask], rStyle, expressionFace());
         Frame::setPart(first + PartNoseLine);
         drawPart(mParts[PartNoseLine], rStyle, mParts[PartNoseLine].texture);
         Frame::setPart(first + PartGlasses);
         drawPart(mParts[PartGlasses], rStyle, mParts[PartGlasses].texture);
+    }
+
+    bool Head::isFaded() const {
+        for (u32 i = 0; mBuilt && i < PartCount; i++) {
+            if (mParts[i].present && shown(i) == PartFaded) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Head::drawFaded(const Style& rSolid, const Style& rDrawn) const {
+        if (!isFaded()) {
+            return;
+        }
+        // Numbers of their own for the depth draws (from `first`) and the blended ones (from `first` + PartCount).
+        const u32 first = Frame::nextPart();
+        for (u32 pass = 0; pass < 2; pass++) {
+            Style style = rSolid;
+            for (u32 i = PartBeard; i <= PartFace; i++) {
+                if (shown(i) != PartFaded) {
+                    continue;
+                }
+                style.pass = fadedPass(pass == 0, NEBULA_CULL_NONE);
+                Frame::setPart(first + pass * PartCount + i);
+                drawPart(mParts[i], style, mParts[i].texture);
+            }
+        }
+        Style style = rDrawn;
+        style.pass = fadedPass(false, NEBULA_CULL_NONE);
+        for (u32 i = PartMask; i <= PartGlasses; i++) {
+            Frame::setPart(first + PartCount + i);
+            drawPart(mParts[i], style, i == PartMask ? expressionFace() : mParts[i].texture);
+        }
+    }
+
+    PassState fadedPass(bool depthOnly, u8 cull) {
+        return PassStates::use(depthOnly ? NEBULA_FACTOR_ONE : NEBULA_FACTOR_SRC_ALPHA,
+                               depthOnly ? NEBULA_FACTOR_ZERO : NEBULA_FACTOR_INV_SRC_ALPHA, true, NEBULA_COMPARE_LEQUAL, depthOnly, cull,
+                               !depthOnly, 0);
+    }
+
+    void registerFadedForms() {
+        // The blended form a solid head's glasses and drawn parts take, which was compiled at its first draw.
+        const PassState blended = PassStates::use(NEBULA_FACTOR_SRC_ALPHA, NEBULA_FACTOR_INV_SRC_ALPHA, true, NEBULA_COMPARE_LEQUAL, true,
+                                                  NEBULA_CULL_NONE, true, 0);
+        (void)Frame::sitePipeline(NEBULA_SHADER_MII_FACE, blended.word(), VertexLayout< VertexPNT >::inputs(), VertexLayout< VertexPNT >::count,
+                                  sizeof(VertexPNT));
+        // Depth alone for the solid parts (culled back, or front for a flipped hairstyle), then blended for those and
+        // for the glasses, which are not culled.
+        const u8 culls[3] = {NEBULA_CULL_BACK, NEBULA_CULL_FRONT, NEBULA_CULL_NONE};
+        for (u32 pass = 0; pass < 2; pass++) {
+            for (u32 c = 0; c < (pass == 0 ? 2u : 3u); c++) {
+                (void)Frame::sitePipeline(NEBULA_SHADER_MII_FACE, fadedPass(pass == 0, culls[c]).word(), VertexLayout< VertexPNT >::inputs(),
+                                          VertexLayout< VertexPNT >::count, sizeof(VertexPNT));
+            }
+        }
     }
 }  // namespace Mii

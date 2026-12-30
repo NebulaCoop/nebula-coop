@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 namespace {
     int sFailures = 0;
@@ -145,6 +146,76 @@ int main() {
             }
             expect(scrollAt(top, high, thumb, over, top + 500.0f) == 0.0f && scrollAt(top, high, thumb, over, top - 900.0f) == over,
                    "past the track's ends the list stops at its own");
+        }
+    }
+    // An update's notice (its window's middle at 0, up positive): head, well and answers never lie over each other, the
+    // window stays on the screen, and the notes scroll from their first line to their last, no further.
+    {
+        const f32 pad = 22.0f, answers = 52.0f, least = 180.0f;
+        for (f32 screen = 260.0f; screen <= 608.0f; screen += 29.0f) {
+            for (f32 head = 17.0f; head <= 60.0f; head += 19.0f) {
+                for (const f32 content : {0.0f, 36.25f, 97.3f, 150.0f, 211.7f, 305.0f, 420.4f, 1230.0f}) {
+                    const f32 most = screen - cMargin * 2.0f;
+                    const Notice at = notice(least, most, pad, head, answers, content);
+                    const f32 top = at.mHeight * 0.5f;
+                    const f32 answersTop = -top + answers;
+                    expect(at.mHeight >= least && at.mHeight <= most + 0.01f, "a notice's window on the screen", at.mHeight, most);
+                    expect(at.mHeadY + head * 0.5f <= top - pad + 0.01f, "its head under the window's edge", at.mHeadY, top);
+                    if (content == 0.0f) {
+                        expect(at.mTop == at.mBottom && at.mOver == 0.0f, "no notes, no well", at.mTop, at.mBottom);
+                        continue;
+                    }
+                    const f32 well = at.mTop - at.mBottom;
+                    expect(std::fabs(at.mHeadY - head * 0.5f - cNoticeHeadGap - at.mTop) < 0.01f, "the well right under the head", at.mTop, at.mHeadY);
+                    expect(std::fabs(at.mBottom - answersTop - cNoticeGap) < 0.01f, "and right over the answers", at.mBottom, answersTop);
+                    expect(at.mOver >= 0.0f && (at.mOver > 0.0f) == (content > well + 0.001f), "it scrolls what it does not show", at.mOver, content);
+                    expect(at.mOver == 0.0f || std::fabs(at.mHeight - most) < 0.01f, "only on a window as high as the screen allows", at.mHeight, most);
+                    // The first line's top and the last one's foot are as far from the well's edges at both ends of the scroll.
+                    const f32 above = at.mTop - at.mTextTop;
+                    const f32 below = at.mTextTop + at.mOver - (content - cWellPadY * 2.0f) - at.mBottom;
+                    expect(above >= cWellPadY - 0.01f && std::fabs(above - below) < 0.01f, "the last line comes whole into the well", above, below);
+                    for (f32 asked = -400.0f; asked <= 2400.0f; asked += 6.7f) {
+                        const f32 scroll = noticeScroll(asked, at.mOver);
+                        expect(scroll >= 0.0f && scroll <= at.mOver, "the notes' scroll between its ends", scroll, at.mOver);
+                        expect(asked < 0.0f || asked > at.mOver || scroll == asked, "and anywhere between them", scroll, asked);
+                    }
+                }
+            }
+        }
+        expect(notice(least, 432.0f, pad, 17.0f, answers, 36.25f).mHeight == least, "one line keeps the window's least height");
+        // Across the well: the scroll bar inside its right edge, and the notes never under it.
+        for (const f32 well : {496.0f, 460.0f, 400.0f}) {
+            const f32 bar = noticeBarX(well);
+            const f32 right = -well * 0.5f + cWellPadX + noticeTextWidth(well, true);
+            expect(std::fabs(well * 0.5f - (bar + cBarWidth * 0.5f) - cWellBarInset) < 0.01f, "the bar inside the well's right edge", bar, well);
+            expect(bar - cBarWidth * 0.5f - right >= 9.99f, "the notes clear of their scroll bar", right, bar);
+            expect(std::fabs(noticeTextWidth(well, false) - (well - cWellPadX * 2.0f)) < 0.01f, "the whole well without one", well, well);
+        }
+        // Its answers side by side: Update, Skip this version, Later, as wide as their words need (in the menu's units, the
+        // disc's font: tools/settings_fit.py measures every language), on the screens 16:9, 4:3, 20:9 and the narrowest.
+        const f32 english[3] = {32.7f, 76.0f, 24.3f};
+        const f32 german[3] = {59.5f, 125.8f, 30.6f};  // the longest
+        for (const f32* const words : {english, german}) {
+            for (const f32 screen : {810.0f, 608.0f, 1013.0f, 540.0f, 504.0f}) {
+                for (const s32 count : {3, 2}) {
+                    f32 needs[3];
+                    f32 widths[3];
+                    for (s32 i = 0; i < count; i++) {
+                        needs[i] = words[3 - count + i] + 32.0f;
+                    }
+                    const f32 wide = noticeWidth(screen);
+                    const f32 room = wide - 44.0f - 10.0f * static_cast< f32 >(count - 1);
+                    expect(share(needs, count, room, widths) == 1.0f, "the notice's words whole, at their full size", wide, screen);
+                    expect(wide <= screen - cMargin * 2.0f && wide <= cNoticeWidth, "the notice between the screen's margins", wide, screen);
+                    f32 used = 0.0f;
+                    for (s32 i = 0; i < count; i++) {
+                        expect(widths[i] >= needs[i], "an answer as wide as its word", widths[i], needs[i]);
+                        used += widths[i];
+                    }
+                    expect(std::fabs(used - room) < 0.01f, "the answers fill the notice's width", used, room);
+                    expect(screen < 608.0f || (widths[0] == widths[1] && widths[count - 1] == widths[0]), "all alike at 16:9, 4:3 and 20:9", widths[0], screen);
+                }
+            }
         }
     }
     // The colours.

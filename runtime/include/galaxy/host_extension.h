@@ -61,10 +61,16 @@ void ending(bool again) noexcept;
 // The extensions' latency of a read ahead (asset_read_async), in game steps (0: none).
 [[nodiscard]] std::uint32_t read_ahead_delay_steps() noexcept;
 [[nodiscard]] std::uint32_t save_write_delay_us() noexcept;
+// An extension asks for the wide scene targets of HDR output (NebulaHostExtension.wide_scene).
+[[nodiscard]] bool wide_scene() noexcept;
+// The OpenXR runtime an extension names (NebulaHostExtension.xr_runtime); empty: none.
+[[nodiscard]] const char* xr_runtime() noexcept;
 // Whether the extensions make the game's file `name` unreadable (NebulaHostExtension.unreadable_files); any thread.
 [[nodiscard]] bool unreadable(const char* name) noexcept;
 // Nonzero: the worker threads an extension asks for, plus one (NebulaHostExtension.worker_threads).
 [[nodiscard]] std::uint32_t worker_threads() noexcept;
+// Nonzero: the bytes all save states together may take, as an extension asks (NebulaHostExtension.state_budget_mb).
+[[nodiscard]] std::uint64_t state_budget_bytes() noexcept;
 // Nonzero: an extension asks for G5's switch on, every actor running (NebulaHostExtension.run_all).
 [[nodiscard]] std::uint32_t run_all() noexcept;
 // The extensions' added time to make a new graphics device after a loss, in milliseconds.

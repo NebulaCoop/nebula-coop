@@ -50,10 +50,16 @@ ADVISORY = [n for n, c in CLASSES.items() if c == rule.ADVISORY]
 # matrix leg cannot be told from a reading of the workflow file alone, so a real run's names are kept here and the names
 # the parser writes out must be these.
 REAL_RUN_NAMES = [
-    "Linux", "Rust tests (windows-2022)", "Rust tests (ubuntu-24.04)", "Windows game modules",
-    "Windows (three renderers, unit tests)", "Linux sanitizers (thread)", "Linux sanitizers (address,undefined)",
+    "Linux", "Rust tests (windows-2022)", "Rust tests (ubuntu-24.04)",
+    "Windows (Nebula)", "Windows (NebulaVk)", "Windows (NebulaD11)", "Linux sanitizers (thread)", "Linux sanitizers (address,undefined)",
     "Linux unit tests", "Mac", "Android (arm64-v8a)", "Android (x86_64)", "Android start check (x86_64 emulator)",
     "FSR 3 shaders (Windows)",
+    # From 2026-12-27: the source check, the Mac's halves, the tracer's shaders, and the Windows unit tests in jobs of their own.
+    "Source check", "Mac (arm64, game)", "Mac (arm64, host)", "Mac (x86_64, game)", "Mac (x86_64, host)", "The tracer's shaders for the Mac build", "The tracer's shaders for the Linux build",
+    "Windows unit tests (1 of 3)", "Windows unit tests (2 of 3)", "Windows unit tests (3 of 3)",
+    # From 2026-12-28: the Linux build's parts, and each Mac half's game modules and program.
+    "Linux (host)", "Linux (game)", "Linux (game-v2)", "Windows game modules (avx2)", "Windows game modules (x86-64-v2)",
+    "The tracer's shaders for Direct3D 12",
 ]
 
 COUNTER = [1000]
@@ -208,7 +214,7 @@ class Rule(unittest.TestCase):
         # modules, Android (unexpanded name) and start check skipped.
         unexpanded = "Android (${{ matrix.abi }})"
         branch = [job(n) for n in MUSTS[:6]] + [
-            job("Windows (three renderers, unit tests)", conclusion="skipped"), job("Windows game modules", conclusion="skipped"),
+            job("Windows (${{ matrix.program }})", conclusion="skipped"), job("Windows unit tests (${{ matrix.part }} of 3)", conclusion="skipped"), job("Windows game modules (${{ matrix.level }})", conclusion="skipped"),
             job(unexpanded, conclusion="skipped"), job("Android start check (x86_64 emulator)", conclusion="skipped")]
         r, c = make(lambda sha: [run(44901217388, "gate/x", all_green()), run(44896266079, "test/t8a-github", branch)])
         kind, detail, reading = r.wait(120, sleep=c.sleep)
@@ -216,7 +222,7 @@ class Rule(unittest.TestCase):
         self.assertEqual(len(reading.green), len(MUSTS))
         self.assertEqual((reading.pending, r.unknown, r.warnings()), ([], [], []))
         r2, c2 = make(lambda sha: [run(2, "test/t8a-github", branch)])
-        self.assertEqual(r2.read().pending, MUSTS[6:], "the skipped name is not what is waited for")
+        self.assertEqual(sorted(r2.read().pending), sorted(MUSTS[6:]), "the skipped name is not what is waited for")
 
     def test_unknown_job_that_ran_still_counts(self):
         for state in (job("Mac (Intel)"), job("Mac (Intel)", conclusion="failure"), running("Mac (Intel)")):
@@ -236,13 +242,13 @@ class Rule(unittest.TestCase):
     def test_red_must_refuses_before_checks(self):
         ended = "2026-11-21T08:30:12Z"
         red = job("Mac", conclusion="failure", ended=ended)
-        r, _ = make(lambda sha: [run(7, "engine/one", [red]), run(9, "gate/x", all_green()[1:])])
+        r, _ = make(lambda sha: [run(7, "engine/one", [red]), run(9, "gate/x", rest("Mac"))])
         why = r.red_before()
         self.assertIsNotNone(why)
         self.assertIn("Mac failure on engine/one at ", why)
         for other in (job("Mac", conclusion="cancelled"), job("Mac", conclusion="startup_failure"), job("Mac", "in_progress"),
                       job("Android start check (x86_64 emulator)", conclusion="failure"),
-                      job("Windows game modules", conclusion="failure")):
+                      job("Windows game modules (avx2)", conclusion="failure")):
             r, _ = make(lambda sha, other=other: [run(7, "engine/one", [other])])
             self.assertIsNone(r.red_before(), "%s %s does not refuse" % (other["name"], other["conclusion"]))
         r, _ = make(lambda sha: [run(7, "engine/one", [red])], planned={"Mac"})
@@ -448,8 +454,8 @@ class Steps(unittest.TestCase):
         # Every kind of `uses:` step of the workflow, and GitHub's own.
         for name in ("Set up job", "Run ./.github/actions/compiler-cache", "Restore libc++", "Save libc++", "Save the compiler cache",
                      "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"):
-            j = red_at(step(name, 5, "failure"))
-            r3, _ = self.rule_of(lambda sha, j=j: [run(4, "gate/x", rest("Mac") + [j])], Rerunner())
+            j = red_at(step(name, 5, "failure"), name="Mac (arm64, host)")
+            r3, _ = self.rule_of(lambda sha, j=j: [run(4, "gate/x", rest("Mac (arm64, host)") + [j])], Rerunner())
             self.assertEqual(r3.read().reds, [], "%s is a set-up step" % name)
         # A `run:` step stays red, and so does what the rule cannot tell.
         for j in (red_at(step("Set up job", 1), step("Build Nebula.app", 2, "failure")),
@@ -466,8 +472,8 @@ class Steps(unittest.TestCase):
         r5, _ = self.rule_of(lambda sha: [run(4, "gate/x", rest("Mac") + [j])], Rerunner())
         self.assertEqual(r5.read().reds, [])
         # The start-check action of the Windows job is the check itself, not a set-up.
-        windows = rule.setup_classifier(WORKFLOW_TEXT)(with_steps(job("Windows (three renderers, unit tests)", conclusion="failure"),
-                                                                   step("Start check (Direct3D 12, Vulkan and Direct3D 11)", 8, "failure")))
+        windows = rule.setup_classifier(WORKFLOW_TEXT)(with_steps(job("Windows (NebulaVk)", conclusion="failure"),
+                                                                   step("Start check of this renderer", 8, "failure")))
         self.assertIsNone(windows)
         # The same for an advisory job: run again once, red twice is told, never blocks.
         start = ADVISORY[0]
@@ -481,10 +487,12 @@ class Steps(unittest.TestCase):
         steps = rule.workflow_steps(WORKFLOW_TEXT)
         self.assertEqual(sorted(steps), sorted(REAL_RUN_NAMES))
         mac = steps["Mac"]
-        self.assertEqual((mac["Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"], mac["Build Nebula.app"], mac["Save libc++"], mac["Build tools"]),
-                         ("uses", "run", "uses", "run"))
+        self.assertEqual((mac["Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"], mac["Join them into Nebula.app"], mac["Start check (Metal)"]),
+                         ("uses", "run", "run"))
+        half = steps["Mac (x86_64, host)"]
+        self.assertEqual((half["Build this processor's part"], half["Save libc++"], half["Build tools"]), ("run", "uses", "run"))
         self.assertEqual(steps["Android (x86_64)"]["Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"], "uses")
-        self.assertEqual(steps["Windows (three renderers, unit tests)"]["Start check (Direct3D 12, Vulkan and Direct3D 11)"], "run",
+        self.assertEqual(steps["Windows (NebulaVk)"]["Start check of this renderer"], "run",
                          "the start-check action is the check itself")
         self.assertEqual(steps["Linux sanitizers (thread)"]["Unit tests"], "run")
         self.assertEqual(rule.step_kind({}, "Post Save the compiler cache"), "uses")

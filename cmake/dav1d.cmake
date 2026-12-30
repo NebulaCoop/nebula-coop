@@ -56,7 +56,13 @@ else()
 endif()
 
 # The kernels: which ones this target assembles.
-option(NEBULA_DAV1D_REQUIRE_KERNELS "Stop where dav1d's kernels cannot be built (no NASM 2.14 or later on x86-64)" OFF)
+# The environment's NEBULA_REQUIRE_NASM is the default: GitHub's jobs that build what players get set it (third_party/boringssl.cmake reads
+# it too), so that no package is made with the slow functions and only a warning in a log.
+set(nebula_dav1d_require_default OFF)
+if("$ENV{NEBULA_REQUIRE_NASM}" STREQUAL "ON")
+    set(nebula_dav1d_require_default ON)
+endif()
+option(NEBULA_DAV1D_REQUIRE_KERNELS "Stop where dav1d's kernels cannot be built (no NASM 2.14 or later on x86-64)" ${nebula_dav1d_require_default})
 set(nebula_dav1d_asm 0)
 set(nebula_dav1d_asm_lines "")
 set(nebula_dav1d_nasm_ok 0)
@@ -109,6 +115,11 @@ if(nebula_dav1d_nasm_ok)
         set(CMAKE_ASM_NASM_OBJECT_FORMAT elf64)
     endif()
     enable_language(ASM_NASM)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_OBJCOPY)
+        # NASM writes each source's whole path into its ELF object, and the program's symbol table would keep the folder it was built in
+        # (the C compiler has -ffile-prefix-map for that, NASM nothing). The object gives up its local names; the kernels keep theirs.
+        list(APPEND CMAKE_ASM_NASM_COMPILE_OBJECT "\"${CMAKE_OBJCOPY}\" --strip-unneeded <OBJECT>")
+    endif()
     set(nebula_dav1d_asm 1)
 elseif(nebula_dav1d_aarch64 AND NOT MSVC)
     # The .S files through the C compiler, for the C compiler's target (the Mac's toolchain names it for C only).

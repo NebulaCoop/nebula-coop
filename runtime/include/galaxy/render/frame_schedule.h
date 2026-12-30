@@ -121,6 +121,52 @@ private:
 // kStepLockNear), else 0.
 [[nodiscard]] std::int64_t slots_per_step(double rate);
 
+// The slots of a still picture under a native overlay (the HOME Menu's paused game, the settings), where the game
+// presents its picture 60 times a second and the schedule runs no sequence: each slot with no present in it shows the
+// picture again, so the display keeps the rate play had. 2.0.0 asked for the time of the last present, its own too: the
+// picture shown again in one slot counted for the next, and a present that ended after its slot for two, so a 165 Hz
+// monitor's menus ran at 120 a second and less.
+class StillSlots {
+public:
+    // Whether the slots are filled, every one (with VSync, on a computer). Elsewhere every second free one is, as in
+    // 2.0.0: a phone's battery notices the others and its player does not, and with no VSync the picture is shown at once
+    // whatever the display does.
+    [[nodiscard]] static constexpr bool every_slot(bool vsync) noexcept {
+#if defined(__ANDROID__)
+        (void)vsync;
+        return false;
+#else
+        return vsync;
+#endif
+    }
+    void leave() noexcept { due_ = 0; }
+    // `present`: when the last present was made (any distinct value for each one).
+    void enter(std::int64_t now, std::int64_t period, std::int64_t present) noexcept {
+        if (due_ == 0) {
+            due_ = now + period;
+            present_ = present;
+        }
+    }
+    [[nodiscard]] std::int64_t due() const noexcept { return due_; }
+    // The slot due at `now` is taken: whether the picture is shown again in it (presented() then).
+    [[nodiscard]] bool take(std::int64_t now, std::int64_t period, std::int64_t present) noexcept {
+        const bool still = present == present_;
+        present_ = present;
+        due_ += period;
+        if (now - due_ >= period && period > 0) {
+            due_ += (now - due_) / period * period;  // slots gone by are left out, never the one running
+        }
+        return still;
+    }
+    // The picture was shown again, by the present made at `present`. Not told (every_slot false), its present counts as one
+    // of the next slot's.
+    void presented(std::int64_t present) noexcept { present_ = present; }
+
+private:
+    std::int64_t due_ = 0;      // the next slot; 0 outside
+    std::int64_t present_ = 0;  // the last present as the slot before was done
+};
+
 struct ScheduleSettings {
     double present_rate = 0.0;
     bool vsync = false;
@@ -287,6 +333,12 @@ public:
     // A game step's present request while interpolating, its frame shown by its sequence or alone: the cadence
     // governor's count (`asked`: when the game asked).
     void note_step(std::int64_t asked, std::uint64_t waited_total) { note_cadence(asked, waited_total); }
+    // Another list has come while one waits and the playing sequence has shown nothing yet: its frame, at once, on the
+    // first refresh a picture started now reaches; None where the playing one was seen (frame_owed) or none waits. Replaced instead, the
+    // frame costs the GPU as much and nobody sees it; on a GPU that needs a whole step a frame the next list is in by the
+    // time that walk is done, the slot of the sequence begun after it still ahead, and one after another is made and
+    // thrown away (a Mali-G52 at 120 Hz: 97 of 119 sequences replaced, 10 pictures a second of 54 made).
+    [[nodiscard]] SchedulePicture show_unseen(std::int64_t now);
     // The playing sequence is replaced before its frame: true when one was playing.
     bool supersede() noexcept;
     // Every sequence and pairing forgotten (a lost device).
@@ -328,6 +380,10 @@ public:
     [[nodiscard]] std::int64_t slot_shown() const noexcept { return slot_due_; }
     // A slot's length; 0 with no slot clock. Published as it is set (present_clock.h g_slot_period_qpc).
     [[nodiscard]] std::int64_t slot_period() const noexcept { return slot_period_; }
+    // The slot period for a still picture (StillSlots), between two sequences: the last one's, in step with the settings
+    // and the display as they are now. A menu opened while the display was still asked about (its presents held at the
+    // proof's rate), or a limit or a monitor changed under it, kept the old period until play went on.
+    [[nodiscard]] std::int64_t still_period() const;
     // An unlimited present rate: no slot clock, each picture drawn as soon as the one before is.
     [[nodiscard]] bool unbounded() const noexcept { return unbounded_; }
     [[nodiscard]] std::int64_t remaining_us(std::int64_t now) const noexcept {
@@ -400,6 +456,8 @@ private:
     void note_cadence(std::int64_t now, std::uint64_t waited_total);
     // The slot clock's length, kept and published to the host (g_slot_period_qpc).
     void set_slot_period(std::int64_t period) noexcept;
+    // The slot period the settings and the display ask for now, before any governor's say; 0: no slots.
+    [[nodiscard]] std::int64_t asked_slot_period() const;
     // The slot clock's length to count waits and skips in: a game step where none is kept (configure(0) with a sequence
     // still playing), so no wait or skip divides by a slot length of 0 (PW13).
     [[nodiscard]] std::int64_t slot_step() const noexcept {
@@ -421,6 +479,12 @@ private:
     // ahead of now showed no picture for that second; a window, a trial or a back-off waited a second more), counted in
     // ScheduleCounts::clock_steps. A clock that went on (a sleep, a stall) is time that passed: the stall rules take it.
     void follow_clock(std::int64_t now) noexcept;
+    // The playing sequence has shown nothing and its frame shows before the next sequence begins: always where it has no
+    // generated pictures; with them while the GPU is behind (behind_). One frame missed after a single spike is left out,
+    // so the pictures after it keep their moments.
+    [[nodiscard]] bool frame_owed() const noexcept {
+        return sequence_.active && sequence_.next == 0u && (sequence_.generated == 0u || behind_ != 0u);
+    }
     // Every moment kept, moved by `by` ticks (follow_clock); 0, a moment's "none", stays.
     void shift_moments(std::int64_t by) noexcept;
 
@@ -444,9 +508,14 @@ private:
     std::int64_t last_slot_ = 0;  // the slot of the last picture given on its slot (not flushed); 0 none yet
     std::int64_t last_now_ = 0;   // the latest `now` given (follow_clock); 0 none yet
     std::int64_t slot_period_ = 0;
+    std::int64_t asked_period_ = 0;  // asked_slot_period() as slot_period_ was set
     // The slot of the last sequence with no generated pictures on a display at n x 60 Hz: the frames' own clock, every
     // n-th refresh from it (P-316, begin_waiting). 0: none yet.
     std::int64_t frames_anchor_ = 0;
+    // The sequences left in which an unseen frame is shown rather than replaced: set by each frame replaced unseen or
+    // shown for that reason, so a GPU that needs about a step a frame keeps it and a single spike never starts it.
+    static constexpr unsigned kBehindSequences = 8u;
+    unsigned behind_ = 0u;
     bool unbounded_ = false;
 
     // The display model's lead (display_lead), its rule, and the references' part that follows it.
@@ -456,6 +525,8 @@ private:
     std::int64_t display_from_ = 0;  // the first slot drawn with the lead since it came in (observe_shown)
     std::int64_t display_least_units_ = 0;  // the lead's least at its last reading, in refreshes (display_lead_for)
     std::int64_t display_least_rose_ = 0;   // when the least last rose a refresh (it rises one a second at most)
+    static constexpr std::int64_t kLeastFollowsSeconds = 1;
+    std::int64_t display_least_above_ = 0;  // since when the display holds pictures longer than the least held in play (0: it does not)
     // The display lead each recent picture was drawn with, by its slot: a picture shown tells the depth it needed from
     // the lead it started with (observe_shown).
     struct DrawnLead {

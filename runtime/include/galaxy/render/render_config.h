@@ -110,6 +110,16 @@ inline constexpr const char* kReflexNames[] = {"off", "on", "boost"};
 enum class PresentMode : std::uint8_t { Vsync, Half, Fast, Immediate };
 inline constexpr const char* kPresentModeNames[] = {"vsync", "half", "fast", "immediate"};
 
+// How far the scenery is drawn. Original: as far as the console drew it, nothing past an actor's distance in the level
+// (the game neither keeps it drawn nor flags it, NEBULA_OPTION_CONSOLE_DISTANCE; with ray tracing it is drawn all the
+// same). Auto: past it too, thinned by the far scenery governor (detail_governor.h). Unrestricted: all of it, never thinned.
+enum class DrawDistance : std::uint8_t { Original, Auto, Unrestricted };
+inline constexpr const char* kDrawDistanceNames[] = {"original", "auto", "unrestricted"};
+
+// The size the 2D layer of play is drawn at (hud_extent). Display: the output's. Internal: the internal resolution's.
+enum class HudResolution : std::uint8_t { Display, Internal };
+inline constexpr const char* kHudResolutionNames[] = {"display", "internal"};
+
 // The scene's size in percent of the output's, each way. Above 100 only without an upscaler.
 inline constexpr unsigned kRenderScaleMin = 25u;
 inline constexpr unsigned kRenderScaleMax = 200u;
@@ -280,11 +290,10 @@ struct RenderConfig {
     // down to half its lines, as the GPU's measured time asks. Off: every picture as without it. Taken only where the back
     // end offers it (dynamic_resolution_offered).
     bool     dynamic_resolution  = false;
-    // The far scenery governor (detail_governor.h): on (Auto) the far scenery Nebula draws past the console's picture is
-    // thinned, smallest first, when the GPU's time is over its budget, and at its last level (the console's picture) an
-    // actor may show its distance model; off, every far object is drawn and every actor keeps its full model at every
-    // distance, whatever the GPU's time.
-    bool     far_scenery_governor = true;
+    // How far the scenery is drawn (DrawDistance). Auto thins it smallest first, nothing over 16 pixels, when the GPU's
+    // time is over its budget. Every actor keeps its full model at every distance.
+    DrawDistance draw_distance = DrawDistance::Auto;
+    HudResolution hud_resolution = HudResolution::Display;
     // RCAS strength 0-100; 0 skips the pass.
     unsigned sharpness           = 0;
     // HDR10 output (post_process_settings.h): offered only while the display reports HDR mode, and written only then
@@ -306,11 +315,14 @@ struct RenderConfig {
     // textures/ folders. preload loads the whole pack at start instead of each texture at its first
     // use; dump writes every newly decoded texture once, as a PNG under its pack name, to
     // texture_dump_directory(). The replacements on the GPU stay within texture_pack_budget_mb
-    // (unused ones are evicted first).
+    // (unused ones are evicted first). kTexturePackBudgetAutomatic, which 2.0.0 wrote into every
+    // config.ini with no page offering another, is no choice: they take what the GPU has room
+    // for, at least as much as it says (TexturePackRoom). Any other number is the player's.
     bool     texture_packs       = true;
     bool     texture_pack_preload = false;
     bool     texture_dump        = false;
-    unsigned texture_pack_budget_mb = 2048;
+    static constexpr unsigned kTexturePackBudgetAutomatic = 2048u;
+    unsigned texture_pack_budget_mb = kTexturePackBudgetAutomatic;
     // PRELOAD GAME FILES: after the start, a background thread reads the whole game file (and the mods' store) once into
     // the system's file cache (assets::AssetStore::warm_file_cache), so a load never waits for the drive. For a game on a
     // hard drive; skipped while the system has too little memory free for it.
@@ -519,7 +531,16 @@ struct SceneExtents {
 // of what they enlarge (the menu's own text is drawn at the output's size all the same, sharp_2d). Where the target is another
 // size, they make the target, and the output's picture is made of it before the layer.
 inline bool render_hud_at_output(const RenderConfig& cfg, Extent output, const SceneExtents& sizes) {
-    return cfg.upscaler == 0u ? sizes.scene != output : sizes.target != output;
+    return cfg.upscaler == 0u || cfg.hud_resolution == HudResolution::Internal ? sizes.scene != output : sizes.target != output;
+}
+// The size every renderer gives the 2D layer (begin_output_scene), `output` above from here on: with HUD RESOLUTION
+// internal the internal resolution where that is smaller than the output, else the output's. Frame generation composes
+// the layer at the output's size. Nebula's own menus (sharp_2d) and screenshots do not ask: they are the output's size.
+inline Extent hud_extent(const RenderConfig& cfg, Extent output, Extent target) {
+    const bool smaller = target.first < output.first || target.second < output.second;
+    return cfg.hud_resolution == HudResolution::Internal && cfg.frame_generation == 0u && smaller && target.first && target.second
+               ? target
+               : output;
 }
 
 inline constexpr unsigned kDisplayWindowed = 0u;
@@ -736,8 +757,24 @@ void hold_unconfirmed_settings(const std::optional<RenderConfig>& before);
 // The first start's internal height before it is measured (render_core.cpp's calibration): 480 on a GPU that shares the
 // system's memory, else 1080; 0 (match display) when the output has no more lines than that.
 [[nodiscard]] unsigned first_start_internal_height(bool shared_memory, unsigned output_lines) noexcept;
+// Whether the scenery ends where the console's did: Original, and no ray tracing, whose shadows and reflections need what
+// stands past the camera's reach.
+[[nodiscard]] inline bool console_draw_distance(const RenderConfig& cfg) noexcept {
+    return cfg.draw_distance == DrawDistance::Original && !cfg.ray_tracing_enabled;
+}
+
 // The PERFORMANCE preset: the 3D scene and the 2D layer at 480 lines and one enlarge at present, every optional pass off.
 void apply_performance_preset(RenderConfig& cfg) noexcept;
+
+// What a device's own defaults depend on, as the first start reads it.
+struct DeviceDefaults {
+    bool shared_memory = false;  // one memory for the CPU and the GPU
+    unsigned output_lines = 0;   // the window's, or the display's in full screen
+    double display_hz = 0.0;
+    RefreshKind display_kind = RefreshKind::kUnknown;
+};
+// The NORMAL preset: everything PERFORMANCE changes as a first start on this device has it. Every other choice stays.
+void apply_normal_preset(RenderConfig& cfg, const DeviceDefaults& device) noexcept;
 // How the benchmark presents, at every step: the game at its own pace and Nebula's interpolated frames between its
 // frames as fast as the device makes them, without VSync (kUnlimitedFrameRate). While a benchmark runs the GPU's
 // generated-frame budget is not applied (RenderCore::interp_gpu_governor): each picture shows the moment it is drawn

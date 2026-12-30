@@ -321,6 +321,8 @@ BindingTable generic_binding_table() {
 
 }  // namespace
 
+std::optional<std::uint8_t> key_from_name(std::string_view name) noexcept { return parse_key(name); }
+
 BindingTable legacy_binding_table(ControlScheme scheme) {
     if (is_gyro_pad_scheme(scheme)) return gyro_pad_binding_table();
     if (scheme == ControlScheme::Generic) return generic_binding_table();
@@ -790,6 +792,13 @@ bool apply_controls_setting(ControlsConfig& config, std::string_view key_text, s
             std::clamp(static_cast<int>(std::lround(number)), 1, int{kShakeSensitivitySteps}));
     } else if (name == "mouse_shake" && parse_bool(value, flag)) {
         tuning.mouse_shake = flag;
+    } else if (name == "device_pointer" && parse_bool(value, flag)) {
+        tuning.stand_in_pointer = flag;
+    } else if (name == "device_motion") {
+        const std::string text(value);
+        for (std::size_t i = 0; i < std::size(kMotionNames); ++i) {
+            if (iequals(text, kMotionNames[i])) tuning.stand_in_shake = static_cast<MotionShake>(i);
+        }
     } else if (name == "motion") {
         const std::string_view text = trim(value);
         for (std::size_t i = 0; i < std::size(kMotionNames); ++i) {
@@ -836,9 +845,13 @@ ControlsConfig sanitize_controls_config(ControlsConfig config) noexcept {
         if (!scheme_has_motion(static_cast<ControlScheme>(s))) {
             tuning.motion_shake = MotionShake::Off;
             tuning.gyro_pointer = false;
-            tuning.gyro_sensitivity = defaults.gyro_sensitivity;
+            // Its sensitivities and stand_in_ choices stay: the device's sensors may move it (input/device_motion.h).
+        } else {
+            tuning.stand_in_pointer = defaults.stand_in_pointer;
+            tuning.stand_in_shake = defaults.stand_in_shake;
         }
         if (static_cast<ControlScheme>(s) != ControlScheme::Keyboard) tuning.mouse_shake = false;
+        if (static_cast<unsigned>(tuning.stand_in_shake) > 2u) tuning.stand_in_shake = defaults.stand_in_shake;
         if (!scheme_has_touch(static_cast<ControlScheme>(s))) {
             tuning.touch_pointer = false;
             tuning.touch_sensitivity = defaults.touch_sensitivity;
@@ -873,6 +886,24 @@ std::string format_controls_settings(const ControlsConfig& config) {
         if (scheme == ControlScheme::Keyboard) {
             text += "tune." + prefix + "mouse_shake=" + (tuning.mouse_shake ? "1" : "0") + "\n";
             text += "tune." + prefix + "shake_sensitivity=" + std::to_string(tuning.shake_sensitivity) + "\n";
+        }
+        // A family with no sensors of its own: these tune the device's while they stand in (input/device_motion.h), and
+        // are written once changed.
+        if (scheme_is_gamepad(scheme) && !scheme_has_motion(scheme)) {
+            const SchemeTuning defaults = default_scheme_tuning(scheme);
+            if (tuning.gyro_sensitivity != defaults.gyro_sensitivity) {
+                text += "tune." + prefix + "gyro_sensitivity=" + format_float_c(tuning.gyro_sensitivity) + "\n";
+            }
+            if (tuning.shake_sensitivity != defaults.shake_sensitivity) {
+                text += "tune." + prefix + "shake_sensitivity=" + std::to_string(tuning.shake_sensitivity) + "\n";
+            }
+            if (tuning.stand_in_pointer != defaults.stand_in_pointer) {
+                text += "tune." + prefix + "device_pointer=" + (tuning.stand_in_pointer ? "1" : "0") + "\n";
+            }
+            if (tuning.stand_in_shake != defaults.stand_in_shake) {
+                text += "tune." + prefix + "device_motion=" +
+                        kMotionNames[static_cast<std::size_t>(tuning.stand_in_shake) % 3u] + "\n";
+            }
         }
         if (scheme_has_motion(scheme)) {
             text += "tune." + prefix + "motion=" +

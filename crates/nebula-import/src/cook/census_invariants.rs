@@ -25,40 +25,43 @@ pub(super) fn walk(disc: &Path, visit: &mut dyn FnMut(&str, Vec<u8>) -> Result<(
 /// Every model of the disc read once and given to `visit`, many at a time; what it makes comes back in the order of the
 /// files' names, the same on every run. A file that is no model is left out; one that cannot be read is an error.
 pub fn each_model<T: Send>(disc: &Path, visit: &(dyn Fn(&str, u64, &ModelIr) -> T + Sync)) -> Result<Vec<T>> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = super::workers::threads(usize::MAX);
     let (send, take) = mpsc::sync_channel::<(String, Vec<u8>)>(threads * 4);
     let take = Mutex::new(take);
     let made = Mutex::new(Vec::<(String, Result<T>)>::new());
     let failed = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| -> Result<()> {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                let next = take.lock().unwrap().recv();
-                let Ok((name, bytes)) = next else { return };
-                // What was in line when the walk failed is not read.
-                if failed.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                let _own = super::budget::scope(super::budget::MOD_FILE);
-                let mut stats = Stats::default();
-                let one = model_ir::read_file(&bytes, model_ir::Source::of(&bytes), &mut stats)
-                    .with_context(|| name.clone())
-                    .map(|ir| visit(&name, super::texture::xxh64(&bytes), &ir));
-                made.lock().unwrap().push((name, one));
-            });
+    let reader = || loop {
+        let next = take.lock().unwrap().recv();
+        let Ok((name, bytes)) = next else { return };
+        // What was in line when the walk failed is not read.
+        if failed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
         }
-        let walked = walk(disc, &mut |name, bytes| {
-            let table = model_ir::Source::of(&bytes) == model_ir::Source::Table;
-            // C-13: the file's kind, by its ending.
-            if table || name.to_ascii_lowercase().ends_with(".brk") || bytes.starts_with(b"RLYT") {
-                return Ok(());
-            }
-            send.send((name.to_string(), bytes)).ok().context("the census's threads are gone")
-        });
-        failed.store(walked.is_err(), std::sync::atomic::Ordering::SeqCst);
-        drop(send);
-        walked
-    })?;
+        let _own = super::budget::scope(super::budget::MOD_FILE);
+        let mut stats = Stats::default();
+        let one = model_ir::read_file(&bytes, model_ir::Source::of(&bytes), &mut stats)
+            .with_context(|| name.clone())
+            .map(|ir| visit(&name, super::texture::xxh64(&bytes), &ir));
+        made.lock().unwrap().push((name, one));
+    };
+    // The line's sending end is the leading side's own: however that ends, the readers' line ends with it.
+    super::workers::crew(
+        threads,
+        || reader,
+        || {
+            let send = send;
+            let walked = walk(disc, &mut |name, bytes| {
+                let table = model_ir::Source::of(&bytes) == model_ir::Source::Table;
+                // C-13: the file's kind, by its ending.
+                if table || name.to_ascii_lowercase().ends_with(".brk") || bytes.starts_with(b"RLYT") {
+                    return Ok(());
+                }
+                send.send((name.to_string(), bytes)).ok().context("the census's threads are gone")
+            });
+            failed.store(walked.is_err(), std::sync::atomic::Ordering::SeqCst);
+            walked
+        },
+    )?;
     let mut made = made.into_inner().unwrap();
     made.sort_by(|a, b| a.0.cmp(&b.0));
     made.into_iter().map(|m| m.1).collect()
@@ -357,7 +360,7 @@ pub(super) fn laid_facts(model: &str, laid: &Laid, tables: &Tables, written: &Wr
             fact.review = split.review.clone();
             fact.pulse = pulses(m, split, written);
             split.art[..3].iter().for_each(|&id| split.full.walk(id, &mut |n| fact.live |= matches!(n, art_split::Node::Row(_))));
-            let art = Art { laid, m, split };
+            let art = Art::new(laid, m, split);
             let lit = substance(i).is_some_and(shines);
             let (points, area) = art.points(i, if lit { 1 << 16 } else { 8192 });
             fact.area = area;
@@ -407,7 +410,7 @@ pub(super) fn finish(facts: &mut [Fact], laid: &Laid, tables: &Tables, pack: &Pa
         let one = found.and_then(|record| {
             let surface = pack.records.get(record as usize)?.unpack();
             let share = super::pack_tables::debake_share(&model, &m.name);
-            let colour = pbr_pack::finished_colour(&Art { laid, m, split: &split }, i, &surface, &pack.maps, albedo_range(substance).is_some(), &gains, share)?;
+            let colour = pbr_pack::finished_colour(&Art::new(laid, m, &split), i, &surface, &pack.maps, albedo_range(substance).is_some(), &gains, share)?;
             Some(Finished { record, surface, colour })
         });
         match one {

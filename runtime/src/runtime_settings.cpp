@@ -8,6 +8,7 @@
 #include "galaxy/launch_args.h"
 #include "galaxy/platform_paths.h"
 #include "galaxy/game_instance.h"
+#include "galaxy/render/screenshot.h"
 #include "galaxy/c_locale_number.h"
 #include "galaxy/ui/settings_journal.h"
 #include "galaxy/ui/settings_schema.h"
@@ -31,6 +32,7 @@
 #include <locale>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
@@ -142,6 +144,7 @@ constexpr const char* kSoundSpaceNames[] = {"auto", "observatory", "underwater",
 constexpr const char* kButtonIconNames[] = {"auto", "game", "xbox", "nintendo", "playstation", "keyboard"};
 constexpr const char* kFocusLossNames[] = {"keep", "pause", "mute"};
 constexpr const char* kShowFpsNames[] = {"off", "fps", "fps_frame_time"};
+constexpr const char* kDeviceMotionNames[] = {"auto", "1", "0"};
 constexpr const char* kHudShapeNames[] = {"match", "16:9", "21:9"};
 constexpr const char* kBatterySignNames[] = {"off", "low", "always"};
 constexpr const char* kColourFilterNames[] = {"off", "protanopia", "deuteranopia", "tritanopia"};
@@ -226,6 +229,24 @@ constexpr auto Languages() noexcept {
 constexpr auto StoryLanguages() noexcept {
     return Own<GameLanguage>("enum", "auto|<a language of the game's data>", read_language, write_language, clamp_language,
                              "auto", "english", "japanese", "portuguese");
+}
+
+// "none", or a key's name as the keyboard's bindings have it, in any case. A key no screenshot can be taken with is no value.
+bool read_screenshot_key(std::string_view text, std::uint8_t& out) {
+    if (settings::detail::same_text(text, "none")) return out = 0u, true;
+    const std::optional<std::uint8_t> key = input::key_from_name(text);
+    if (!key || !render::screenshot::key_allowed(*key)) return false;
+    return out = *key, true;
+}
+std::string write_screenshot_key(const std::uint8_t& key) {
+    return key == 0u ? std::string("none") : input::format_input_source(input::ControlScheme::Keyboard, {input::SourceKind::Key, key});
+}
+void clamp_screenshot_key(std::uint8_t& key) {
+    if (key != 0u && !render::screenshot::key_allowed(key)) key = RuntimeSettings{}.screenshot_key;
+}
+constexpr auto ScreenshotKeys() noexcept {
+    return Own<std::uint8_t>("enum", "none|<a key's name, as the bindings below have it>", read_screenshot_key, write_screenshot_key,
+                             clamp_screenshot_key, "F2", "none", "F12", "P", "LShift", "NumAdd");
 }
 
 // ---- The settings of runtime_settings.ini, from the one list.

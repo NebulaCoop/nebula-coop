@@ -136,7 +136,9 @@ def notes_case(what, text, expect_ok, words=()):
             failures.append("%s (exit %d): %s" % (what, done.returncode, out.strip().replace("\n", " | ")[:600]))
 
 
-NOTES = """## Downloads
+SUPPORT = "Nebula will always be free. If you'd like to support keepvaibin, you can do so at https://keepvaibin.com/donate"
+SUMMARY = "<!-- nebula-summary -->\n* The update notice scrolls.\n\n" + SUPPORT + "\n<!-- /nebula-summary -->\n\n"
+NOTES = SUMMARY + """## Downloads
 
 | Preset | Average FPS | 1% low |
 |---|---|---|
@@ -276,6 +278,52 @@ def page_hashes(folder):
     tar_gz(folder / "Nebula-Linux-x64.tar.gz", dict(CLEAN, **{"Nebula-2.0.0-linux-x64/files/nebula": sums + b"\0" + TRACER.encode()}))
 
 
+def mac_program(tail, page=None, name=b"dev.nebula.galaxy"):
+    """A Mac program of two pages with its code signature: a header page and `tail`, whose sum stands in the signature (or `page`'s, a lie)."""
+    code = 4096 + len(tail)
+    at = code + -code % 16
+    sums = b"".join(hashlib.sha256(x).digest() for x in (b"", page if page is not None else tail))
+    ident = name + b"\0"
+    directory = struct.pack(">9I4BI", 0xFADE0C02, 64 + len(ident) + len(sums), 0x20400, 2, 64 + len(ident), 64, 0, 2, code, 32, 2, 0, 12, 0) + bytes(20) + ident
+    size = 20 + len(directory) + len(sums)
+    header = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0, 0) + struct.pack("<4I", 0x1D, 16, at, size)
+    first = header.ljust(4096, b"\0")
+    return (first + tail).ljust(at, b"\0") + struct.pack(">5I", 0xFADE0CC0, size, 1, 0, 20) + directory + hashlib.sha256(first).digest() + sums[32:]
+
+
+# A page (one 64-bit number) whose sum holds what reads as an e-mail address: found by trying two million.
+SPEAKING_PAGE = struct.pack("<Q", 1999084)
+SPEAKING_SUM = b"Nd_@" + b"W.Rw"
+
+
+def mac_zip(folder, program):
+    """The program inside a zip of a zip-format package, for one processor and (as Nebula-macOS.zip holds it) for two."""
+    with zipfile.ZipFile(folder / "Nebula-macOS.zip", "w", zipfile.ZIP_DEFLATED) as out:
+        out.writestr("Nebula-macOS/one", program)
+        second = 4096 + len(program) + -len(program) % 4096
+        both = struct.pack(">2I", 0xCAFEBABE, 2) + struct.pack(">5I", 0x01000007, 3, 4096, len(program), 12) + struct.pack(">5I", 0x0100000C, 0, second, len(program), 12)
+        out.writestr("Nebula-macOS/Nebula.app/Contents/MacOS/Nebula", both.ljust(4096, b"\0") + program.ljust(second - 4096, b"\0") + program)
+
+
+def speaking_sums(folder):
+    program = mac_program(SPEAKING_PAGE)
+    assert SPEAKING_SUM in program and SPEAKING_SUM not in SPEAKING_PAGE
+    mac_zip(folder, program)
+
+
+def false_sums(folder):
+    """The same entry where the page is another: no sum of it, so a text somebody wrote."""
+    mac_zip(folder, mac_program(b"another page", SPEAKING_PAGE))
+
+
+def address_in_page(folder):
+    mac_zip(folder, mac_program(b"\0written by " + MAIL.encode() + b"\0"))
+
+
+def address_in_signature(folder):
+    mac_zip(folder, mac_program(SPEAKING_PAGE, name=MAIL.encode()))
+
+
 def planted_after_text(folder):
     """The same one-letter name after readable text whose last letter is no ASCII: a sentence, and a finding."""
     # release-check: allow (made up here)
@@ -391,6 +439,10 @@ else:
 case("an assembler's own labels are no e-mail address", assembler_labels, True)
 case("an e-mail address written like one is found", planted_mail_like_label, False, ["files/nebula: e-mail address"])
 case("the sums of a Mac program's pages hold no e-mail address", page_hashes, True)
+case("a Mac program's page sum that reads as an address is none", speaking_sums, True)
+case("an entry that is not its page's sum is read", false_sums, False, ["Nebula-macOS/one: e-mail address", "MacOS/Nebula: e-mail address"])
+case("an address in a Mac program's page is found", address_in_page, False, ["Nebula-macOS/one: e-mail address", "MacOS/Nebula: e-mail address"])
+case("an address in a Mac program's signature is found", address_in_signature, False, ["Nebula-macOS/one: e-mail address", "MacOS/Nebula: e-mail address"])
 case("a one-letter address after readable text is found", planted_after_text, False, ["files/nebula: e-mail address"])
 check(MAIL.encode() not in payload(True) and MAIL.encode() in payload(False),
       "the planted payload shows its address only unpacked; the clean one only in its compressed bytes")
@@ -459,11 +511,111 @@ def tracer_only_with_shaders():
 
 tracer_only_with_shaders()
 
+# A copy of the check beside a stand-in Defender (and, for the planted faults, another scanner).
+STAND_IN_DEFENDER = r"""param([string[]]$Path)
+$bad = 0
+foreach ($one in $Path) {
+    Add-Content -LiteralPath (Join-Path $PSScriptRoot ('scans-' + $PID + '.txt')) -Value $one
+    if ((Split-Path -Leaf $one) -eq 'silent.txt') { continue }
+    if ((Split-Path -Leaf $one) -eq 'threat.txt') { "defender_scan: FAIL ${one}: stand-in: a threat"; $bad++ } else { "defender_scan: clean $one" }
+}
+if ($bad) { exit 1 }
+exit 0
+"""
+
+
+def stand_in_tree(root, scanner=None):
+    (root / "tools").mkdir()
+    for name in ("release_check.ps1", "release_check_allow.txt", "release_scan.py"):
+        shutil.copy(TOOL.parent / name, root / "tools" / name)
+    (root / "tools" / "defender_scan.ps1").write_text(STAND_IN_DEFENDER, encoding="utf-8")
+    if scanner is not None:
+        (root / "tools" / "release_scan.py").write_text(scanner, encoding="utf-8")
+    (root / "dist").mkdir()
+
+
+def stand_in_run(root, definitions="1.1", *more):
+    """(exit code, output, what Defender was asked to scan this time)."""
+    for log in (root / "tools").glob("scans-*.txt"):
+        log.unlink()
+    quoted = lambda path: "'%s'" % str(path).replace("'", "''")  # noqa: E731
+    command = ("function Get-MpComputerStatus { [pscustomobject]@{ AntivirusSignatureVersion = '%s' } }; & %s -Path %s -SkipSource -NoPrivateTerms -NotSignedYet %s; exit $LASTEXITCODE"
+               % (definitions, quoted(root / "tools" / "release_check.ps1"), quoted(root / "dist"), " ".join(more)))
+    done = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command], capture_output=True, text=True, cwd=root)
+    scans = [line for log in (root / "tools").glob("scans-*.txt") for line in log.read_text().splitlines()]
+    return done.returncode, done.stdout + done.stderr, scans
+
+
+def defender_record():
+    with tempfile.TemporaryDirectory(prefix="release-check-defender-") as folder:
+        root = pathlib.Path(folder).resolve()
+        stand_in_tree(root)
+        clean_setup(root / "dist")
+        (root / "dist" / "notes.txt").write_text("one\n")
+        record = "-DefenderRecord '%s'" % (root / "clean.txt")
+        code, out, scans = stand_in_run(root, "1.1", record)
+        check(code == 0 and len(scans) == 3 and str(root / "dist" / "Nebula-Setup.exe") in scans and any(s.endswith("README.md") for s in scans),
+              "Defender is asked about every file and every unpacked one, once: %d %r %s" % (code, scans, out[-400:]))
+        code, out, scans = stand_in_run(root, "1.1", record)
+        check(code == 0 and not scans and "scanned clean with definitions 1.1" in out, "the same bytes and definitions are not scanned again: %d %r %s" % (code, scans, out[-400:]))
+        code, out, scans = stand_in_run(root, "1.2", record)
+        check(code == 0 and len(scans) == 3, "planted: newer definitions scan again: %d %r %s" % (code, scans, out[-400:]))
+        (root / "dist" / "notes.txt").write_text("two\n")
+        code, out, scans = stand_in_run(root, "1.2", record)
+        check(code == 0 and len(scans) == 3, "planted: a changed file is scanned again: %d %r %s" % (code, scans, out[-400:]))
+        (root / "dist" / "threat.txt").write_text("x\n")
+        for _ in range(2):
+            code, out, scans = stand_in_run(root, "1.2", record)
+            check(code == 1 and "threat.txt: stand-in: a threat" in " ".join(out.split()) and str(root / "dist" / "threat.txt") in scans,
+                  "planted: a threat fails, is named by its file, and is never recorded as clean: %d %r %s" % (code, scans, out[-400:]))
+        (root / "dist" / "threat.txt").unlink()
+        (root / "dist" / "silent.txt").write_text("x\n")
+        code, out, scans = stand_in_run(root, "1.2", record)
+        check(code == 1 and "verdict is missing" in " ".join(out.split()), "planted: a file without a verdict is no clean file: %d %s" % (code, out[-400:]))
+
+
+def scanner_that_does_not_end():
+    for what, scanner in (("stops", "import sys\nsys.exit(3)\n"), ("says nothing", "")):
+        with tempfile.TemporaryDirectory(prefix="release-check-scanner-") as folder:
+            root = pathlib.Path(folder).resolve()
+            stand_in_tree(root, scanner)
+            clean_package(root / "dist")
+            code, out, _ = stand_in_run(root, "1.1", "-SkipDefender")
+            check(code == 1 and "did not run to its end" in out, "planted: a scanner that %s is a failure: %d %s" % (what, code, out[-400:]))
+
+
+defender_record()
+scanner_that_does_not_end()
+
 notes_case("finished notes with their table", NOTES, True)
 notes_case("a figure still to be filled in", NOTES.replace("## Downloads", "<!-- GOLD7-FPS-TBD -->\n\n## Downloads"), False,
            ("GOLD7-FPS-TBD",))
 notes_case("a table with no rows", NOTES.replace("| Ultra | 90 | 60 |\n", ""), False, ("an empty table",))
 notes_case("a table with an empty figure", NOTES.replace("| 90 |", "|  |"), False, ("an empty cell",))
+
+
+def summary(text):
+    return NOTES.replace(SUMMARY, "<!-- nebula-summary -->\n" + text + "\n<!-- /nebula-summary -->\n\n")
+
+
+# The summary the game's update notice shows: every release has one, whole in the notice's room, the support line last.
+notes_case("a summary with Windows line ends", NOTES.replace("\n", "\r\n"), True)
+notes_case("marks without their spaces, the block last", NOTES.replace(SUMMARY, "") +
+           SUMMARY.replace("<!-- ", "<!--").replace(" -->", "-->"), True)
+notes_case("no summary", NOTES.replace(SUMMARY, ""), False, ("no summary for the game's update notice",))
+notes_case("a summary without its end", NOTES.replace("<!-- /nebula-summary -->", ""), False, ("no summary for the game's update notice",))
+notes_case("an empty summary", summary(" \n"), False, ("is empty",))
+notes_case("a second summary does not make up for the first", summary("") + SUMMARY, False, ("is empty",))
+notes_case("a summary without the support line", summary("* The update notice scrolls."), False, ("does not end with the line: " + SUPPORT,))
+notes_case("the support line not last", summary(SUPPORT + "\n\n* The update notice scrolls."), False, ("does not end with the line",))
+notes_case("the support line outside the summary", summary("* The update notice scrolls.") + SUPPORT + "\n", False,
+           ("does not end with the line",))
+notes_case("a summary of the support line alone", summary(SUPPORT), False, ("names no change",))
+fill = 1500 - len("* ") - len("\n\n" + SUPPORT)
+notes_case("a summary of 1500 characters", summary("* " + "a" * fill + "\n\n" + SUPPORT), True)
+notes_case("a summary of 1501 characters", summary("* " + "a" * (fill + 1) + "\n\n" + SUPPORT), False, ("has 1501 characters",))
+notes_case("a summary of 48 lines", summary("* a\n" * 47 + SUPPORT), True)
+notes_case("a summary of 49 lines", summary("* a\n" * 48 + SUPPORT), False, ("has 49 lines",))
 if failures:
     print("release_check_test.py: FAILED:\n  " + "\n  ".join(failures))
     sys.exit(1)

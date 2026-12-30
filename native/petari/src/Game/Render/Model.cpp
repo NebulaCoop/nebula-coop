@@ -6,6 +6,7 @@
 #include "Game/Render/GameTexture.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/System/NebulaHost.hpp"
+#include "Game/Util/CameraUtil.hpp"
 #include <nebula_cooked_texture.h>
 #include <nebula_geometry.hpp>
 #include <string.h>
@@ -202,6 +203,8 @@ namespace ModelSys {
     u32 mViewRole;
     u32 mEntryNum;
     const f32 (*mViewOverride)[4] = nullptr;
+    u32 mViewOverrideRole = NEBULA_CAMERA_OTHER;
+    void (*mViewEffect)(u8 camera, Mtx44 out) = nullptr;
 
     u32 currentCamera() {
         return Frame::camera(mViewMtx, mViewRole);
@@ -584,7 +587,7 @@ void Model::calcAnmMtx() {
 // has no calc callback, no joint has a callback, only joint 0 has a calculator of its own (the animation's, set for this
 // call) and that calculator reads and writes only itself. What the walk reads of the model is kept now.
 bool Model::waitPose(const Vec& rScale, const Mtx& rBase) {
-    if (mPoseWatched || mCalcCallBack != nullptr) {
+    if (mPoseWatched || mCalcCallBack != nullptr || mModCallBack != nullptr) {
         return false;
     }
     settlePose();  // posed twice in a pass: the first as the game thread would have made it
@@ -707,6 +710,9 @@ void Model::update() {
 
 void Model::calc() {
     calcAnmMtx();
+    if (mModCallBack != nullptr) {
+        mModCallBack(this, 0);
+    }
     if (mCalcCallBack != nullptr) {
         mCalcCallBack(this, 0);
     }
@@ -797,7 +803,7 @@ void Model::viewCalc() {
 }
 
 u32 Model::poseBlock(ModelPose* pPose) {
-    if (ModelSys::mViewOverride != nullptr && pPose->mRole != NEBULA_CAMERA_MIRROR && pPose->mRole != NEBULA_CAMERA_SHADOW) {
+    if (ModelSys::mViewOverride != nullptr && pPose->mRole != NEBULA_CAMERA_SHADOW) {
         // draw.view: a block under the view's camera, never kept (the scene's own is made when the scene draws); the
         // joints copied into the list being written once a list and stamp, as the scene's.
         if (pPose->mBlockList != Frame::listId() || pPose->mBlockStamp != pPose->mStamp) {
@@ -857,10 +863,15 @@ u32 Model::addPoseBlock(ModelPose* pPose, const f32* pNormalScale) {
     block.slot = pWriter->mSlot;
     block.generation = pWriter->mMotionEpoch;
     block.flags = NEBULA_BLOCK_WORLD_ROWS;
-    block.camera = ModelSys::mViewOverride != nullptr && pPose->mRole != NEBULA_CAMERA_MIRROR &&
-                           pPose->mRole != NEBULA_CAMERA_SHADOW
-                       ? Frame::camera(ModelSys::mViewOverride, NEBULA_CAMERA_OTHER)
-                       : Frame::camera(pPose->mView, pPose->mRole);
+    // A picture from another camera (draw.view, a split view, an eye) turns the pose's billboard joints and places it by
+    // that camera; a mirrored pose by the mirror as that camera sees it (MirrorCamera::movement ran for the view).
+    if (ModelSys::mViewOverride == nullptr || pPose->mRole == NEBULA_CAMERA_SHADOW) {
+        block.camera = Frame::camera(pPose->mView, pPose->mRole);
+    } else if (pPose->mRole == NEBULA_CAMERA_MIRROR && MR::isExistMirrorCamera()) {
+        block.camera = Frame::camera(MR::getMirrorCameraViewMtx(), NEBULA_CAMERA_MIRROR);
+    } else {
+        block.camera = Frame::camera(ModelSys::mViewOverride, ModelSys::mViewOverrideRole);
+    }
     block.calc_mode = pPose->mCalcMode;
     block.normals_from = pPose->mNormalFrom != nullptr ? poseBlock(pPose->mNormalFrom) : NEBULA_NONE32;
     if (pWriter->checkFlag(ModelFlag_AtCamera) && pPose->mCalcMode == 0) {

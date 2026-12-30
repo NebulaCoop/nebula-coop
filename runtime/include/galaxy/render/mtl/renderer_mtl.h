@@ -299,7 +299,7 @@ public:
     // draw.post (mod_post.h, mod_post_mtl.mm): `program` full screen into the scene target, reading `picture` (the frame
     // so far), the scene's depth when `depth_known` and its motion.
     void record_mod_post(const ModPostProgram& program, ModPostConstants constants, const gpu::TextureRef& picture,
-                         bool depth_known);
+                         bool depth_known, const TextureHandle* images, const TextureStore& store);
     // draw.native (luma_draw_native.h, renderer_mtl_native.mm): `call` with the device, the host's queue, the frame's
     // command buffer and the scene target, between the scene's passes.
     void record_native_call(const NebulaCall& call, LumaDrawNativeFrame& frame, bool scene_point);
@@ -316,6 +316,8 @@ public:
     [[nodiscard]] bool draw_depth_pass(std::uint64_t key, TextureStore& textures) {
         return publish_scene_depth_copy(key, textures);
     }
+    // svc.xr: no OpenXR on Apple systems (galaxy/render/xr_bridge.h).
+    void xr_eye(std::uint64_t, std::uint32_t, std::uint32_t) {}
     [[nodiscard]] bool draw_frame_pass(const FramePassRequest& params, TextureStore& textures,
                                        mtl::Texture* source = nullptr);
     // A frame copy made before the list writes the frame: the frame is still the picture shown last (`shown`), as a
@@ -336,6 +338,10 @@ public:
     // HDR output's 2D layer (RendererD3D12::begin_layer_2d): Metal draws no float scene.
     void begin_layer_2d() noexcept {}
     [[nodiscard]] bool output_scene_active() const noexcept { return output_scene_active_; }
+    // This frame is composed for a screenshot: its size is not the screen's (RendererD3D12).
+    [[nodiscard]] bool screenshot_frame() const noexcept { return !shot_output_.empty(); }
+    // The picture this frame makes is one a screenshot waits for, whatever its size.
+    [[nodiscard]] bool screenshot_due() const noexcept { return shot_due_; }
     // Temporal upscaling.
     [[nodiscard]] bool scene_temporal_begin(float& jitter_x, float& jitter_y);
     [[nodiscard]] bool begin_motion_scene();
@@ -730,6 +736,13 @@ private:
     camera::MeterClock camera_clock_;
     std::uint64_t scene_depth_serial_ = 0;
     SceneSet alt_scene_;
+    SceneSet shot_scene_;
+    FrameMap shot_scene_map_{};
+    FrameMap shot_scene_extent_{};
+    bool shot_scene_storage_ = false;
+    bool shot_due_ = false;
+    FrameMap shot_output_{};   // this frame's screenshot size; empty: none
+    bool shot_set_in_ = false;  // shot_scene_ stands in alt_scene_'s place
     FrameMap alt_scene_map_{};
     FrameMap alt_scene_extent_{};  // its allocated size (alt_scene_map_: the part drawn), traded with *live_extent_
     std::unordered_map<std::uint64_t, Picture> pictures_;
@@ -788,6 +801,10 @@ private:
     // The upscaler's own picture (upscaled_), where the internal resolution is not the output's.
     [[nodiscard]] bool ensure_upscaled(const FrameMap& map, bool storage);
     [[nodiscard]] bool ensure_output_set(const FrameMap& output, bool storage);
+    // A screenshot's frame (screenshot.h), composed as for a window of the internal size in an output set of its own,
+    // which goes when the frame has been shown (RendererD3D12::begin_screenshot_frame).
+    void begin_screenshot_frame();
+    void use_shot_set(bool use);
     std::unique_ptr<mtl::TemporalUpscaler> temporal_;
     // The denoised scaler being made on a worker (its first compile takes seconds); the plain one upscales until it is ready.
     std::future<std::unique_ptr<mtl::TemporalUpscaler>> temporal_pending_;
@@ -926,6 +943,10 @@ private:
     [[nodiscard]] std::shared_ptr<mtl::Buffer> capture_buffer(std::uint64_t bytes, const char* name);
     // The picture as the window shows it, drawn into `target` (an id<MTLTexture> of the layer's size and `format`):
     // black, the picture in its content rectangle through the post chain's last pass or the plain blit.
+    // The player's screenshot of `picture`, shown in `content` of the window (render/screenshot.h).
+    void record_screenshot(const mtl::Texture& picture, const galaxy::ContentViewport& content);
+    void blit_picture(mtl::Object pass, mtl::Format format, const mtl::Texture& picture, std::uint32_t width, std::uint32_t height,
+                      const gpu::Rect& area);
     void draw_presented_picture(mtl::Object target, mtl::Format format, const mtl::Texture& picture,
                                 const galaxy::ContentViewport& content, bool window_pass);
     std::atomic<double> measured_present_hz_{0.0};
@@ -935,9 +956,8 @@ private:
     bool variable_refresh_ = false;
     RefreshAnswer refresh_answer_;
     galaxy::ClockInterval display_refresh_{500, true};  // refresh_display_rate twice a second on the clock
-    std::int64_t measured_present_window_qpc_ = 0;
+    PresentRate present_rate_;
     std::int64_t swap_present_qpc_ = 0;
-    std::uint64_t measured_present_count_ = 0;
     std::uint64_t window_size_refused_ms_ = 0;
     PresentPacer present_pacer_;
     mtl::GpuCapture gpu_capture_;  // WP-A2: one frame as a GPU trace when asked

@@ -8,14 +8,27 @@
 # there again (below); installer/sign-release.ps1 checks every signature of a draft against its file again before the
 # draft is published, and signs what was added to a published one.
 #
+# Every gh call is made up to three times, a little further apart each time: the release's check jobs add their files beside each
+# other.
+#
 # Needs GH_TOKEN and GITHUB_REPOSITORY, as a workflow step has them.
 set -eu
 [ $# -ge 2 ] || { echo "usage: release_upload.sh TAG FILE..." >&2; exit 2; }
 tag=$1
 shift
-draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) ||
+# retry command...: NEBULA_GH_PAUSE is the pause's step in seconds.
+retry() {
+  attempt=1
+  while :; do
+    "$@" && return 0
+    [ "$attempt" -lt 3 ] || return 1
+    sleep $((attempt * ${NEBULA_GH_PAUSE:-5}))
+    attempt=$((attempt + 1))
+  done
+}
+draft=$(retry gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) ||
   { echo "release_upload.sh: there is no release $tag" >&2; exit 1; }
-assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+assets=$(retry gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
 if [ "$draft" != true ]; then
   for file in "$@"; do
     name=${file##*/}
@@ -25,7 +38,7 @@ if [ "$draft" != true ]; then
     fi
   done
   # Nothing there is replaced, so no signature goes stale: SHA256SUMS is written again by installer/sign-release.ps1.
-  gh release upload "$tag" "$@" --repo "$GITHUB_REPOSITORY"
+  retry gh release upload "$tag" "$@" --repo "$GITHUB_REPOSITORY"
   exit 0
 fi
 # A file put there again (a run again before publishing, after installer/sign-release.ps1 signed the draft) makes what was
@@ -37,10 +50,22 @@ for file in "$@"; do
   case $name in *-Android-unsigned.apk) signed=${name%-unsigned.apk}.apk; stale="$stale $signed $signed.sig" ;; esac
   for asset in $stale; do
     if printf '%s\n' "$assets" | grep -qxF "$asset"; then
-      gh release delete-asset "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --yes
+      tries=1
+      while ! gh release delete-asset "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --yes; do
+        # Another package's job may have taken it away in the same moment (SHA256SUMS is all packages'): gone is what counts.
+        left=$(retry gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+        printf '%s\n' "$left" | grep -qxF "$asset" || break
+        if [ "$tries" -ge 3 ]; then
+          echo "release_upload.sh: $asset, made for the $name before this one, stays on $tag" >&2
+          exit 1
+        fi
+        sleep $((tries * ${NEBULA_GH_PAUSE:-5}))
+        tries=$((tries + 1))
+      done
       assets=$(printf '%s\n' "$assets" | grep -vxF "$asset" || true)
       echo "release_upload.sh: $asset was made for the $name before this one: taken away"
     fi
   done
 done
-gh release upload "$tag" "$@" --repo "$GITHUB_REPOSITORY" --clobber
+# --clobber: an attempt after a broken-off one replaces what that one left, under the same name.
+retry gh release upload "$tag" "$@" --repo "$GITHUB_REPOSITORY" --clobber

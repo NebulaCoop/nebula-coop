@@ -1,4 +1,5 @@
 #include "Game/LiveActor/ViewGroupCtrl.hpp"
+#include "Game/LiveActor/ViewGroupViews.hpp"
 #include "Game/LiveActor/ClippingJudge.hpp"
 #include "Game/AreaObj/AreaObj.hpp"
 #include "Game/LiveActor/ClippingActorInfo.hpp"
@@ -9,6 +10,8 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/SceneUtil.hpp"
 #include "Game/Map/StageSwitch.hpp"
+#include "Game/System/LumaViewport.hpp"
+#include <luma_viewport.h>
 #include <nebula_module.h>
 
 namespace {
@@ -82,6 +85,20 @@ void ViewGroupCtrl::update() {
                 entry->mIsHidden = true;
             }
         }
+    }
+
+    if (luma::viewport::on()) {
+        struct Cubes {
+            AreaObjMgr* mMgr;
+            const luma::viewport::ClipView* mViews;
+            s32 count() const { return mMgr->getNumAreaObj(); }
+            s32 group(s32 i) const { return mMgr->getAreaObj(i)->mObjArg0; }
+            s32 level(s32 i) const { return mMgr->getAreaObj(i)->mObjArg1; }
+            bool holds(s32 i, u32 v) const { return mMgr->getAreaObj(i)->isInVolume(mViews[v].place); }
+        };
+        luma::viewport::ClipView views[LUMA_VIEWPORTS_MOST];
+        const u32 count = luma::viewport::clipViews(views, LUMA_VIEWPORTS_MOST);
+        countViewGroupViews(mViewGroupData, mMaxViewGroupId, count, Cubes{mViewCubeMgr, views});
     }
 
     // A player on a cube's edge (or a platform carrying it across) leaves and re-enters every few steps; each time the

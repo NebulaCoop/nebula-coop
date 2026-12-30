@@ -41,6 +41,7 @@
 #include "galaxy/render/host_window.h"
 #include "galaxy/render/present_clock.h"
 #include "galaxy/render/render_config.h"
+#include "galaxy/render/screenshot.h"
 #include "galaxy/render_api.h"
 #include "galaxy/runtime_settings.h"
 #include "galaxy/stats.h"
@@ -193,6 +194,7 @@ struct Pad {
     CHHapticEngine* engine API_AVAILABLE(macos(11.0)) = nil;
     id<CHHapticPatternPlayer> player API_AVAILABLE(macos(11.0)) = nil;
     bool rumbling = false;
+    GCColor* own_light API_AVAILABLE(macos(11.0)) = nil;  // its light before a mod chose one
 };
 std::array<Pad, kMaxPads> g_pads{};
 // Keys, mouse buttons and controllers' buttons pressed since the game's last read (P-075): a press that comes and goes
@@ -201,8 +203,18 @@ galaxy::input::KeyboardMouseLevels g_keys_pressed{};
 std::array<std::uint32_t, kMaxPads> g_pad_pressed{};
 std::uint32_t g_next_pad_id = 1u;
 std::array<galaxy::input::switch_hid::SwitchMotion, kMaxPads> g_motion{};
-galaxy::input::rumble::MotorLevels g_motors;  // the two players' (the second in co-star mode)
+galaxy::input::rumble::MotorLevels g_motors;  // the players' (the second co-star mode's)
 std::array<galaxy::input::rumble::MotorLevels::Level, galaxy::input::rumble::MotorLevels::kPlayers> g_motors_sent{};
+// The lights mods chose for the players' pads (the pad's number, 0 for none), and what the pads were told of them (the main
+// thread).
+struct PadLight {
+    std::uint32_t pad = 0u;
+    std::array<std::uint8_t, 3> rgb{};
+    friend bool operator==(const PadLight&, const PadLight&) = default;
+};
+std::mutex g_pad_lights_mutex;
+std::array<PadLight, galaxy::input::rumble::MotorLevels::kPlayers> g_pad_lights{};
+std::array<PadLight, galaxy::input::rumble::MotorLevels::kPlayers> g_pad_lights_sent{};
 // A pad's haptic engine the system reset (sleep and wake, an audio route change), by slot (P-109). Its reset handler,
 // on a system queue, only marks it; the main thread starts the engine again and sends the rumble anew (run_requests).
 std::array<std::atomic<bool>, kMaxPads> g_haptics_reset{};
@@ -340,13 +352,15 @@ void mouse_at(NSEvent* event) {
 }
 
 // The system's pointer is hidden while it is over the game's picture and the game has the keyboard: the game draws
-// its own (the star pointer, the menus' hand), as on Windows.
+// its own (the star pointer, the menus' hand), as on Windows. It shows over a screenshot's card, which a click opens and
+// which covers the game's pointer.
 void update_cursor() {
     bool inside = false;
     bool focused = false;
     {
         const std::lock_guard<std::mutex> lock(g_input_mutex);
-        inside = g_input.mouse_inside;
+        inside = g_input.mouse_inside &&
+                 !galaxy::render::screenshot::on_card(static_cast<int>(g_input.finger_x), static_cast<int>(g_input.finger_y));
         focused = g_input.window_focused;
     }
     const bool front = focused && NSApp.active && g_panels.load(std::memory_order_relaxed) == 0 && g_window != nil &&
@@ -430,6 +444,9 @@ void feed_pad_motion(std::size_t index, const float (&gyro)[3], const float (&ac
     if (out.shake_started) {
         motion.shake_until_us = now_us + sw::SwitchMotion::kShakeHoldUs;
     }
+    motion.raw = true;
+    std::copy(std::begin(gyro), std::end(gyro), motion.gyro_rad.begin());
+    std::copy(std::begin(accel), std::end(accel), motion.accel_g.begin());
     g_pads[index].last_feed_us = now_us;
 }
 
@@ -484,6 +501,8 @@ void sample_pad_motion(std::size_t index) {
             pad.touch_down = down;
             pad.touch_x = x;
             pad.touch_y = y;
+            motion.touch_held = down;
+            motion.touch_at = {x, y};
         }
     }
     // Every 10 s while a pad has sensors: whether its motion reaches the game.
@@ -666,6 +685,13 @@ void open_gamepad(GCController* controller) {
                 pad.has_touch = pad.has_touch || [gamepad isKindOfClass:GCDualSenseGamepad.class];
             }
         }
+        // The system says no more of a controller's link than that it is one of the device's own (isAttachedToDevice).
+        g_input.hardware[index] = {};
+        g_input.hardware[index].call(controller.vendorName.UTF8String);
+        if (@available(macOS 11.0, *)) {
+            g_input.hardware[index].light = controller.light != nil;
+            g_input.hardware[index].motors = controller.haptics != nil;
+        }
         std::fprintf(stderr, "[input] controller \"%s\" (%s) scheme %u connected; gyro %d, accelerometer %d, touch surface %d\n",
                      (controller.vendorName ?: @"").UTF8String, category.UTF8String, static_cast<unsigned>(pad.scheme),
                      pad.has_gyro ? 1 : 0, pad.has_accel ? 1 : 0, pad.has_touch ? 1 : 0);
@@ -746,8 +772,42 @@ void set_rumble(Pad& pad, std::uint32_t level) {
     }
 }
 
-// Requests from other threads (menu keys, rumble) and the settings the window follows, on the main thread.
+// The pads' lights as mods chose them; one no mod lights any more has its own again.
+void light_pads() {
+    auto wanted = g_pad_lights_sent;
+    {
+        const std::lock_guard<std::mutex> lock(g_pad_lights_mutex);
+        wanted = g_pad_lights;
+    }
+    if (wanted == g_pad_lights_sent) {
+        return;
+    }
+    if (@available(macOS 11.0, *)) {
+        for (Pad& pad : g_pads) {
+            GCDeviceLight* const lamp = pad.controller != nil ? pad.controller.light : nil;
+            if (lamp == nil) {
+                continue;
+            }
+            const auto now = std::find_if(wanted.begin(), wanted.end(), [&pad](const PadLight& light) { return light.pad == pad.number; });
+            if (now != wanted.end()) {
+                if (pad.own_light == nil) {
+                    pad.own_light = lamp.color;
+                }
+                lamp.color = [[GCColor alloc] initWithRed:static_cast<float>(now->rgb[0]) / 255.0f
+                                                    green:static_cast<float>(now->rgb[1]) / 255.0f
+                                                     blue:static_cast<float>(now->rgb[2]) / 255.0f];
+            } else if (pad.own_light != nil) {
+                lamp.color = pad.own_light;
+                pad.own_light = nil;
+            }
+        }
+    }
+    g_pad_lights_sent = wanted;
+}
+
+// Requests from other threads (menu keys, rumble, lights) and the settings the window follows, on the main thread.
 void run_requests() {
+    light_pads();
     for (;;) {
         std::uintptr_t key = 0u;
         {
@@ -780,7 +840,7 @@ void run_requests() {
             pad.rumbling = false;
         }
         for (auto& sent : g_motors_sent) {
-            sent.level = ~0u;
+            sent.low = ~0u;
         }
     }
     // Off out of sight, without the focus and when the game stops.
@@ -789,13 +849,24 @@ void run_requests() {
         const std::lock_guard<std::mutex> lock(g_input_mutex);
         in_front = in_front && g_input.window_focused;
     }
-    const std::array motors{g_motors.now(0u, in_front, galaxy::steady_us()), g_motors.now(1u, in_front, galaxy::steady_us())};
-    // Each player's controller at its player's level (co-star mode's player 2 too); one both name at the stronger.
+    auto motors = g_motors_sent;
+    for (std::size_t player = 0; player < motors.size(); ++player) {
+        motors[player] = g_motors.now(player, in_front, galaxy::steady_us());
+    }
+    // Each player's controller at its player's level (co-star mode's player 2 too); one more players name at the strongest.
+    // The system's one haptic event runs both of a controller's motors: the stronger of a mod's two (input.rumble_ex).
     if (motors != g_motors_sent) {
         for (Pad& pad : g_pads) {
-            if (pad.controller != nil && (pad.number == motors[0].pad || pad.number == g_motors_sent[0].pad ||
-                                          pad.number == motors[1].pad || pad.number == g_motors_sent[1].pad)) {
-                set_rumble(pad, std::max(pad.number == motors[0].pad ? motors[0].level : 0u, pad.number == motors[1].pad ? motors[1].level : 0u));
+            bool named = false;
+            std::uint32_t level = 0u;
+            for (std::size_t player = 0; player < motors.size() && pad.controller != nil; ++player) {
+                named = named || pad.number == motors[player].pad || pad.number == g_motors_sent[player].pad;
+                if (pad.number == motors[player].pad) {
+                    level = std::max({level, motors[player].low, motors[player].high});
+                }
+            }
+            if (named) {
+                set_rumble(pad, level);
             }
         }
         g_motors_sent = motors;
@@ -1807,6 +1878,19 @@ void pump_events(int timeout_ms) noexcept {
                                   event.type == NSEventTypeOtherMouseDown;
                 const NSInteger number = event.buttonNumber;
                 const unsigned bit = number == 0 ? 0u : number == 1 ? 1u : number == 2 ? 2u : number == 3 ? 3u : 4u;
+                int x = 0;
+                int y = 0;
+                bool here = false;
+                {
+                    const std::lock_guard<std::mutex> lock(g_input_mutex);
+                    x = static_cast<int>(g_input.finger_x);
+                    y = static_cast<int>(g_input.finger_y);
+                    here = event.window == g_window && g_input.mouse_inside && !g_mouse_look_held;
+                }
+                // (A press outside the picture is not on the card, wherever the pointer was last.)
+                if (bit == 0u && (here || !down) && galaxy::render::screenshot_card_click(down, x, y)) {
+                    break;
+                }
                 const std::lock_guard<std::mutex> lock(g_input_mutex);
                 // A press outside the picture (the title bar, another window) is the system's; a release always counts.
                 if (!down || (event.window == g_window && g_input.mouse_inside)) {
@@ -1881,8 +1965,12 @@ void pump_events(int timeout_ms) noexcept {
         galaxy::render::host_window::mod_mouse_seen.store(true, std::memory_order_relaxed);
     }
     for (const auto& [key, down, repeat, position] : menu_keys) {
+        // Control, Option or Command held: F2 then takes no screenshot.
+        constexpr NSEventModifierFlags kModified =
+            NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
         const bool taken = down && galaxy::render::native_settings_handle_window_key(static_cast<std::uintptr_t>(key), repeat,
-                                                                                    static_cast<std::uint32_t>(key));
+                                                                                    static_cast<std::uint32_t>(key), false,
+                                                                                    (NSEvent.modifierFlags & kModified) != 0u);
         static galaxy::input::MenuTakenKeys s_menu_keys;
         const bool kept = s_menu_keys.keeps(static_cast<std::uint32_t>(key), repeat, taken);
         // A release always reaches the game: a key the menu took going down is not left held when the menu closes on it.
@@ -1993,16 +2081,22 @@ void set_mouse_look(bool hold) noexcept {
     g_mouse_look_wanted.store(hold, std::memory_order_release);
 }
 
-void rumble(std::uint32_t pad_id, float strength) noexcept {
-    if (g_motors.publish(0u, pad_id, strength, galaxy::steady_us())) {
+void rumble(std::size_t player, std::uint32_t pad_id, float low, float high) noexcept {
+    if (player < g_motors_sent.size() && g_motors.publish(player, pad_id, low, high, galaxy::steady_us())) {
         wake_pump();  // a new rumble is sent at once (run_requests), not at the pump's bound
     }
 }
 
-void rumble_second(std::uint32_t pad_id, float strength) noexcept {
-    if (g_motors.publish(1u, pad_id, strength, galaxy::steady_us())) {
-        wake_pump();
+void pad_light(std::size_t player, std::uint32_t pad_id, const std::array<std::uint8_t, 3>& rgb) noexcept {
+    const PadLight light = pad_id != 0u ? PadLight{pad_id, rgb} : PadLight{};
+    {
+        const std::lock_guard<std::mutex> lock(g_pad_lights_mutex);
+        if (player >= g_pad_lights.size() || g_pad_lights[player] == light) {
+            return;
+        }
+        g_pad_lights[player] = light;
     }
+    wake_pump();
 }
 
 void start_thread_sampler() noexcept {}

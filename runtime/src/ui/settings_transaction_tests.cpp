@@ -4,6 +4,14 @@
 // writers of config.ini and runtime_settings.ini: every setting of settings_keys.inc and every value it takes is counted
 // once, applied, undone and read back by the next start; a kill at any step of the write leaves all of the old settings or
 // all of the new; every row of every page changes a setting of the list and every setting of a page has its row there.
+//
+// The two walks over every value and every pair wait for the disk after each change (five minutes on GitHub's Windows
+// runners), so ctest runs them in parts side by side (cmake/unit_tests.cmake):
+//     (no argument)   everything, in one process
+//     rest            everything but the two walks
+//     values K N      part K of N of the walk over every value
+//     pairs K N       part K of N of the walk over every pair of rows
+//     parts LIST...   LIST is the arguments of the registered parts: together they must be everything, each once
 #include "galaxy/ui/settings_transaction.h"
 
 #include "galaxy/launch_args.h"
@@ -21,6 +29,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -237,12 +246,15 @@ bool scheme_has(const Descriptor& setting, std::size_t of) {
     const auto scheme = static_cast<input::ControlScheme>(of);
     input::SchemeTuning pointing{};
     pointing.gyro_pointer = pointing.touch_pointer = pointing.mouse_shake = true;
-    const ControlsSensors have{input::scheme_has_motion(scheme), input::scheme_has_motion(scheme), input::scheme_has_touch(scheme)};
+    const ControlsSensors have{input::scheme_has_motion(scheme), input::scheme_has_motion(scheme), input::scheme_has_touch(scheme), input::scheme_has_motion(scheme), true, true};
+    const ControlsSensors lent = with_device_motion(scheme, have);
     const std::string_view id = setting.id;
     if (id == "GyroPointer") return have.gyro;
+    if (id == "StandInPointer" || id == "StandInShake") return lent.stands_in;
+    if (id == "MotionShake") return input::scheme_has_motion(scheme);  // the others' is StandInShake, on the same row
     if (id == "TouchPointer") return have.touch;
     if (id == "PointerHideRadius") return input::scheme_is_gamepad(scheme);  // beside PointerHide, on no page
-    for (const ControlsRow row : controls_tail_rows(scheme, pointing, have)) {
+    for (const ControlsRow row : controls_tail_rows(scheme, pointing, lent)) {
         const char* const name = row == ControlsRow::PointerSpeed       ? "PointerSpeed"
                                  : row == ControlsRow::InvertPointerY    ? "InvertPointerY"
                                  : row == ControlsRow::StickDeadzone     ? "StickDeadzone"
@@ -286,10 +298,42 @@ std::vector<Setting> every_setting() {
 // session runs) are not the player's.
 bool same_choices(const SettingsValues& a, const SettingsValues& b) { return changed_rows(a, b).empty(); }
 
+// One part of a walk: every `of`th of its cases, from case `at` on.
+struct Share {
+    unsigned at = 0u, of = 1u;
+    bool mine(std::size_t index) const { return index % of == at; }
+};
+
+// What another part's setting adds to the walk's count, counted in memory: the same values read over the same start, and
+// no Apply. Every part so holds the whole walk's count to the same bound.
+unsigned changes_of(TestHost& host, const Setting& setting) {
+    host.defaults();
+    SettingsValues before = host.live();
+    std::vector<std::string> walk = setting.what->values();
+    if (setting.what->store == Store::Controls && setting.scheme != kFullScheme) walk = {walk.front(), walk.back()};
+    walk.push_back(setting.value(before));
+    unsigned changes = 0u;
+    for (const std::string& value : walk) {
+        SettingsValues next = before;
+        (void)setting.what->read(setting.in(next), value);
+        render::derive_engine_fields(next.config.render, render::auto_upscaler());
+        if (!setting.what->same(setting.in(next), setting.in(before))) {
+            ++changes;
+            before = next;
+        }
+    }
+    return changes;
+}
+
 // ---- Every setting, every value: one change, applied, read back by the next start, and back again.
-void every_value(TestHost& host) {
+void every_value(TestHost& host, Share share) {
     unsigned walked = 0u;
+    std::size_t index = 0u;
     for (const Setting& setting : every_setting()) {
+        if (!share.mine(index++)) {
+            walked += changes_of(host, setting);
+            continue;
+        }
         const std::vector<std::string> values = setting.what->values();
         expect(values.size() >= 2u, setting.name() + " has values to walk");
         host.reset();
@@ -340,12 +384,13 @@ void every_value(TestHost& host) {
             draft.begin(host);
         }
     }
-    std::printf("settings transaction: %u changes of %zu settings applied and read back\n", walked, every_setting().size());
+    std::printf("settings transaction: %u changes of %zu settings, part %u of %u applied and read back\n", walked, every_setting().size(),
+                share.at + 1u, share.of);
     expect(walked > 400u, "the walk changed every setting");
 }
 
 // Two settings of a page that are different rows: two changes, both applied.
-void every_pair(TestHost& host) {
+void every_pair(TestHost& host, Share share) {
     std::map<Page, std::vector<Setting>> pages;
     std::set<std::string> rows;
     for (const Setting& setting : every_setting()) {
@@ -356,7 +401,7 @@ void every_pair(TestHost& host) {
     for (const auto& [page, settings] : pages) {
         for (std::size_t i = 0; i < settings.size(); ++i) {
             for (std::size_t j = i + 1u; j < settings.size(); ++j) {
-                ++pairs;
+                if (!share.mine(pairs++)) continue;
                 host.defaults();  // Apply writes every file
                 SettingsTransaction draft;
                 draft.begin(host);
@@ -387,7 +432,7 @@ void every_pair(TestHost& host) {
             }
         }
     }
-    std::printf("settings transaction: %u pairs of rows\n", pairs);
+    std::printf("settings transaction: %u pairs of rows, part %u of %u run\n", pairs, share.at + 1u, share.of);
     expect(pairs > 300u, "every page's pairs");
 }
 
@@ -1090,7 +1135,7 @@ void pages() {
         std::set<std::string> reached;
         SettingsValues base;
         page_rows("GENERAL", {base}, [&host](SettingsValues& v) { return general_page(v.runtime, v.runtime, host); }, reached);
-        all_reached(Page::General, reached);
+        all_reached(Page::General, reached, {"ScreenshotKey"});  // set by the key pressed (screenshot_tests.cpp)
     }
     {
         // With a colour filter on the page has its strength too; values off their ends move both ways.
@@ -1140,13 +1185,13 @@ void pages() {
         std::set<std::string> reached;
         for (std::size_t s = 0; s < input::kControlSchemeCount; ++s) {
             const auto scheme = static_cast<input::ControlScheme>(s);
-            const ControlsSensors have{input::scheme_has_motion(scheme), input::scheme_has_motion(scheme), input::scheme_has_touch(scheme)};
+            const ControlsSensors have = with_device_motion(scheme, {input::scheme_has_motion(scheme), input::scheme_has_motion(scheme), input::scheme_has_touch(scheme), input::scheme_has_motion(scheme), true, true});
             for (const bool pointers : {false, true}) {
                 SettingsValues start;
                 start.controls = input::default_controls_config();
                 start.controls.tuning[s].gyro_pointer = start.controls.tuning[s].touch_pointer = pointers;
                 for (const ControlsRow row : controls_tail_rows(scheme, start.controls.tuning[s], have)) {
-                    if (row == ControlsRow::Reset) continue;
+                    if (row == ControlsRow::Reset || row == ControlsRow::DeviceMotion) continue;
                     unsigned moved = 0u;
                     for (const int delta : {1, -1}) {
                         SettingsValues draft = start;
@@ -1166,7 +1211,24 @@ void pages() {
             expect(change_touch(row, draft.touch, 1), "a row of the phone's controls");
             for (const std::string& one : changed_rows(draft, start)) reached.insert(one);
         }
-        all_reached(Page::Controls, reached, {"InputMode", "CoStar"});  // the menu's own rows, below
+        // The phone's motion rows, with every one of them on the page.
+        for (const ControlsRow row : phone_motion_rows(
+                 [] { galaxy::RuntimeSettings on; on.phone_gyro_pointer = true; return on; }(), true, true)) {
+            unsigned moved = 0u;
+            for (const int delta : {1, -1}) {
+                SettingsValues start;
+                start.runtime.phone_gyro_pointer = true;
+                start.runtime.phone_gyro_sensitivity = 1.0f;
+                SettingsValues draft = start;
+                expect(change_phone_motion(row, draft.runtime, delta), "a row of the phone's motion");
+                const std::vector<std::string> changed = changed_rows(draft, start);
+                expect(changed.size() <= 1u, "one row of CONTROLS is one change: " + listed(changed));
+                for (const std::string& one : changed) reached.insert(one);
+                moved += changed.empty() ? 0u : 1u;
+            }
+            expect(moved != 0u, "a phone's motion row that changes nothing");
+        }
+        all_reached(Page::Controls, reached, {"InputMode", "CoStar", "DeviceMotion"});  // the menu's own rows, below
     }
 }
 
@@ -1175,6 +1237,11 @@ void the_menu(const fs::path& folder) {
     using render::NativeSettingsInput;
     const auto send = [](NativeSettingsInput in, int arg) { render::native_settings_input(in, arg); };
     const auto view = [] { return render::native_settings_view(); };
+    {
+        galaxy::RuntimeSettings lent = galaxy::get_runtime_settings();
+        lent.device_motion = galaxy::DeviceMotionUse::On;
+        galaxy::set_runtime_settings(lent);
+    }
     send(NativeSettingsInput::Open, 0);
     const render::NativeSettingsView opened = view();
     expect(opened.open, "the menu opens");
@@ -1210,6 +1277,19 @@ void the_menu(const fs::path& folder) {
     all_reached(Page::Audio, audio);
     expect(controls.contains("Controls/InputMode") && controls.contains("Controls/CoStar"), "CONTROLS: the input mode and Co-Star: " +
                                                                                                listed({controls.begin(), controls.end()}));
+    // A controller's "Reset to defaults" turns device motion off again, the one value of every controller's page.
+    send(NativeSettingsInput::SelectPage, page_of("CONTROLS"));
+    {
+        const auto rows = view().rows;
+        const auto reset = std::find_if(rows.begin(), rows.end(), [](const auto& row) { return row.value == "RESET"; });
+        expect(reset != rows.end(), "CONTROLS has a reset row");
+        if (reset != rows.end()) {
+            send(NativeSettingsInput::SelectRow, static_cast<int>(reset - rows.begin()));
+            send(NativeSettingsInput::Change, 1);
+            expect(menu_settings().draft().runtime.device_motion == galaxy::DeviceMotionUse::Auto, "the reset puts device motion back to Auto");
+            send(NativeSettingsInput::Revert, 0);
+        }
+    }
     // Apply: the key, the write on its thread, the files, what runs.
     send(NativeSettingsInput::SelectPage, page_of("AUDIO"));
     send(NativeSettingsInput::SelectRow, 1);
@@ -1316,39 +1396,97 @@ void the_table() {
 
 }  // namespace
 
+unsigned number(std::string_view text) {
+    return static_cast<unsigned>(std::strtoul(std::string(text).c_str(), nullptr, 10));
+}
+
+// Whether the registered parts are everything, each once: rest, and parts 1 to N of each walk.
+bool the_parts(const std::vector<std::string_view>& list) {
+    unsigned rest = 0u;
+    std::map<std::string_view, std::pair<unsigned, std::multiset<unsigned>>> walks;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i] == "rest") {
+            ++rest;
+            continue;
+        }
+        if ((list[i] != "values" && list[i] != "pairs") || i + 2u >= list.size()) return expect(false, "a part is rest, values K N or pairs K N");
+        auto& [of, seen] = walks[list[i]];
+        const unsigned at = number(list[i + 1u]), count = number(list[i + 2u]);
+        expect(of == 0u || of == count, std::string(list[i]) + " is split one way");
+        of = count;
+        seen.insert(at);
+        i += 2u;
+    }
+    expect(rest == 1u, "the rest is run once");
+    for (const std::string_view walk : {std::string_view("values"), std::string_view("pairs")}) {
+        const auto& [of, seen] = walks[walk];
+        bool each = of != 0u && seen.size() == of;
+        for (unsigned at = 1u; at <= of; ++at) each = each && seen.count(at) == 1u;
+        expect(each, std::string(walk) + ": every part of it is run once");
+    }
+    return s_failures == 0;
+}
+
 int main(int count, char** arguments) {
     if (count == 3 && std::string_view(arguments[1]) == "--table") {
         std::ofstream(arguments[2], std::ios::binary) << table_text();
         return s_failures == 0 ? 0 : 1;
     }
-    the_table();
+    const std::vector<std::string_view> args(arguments + 1, arguments + count);
+    if (!args.empty() && args.front() == "parts") return the_parts({args.begin() + 1, args.end()}) ? 0 : 1;
+    const bool all = args.empty();
+    const bool rest = all || (args.size() == 1u && args.front() == "rest");
+    Share share;
+    const bool values = args.size() == 3u && args[0] == "values";
+    const bool pairs = args.size() == 3u && args[0] == "pairs";
+    if (values || pairs) {
+        const unsigned at = number(args[1]);
+        share.of = number(args[2]);
+        if (at == 0u || at > share.of) {
+            std::fprintf(stderr, "settings transaction tests: no part %u of %u\n", at, share.of);
+            return 2;
+        }
+        share.at = at - 1u;
+    } else if (!rest) {
+        std::fprintf(stderr, "settings transaction tests: rest, values K N, pairs K N or parts LIST\n");
+        return 2;
+    }
     const auto start = std::chrono::steady_clock::now();
     const auto took = [&start](const char* what) {
         std::printf("settings transaction: %-22s %6.2f s\n", what, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     };
-    rules();
-    took("rules");
-    pages();
-    took("pages");
+    if (rest) {
+        the_table();
+        rules();
+        took("rules");
+        pages();
+        took("pages");
+    }
     {
         TestHost host(galaxy::test_temp_path("galaxy_settings_transaction"));
-        every_value(host);
-        took("every value");
-        every_pair(host);
-        took("every pair");
-        write_failures(host);
-        rebuild_failures(host);
-        confirm(host);
-        input_mode(host);
-        display_given_up_while_written(host);
-        from_outside(host);
-        during_a_write(host);
-        parts(host);
-        long_play(host);
-        took("one Apply");
-        host.reset();
-        the_menu(host.folder());
-        took("the menu");
+        if (all || values) {
+            every_value(host, share);
+            took("every value");
+        }
+        if (all || pairs) {
+            every_pair(host, share);
+            took("every pair");
+        }
+        if (rest) {
+            write_failures(host);
+            rebuild_failures(host);
+            confirm(host);
+            input_mode(host);
+            display_given_up_while_written(host);
+            from_outside(host);
+            during_a_write(host);
+            parts(host);
+            long_play(host);
+            took("one Apply");
+            host.reset();
+            the_menu(host.folder());
+            took("the menu");
+        }
     }
     if (s_failures != 0) {
         std::fprintf(stderr, "settings transaction tests FAILED (%d)\n", s_failures);

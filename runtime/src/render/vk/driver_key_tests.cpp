@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The Vulkan driver key (device_quirks_vk.h), which names the Vulkan pipeline cache file: one file per device, driver
 // build and pipeline cache UUID.
+#include "attachment_usage_vk.h"
+#include "barriers_vk.h"
+#include "galaxy/render/game_bloom_shape.h"
 #include "galaxy/render/vk/device_quirks_vk.h"
+#include "galaxy/render/vk/gpu_fault_watch.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -152,8 +157,148 @@ bool the_allocator_gets_the_version_in_use() {
     return ok;
 }
 
+// The scene depth's format: D24S8 on Adreno always, on Mali only where the device cannot ray trace.
+bool the_depth_format_follows_the_driver_and_tracing() {
+    const auto quirks = [](DriverKind kind) {
+        DeviceIdentity id;
+        id.driver = kind;
+        return quirks_for(id);
+    };
+    using galaxy::render::vk::scene_depth_d24;
+    bool ok = true;
+    ok &= expect(scene_depth_d24(quirks(DriverKind::ArmProprietary), false), "ARM without ray tracing: D24S8");
+    ok &= expect(!scene_depth_d24(quirks(DriverKind::ArmProprietary), true), "ARM that can trace: D32F");
+    ok &= expect(scene_depth_d24(quirks(DriverKind::QualcommProprietary), true) &&
+                     scene_depth_d24(quirks(DriverKind::QualcommProprietary), false),
+                 "Adreno: D24S8 either way");
+    ok &= expect(!scene_depth_d24(quirks(DriverKind::NvidiaProprietary), false), "a desktop driver: D32F");
+    return ok;
+}
+
+// Only an image that lives in its passes alone may have no memory behind it.
+bool only_pass_images_are_transient() {
+    using galaxy::render::vk::attachment_usage;
+    bool ok = true;
+    ok &= expect((attachment_usage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0u,
+                 "a colour attachment alone is transient");
+    for (const VkImageUsageFlags read : {VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
+                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT}) {
+        const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | read;
+        ok &= expect(attachment_usage(usage) == usage, "an image read or written outside its passes keeps its memory");
+    }
+    return ok;
+}
+
+// Bloom level 1 on a shared-memory GPU: at most 180 lines, the glow as wide on screen; elsewhere the shape as it was.
+bool bloom_level_1_is_capped_on_shared_memory() {
+    namespace bloom = galaxy::render::bloom;
+    bool ok = true;
+    for (const unsigned height : {456u, 720u, 1080u, 1440u, 2160u}) {
+        const unsigned width = height * 16u / 9u;
+        const float scale = static_cast<float>(height) / 456.0f;
+        const bloom::Shape desktop = bloom::shape_of(width, height, scale, bloom::level1_lines(false));
+        ok &= expect(desktop.f == 4u && desktop.h1 == (height + 3u) / 4u, "a desktop GPU: a quarter, uncapped");
+        const bloom::Shape shared = bloom::shape_of(width, height, scale, bloom::level1_lines(true));
+        ok &= expect(shared.h1 <= 180u && shared.f >= 4u, "shared memory: level 1 at most 180 lines");
+        const bloom::Widths a = bloom::widths_of(false, desktop, width, height, 1.0f, 1.0f);
+        const bloom::Widths b = bloom::widths_of(false, shared, width, height, 1.0f, 1.0f);
+        // The Gaussian's width in frame heights: within a tenth of the uncapped chain's.
+        const float wide_a = a.y1[0] * static_cast<float>(desktop.f) / static_cast<float>(height);
+        const float wide_b = b.y1[0] * static_cast<float>(shared.f) / static_cast<float>(height);
+        ok &= expect(std::abs(wide_b - wide_a) <= 0.1f * wide_a, "the glow keeps its size on screen");
+    }
+    const bloom::Capacity capped = bloom::largest_shape(1920u, 1080u, 456.0, 8u, bloom::level1_lines(true));
+    ok &= expect(capped.h1 <= 180u, "the images of every resolution step follow the cap");
+    return ok;
+}
+
+// Every vkCmdBlitImage is guarded by the copy uses: synchronization2's COPY stage does not cover a blit.
+bool the_copy_uses_cover_a_blit() {
+    using galaxy::render::vk::scope_of;
+    using galaxy::render::vk::stages_v1;
+    bool ok = true;
+    for (const galaxy::render::gpu::Use use : {galaxy::render::gpu::Use::CopySource, galaxy::render::gpu::Use::CopyDest}) {
+        const VkPipelineStageFlags2 stages = scope_of(use, false).stages;
+        ok &= expect((stages & VK_PIPELINE_STAGE_2_BLIT_BIT) != 0u, "a copy use waits for blits and they for it");
+        ok &= expect((stages & VK_PIPELINE_STAGE_2_COPY_BIT) != 0u, "and copies");
+        ok &= expect(stages_v1(stages, true) == VK_PIPELINE_STAGE_TRANSFER_BIT, "without synchronization2: the transfer stage");
+    }
+    return ok;
+}
+
+// ARM's driver runs the scene's passes inline; every other keeps the held pass.
+bool arm_records_no_secondary_passes() {
+    const auto quirks = [](DriverKind kind) {
+        DeviceIdentity id;
+        id.driver = kind;
+        id.driver_version = {49u, 1u, 0u};
+        return quirks_for(id);
+    };
+    using galaxy::render::vk::scene_pass_held;
+    bool ok = true;
+    ok &= expect(!scene_pass_held(quirks(DriverKind::ArmProprietary), true), "ARM: inline, never held");
+    ok &= expect(galaxy::render::vk::describe(quirks(DriverKind::ArmProprietary)).find("no-secondary-passes") != std::string::npos,
+                 "the log names it");
+    for (const DriverKind other : {DriverKind::NvidiaProprietary, DriverKind::AmdProprietary, DriverKind::QualcommProprietary,
+                                   DriverKind::MesaTurnip, DriverKind::MesaPanVK, DriverKind::SwiftShader, DriverKind::MoltenVK}) {
+        ok &= expect(scene_pass_held(quirks(other), true) && !scene_pass_held(quirks(other), false), "held as the list wants");
+    }
+    return ok;
+}
+
+// The silent GPU fault: one line an incident, after failed reads in a row that follow a good one.
+bool a_silent_gpu_fault_is_told_once() {
+    using galaxy::render::vk::GpuFaultWatch;
+    bool ok = true;
+    GpuFaultWatch never;
+    for (unsigned i = 0; i < 100u; ++i) {
+        ok &= expect(!never.note(false) && !never.marks_wanted(), "a device that never gave a time says nothing");
+    }
+    GpuFaultWatch watch;
+    for (unsigned incident = 0; incident < 2u; ++incident) {
+        ok &= expect(!watch.note(true) && !watch.marks_wanted(), "a good read: nothing wanted");
+        unsigned lines = 0u, marks_at = 0u, line_at = 0u;
+        for (unsigned i = 1; i <= 50u; ++i) {
+            if (watch.note(false)) {
+                ++lines;
+                line_at = i;
+            }
+            if (watch.marks_wanted() && marks_at == 0u) {
+                marks_at = i;
+            }
+        }
+        ok &= expect(marks_at == GpuFaultWatch::kFailures, "the marks start after five failed reads");
+        ok &= expect(lines == 1u && line_at == GpuFaultWatch::kFailures + GpuFaultWatch::kMarkFrames && !watch.marks_wanted(),
+                     "one line, once the marks cover a failing frame");
+    }
+    for (unsigned i = 0; i < 4u; ++i) {
+        ok &= expect(!watch.note(false), "a short gap says nothing");
+    }
+    watch.note(true);
+    ok &= expect(!watch.marks_wanted(), "and is forgotten");
+
+    using galaxy::render::vk::describe_pass_marks;
+    const char* const labels[] = {"poses", "clear_scene", "frame-read", "end"};
+    const std::uint64_t all[] = {10u, 1u, 20u, 1u, 30u, 1u, 40u, 1u};
+    const std::uint64_t cut[] = {10u, 1u, 20u, 1u, 0u, 0u, 0u, 0u};
+    const std::uint64_t none[] = {0u, 0u};
+    ok &= expect(describe_pass_marks(all, labels, 4u).find("every pass finished") != std::string::npos, "all written");
+    ok &= expect(describe_pass_marks(cut, labels, 4u) ==
+                     "pass marks 2 of 4 written: last finished poses, first unfinished clear_scene",
+                 "the pass between the last written mark and the first missing one");
+    ok &= expect(describe_pass_marks(none, labels, 1u).find("not the frame's first") != std::string::npos, "nothing ran");
+    ok &= expect(describe_pass_marks(none, labels, 0u) == "no pass marks", "no marks");
+    return ok;
+}
+
 int main() {
     bool ok = true;
+    ok &= arm_records_no_secondary_passes();
+    ok &= a_silent_gpu_fault_is_told_once();
+    ok &= the_copy_uses_cover_a_blit();
+    ok &= the_depth_format_follows_the_driver_and_tracing();
+    ok &= only_pass_images_are_transient();
+    ok &= bloom_level_1_is_capped_on_shared_memory();
     ok &= the_allocator_gets_the_version_in_use();
     ok &= quirks_follow_the_driver();
     ok &= nvidia_on_linux_has_no_present_wait();

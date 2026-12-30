@@ -76,6 +76,7 @@ Unrecognized keys or mistyped values anywhere in `test.json` abort the test imme
 | `time` | No | `steps` (default, deterministic fixed-step) or `real` (wall-clock pacing). See [The test clock](#the-test-clock). |
 | `clock` | No | `title` (default) or `start`, for tests without `stage`. See [The test clock](#the-test-clock). |
 | `saves` | No | Relative directory of pre-seeded save files matching Nebula's save layout (for example, `RMGE/Nebula.sav`). |
+| `invite` | No | Starts Nebula with `--invite` and this text, as an invitation from another player does. A mod reads it with `system.take_launch_payload`. On computers only. |
 | `visible` | No | `true` displays the game window instead of running hidden. Intended for presentation-pacing tests. |
 | `settings` | No | List of `"GALAXY_NAME=value"` overrides validated against `tools/verify/settings_args.py` (for example, `"GALAXY_VSYNC_INTERVAL=1"`). Unknown names fail with `harness-error`. |
 | `diagnostics` | No | List of `--diagnostics` recorder names (such as `present-stats`, `frame-times`, or `timeline`, which writes `timeline.bin` to the run folder). |
@@ -174,7 +175,7 @@ Fact conditions accept every operator in [Fact checks](#fact-checks) except `far
 | `look` | `{"look": [2, 0], "frames": 45}` | Rotates mod first-person look by `[right_deg, up_deg]` per frame (`-90` to `90`, unscaled). |
 | `controller` | `{"controller": {"number": 1, "plug": "xbox"}}` | Plugs in a virtual controller (`1`–`4`, `xbox`, `nintendo`, or `playstation`). Use `"unplug": true` to disconnect it, or hold inputs with `"frames"`: `"hold"` (`SOUTH`, `EAST`, `WEST`, `NORTH`, `LB`, `RB`, `LS`, `RS`, `START`, `BACK`, `HOME`, `UP`, `DOWN`, `LEFT`, `RIGHT`), `"left"` and `"right"` sticks (`[x, y]`, up positive), and `"triggers"` (`[left, right]`). A test with any `controller` or `mouse` step ignores the machine's own controllers, mouse, and keyboard, so two players can be tested anywhere. Player 2's rumble is recorded as `input.motor2`. |
 | `mouse` | `{"mouse": {"at": [0.5, 0.5], "hold": ["LEFT"], "frames": 8}}` | Moves the virtual mouse (normalized screen coordinates) and holds `LEFT`, `RIGHT`, or `MIDDLE`. Connect it first with `"plug": true`; disconnect it with `"unplug": true`. |
-| `key` | `{"key": "enter"}` | Sends a navigation key to Nebula's UI menus (`up`, `down`, `left`, `right`, `enter`, `esc`, `tab`, `space`, `backspace`, or `home` to close the HOME Menu). When a mod text box is focused, `enter`, `esc`, `backspace`, `left`, and `right` edit text. |
+| `key` | `{"key": "enter"}` | Sends a navigation key to Nebula's UI menus (`up`, `down`, `left`, `right`, `enter`, `esc`, `tab`, `space`, `backspace`, `home` to close the HOME Menu, or `f2`, the screenshot key). When a mod text box is focused, `enter`, `esc`, `backspace`, `left`, and `right` edit text. |
 | `text` | `{"text": "Gold Mario"}` | Types `1`–`256` characters into an open text input box. |
 | `settings` | `{"settings": "mods"}` | Opens Settings directly to `display`, `graphics`, `controls`, `audio`, `general`, `mods`, `system`, or `advanced`. |
 | `row` | `{"row": "RUN BENCHMARK"}` | Selects a Settings row by label (prefer this over counting `down` presses when rows vary by hardware). Fails if the row is absent. |
@@ -210,7 +211,7 @@ Menu steps drive Nebula's Settings UI and modal prompts semantically by text ID 
 | `wait` | `{"wait": {"screen": "consent"}}` | Waits for a screen/page, row (`{"row": "S.REMOVED_MODS"}`), active button (`{"button": "S.UNBLOCK"}`), or menu dismissal (`{"closed": true}`). |
 | `expect` | `{"expect": {"fact": "modscreen.gold-throw", "has": "OFF"}}` | Waits until a fact satisfies a check from [Fact checks](#fact-checks) (except `far`). |
 
-Valid `wait.screen` targets are the eight Settings pages plus `leave`, `joy_con`, `arrange`, `keep_display`, `restart`, `download`, `mod_question`, `benchmark`, `calibration`, `capture`, `text`, `mod_offer`, `mod_install`, `import_result`, `mod_crash`, `mod_common`, `consent`, `mod_log`, `mod_page`, `importing`, `save_ask`, and `save_writing`.
+Valid `wait.screen` targets are the eight Settings pages plus `leave`, `joy_con`, `arrange`, `keep_display`, `restart`, `download`, `mod_question`, `benchmark`, `calibration`, `capture`, `text`, `mod_offer`, `mod_install`, `import_result`, `mod_crash`, `mod_common`, `consent`, `mod_log`, `mod_page`, `importing`, `save_ask`, `save_writing`, and `mod_stack`.
 
 Text IDs come from the first column of `localization/NebulaText.tsv`. Built-in settings labels use `S.` followed by uppercase English words with `_` for spaces and `#` for numbers (for example, `S.REMOVED_MODS`; trailing counts like `(2)` are stripped, so `LOG (2)` is `S.LOG`). Footer buttons are `SettingsBack` and `SettingsApply`. Unknown text IDs abort the test before launch.
 
@@ -332,7 +333,7 @@ Every test implicitly enforces the following invariants:
 * Every mod in `mods` loaded (unless `"loads": false`).
 * No mod faulted (unless listed in `faults`).
 * Every setup property read back accurately.
-* The exit `[loss]` summary reports zero lost draws, blank fallback textures, or audio underruns.
+* The exit `[loss]` summary reports zero lost draws, blank fallback textures, or audio underruns, and `run.log` has no `audio: no room for` line (notes left out of a sound).
 * Every refused mod file produced a human-readable message rather than a raw code.
 
 When `"ends": "crash"`, the harness instead requires a pre-`end` crash with a dump and non-zero exit code; when `"ends": "crash-at-stop"`, it requires reaching `end` and crashing during shutdown with a non-zero exit code. The `[loss]` invariant applies only to `"ends": "end"`.

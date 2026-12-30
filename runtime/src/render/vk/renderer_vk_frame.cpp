@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The Vulkan renderer's scene target (renderer_vk.h): its targets, draws, clears, copies and test captures.
 
+#include "galaxy/render/xr_bridge.h"
+#include "galaxy/render/screenshot.h"
 #include "galaxy/host_extension.h"
 #include "galaxy/render/gpu_wait.h"
 #include "galaxy/render/dynamic_resolution_live.h"
 #include "galaxy/render/gpu_drains.h"
 #include "galaxy/render/program_table.h"
+#include "attachment_usage_vk.h"
 #include "renderer_vk_internal.h"
 #include "galaxy/render/vk/renderer_vk.h"
 
@@ -99,8 +102,10 @@ bool RendererVk::create_scene_set(SceneSet& set, const FrameMap& map, unsigned s
     gpu::TextureRef ms_depth;
     if (samples > 1u) {
         const auto count = static_cast<VkSampleCountFlagBits>(samples);
+        // Nothing reads its samples outside a pass: no memory behind it where they stay on the chip (attachment_usage_vk.h).
         ms_color = context.create_texture(width, height, 1u, scene_format,
-                                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, true, "scene target color MSAA", count);
+                                          vk::attachment_usage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT), true,
+                                          "scene target color MSAA", count);
         ms_depth = context.create_texture(width, height, 1u, depth_format_,
                                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                           true, "scene target depth MSAA", count);
@@ -493,7 +498,7 @@ void RendererVk::apply_window_size() {
     const unsigned samples = wanted_msaa_samples();
     // HDR output keeps the scene's light past white: the scene's sets in RGBA16F (float_scene_), the post chain's pictures
     // with them.
-    const bool float_wanted = swapchain_.hdr && post_.ready();
+    const bool float_wanted = (swapchain_.hdr || test_wide_scene()) && post_.ready();
     const bool format_changes = float_wanted != float_scene_;
     // The 3D scene's set alone in that format for a denoiser that takes light (RendererD3D12::apply_window_size).
     const bool light_wanted = !float_wanted && denoiser_takes_light() && !scene_wide(config);
@@ -634,7 +639,8 @@ void RendererVk::begin_scene_pass_with(unsigned aux, const SceneClearValues* cle
     // And with MSAA where the list writes the colour whole first: the pass the output scene ends leaves its samples
     // unstored (P-006).
     const bool hold_samples = frame_depth && live_->samples > 1u && scene_color_fresh_ && !samples_kept_;
-    if (!secondary && (hold_depth || hold_samples || scene_records_parallel_) && (!stats_open || vk::Context::get().inherited_queries())) {
+    if (!secondary && vk::scene_pass_held(vk::Context::get().quirks(), hold_depth || hold_samples || scene_records_parallel_) &&
+        (!stats_open || vk::Context::get().inherited_queries())) {
         const VkCommandBuffer held = take_record_commands();
         if (held != VK_NULL_HANDLE) {
             VkCommandBufferInheritanceInfo& inherit = held_pass_.inherit;
@@ -668,6 +674,7 @@ void RendererVk::begin_scene_pass_with(unsigned aux, const SceneClearValues* cle
     }
     scene_pass_open_ = true;
     ++gpu_window_.passes;
+    ++frame_shape_.passes;
     pass_open_entry_ = -1;
     pass_opened_cleared_ = clear != nullptr || spoil_samples;
     pass_commands_at_open_ = vk::Context::pass_commands();
@@ -781,6 +788,7 @@ void RendererVk::end_held_pass() {
     begin.clearValueCount = held_pass_.value_count;
     begin.pClearValues = held_pass_.value_count != 0u ? held_pass_.values.data() : nullptr;
     vkCmdBeginRenderPass(frame, &begin, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    ++frame_shape_.held;
     vkCmdExecuteCommands(frame, static_cast<std::uint32_t>(held_pass_.ran.size()), held_pass_.ran.data());
     vkCmdEndRenderPass(frame);
     if (held_pass_.frame_depth && (ops & kDepthUnstored) != 0u && store_check_) [[unlikely]] {
@@ -1132,6 +1140,70 @@ bool RendererVk::publish_picture(std::uint64_t key, std::uint32_t width, std::ui
     textures.backend().write_view(picture.view, picture.sampled != VK_NULL_HANDLE ? picture.sampled
                                                                                  : picture.viewed->view);
     return true;
+}
+
+// svc.xr: the eye's image is the picture's size; the runtime scales it to the headset through the eye's field of view. The
+// picture is blitted to RGBA8 and its bytes copied into the runtime's image: a blit into an sRGB image would encode the
+// already encoded colour once more.
+void RendererVk::xr_eye(std::uint64_t key, std::uint32_t eye, std::uint32_t serial) {
+    const auto found = pictures_.find(key);
+    if (found == pictures_.end() || !found->second.viewed) {
+        return;
+    }
+    vk::Texture& source = *found->second.viewed;
+    vk::Context& context = vk::Context::get();
+    galaxy::xr::Graphics graphics;
+    graphics.api = galaxy::xr::Api::Vulkan;
+    graphics.vk_instance = context.instance();
+    graphics.vk_physical_device = context.physical_device();
+    graphics.vk_device = context.device();
+    graphics.vk_queue_family = context.queue_family();
+    graphics.finish = [](void* self) {
+        auto* const renderer = static_cast<RendererVk*>(self);
+        renderer->wait_for_fence_value(renderer->last_submitted_);
+    };
+    graphics.renderer = this;
+    const VkImage image = (VkImage)galaxy::xr::eye_image(graphics, eye, serial, source.width, source.height);
+    if (image == VK_NULL_HANDLE) {
+        return;
+    }
+    end_scene_pass();
+    if (!xr_image_ || xr_image_->width != source.width || xr_image_->height != source.height) {
+        xr_image_ = context.create_texture(source.width, source.height, 1u, VK_FORMAT_R8G8B8A8_UNORM,
+                                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                               VK_IMAGE_USAGE_SAMPLED_BIT,
+                                           false, "xr eye");
+        if (!xr_image_) {
+            return;
+        }
+    }
+    const auto change = [&](VkImage which, VkImageLayout from, VkImageLayout to) {
+        vk::image_barrier(commands_, which, VK_IMAGE_ASPECT_COLOR_BIT, from, to, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    };
+    const VkImageLayout held = source.layout;
+    change(source.image, held, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    change(xr_image_->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkOffset3D corner{static_cast<std::int32_t>(source.width), static_cast<std::int32_t>(source.height), 1};
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    blit.srcOffsets[1] = corner;
+    blit.dstSubresource = blit.srcSubresource;
+    blit.dstOffsets[1] = corner;
+    vkCmdBlitImage(commands_, source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, xr_image_->image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_NEAREST);
+    change(xr_image_->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    change(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy copy{};
+    copy.srcSubresource = blit.srcSubresource;
+    copy.dstSubresource = blit.srcSubresource;
+    copy.extent = {source.width, source.height, 1u};
+    vkCmdCopyImage(commands_, xr_image_->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &copy);
+    change(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    change(source.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, held);
+    reset_draw_bindings();
 }
 
 bool RendererVk::publish_frame_pass(const FramePassRequest& params, gpu::TextureRef texture, TextureStore& textures) {
@@ -2081,9 +2153,61 @@ void RendererVk::present_fg_hudless(const DisplayTexture& source, const galaxy::
     fg_hudless_ready_ = true;
 }
 
+void RendererVk::begin_screenshot_frame() {
+    if (!output_scene_active_) {
+        use_shot_set(false);
+    }
+    shot_output_ = {};
+    shot_due_ = screenshot::frame_begins();
+    if (!shot_due_) {
+        return;
+    }
+    const screenshot::Size size = screenshot::compose_size({content_output_.width, content_output_.height},
+                                                           {upscale_output_.width, upscale_output_.height});
+    if (content_output_.empty() || size.width == 0u) {
+        return;
+    }
+    std::uint64_t usage = 0u;
+    std::uint64_t budget = 0u;
+    if (vk::Context::get().device_memory_budget(usage, budget)) {
+        if (const std::uint64_t asked = galaxy::extensions::vram_budget_bytes(); asked != 0u) {
+            budget = asked;
+        }
+        if (usage + std::uint64_t{size.width} * size.height * screenshot::kBytesPerPixel > budget) {
+            std::cerr << "[screenshot] no video memory for " << size.width << "x" << size.height << ": the window's size\n";
+            return;
+        }
+    }
+    shot_output_ = FrameMap(size.width, size.height);
+}
+
+void RendererVk::use_shot_set(bool use) {
+    if (use == shot_set_in_) {
+        return;
+    }
+    std::swap(alt_scene_, shot_scene_);
+    std::swap(alt_scene_map_, shot_scene_map_);
+    std::swap(alt_scene_extent_, shot_scene_extent_);
+    std::swap(alt_scene_storage_, shot_scene_storage_);
+    shot_set_in_ = use;
+    if (!use && shot_scene_.color) {
+        destroy_scene_set(shot_scene_);
+        shot_scene_map_ = shot_scene_extent_ = FrameMap{};
+    }
+}
+
 bool RendererVk::begin_output_scene(bool resolve_msaa_only) {
+    const RenderConfig cfg = get_render_config();
+    // The 2D layer's size (hud_extent) in the output's place; a screenshot and Nebula's menus keep the output's own.
+    const auto layer = [&](const FrameMap& full_size) {
+        if (!shot_output_.empty() || sharp_2d_requested()) return full_size;
+        const Extent made = hud_extent(cfg, {full_size.width, full_size.height},
+                                       upscale_output_.empty() ? Extent{full_size.width, full_size.height}
+                                                               : Extent{upscale_output_.width, upscale_output_.height});
+        return FrameMap(made.first, made.second);
+    };
     if (resolve_msaa_only) {
-        const FrameMap output = output_frame_for_window();
+        const FrameMap output = shot_output_.empty() ? layer(output_frame_for_window()) : shot_output_;
         if (output_scene_active_ || scene_temporal_ || live_->samples <= 1u || output != *live_map_) {
             return false;
         }
@@ -2094,20 +2218,29 @@ bool RendererVk::begin_output_scene(bool resolve_msaa_only) {
     if (output_scene_active_) {
         return false;
     }
-    const FrameMap output = content_output_.empty() ? output_frame_for_window() : content_output_;
+    FrameMap output = !shot_output_.empty() ? shot_output_
+                                             : layer(content_output_.empty() ? output_frame_for_window() : content_output_);
+    if (!shot_output_.empty() && (temporal || output != *live_map_ || *live_map_ != *live_extent_)) {
+        use_shot_set(true);
+        if (!ensure_output_set(output, false)) {
+            std::cerr << "[screenshot] no target of " << output.width << "x" << output.height << ": the window's size\n";
+            use_shot_set(false);
+            shot_output_ = {};
+            output = layer(content_output_);
+        }
+    }
     if (output.empty()) {
         temporal_history_valid_ = temporal_history_valid_ && !temporal;
         return false;
     }
     const FrameMap target = upscale_output_.empty() ? output : upscale_output_;
-    const RenderConfig cfg = get_render_config();
     if (temporal) {
         // The upscaler makes the internal resolution: in the output set itself where the two are one size, else in a picture
         // of its own, which is fitted to the output before the 2D layer.
         const FrameMap made(temporal_output_w_, temporal_output_h_);
         const bool storage = temporal_kind_ != 5u;
         if (!made.empty() && made.width >= live_map_->width) {
-            if (made == output) {
+            if (made == output) {  // as every frame's
                 if (ensure_output_set(output, storage) && record_temporal_upscale(*alt_scene_.color, made)) {
                     swap_scene_sets();
                     take_fg_hudless_scene();
@@ -2124,7 +2257,8 @@ bool RendererVk::begin_output_scene(bool resolve_msaa_only) {
                               VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
                 upscaled_->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 if (record_temporal_upscale(*upscaled_, made) && enter_output_scene(output, OutputPicture::Upscaled)) {
-                    if (frame_generation_running()) {
+                    // A screenshot's one picture goes without its in-between (another size than the chain's).
+                    if (frame_generation_running() && shot_output_.empty()) {
                         end_scene_pass();
                         take_fg_hudless_scene();
                         bind_scene();
@@ -2140,13 +2274,14 @@ bool RendererVk::begin_output_scene(bool resolve_msaa_only) {
     // output's size, whatever the step (the HUD never follows it).
     const bool rectangle = *live_map_ != *live_extent_;
     const SceneExtents sizes{{target.width, target.height}, {live_map_->width, live_map_->height}};
-    const bool full = temporal || rectangle || render_hud_at_output(cfg, {output.width, output.height}, sizes) || sharp_2d_requested();
+    const bool full = temporal || rectangle || render_hud_at_output(cfg, {output.width, output.height}, sizes) || sharp_2d_requested() ||
+                      (!shot_output_.empty() && output != *live_map_);  // a screenshot's size (RendererD3D12)
     if (!full || (!temporal && !rectangle && output == *live_map_)) {
         return false;
     }
     // A scene larger than the output is averaged down, and a spatial upscaler makes the internal resolution first.
     const bool finished = !rectangle && (output.width < live_map_->width || output.height < live_map_->height ||
-                                         (cfg.upscaler != 0u && target != output));
+                                         (cfg.upscaler != 0u && target != (shot_output_.empty() ? output : content_output_)));
     return enter_output_scene(output, finished ? OutputPicture::Finished : OutputPicture::Converted);
 }
 
@@ -2235,6 +2370,7 @@ void RendererVk::end_output_scene() {
     if (std::exchange(output_source_sampled_, false)) {
         transition_scene_to_attachment(commands_, false);
     }
+    use_shot_set(false);
     bind_scene();
 }
 
@@ -3224,7 +3360,8 @@ void RendererVk::replay_draws(std::uint8_t aux, const gpu::DrawOp* ops, std::siz
 bool RendererVk::parallel_record_begin(const std::uint8_t* chunk_aux, unsigned chunk_count) {
     constexpr unsigned kMaxRecordBuffers = 256u;
     std::vector<RecordCommands>& list = record_commands_[frame_slot_];
-    if (chunk_count == 0u || record_used_[frame_slot_] + chunk_count > kMaxRecordBuffers) {
+    if (chunk_count == 0u || record_used_[frame_slot_] + chunk_count > kMaxRecordBuffers ||
+        vk::Context::get().quirks().no_secondary_passes) {
         return false;
     }
     const VkDevice device = vk::Context::get().device();
@@ -3250,6 +3387,7 @@ bool RendererVk::parallel_record_begin(const std::uint8_t* chunk_aux, unsigned c
     record_aux_.assign(chunk_aux, chunk_aux + chunk_count);
     record_variant_ = scene_variant();
     recording_parallel_.store(true, std::memory_order_release);
+    ++frame_shape_.parallel;
     return true;
 }
 
@@ -4034,8 +4172,13 @@ bool RendererVk::draw_frame_pass(const FramePassRequest& params, TextureStore& t
     }
     // The frame shown keeps the scene's light past white with HDR output (float_scene_); a texture the game reads is
     // levels, as its copies always were.
-    const VkFormat dest_format = params.channels == kCopyLayoutDisplay && float_scene_ ? VK_FORMAT_R16G16B16A16_SFLOAT
-                                                                                      : vk::kSceneColorFormat;
+    const VkFormat dest_format = (params.channels == kCopyLayoutDisplay || params.wide) && float_scene_
+                                     ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                     : vk::kSceneColorFormat;
+    if (static bool said = false; !said && params.wide && float_scene_) {
+        said = true;  // the tests' word that a view's copy keeps the light past white
+        std::fprintf(stderr, "[viewport] a view's picture keeps the light past white\n");
+    }
     if (!dest.texture || dest.width != w || dest.height != h || dest.texture->format != dest_format) {
         if (dest.texture) {
             retire(std::move(dest.texture));
@@ -4197,6 +4340,11 @@ bool RendererVk::debug_copy_selected_display_to_readback(const DisplayTexture& s
 void RendererVk::debug_log_backbuffer_readback() {
     captures_.finished(completed_fence_value(), [](Captures::Capture& capture) {
         vk::Context::get().invalidate(*capture.readback);
+        if (capture.screenshot) {
+            screenshot::deliver(capture.width, capture.height, reinterpret_cast<const std::uint8_t*>(capture.readback->mapped),
+                                capture.pitch);
+            return;
+        }
         write_capture_rows(std::move(capture.path), reinterpret_cast<const std::uint8_t*>(capture.readback->mapped),
                            capture.width, capture.height, capture.pitch, capture.form);
     });

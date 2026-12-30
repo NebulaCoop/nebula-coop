@@ -122,6 +122,12 @@ native_test(native_particle_substance_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/p
 native_test(native_fur_map_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/fur_map_tests.cpp" "${game_src}/Util/FurMap.cpp")
 # The full-screen blur's layers (W4, Hor+): the same zoom across as a share of the width on every screen, centred.
 native_test(native_full_screen_blur_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/full_screen_blur_tests.cpp")
+# The blur as it is drawn: the game's own code into a frame list, whose draws the test follows.
+native_test(native_full_screen_blur_draw_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/full_screen_blur_draw_tests.cpp"
+    "${game_src}/Screen/FullScreenBlur.cpp" "${game_src}/Util/DirectDraw.cpp" "${game_src}/Render/FrameList.cpp"
+    "${game_src}/Render/Material.cpp" "${game_src}/Render/MaterialSources.cpp" "${game_src}/Render/Transform.cpp"
+    "${game_src}/Render/TypedDraw.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/math/src/nebula_math.c"
+    "${game_src}/System/NebulaHostHandles.cpp")
 # The screen effects' hand-over to the enhanced and traced pictures' lens (W4b): the original look keeps every copy, the
 # others none; each number in the lens's terms, header only.
 native_test(native_screen_lens_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/screen_lens_tests.cpp")
@@ -165,6 +171,42 @@ native_test(native_gravity_bound_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/gravit
 target_compile_definitions(native_gravity_bound_tests PRIVATE NEBULA_PLAIN_MODULE=1)
 # The reference volume the rules' "seen" asks holds every offered shape's picture (G5.1, header only).
 native_test(native_reference_volume_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/reference_volume_tests.cpp")
+# Coconuts come back once their place is off the player's screen, on every shape of screen, never on it: the nut's own code
+# and the game's own clipping in a small world (clipping_world.hpp).
+native_test(native_coconut_comeback_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/coconut_comeback_tests.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/clipping_world.cpp" "${game_src}/MapObj/CocoNut.cpp" "${game_src}/LiveActor/ClippingJudge.cpp"
+    "${game_src}/LiveActor/ClippingActorInfo.cpp" "${game_src}/LiveActor/ClippingActorHolder.cpp"
+    "${game_src}/LiveActor/ClippingGroupHolder.cpp" "${game_src}/LiveActor/Spine.cpp")
+# Seven rules that send a thing home only while nobody sees it, each cut from its file as it stands there (cut_functions.py).
+set(home_rules MapObj/MeteorStrikeLauncher.cpp|MeteorStrikeLauncher::create Enemy/BasaBasa.cpp|BasaBasa::tryClippingAndResetPos
+    Enemy/BegomanSpring.cpp|BegomanSpring::control Enemy/Gesso.cpp|Gesso::clipAndInitPos Enemy/Meramera.cpp|Meramera::tryRecovery
+    MapObj/SpaceShipStep.cpp|SpaceShipStep::updateResetToInitPosCheck NPC/StrayTico.cpp|StrayTico::updateWarp)
+set(home_rule_files ${home_rules})
+list(TRANSFORM home_rule_files REPLACE "^([^|]+)\\|.*$" "${game_src}/\\1")
+set(home_rules_cut "${CMAKE_CURRENT_BINARY_DIR}/home_rules/home_rules_cut.inc")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/home_rules")
+add_custom_command(OUTPUT "${home_rules_cut}"
+    COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_LIST_DIR}/cut_functions.py" "${home_rules_cut}" "${game_src}" ${home_rules}
+    DEPENDS "${CMAKE_CURRENT_LIST_DIR}/cut_functions.py" ${home_rule_files} VERBATIM)
+native_test(native_home_rules_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/home_rules_tests.cpp" "${home_rules_cut}"
+    "${CMAKE_CURRENT_LIST_DIR}/clipping_world.cpp" "${game_src}/LiveActor/ClippingJudge.cpp"
+    "${game_src}/LiveActor/ClippingActorInfo.cpp" "${game_src}/LiveActor/ClippingActorHolder.cpp"
+    "${game_src}/LiveActor/ClippingGroupHolder.cpp" "${game_src}/LiveActor/Spine.cpp")
+target_include_directories(native_home_rules_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/home_rules")
+# Past its level's distance a thing in view stops and stays drawn: a model, and the members of a group that draws nothing.
+native_test(native_drawn_parts_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/drawn_parts_tests.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/clipping_world.cpp" "${game_src}/LiveActor/ClippingJudge.cpp"
+    "${game_src}/LiveActor/ClippingActorInfo.cpp" "${game_src}/LiveActor/ClippingActorHolder.cpp"
+    "${game_src}/LiveActor/ClippingGroupHolder.cpp" "${game_src}/LiveActor/Spine.cpp")
+# svc.viewport: every view's player counts in the view cubes (ViewGroupViews.hpp).
+native_test(native_view_group_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/view_group_tests.cpp")
+# svc.viewport 1.1: a view's shape, border and stacking (Game/System/ViewShape.hpp, header only).
+native_test(native_view_shape_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/view_shape_tests.cpp")
+# svc.viewport: what only another view of the split screen sees runs and is drawn.
+native_test(native_view_clipping_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/view_clipping_tests.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/clipping_world.cpp" "${game_src}/LiveActor/ClippingJudge.cpp"
+    "${game_src}/LiveActor/ClippingActorInfo.cpp" "${game_src}/LiveActor/ClippingActorHolder.cpp"
+    "${game_src}/LiveActor/ClippingGroupHolder.cpp" "${game_src}/LiveActor/Spine.cpp")
 # The picture's shape on every display (DisplayShape.hpp, LayoutAspect::canvasFor, Ui::edgeOffset, Ui::cinemaBar): at 4:3,
 # 3:2, 16:10, 16:9, 21:9, 32:9, 5:4, an iPad and a phone held upright the canvas covers the picture, edges are flush, the
 # 3D view and the 2D agree, pointers come back to the pixel and pane effects stay on their panes; and the game's code that
@@ -174,6 +216,8 @@ target_compile_definitions(native_display_shape_tests PRIVATE NATIVE_GAME_SRC="$
 # A camera's axes square, unit and roll-continuous; the twisted passage's rail coordinate; the subjective look's limits;
 # the picture's near plane inside the camera's wall ball (A1.6, Game/System/CameraFrame.hpp, header only).
 native_test(native_camera_frame_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/camera_frame_tests.cpp")
+# The steps of a camera cut have no picture of their own (Game/Camera/CutHold.hpp, header only).
+native_test(native_cut_hold_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/cut_hold_tests.cpp")
 # MR::blendMtxRotate and MR::blendMtx turn at an even rate on the sphere (A1.3, NebulaQuatSlerp).
 native_test(native_quat_blend_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/quat_blend_tests.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/arena_test_host.c" "${CMAKE_CURRENT_LIST_DIR}/arena_test_tables.cpp"
@@ -213,6 +257,8 @@ native_test(native_scene_point_ray_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/scen
     "${CMAKE_CURRENT_SOURCE_DIR}/math/src/nebula_math.c")
 # The frame counter's text and its place in the safe area (SHOW FPS, header only).
 native_test(native_frame_counter_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/frame_counter_tests.cpp")
+# Where the screenshot's card stands beside the achievement's (header only).
+native_test(native_toast_stack_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/toast_stack_tests.cpp")
 # A note's sends as typed records against the mix words they were (P-221), and the filter values as floats (P-222).
 native_test(native_sound_send_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/sound_send_tests.cpp" "${game_src}/Sound/IIRCutoff.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/math/src/nebula_math.c")
@@ -222,6 +268,12 @@ native_test(native_sound_lookup_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/sound_l
 # a handle's takeover, and ids, groups, scenarios, music settings and track numbers against their tables.
 native_test(native_sound_data_check_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/sound_data_check_tests.cpp" "${game_src}/Sound/SoundDataCheck.cpp"
     "${game_src}/Speaker/SpkTable.cpp" "${game_src}/Speaker/SpkWave.cpp" "${game_src}/AudioLib/AudBgmSetting.cpp")
+# The musical effects from the game's call to their notes: each of the disc's 40 phrases sounds, with a file that says 0 call
+# entries as with a whole one, every note at its phrase's volume from its start; a phrase without room says so.
+native_test(native_me_phrase_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/me_phrase_tests.cpp" "${game_src}/RhythmLib/AudMePlayer.cpp"
+    "${game_src}/Sound/MeLink.cpp" "${game_src}/Sound/MeTrack.cpp" "${game_src}/Sound/RhythmSystem.cpp" "${game_src}/Sound/ChordInfo.cpp"
+    "${game_src}/Sound/SoundCommand.cpp" "${game_src}/Sound/SoundDataCheck.cpp" "${game_src}/Sound/SoundLoss.cpp" "${game_src}/Sound/SoundMemory.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/arena_test_host.c" "${CMAKE_CURRENT_LIST_DIR}/arena_test_tables.cpp" "${game_src}/System/NebulaArena.cpp")
 # A stream's end by the step clock (P-226): the step a stream that does not loop ends on follows from its rate, pitch and
 # pauses only; a stop ends after its release's steps.
 native_test(native_stream_clock_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/stream_clock_tests.cpp")
@@ -237,7 +289,8 @@ native_test(native_sort_util_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/sort_util_
 # id (a second writer's list in the same frame has its own), instance ids given when the material is made, not drawn.
 native_test(native_list_key_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/list_key_tests.cpp" "${game_src}/Render/FrameList.cpp"
     "${game_src}/Render/Material.cpp" "${game_src}/Render/MaterialSources.cpp" "${game_src}/Render/Transform.cpp"
-    "${game_src}/Render/TypedDraw.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/math/src/nebula_math.c")
+    "${game_src}/Render/TypedDraw.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/math/src/nebula_math.c"
+    "${game_src}/System/NebulaHostHandles.cpp")
 # A category's run (P-265): by index, its adds and removes made at its end in the order made.
 native_test(native_category_list_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/category_list_tests.cpp"
     "${game_src}/NameObj/NameObjCategoryList.cpp")
@@ -247,6 +300,14 @@ native_test(native_stream_ring_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/stream_r
 # A message file (NMSG version 3, MessageHolder.hpp MessageFile) on the file the cook writes (P-202): its runs, and the
 # files attach refuses.
 native_test(native_message_runs_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/message_runs_tests.cpp")
+# A mod's text replacements (Game/Util/TextReplaceMatch.hpp): words in each script, capitals, order, tags and ruby kept,
+# the player's names in the game's languages.
+native_test(native_text_replace_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/text_replace_tests.cpp")
+# Its cases' strings make frames past the game's limit: a test program may, with the probes a large frame needs.
+target_compile_options(native_text_replace_tests PRIVATE -Wno-frame-larger-than $<$<PLATFORM_ID:Windows>:-mstack-arg-probe>)
+# The replacements' kept results, on the game's arenas: a source's memory used again, and what a long play holds.
+native_test(native_text_store_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/text_store_tests.cpp" "${CMAKE_CURRENT_LIST_DIR}/arena_test_host.c"
+    "${game_src}/System/NebulaTextReplace.cpp" "${game_src}/Util/TextRunBuffer.cpp" "${game_src}/Util/TextString.cpp" "${game_src}/System/NebulaArena.cpp")
 set(outline_font_sources "${game_src}/Ui/OutlineFont.cpp" "${game_src}/Ui/GlyphInk.cpp" "${game_src}/Util/Table.cpp"
     "${game_src}/Util/HashUtil.cpp" "${game_src}/Util/MemoryUtil.cpp" "${game_src}/System/NebulaFormat.c")
 # A character past U+FFFF from the font the cook writes (NFNT version 3, P-187): the font's lookup, its reader and the
@@ -265,8 +326,14 @@ native_test(native_play_aids_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/play_aids_
 native_test(native_menu_focus_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/menu_focus_tests.cpp")
 # What a particle shows between two game frames, and what it is made of (header only).
 native_test(native_particle_motion_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/particle_motion_tests.cpp")
+# svc.state: the handle ledger and the checkpoint bytes (headers only).
+native_test(native_state_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/state_tests.cpp")
 # The places of a Mii face's levels (header only).
 native_test(native_mii_face_levels_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/mii_face_levels_tests.cpp")
+# A Mii's face arithmetic over every value: expressions and changes alter only what they name (header only).
+native_test(native_mii_face_math_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/mii_face_math_tests.cpp")
+# svc.mii's part looks: the values it takes, what a part draws as, the service's layout and minor (headers only).
+native_test(native_mii_part_look_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/mii_part_look_tests.cpp")
 # The benchmark run screen's part names (header only).
 native_test(native_run_parts_tests SOURCES "${CMAKE_CURRENT_LIST_DIR}/run_parts_tests.cpp")
 # The pointer's touch ids from a counter, one a target (P-237, header only).
@@ -341,6 +408,14 @@ add_test(NAME native_self_draw_inventory_check
             "${CMAKE_CURRENT_LIST_DIR}/../..")
 add_test(NAME native_self_draw_inventory_self_test
     COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_LIST_DIR}/../../tools/verify/self_draw_inventory.py" --self-test)
+# What brings a thing back asks on every step whether its place is off the player's screen, and a group's members stay
+# drawn in view as a model does (tools/verify/come_back_rules.py: every rule on what is seen has its line); the check's
+# own planted faults refused.
+add_test(NAME native_come_back_rules_check
+    COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_LIST_DIR}/../../tools/verify/come_back_rules.py"
+            "${CMAKE_CURRENT_LIST_DIR}/../..")
+add_test(NAME native_come_back_rules_self_test
+    COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_LIST_DIR}/../../tools/verify/come_back_rules.py" --self-test)
 
 # The game's headers build from their own folder and the SDK a package carries (native/include/luma*) builds alone, as C11
 # and C++20 with every warning an error (tools/check_sdk_headers.py), and the check's own planted faults refused.
@@ -369,12 +444,10 @@ if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT NEBULA_SANITIZE)
                 ${native_win7_modules})
 endif()
 # Every test of this folder is named by tools/gate/unit-tests.tsv, the list the gate counts unit/game against
-# (tools/gate/unit_list.py).
-if(WIN32)
-    add_test(NAME native_unit_list_check
-        COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_LIST_DIR}/../../tools/gate/unit_list.py" --check unit/game
-                --build "${CMAKE_BINARY_DIR}" --ctest "${CMAKE_CTEST_COMMAND}")
-endif()
+# (tools/gate/unit_list.py). On Linux and the Mac as well: what they build is in that list too.
+add_test(NAME native_unit_list_check
+    COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_LIST_DIR}/../../tools/gate/unit_list.py" --check unit/game
+            --build "${CMAKE_BINARY_DIR}" --ctest "${CMAKE_CTEST_COMMAND}")
 # Every test built with the game's arenas (NebulaArena.cpp, which defines operator new/delete as in the module) under
 # the sanitizers, found by its own sources (a list kept by hand here missed native_quat_blend_tests, whose thread
 # sanitizer build then did not link): on Windows the sanitizer runtime's own operators give way (N-1062); on Linux the

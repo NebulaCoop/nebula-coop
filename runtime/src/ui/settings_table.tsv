@@ -32,7 +32,8 @@ render_scale	config	render.chosen.render_scale	int	25..200	100	Graphics	RenderSc
 upscaler	config	render.chosen.upscaler	enum	auto|off|dlss|fsr3|xess|metalfx|sgsr2|fsr	off	Graphics	Upscaler	now	-	y	y	what the renderer and the device run; DLSS on NVIDIA RTX, MetalFX on Apple's systems, SGSR 2 with Vulkan and Metal and never ray traced	Upscaling
 sharpness	config	render.sharpness	int	0..100/10	0	Graphics	Sharpness	now	-	y	y	-	Sharpening (0-100)
 dynamic_resolution	config	render.dynamic_resolution	bool	0|1	0	Graphics	DynamicResolution	now	-	y	-	the renderer offers it (dynamic_resolution_offered), upscaling off; the render scale is its upper limit	Dynamic resolution
-far_scenery_governor	config	render.far_scenery_governor	bool	0|1	1	Graphics	FarSceneryGovernor	now	-	y	-	every renderer: Auto thins far scenery under the GPU's budget, Off draws all of it at full detail	Far scenery governor
+draw_distance	config	render.draw_distance	enum	original|auto|unrestricted	auto	Graphics	DrawDistance	now	-	y	-	every renderer: original ends the scenery where the console did (not with ray tracing), auto thins far scenery under the GPU's budget, unrestricted draws all of it	Draw distance
+hud_resolution	config	render.hud_resolution	enum	display|internal	display	Graphics	HudResolution	now	-	y	-	display draws the 2D layer of play at the output's size, internal at the internal resolution	HUD resolution
 frame_generation	config	render.chosen.frame_generation	enum	off|dlss|fsr	0	Graphics	Interpolation	rebuild	-	y	y	dlss on NVIDIA RTX with DLSS, fsr with FSR 3 or XeSS on a display of 119 Hz or more	Interpolation
 max_fps	config	render.max_fps	float	0;1..;unlimited	60	Graphics	FrameRate	now	-	y	y	0 the display's rate, unlimited no cap (VSync off); without interpolation 30 or 60	Frame rate limit
 reflex	config	render.chosen.reflex	enum	off|on|boost	off	Graphics	Reflex	rebuild	-	y	-	NVIDIA, where the renderer offers it; on while DLSS frame generation runs	Reflex
@@ -64,6 +65,7 @@ post_process	config	render.post_process	bool	0|1	1	-	-	now	-	s	-	-	-
 output_lines	config	output_lines	int	0..65535	0	-	-	now	-	-	-	written by the game: the output's lines when it saved, which internal_height below is worked out from	-
 gpu	config	start.gpu	text	-	-	System	Gpu	next start	-	y	-	more than one GPU; applies at the next start	Graphics card
 renderer	config	start.renderer	enum	auto|d3d12|d3d11|vulkan	auto	System	Renderer	next start	-	y	-	Windows and Linux: the renderers the GPU runs; applies at the next start	Renderer
+far_scenery_governor	config	draw_distance	old	0|1	-	-	-	-	-	-	-	1: draw_distance auto, 0: unrestricted; written back as 0 for unrestricted	-
 vsync_interval	config	present_mode	old	0|1|2	-	-	-	-	-	-	-	present_mode immediate, vsync, half	-
 ray_tracing_enabled	config	look	old	0|1	-	-	-	-	-	-	-	look ray_traced	-
 enhanced_lighting	config	look	old	0|1	-	-	-	-	-	-	-	look enhanced	-
@@ -81,10 +83,16 @@ ray_tracing_clear	config	rt_clear	old	off|low|medium|high|ultra	-	-	-	-	-	-	-	wi
 ray_tracing_volume	config	rt_volumetrics	old	off|low|medium|high|ultra	-	-	-	-	-	-	-	with ray_tracing_custom 1; a missing one high	-
 ray_tracing_denoiser	config	rt_denoiser	old	auto|dlss|built-in	-	-	-	-	-	-	-	rt_denoiser auto, ray_reconstruction, built_in; the removed fourth one loads as auto	-
 ray_tracing_reconstruction	config	rt_denoiser	old	auto|on|off	-	-	-	-	-	-	-	rt_denoiser, from before ray_tracing_denoiser	-
-hud_output_resolution	config	-	old	0|1	-	-	-	-	-	-	-	nothing: the HUD is always drawn at the output's size	-
-hud_internal_resolution	config	-	old	0|1	-	-	-	-	-	-	-	nothing: the HUD is always drawn at the output's size	-
+hud_output_resolution	config	-	old	0|1	-	-	-	-	-	-	-	nothing	-
+hud_internal_resolution	config	-	old	0|1	-	-	-	-	-	-	-	nothing	-
 input_mode	runtime	input_mode	enum	auto|keyboard_mouse|controller|real_wiimote|phone|wiimote_motion	auto	Controls	InputMode	confirm	-	y	y	real_wiimote, wiimote_motion where a Wii Remote can connect; phone on Android	Input
 co_star	runtime	co_star	bool	0|1	0	Controls	CoStar	now	-	y	-	Windows' host and the SDL host (Linux, Android, macOS, iOS)	Co-Star
+device_motion_with_controller	runtime	device_motion	enum	auto|1|0	auto	Controls	DeviceMotion	now	-	y	-	Android; a controller	Use device motion with controller
+phone_gyro_pointer	runtime	phone_gyro_pointer	bool	0|1	0	Controls	PhonePointer	now	-	y	-	Android playing by touch; a gyroscope	Gyro pointer
+phone_gyro_sensitivity	runtime	phone_gyro_sensitivity	float	0.200000003..5/0.100000001	1	Controls	PhoneGyroSensitivity	now	-	y	-	Android playing by touch; the gyro pointer on	Gyro sensitivity
+phone_invert_pointer_y	runtime	phone_invert_pointer_y	bool	0|1	0	Controls	PhoneInvertY	now	-	y	-	Android playing by touch; the gyro pointer on	Invert pointer up/down
+phone_shake	runtime	phone_shake	bool	0|1	1	Controls	PhoneShake	now	-	y	-	Android playing by touch; an accelerometer	Motion shake
+phone_shake_sensitivity	runtime	phone_shake_sensitivity	int	1..5	3	Controls	PhoneShakeSensitivity	now	-	y	-	Android playing by touch; an accelerometer	Shake sensitivity
 audio_master_gain	runtime	audio.master	float	0..2/0.0500000007	1	Audio	AudioMaster	now	-	y	y	the engine accepts up to 4 in a file	Master
 audio_music_gain	runtime	audio.music	float	0..2/0.0500000007	1	Audio	AudioMusic	now	-	y	y	-	Music
 audio_sfx_gain	runtime	audio.sfx	float	0..2/0.0500000007	1	Audio	AudioSfx	now	-	y	y	-	Sound effects
@@ -104,6 +112,7 @@ button_icons	runtime	button_icons	enum	auto|game|xbox|nintendo|playstation|keybo
 menu_text_size	runtime	menu_text_size	int	0;70..200/10	0	General	MenuTextSize	now	-	y	y	0 automatic, else 70..200	Menu text size
 focus_loss	runtime	focus_loss	enum	keep|pause|mute	keep	General	FocusLoss	now	-	y	y	desktop	On losing focus
 show_fps	runtime	show_fps	enum	off|fps|fps_frame_time	off	General	ShowFps	now	-	y	y	-	Show FPS
+screenshot_key	runtime	screenshot_key	enum	none|<a key's name, as the bindings below have it>	F2	General	ScreenshotKey	now	-	y	y	desktop	Screenshot key
 discord_status	runtime	discord_status	bool	0|1	0	General	DiscordStatus	now	-	y	y	desktop	Discord status
 capture_while_hidden	runtime	capture_while_hidden	bool	0|1	0	System	CaptureWhileHidden	now	-	y	-	a mod may read the picture or the microphone while the window is minimised	Capture while hidden
 hud_shape	runtime	hud.shape	enum	match|16:9|21:9	match	Display	HudShape	now	-	y	y	-	HUD shape
@@ -133,7 +142,9 @@ tune.*.trigger_threshold	runtime	trigger_threshold	float	0.0500000007..0.9499999
 tune.*.pointer_speed	runtime	pointer_speed	float	0.200000003..6/0.200000003	scheme	Controls	PointerSpeed	now	-	y	y	-	Pointer speed
 tune.*.invert_pointer_y	runtime	invert_pointer_y	bool	0|1	scheme	Controls	InvertPointerY	now	-	y	y	-	Invert pointer Y
 tune.*.gyro_pointer	runtime	gyro_pointer	bool	0|1	scheme	Controls	Pointer	now	-	y	y	the pad has a gyroscope; one choice with touch_pointer	Gyro pointer (right stick: camera)
-tune.*.gyro_sensitivity	runtime	gyro_sensitivity	float	0.200000003..5/0.100000001	scheme	Controls	GyroSensitivity	now	-	y	y	the pad has a gyroscope	Gyro sensitivity
+tune.*.gyro_sensitivity	runtime	gyro_sensitivity	float	0.200000003..5/0.100000001	scheme	Controls	GyroSensitivity	now	-	y	y	the pad has a gyroscope, or the device lends its own	Gyro sensitivity
+tune.*.device_pointer	runtime	stand_in_pointer	bool	0|1	scheme	Controls	Pointer	now	-	y	-	Android; the device stands in for the pad's sensors	Gyro pointer by the device
+tune.*.device_motion	runtime	stand_in_shake	enum	off|remote|nunchuk	scheme	Controls	MotionShake	now	-	y	-	Android; the device stands in for the pad's sensors	Motion by the device
 tune.*.touch_pointer	runtime	touch_pointer	bool	0|1	scheme	Controls	Pointer	now	-	y	y	the pad has a touchpad; one choice with gyro_pointer	Touchpad pointer
 tune.*.touch_sensitivity	runtime	touch_sensitivity	float	0.200000003..5/0.100000001	scheme	Controls	TouchSensitivity	now	-	y	y	the pad has a touchpad	Touchpad sensitivity
 tune.*.pointer_hide_seconds	runtime	pointer_hide_seconds	float	0..30/1	scheme	Controls	PointerHide	now	-	y	y	a controller	Hide idle pointer (s)

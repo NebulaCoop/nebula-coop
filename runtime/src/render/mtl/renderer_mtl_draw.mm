@@ -4,6 +4,8 @@
 // scene. As vk/renderer_vk_frame.cpp's second half.
 #include "renderer_mtl_internal.h"
 
+#include "galaxy/host_extension.h"  // vram_budget_bytes
+#include "galaxy/render/screenshot.h"
 #include "galaxy/platform_time.h"
 #include "galaxy/render/texture_store.h"
 #include "galaxy/render/idle_clock.h"
@@ -694,6 +696,11 @@ bool RendererMtl::debug_copy_selected_display_to_readback(const DisplayTexture& 
 
 void RendererMtl::debug_log_backbuffer_readback() {
     captures_.finished(completed_fence_value(), [](Captures::Capture& capture) {
+        if (capture.screenshot) {
+            screenshot::deliver(capture.width, capture.height, reinterpret_cast<const std::uint8_t*>(capture.readback->mapped),
+                                capture.pitch);
+            return;
+        }
         write_capture_rows(std::move(capture.path), reinterpret_cast<const std::uint8_t*>(capture.readback->mapped),
                            capture.width, capture.height, capture.pitch, capture.form);
     });
@@ -1214,9 +1221,61 @@ bool RendererMtl::record_temporal_upscale(const mtl::Texture& picture, const Fra
     return recorded;
 }
 
+void RendererMtl::begin_screenshot_frame() {
+    if (!output_scene_active_) {
+        use_shot_set(false);
+    }
+    shot_output_ = {};
+    shot_due_ = screenshot::frame_begins();
+    if (!shot_due_) {
+        return;
+    }
+    const screenshot::Size size = screenshot::compose_size({content_output_.width, content_output_.height},
+                                                           {upscale_output_.width, upscale_output_.height});
+    if (content_output_.empty() || size.width == 0u) {
+        return;
+    }
+    std::uint64_t usage = 0u;
+    std::uint64_t budget = 0u;
+    if (mtl::Context::get().device_memory_budget(usage, budget) && budget != 0u) {
+        if (const std::uint64_t asked = galaxy::extensions::vram_budget_bytes(); asked != 0u) {
+            budget = asked;
+        }
+        if (usage + std::uint64_t{size.width} * size.height * screenshot::kBytesPerPixel > budget) {
+            std::cerr << "[screenshot] no video memory for " << size.width << "x" << size.height << ": the window's size\n";
+            return;
+        }
+    }
+    shot_output_ = FrameMap(size.width, size.height);
+}
+
+void RendererMtl::use_shot_set(bool use) {
+    if (use == shot_set_in_) {
+        return;
+    }
+    std::swap(alt_scene_, shot_scene_);
+    std::swap(alt_scene_map_, shot_scene_map_);
+    std::swap(alt_scene_extent_, shot_scene_extent_);
+    std::swap(alt_scene_storage_, shot_scene_storage_);
+    shot_set_in_ = use;
+    if (!use && shot_scene_.color) {
+        destroy_scene_set(shot_scene_);
+        shot_scene_map_ = shot_scene_extent_ = FrameMap{};
+    }
+}
+
 bool RendererMtl::begin_output_scene(bool resolve_msaa_only) {
+    const RenderConfig cfg = get_render_config();
+    // The 2D layer's size (hud_extent) in the output's place; a screenshot and Nebula's menus keep the output's own.
+    const auto layer = [&](const FrameMap& full_size) {
+        if (!shot_output_.empty() || sharp_2d_requested()) return full_size;
+        const Extent made = hud_extent(cfg, {full_size.width, full_size.height},
+                                       upscale_output_.empty() ? Extent{full_size.width, full_size.height}
+                                                               : Extent{upscale_output_.width, upscale_output_.height});
+        return FrameMap(made.first, made.second);
+    };
     if (resolve_msaa_only) {
-        const FrameMap output = output_frame_for_window();
+        const FrameMap output = shot_output_.empty() ? layer(output_frame_for_window()) : shot_output_;
         if (output_scene_active_ || scene_temporal_ || live_->samples <= 1u || output != *live_map_) {
             return false;
         }
@@ -1227,20 +1286,29 @@ bool RendererMtl::begin_output_scene(bool resolve_msaa_only) {
     if (output_scene_active_) {
         return false;
     }
-    const FrameMap output = content_output_.empty() ? output_frame_for_window() : content_output_;
+    FrameMap output = !shot_output_.empty() ? shot_output_
+                                             : layer(content_output_.empty() ? output_frame_for_window() : content_output_);
+    if (!shot_output_.empty() && (temporal || output != *live_map_ || *live_map_ != *live_extent_)) {
+        use_shot_set(true);
+        if (!ensure_output_set(output, false)) {
+            std::cerr << "[screenshot] no target of " << output.width << "x" << output.height << ": the window's size\n";
+            use_shot_set(false);
+            shot_output_ = {};
+            output = layer(content_output_);
+        }
+    }
     if (output.empty()) {
         temporal_history_valid_ = temporal_history_valid_ && !temporal;
         return false;
     }
     const FrameMap target = upscale_output_.empty() ? output : upscale_output_;
-    const RenderConfig cfg = get_render_config();
     if (temporal) {
         // The upscaler makes the internal resolution: in the output set itself where the two are one size, else in a picture
         // of its own, which is fitted to the output before the 2D layer.
         const FrameMap made(temporal_output_w_, temporal_output_h_);
         const bool storage = temporal_ && temporal_->writes_output();
         if (!made.empty() && made.width >= live_map_->width) {
-            if (made == output) {
+            if (made == output) {  // as every frame's
                 if (ensure_output_set(output, storage) && record_temporal_upscale(*alt_scene_.color, made)) {
                     swap_scene_sets();
                     bind_scene();
@@ -1259,13 +1327,14 @@ bool RendererMtl::begin_output_scene(bool resolve_msaa_only) {
     // whatever the step (the HUD never follows it).
     const bool rectangle = *live_map_ != *live_extent_;
     const SceneExtents sizes{{target.width, target.height}, {live_map_->width, live_map_->height}};
-    const bool full = temporal || rectangle || render_hud_at_output(cfg, {output.width, output.height}, sizes) || sharp_2d_requested();
+    const bool full = temporal || rectangle || render_hud_at_output(cfg, {output.width, output.height}, sizes) || sharp_2d_requested() ||
+                      (!shot_output_.empty() && output != *live_map_);  // a screenshot's size (RendererD3D12)
     if (!full || (!temporal && !rectangle && output == *live_map_)) {
         return false;
     }
     // A scene larger than the output is averaged down, and a spatial upscaler makes the internal resolution first.
     const bool finished = !rectangle && (output.width < live_map_->width || output.height < live_map_->height ||
-                                         (cfg.upscaler != 0u && target != output));
+                                         (cfg.upscaler != 0u && target != (shot_output_.empty() ? output : content_output_)));
     return enter_output_scene(output, finished ? OutputPicture::Finished : OutputPicture::Converted);
 }
 
@@ -1327,6 +1396,7 @@ void RendererMtl::end_output_scene() {
         return;
     }
     swap_scene_sets();
+    use_shot_set(false);
     bind_scene();
 }
 

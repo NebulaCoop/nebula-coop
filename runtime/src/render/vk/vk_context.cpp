@@ -7,6 +7,7 @@
 #include "galaxy/benchmark.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/render/gpu_drains.h"
+#include "galaxy/render/xr_bridge.h"
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/release_worker.h"
 #include "galaxy/render/renderer_choice.h"
@@ -18,6 +19,7 @@
 #if defined(_WIN32)
 #include "galaxy/render/xess_library.h"
 #include "galaxy/render/vk/streamline_vk.h"
+#include "galaxy/render/vk/vk_layers.h"
 #endif
 
 #if defined(_WIN32)
@@ -507,6 +509,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     } let_go{*this};
     failure_.clear();
 #if defined(_WIN32)
+    turn_off_unstable_layers();  // before the loader's first call, which reads the layers' variables
     if (!::galaxy::launch_args().software_device) {
         select_rendering_driver(chosen_gpu);
     }
@@ -633,6 +636,18 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
             instance_extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
         }
         swapchain_colorspace_ = true;
+    }
+    // What the headset's runtime wants of the instance and the device (svc.xr), asked only when a mod that uses it is on
+    // at the start: a name this system does not have is left out, and xr's start says which.
+    std::vector<std::string> xr_instance;
+    std::vector<std::string> xr_device;
+    (void)galaxy::xr::vulkan_extensions(xr_instance, xr_device);
+    for (const std::string& name : xr_instance) {
+        if (has_instance_extension(name.c_str()) &&
+            std::none_of(instance_extensions.begin(), instance_extensions.end(),
+                         [&](const char* have) { return name == have; })) {
+            instance_extensions.push_back(name.c_str());
+        }
     }
     VkInstanceCreateInfo instance_info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     instance_info.pApplicationInfo = &app;
@@ -1100,6 +1115,16 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         device_extensions.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
     }
     // The driver's per-heap budget (the internal-resolution memory check), where it reports one.
+#if defined(_WIN32)
+    // What an OpenXR runtime shares its eye images through (svc.xr); unused with none.
+    for (const char* name : {"VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32",
+                             "VK_KHR_external_fence_win32", "VK_KHR_win32_keyed_mutex"}) {
+        if (app.apiVersion >= VK_API_VERSION_1_1 && properties_.apiVersion >= VK_API_VERSION_1_1 &&
+            has_device_extension(physical_, name)) {
+            device_extensions.push_back(name);
+        }
+    }
+#endif
     memory_budget_ = has_device_extension(physical_, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     memory_reading_.forget();
     if (memory_budget_) {
@@ -1668,6 +1693,12 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     device_info.enabledExtensionCount = static_cast<std::uint32_t>(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.data();
     device_info.pEnabledFeatures = xess_upscaling_ ? nullptr : &enabled;
+    for (const std::string& name : xr_device) {
+        if (has_device_extension(physical_, name.c_str())) {
+            device_extensions.push_back(name.c_str());
+            std::fprintf(stderr, "[xr] vulkan extension %s taken for the headset's runtime\n", name.c_str());
+        }
+    }
     std::sort(device_extensions.begin(), device_extensions.end(), [](const char* a, const char* b) { return std::strcmp(a, b) < 0; });
     device_extensions.erase(std::unique(device_extensions.begin(), device_extensions.end(),
                                         [](const char* a, const char* b) { return std::strcmp(a, b) == 0; }),
@@ -1690,6 +1721,18 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     loss_was_simulated_ = false;
     pipeline_barrier2_ = sync2_core ? vkCmdPipelineBarrier2 : sync2_extension ? vkCmdPipelineBarrier2KHR : nullptr;
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    {
+        // What svc.xr's start holds the headset's runtime against.
+        galaxy::xr::Graphics graphics;
+        graphics.api = galaxy::xr::Api::Vulkan;
+        graphics.vk_instance = instance_;
+        graphics.vk_physical_device = physical_;
+        graphics.vk_device = device_;
+        graphics.vk_queue_family = queue_family_;
+        std::vector<std::string> enabled(instance_extensions.begin(), instance_extensions.end());
+        enabled.insert(enabled.end(), device_extensions.begin(), device_extensions.end());
+        galaxy::xr::set_device(graphics, std::move(enabled));
+    }
     if (timeline_wanted) {
         timeline_value_ = core_12 ? vkGetSemaphoreCounterValue : vkGetSemaphoreCounterValueKHR;
         timeline_wait_ = core_12 ? vkWaitSemaphores : vkWaitSemaphoresKHR;
@@ -2483,9 +2526,18 @@ std::shared_ptr<Texture> Context::create_texture(std::uint32_t width, std::uint3
     VmaAllocationCreateInfo alloc_info{};
     alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     VmaAllocationInfo allocated{};
-    if (const VkResult result =
-            vmaCreateImage(allocator_, &image_info, &alloc_info, &texture->image, &texture->allocation, &allocated);
-        result != VK_SUCCESS) {
+    VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+    if ((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0u) {
+        // Lazily allocated memory where the device has a type of it (tile-based GPUs), else as any image.
+        VmaAllocationCreateInfo lazy{};
+        lazy.usage = VMA_MEMORY_USAGE_GPU_LAZILY_ALLOCATED;
+        lazy.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        result = vmaCreateImage(allocator_, &image_info, &lazy, &texture->image, &texture->allocation, &allocated);
+    }
+    if (result != VK_SUCCESS) {
+        result = vmaCreateImage(allocator_, &image_info, &alloc_info, &texture->image, &texture->allocation, &allocated);
+    }
+    if (result != VK_SUCCESS) {
         if (no_memory != nullptr) {
             *no_memory = result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
         }

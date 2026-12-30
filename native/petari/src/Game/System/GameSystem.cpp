@@ -5,8 +5,11 @@
 #include "Game/System/LumaAnim.hpp"
 #include "Game/System/LumaUi.hpp"
 #include "Game/System/LumaDraw.hpp"
+#include "Game/System/LumaViewport.hpp"
 #include "Game/System/LumaMovie.hpp"
 #include "Game/System/LumaServices.hpp"
+// state
+#include "Game/System/LumaState.hpp"
 #include "Game/System/LumaTime.hpp"
 #include "Game/System/GameSystem.hpp"
 #include "Game/System/NebulaSaveImport.hpp"
@@ -15,6 +18,7 @@
 #include "Game/System/MessageHolder.hpp"
 #include "Game/System/NebulaMods.hpp"
 #include "Game/System/NebulaCoopMods.hpp"
+#include "Game/System/NebulaState.hpp"
 #include "Game/System/NebulaLoadTrace.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/Render/FrameList.hpp"
@@ -48,7 +52,10 @@
 #include <nebula_math.h>
 #include "Game/Screen/NebulaMenuFocus.hpp"
 #include "Game/Screen/NebulaPrepare.hpp"
+#include "Game/NPC/NebulaMiiIcons.hpp"
+#include "Game/System/LumaMii.hpp"
 #include "Game/Screen/NebulaSettingsMenu.hpp"
+#include "Game/Screen/NebulaAchievementToast.hpp"
 #include "Game/Screen/NebulaDeviceSign.hpp"
 #include "Game/Screen/NebulaFrameCounter.hpp"
 #include "Game/Screen/NebulaPadBattery.hpp"
@@ -84,6 +91,8 @@ extern "C" void nebula_game_main(void) {
     // Mods start here and hooks change only here (LumaCore.game_thread, docs/modding/concepts/how-nebula-loads-mods.md).
     luma::markGameThread();
     NebulaArena::create(nullptr)->setName("root");
+    (void)NebulaArena::kept();  // svc.state: made before any other thread can ask for it
+    NebulaState::noteSections();
     Ui::LytInit();
     Arenas::create();
     Arenas::permanent()->makeCurrent();
@@ -109,6 +118,7 @@ void GameSystem::init() {
     const NebulaHostServices* const pHost = nebula_host();
     pHost->mods_start(pHost->user);
     Frame::registerPipelineList();
+    Mii::registerFadedForms();  // svc.mii's faded parts (not in the cook's list)
     mObjHolder = new GameSystemObjHolder();
     mFontHolder = new GameSystemFontHolder();
     mFontHolder->createFontFromEmbeddedData();
@@ -191,6 +201,7 @@ void GameSystem::initAfterSystemArchiveLoaded() {
     NebulaSettingsMenu::init();
     NebulaPrepare::init();
     NebulaBenchmarkPanel::init();
+    NebulaScreenshotToast::init();
     mSceneController->initAfterSystemArchiveLoaded();
     mSequenceDirector->initAfterResourceLoaded();
 }
@@ -199,6 +210,7 @@ void GameSystem::frameLoop() {
     NebulaLoadTrace::frame();
     // The frame's wait comes before its update, so the input it reads is drawn at once, not a frame later.
     NebulaFrameClock::sleepUntilFrame();
+    luma::state::frameBoundary();  // svc.state: captures and restores asked for; one load when none waits
     // The world clock (services/time.md 3, 4): this frame's world steps; 1 with no mod using time.
     const u32 worldSteps = luma::time::beginFrame();
     update();
@@ -239,6 +251,10 @@ void GameSystem::drawFrame() {
 }
 
 void GameSystem::draw() {
+    // The Mii faces asked for, drawn before anything that shows one.
+    NebulaMiiIcons::draw();
+    // svc.xr: everything drawn from here but the scene's eyes is the headset's panel (one load with none).
+    luma::viewport::frameBegin();
     mSceneController->drawScene();
     drawOwn(Own_Sequence);
     mSequenceDirector->draw();
@@ -286,6 +302,9 @@ void GameSystem::draw() {
     }
     drawOwn(Own_Restart);
     SingletonHolder< GameSystemRestartProcess >::get()->draw();
+    NebulaDeviceSign::drawNotice();
+    NebulaScreenshotToast::draw();
+    luma::viewport::frameEnd();
 }
 
 void GameSystem::update() {
@@ -308,6 +327,7 @@ void GameSystem::update() {
     luma::frame();             // replaced hook lists and taken-out mods no call holds; nothing when there are none
     luma::services::frameStart();  // the services' events, then time's frame handlers; one load when nothing waits
     luma::content::fx::frame();    // the mods' open effects: their actors' ends and clipping; one load when none is open
+    luma::mii::frame();    // the mods' Mii heads and library watches; one load when there are none
     luma::content::model::frame(); // the mods' attached models: their actors' ends; one load when none is attached
     luma::anim::frame();           // the mods' plays: ends, marks (animation.md 7); one load when none is going
     luma::ui::frame();    // the mods' open screens' facts (harness); one load when none is open
@@ -329,6 +349,7 @@ void GameSystem::update() {
     }
 
     updateNerve();
+    NebulaScreenshotToast::update();  // after the scene, whose achievement card it stands on
 }
 
 void GameSystem::updateSceneController() {
@@ -379,6 +400,7 @@ void GameSystem::updateSceneController() {
             mSystemWipeHolder->movement();
         }
 
+        NebulaScreenshotToast::clearStanding();
         luma::time::beginStep(mSceneController->isFirstUpdateSceneNerveNormal());  // the world step counted, the mods' step handlers
         mSceneController->updateScene();
     }
@@ -394,7 +416,8 @@ void GameSystem::updateSceneController() {
     // After the scene: what it asked for this frame starts now, not a frame later.
     mObjHolder->updateAudioSystem();
 
-    NebulaHost::gameContext(NEBULA_CONTEXT_SCREEN_COVERED, MR::isScreenCoveredByWipe() ? 1 : 0);
+    // A reset's own black covers the screen as a closed wipe does: the host lets go of what the scene before it drew into.
+    NebulaHost::gameContext(NEBULA_CONTEXT_SCREEN_COVERED, MR::isScreenCoveredByWipe() || GameSystemFunction::isResetScreenBlack() ? 1 : 0);
     NebulaHost::gameContext(NEBULA_CONTEXT_SCENE_LOADING, mSceneController->isNerveNormal() ? 0 : 1);
 }
 

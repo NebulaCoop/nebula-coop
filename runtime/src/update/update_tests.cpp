@@ -7,8 +7,11 @@
 // installed, a replayed older manifest refused, a corrupt download refused). Usage: galaxy_update_tests [key.xml]
 // (installer/release-public-key.xml: the built-in key must be its modulus).
 #include "update_internal.h"
+#include "galaxy/render/host_window.h"
 #include "galaxy/test_files.h"
 #include "galaxy/test_wait.h"
+#include "galaxy/ui/launcher.h"
+#include "galaxy/ui/launcher_model.h"
 
 #include <algorithm>
 #include <chrono>
@@ -16,9 +19,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -196,6 +201,9 @@ bool platform_install(const std::filesystem::path& package, std::string&) {
 }
 }  // namespace galaxy::update::detail
 
+// The home screen's Settings (launcher.cpp), which no test here chooses.
+void galaxy::render::host_window::open_native_settings(unsigned) {}
+
 int main(int argc, char** argv) {
     // Versions and channels (Updater.CompareVersions' order).
     check(compare_versions("2.0.10", "2.0.9") > 0 && compare_versions("2.1.0", "2.1.0-beta.9") > 0 &&
@@ -261,6 +269,68 @@ int main(int argc, char** argv) {
     for (std::size_t at; (at = plain.find("https://example.org")) != std::string::npos;) plain.replace(at, 5, "http");
     check(!select_newer(plain, "2.0.8-beta.1", kRelease, kAsset, is_list), "a release not served over HTTPS is not offered");
     check(plain_notes(std::string(3000, 'a'), 1500).size() <= 1500u + 4u, "notes are cut at their limit");
+
+    // The notes in the game's notice. With a summary block: that block alone, whole, to its last line.
+    {
+        const std::string support = "Nebula will always be free. If you'd like to support keepvaibin, you can do so at https://keepvaibin.com/donate";
+        std::string changes, shown;
+        for (int i = 1; i <= 20; ++i) {
+            changes += "* **Change " + std::to_string(i) + "** mends something that players of Nebula saw.\n";
+            shown += "- Change " + std::to_string(i) + " mends something that players of Nebula saw.\n";
+        }
+        const std::string intro = "> ## Join the Nebula Discord\n> **https://discord.gg/2fJEdhAw2f**\n\nA long introduction.\n\n";
+        const std::string block = "<!-- nebula-summary -->\n" + changes + "\n" + support + "\n<!-- /nebula-summary -->\n";
+        const std::string wanted = shown + "\n" + support;
+        check(wanted.size() > 1000u && wanted.size() <= 1500u, "the summary is longer than the old 400 characters and 8 lines");
+        const auto in_game = [](const std::string& body) {
+            using namespace galaxy::ui;
+            const std::string notes = plain_notes(body, kNotesUnits);
+            const std::u32string code_points =
+                notice_code_points(notice_notes(notes, kNotesUnits, kNotesLines), kNotesUnits, kNotesLines);  // launcher_offer_update
+            std::string shown_text;
+            for (const char32_t code : code_points) shown_text += static_cast<char>(code);  // the body is plain ASCII
+            return std::pair(notes, shown_text);
+        };
+        auto [notes, game] = in_game(intro + block + "\n## Downloads\n\nMore.\n");
+        check(notes == wanted, "a body's summary block is its notes, whole: " + notes);
+        check(game == wanted, "and reaches the notice whole, the support line at its end: " + game);
+        check(plain_notes(block + intro, 1500) == wanted, "a block at the very top");
+        std::string windows = intro + block;
+        for (std::size_t at = 0; (at = windows.find('\n', at)) != std::string::npos; at += 2u) windows.insert(at, 1u, '\r');
+        check(plain_notes(windows, 1500) == wanted, "Windows line ends");
+        check(plain_notes("A<!--nebula-summary-->B<!--   /nebula-summary\t-->C", 1500) == "B", "the marks' inner spaces do not matter");
+        check(plain_notes("<!-- nebula-summary -->One<!-- /nebula-summary --><!-- nebula-summary -->Two<!-- /nebula-summary -->", 1500) == "One",
+              "the first block counts");
+        check(plain_notes("Top\n<!-- nebula-summary -->\nRest", 1500) == plain_notes("Top\n\nRest", 1500),
+              "a block without its end is no block, and its mark is not shown: " + plain_notes("Top\n<!-- nebula-summary -->\nRest", 1500));
+        check(plain_notes("Top <!-- /nebula-summary -->end<!-- nebula-summary --> tail", 1500) == "Top end tail", "nor is an end before its start");
+        check(plain_notes("Top<!-- nebula-summary-old -->x<!-- /nebula-summary -->", 1500) == "Topx", "another name is another comment");
+        check(plain_notes("Top<!-- nebula-summary --> \n<!-- /nebula-summary -->", 1500).empty(), "an empty block has no notes");
+        check(plain_notes("<!-- nebula-summary -->See [the page](https://example.org/n).<!-- /nebula-summary -->", 1500) ==
+                  "See the page (https://example.org/n).",
+              "a link in the block is shown as text");
+        check(plain_notes("One<!-- a\nnote -->\nTwo <!-- open", 1500) == "One\nTwo <!-- open", "a comment is never shown");
+    }
+    // Without a block and past the limit: ended after a line or a sentence, never inside a word.
+    {
+        const std::string sentence = "This release mends the water of the seventh galaxy. ";
+        std::string text;
+        while (text.size() < 4000u) text += sentence;
+        const std::string cut = plain_notes(text, 1500);
+        const std::string kept = cut.substr(0, cut.rfind('\n'));
+        check(cut.ends_with("\n\xE2\x80\xA6") && kept.size() > 1500u - sentence.size() - 2u && kept.size() <= 1498u && text.starts_with(kept) &&
+                  kept.ends_with("galaxy."),
+              "long notes end after a sentence: " + kept.substr(kept.size() > 40u ? kept.size() - 40u : 0u));
+        std::string words;
+        while (words.size() < 4000u) words += "seven words that never end a sentence ";
+        const std::string worded = plain_notes(words, 1500);
+        const std::string whole = worded.substr(0, worded.rfind('\n'));
+        check(words.starts_with(whole) && words[whole.size()] == ' ' && whole.size() > 1480u, "and without a sentence's end after a word");
+        std::string list;
+        for (int i = 0; i < 100; ++i) list += "* Item " + std::to_string(i) + " of the list\n";
+        const std::string listed = plain_notes(list, 1500);
+        check(listed.substr(0, listed.rfind('\n')).ends_with(" of the list"), "a list ends after a whole item");
+    }
 
     // Crypto.
     {
@@ -360,8 +430,7 @@ int main(int argc, char** argv) {
     finish();
     check(g_transport.requests == before_future + 1, "an answer dated after now is checked again");
 
-    skip("9.9.9-beta.1");
-    check(!poll(), "a skipped version is not offered");
+    check(skip("9.9.9-beta.1") && !poll(), "a skipped version is not offered");
     detail::reset_for_tests();
     galaxy::update::begin(installed);
     check(!poll(), "nor at the next start");
@@ -382,10 +451,11 @@ int main(int argc, char** argv) {
             galaxy::update::begin(installed);
             finish();
             check(g_transport.requests == before_future + 1 && !check_enabled(), "a held update-check.json is not read as check on");
+            check(!skip("9.9.9-beta.2"), "a skip is not kept while update-check.json is held, and says so");
         }
     }
     if (held_it) {
-        skip("9.9.9-beta.2");
+        check(skip("9.9.9-beta.2"), "a skip is kept once update-check.json is free");
         const std::string after = galaxy::test::bytes_of(data / "update-check.json");
         check(after.find("\"update_check\": false") != std::string::npos && after.find("9.9.9-beta.2") != std::string::npos,
               "what a held update-check.json said is not written over with the defaults");
@@ -393,6 +463,89 @@ int main(int argc, char** argv) {
     detail::reset_for_tests();
     write_cache(data, "{\"checkedUtc\": \"2099-01-01T00:00:00Z\", \"update_check\": false}");
     galaxy::update::begin(installed);
+
+    // The notice's answers as the player gives them: a key or the pointer (launcher.cpp), and what the next starts offer.
+    {
+        using galaxy::ui::launcher_choose;
+        using galaxy::ui::launcher_key;
+        using galaxy::ui::launcher_offer_update;
+        using galaxy::ui::launcher_open_notice;
+        using galaxy::ui::launcher_poll;
+        using galaxy::ui::launcher_visible;
+        using galaxy::ui::LauncherModel;
+        constexpr std::uintptr_t kEscape = 0x1Bu, kReturn = 0x0Du, kRight = 0x27u;
+        const std::filesystem::path file = data / "update-check.json";
+        const auto skipped = [&file] { return read_file(file).find("\"skipped\"") != std::string::npos; };
+        // A start of 2.0.1 with `newest` released; `checked`: the last answer is over an hour old.
+        const auto start_offers = [&](const std::string& newest, bool checked) {
+            detail::reset_for_tests();
+            g_transport.releases = listing(newest, "n", std::string(kRelease));
+            if (checked) {
+                std::string text = read_file(file);
+                text.replace(text.find("\"checkedUtc\": \"") + 15, 20, "2020-01-01T00:00:00Z");
+                write_cache(data, text);
+            }
+            galaxy::update::begin("2.0.1");
+            const auto release = offer(kLongBudgetMs);
+            finish();
+            if (release) launcher_offer_update(release->version, release->notes, true);
+            return release ? release->version : std::string("nothing");
+        };
+        const auto press = [](std::uintptr_t key) { return launcher_key(key, false, false); };
+        const auto closed = [] { return !launcher_visible() && launcher_poll() == LauncherModel::kChoicePlay; };
+
+        write_cache(data, "{\"checkedUtc\": \"2020-01-01T00:00:00Z\"}");
+        check(start_offers("2.0.2", false) == "2.0.2" && launcher_open_notice() && press(kEscape) && closed() && !skipped(),
+              "Escape closes the notice and skips nothing");
+        check(start_offers("2.0.2", false) == "2.0.2" && launcher_open_notice() && press(kRight) && press(kRight) && press(kReturn) &&
+                  closed() && !skipped(),
+              "Later closes the notice and skips nothing");
+        check(start_offers("2.0.2", false) == "2.0.2" && launcher_open_notice(), "the next start offers it again");
+        launcher_choose(LauncherModel::NoticeLater);
+        check(closed() && !skipped(), "Later by the pointer as well");
+        check(launcher_open_notice() && press(kReturn) && launcher_poll() == LauncherModel::kChoiceUpdate && !skipped(), "Update skips nothing");
+
+        // Held as the player skips: the notice closes, the log says why the next start asks again.
+        bool holds = false;
+        {
+            const std::string before = galaxy::test::bytes_of(file);
+            std::ostringstream log;
+            std::streambuf* const console = std::cerr.rdbuf(log.rdbuf());
+            {
+                const galaxy::test::Held held(file);
+                holds = held.ok();
+                if (holds && launcher_open_notice()) launcher_choose(LauncherModel::NoticeSkip);
+            }
+            std::cerr.rdbuf(console);
+            if (holds) {
+                check(closed(), "a skip that cannot be kept closes the notice too");
+                check(galaxy::test::bytes_of(file) == before && log.str().find("the next start offers it again") != std::string::npos,
+                      "nothing is written, and the log says that the next start asks again");
+                check(start_offers("2.0.2", false) == "2.0.2", "which it does");
+            }
+        }
+
+        check(launcher_open_notice() && press(kRight) && press(kReturn) && closed(), "Skip this version closes the notice as Later does");
+        check(read_file(file).find("\"skipped\": \"2.0.2\"") != std::string::npos, "and update-check.json keeps the version");
+        check(!poll() && start_offers("2.0.2", false) == "nothing" && start_offers("2.0.2", true) == "nothing",
+              "no later start offers a skipped 2.0.2, from the kept answer or a new one");
+        check(check_now("2.0.1"), "Check for updates by hand");
+        finish();
+        const auto by_hand = galaxy::update::found();
+        check(check_state() == CheckState::Available && by_hand && by_hand->version == "2.0.2" && !poll(),
+              "shows a skipped 2.0.2 as available, and a start still does not offer it");
+        check(start_offers("2.0.3", true) == "2.0.3", "a start offers 2.0.3");
+        check(launcher_open_notice(), "in its notice");
+        launcher_choose(LauncherModel::NoticeSkip);
+        check(closed() && read_file(file).find("\"skipped\": \"2.0.3\"") != std::string::npos && start_offers("2.0.3", false) == "nothing",
+              "Skip this version by the pointer skips 2.0.3");
+        check(start_offers("2.0.4", true) == "2.0.4" && launcher_open_notice() && press(kRight) && launcher_key(0u, false, true) && closed() &&
+                  read_file(file).find("\"skipped\": \"2.0.4\"") != std::string::npos,
+              "and by a controller's A 2.0.4");
+        detail::reset_for_tests();
+        write_cache(data, "{\"checkedUtc\": \"2099-01-01T00:00:00Z\", \"update_check\": false}");
+        galaxy::update::begin(installed);
+    }
 
     // The settings: the switch, CHECK NOW and the state they show.
     check(!check_enabled(), "the switch reads update-check.json");

@@ -121,7 +121,13 @@ Switch, PlayStation, and Steam controllers aim using their built-in gyroscope:
 * Rotating left or right moves the pointer horizontally.
 * Tilting up or down moves the pointer vertically.
 
-Gyro aiming works whether you hold the controller flat or upright. At `gyro_sensitivity=1`, turning 40 degrees spans one full screen width. Nebula recalibrates gyro drift whenever the controller rests. Pointing past the viewport hides the pointer (like a Wii Remote), and turning back brings it back into view.
+On Android, **CONTROLS** > **Use device motion with controller** (Auto by default: on for a controller built into the device, as Android 10 and later report it, off for a USB or Bluetooth one and for one whose ids an outer controller shares; `auto`, `1` or `0` as `device_motion_with_controller` in `runtime_settings.ini`) aims, tilts and shakes with the phone's or handheld's own sensors while the controller has no gyroscope. A controller's own gyroscope always wins. In co-star mode the device's motion is player 1's.
+
+Playing by touch on Android, **CONTROLS** also has **Gyro pointer** (off by default): tilting the device aims the Star Pointer while tapping and dragging go on working, with its own sensitivity, **Invert pointer up/down**, and a round button next to HOME that brings the pointer back to the middle. **Motion shake** (on) turns shake-to-spin off or on, with its sensitivity. The keys are `phone_gyro_pointer`, `phone_gyro_sensitivity`, `phone_invert_pointer_y`, `phone_shake` and `phone_shake_sensitivity`.
+
+The device's own sensors aim by its screen, for touch and for a controller alike: tilt it to the right, its right edge away from you, and the pointer goes right; raise its top edge toward you and the pointer goes up. This is the same however you hold the device.
+
+Gyro aiming with a controller works whether you hold it flat or upright. At `gyro_sensitivity=1`, turning 40 degrees spans one full screen width. Nebula recalibrates gyro drift whenever the controller rests. Pointing past the viewport hides the pointer (like a Wii Remote), and turning back brings it back into view.
 
 ### Touchpad
 
@@ -348,6 +354,8 @@ When Nebula loads an older `controls_version`, it migrates entries that still ma
 | `pointer_speed` | All schemes | `0.2` to `6.0` pointer units per second at full tilt (`2` equals one screen width) | Keyboard: `1.6`; controllers: `2.4` |
 | `rumble` | Controllers | `10` to `100` percent, in steps of `10` | `50` |
 | `shake_sensitivity` | Gyro controllers, and the keyboard with `mouse_shake` on | `1` (hard shake) to `5` (light shake) | `3` |
+| `device_pointer` | Controllers without motion, on Android with the device's sensors | `0` or `1` (aim by the device's gyroscope) | `1` |
+| `device_motion` | Controllers without motion, on Android with the device's sensors | `off`, `remote`, or `nunchuk` (what shaking the device does) | `remote` |
 | `stick_curve` | Controllers | `1` (straight) to `3`: the move stick's response between the dead zone and `stick_outer`, as that share of the travel raised to this power | `1` |
 | `stick_deadzone` | Controllers | `0` to `0.9` of full tilt | Xbox: `0.24`; generic controllers: `0.15`; others: `0.12` |
 | `stick_outer` | Controllers | `0.5` to `1` of full tilt: the push that already counts as full | `1` |
@@ -355,6 +363,14 @@ When Nebula loads an older `controls_version`, it migrates entries that still ma
 | `touch_sensitivity` | PlayStation and Steam | `0.2` to `5.0` (at `1`, one full touchpad slide spans one screen width) | `1` |
 | `trigger_threshold` | Controllers | `0.05` to `0.95` of a trigger's travel, from which it counts as pressed | `0.376` (96 of 255) |
 | `vibration` | Controllers | `0` or `1` | `1` |
+
+## Screenshots
+
+On Windows, Linux and macOS, press <kbd>F2</kbd> to save a screenshot (on a Mac keyboard you may need <kbd>Fn</kbd>+<kbd>F2</kbd>). It works in play, in menus, while paused and over the Settings menu, and a short **Screenshot saved** line appears at the top of the screen. The line is never part of the picture.
+
+The picture is a PNG at the size of the game's window (the whole screen when full screen), or at the **Internal resolution** where that is larger; its HUD and menus are drawn at that size too. It is always in standard colour (SDR), even with HDR on, and has no black bars. It is saved as `screenshots/nebula-YYYYMMDD-HHMMSS.png` in Nebula's data folder (`%LOCALAPPDATA%\Nebula` on Windows, `~/.local/share/Nebula` on Linux, `~/Library/Application Support/Nebula` on macOS, or the `data` folder of a portable copy).
+
+<kbd>F2</kbd> takes no screenshot while you are choosing a key for a control, while a benchmark runs, or if you have bound <kbd>F2</kbd> to a control or a mod you have turned on uses it: it then does what you bound it to.
 
 ## Settings menu
 

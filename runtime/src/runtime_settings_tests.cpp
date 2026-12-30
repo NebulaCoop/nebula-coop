@@ -145,6 +145,23 @@ int main() {
     write_text(settings_path, "menu_text_size=5000\ncontrols_version=2\n");
     galaxy::load_runtime_settings_from_file();
     passed &= expect(galaxy::get_runtime_settings().menu_text_size == 200u, "a menu text size past the end is held at it");
+    passed &= expect(galaxy::get_runtime_settings().device_motion == galaxy::DeviceMotionUse::Auto,
+                     "a settings file without device motion means Auto: only a built-in controller");
+    write_text(settings_path, "device_motion_with_controller=1\ncontrols_version=2\n");
+    galaxy::load_runtime_settings_from_file();
+    passed &= expect(galaxy::get_runtime_settings().device_motion == galaxy::DeviceMotionUse::On, "device_motion_with_controller=1 loads");
+    passed &= expect(galaxy::save_runtime_settings_to_file(), "device motion saves");
+    {
+        std::ifstream saved(settings_path, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+        passed &= expect(text.find("device_motion_with_controller=1\n") != std::string::npos, "and is kept in the file");
+    }
+    passed &= expect(galaxy::RuntimeSettings{}.device_motion == galaxy::DeviceMotionUse::Auto, "device motion is Auto by default");
+    write_text(settings_path, "device_motion_with_controller=0\ncontrols_version=2\n");
+    galaxy::load_runtime_settings_from_file();
+    passed &= expect(galaxy::get_runtime_settings().device_motion == galaxy::DeviceMotionUse::Off, "a player's Off stays Off");
+    write_text(settings_path, "menu_text_size=200\ncontrols_version=2\n");
+    galaxy::load_runtime_settings_from_file();
     passed &= expect(galaxy::get_runtime_settings().focus_loss == galaxy::FocusLoss::KeepRunning, "focus loss keeps running by default");
     write_text(settings_path, "focus_loss=pause\ncontrols_version=2\n");
     galaxy::load_runtime_settings_from_file();
@@ -170,6 +187,29 @@ int main() {
                          std::string(galaxy::show_fps_key(galaxy::ShowFps::Rate)) == "fps" &&
                          std::string(galaxy::show_fps_key(galaxy::ShowFps::RateAndTime)) == "fps_frame_time",
                      "show_fps keys");
+    // The screenshot key: F2 for a file from before the setting, a key's name as the bindings have it, or none.
+    passed &= expect(galaxy::get_runtime_settings().screenshot_key == 0x71u, "a file without screenshot_key is F2");
+    const auto screenshot_key_of = [&](const char* text) {
+        write_text(settings_path, std::string("screenshot_key=") + text + "\ncontrols_version=2\n");
+        galaxy::load_runtime_settings_from_file();
+        return static_cast<unsigned>(galaxy::get_runtime_settings().screenshot_key);
+    };
+    passed &= expect(screenshot_key_of("F12") == 0x7Bu, "screenshot_key=F12 loads");
+    passed &= expect(screenshot_key_of("p") == 0x50u, "a letter loads, whatever the case");
+    passed &= expect(screenshot_key_of("none") == 0u && screenshot_key_of("NONE") == 0u, "screenshot_key=none is no key");
+    passed &= expect(screenshot_key_of("Sideways") == 0x71u, "an unknown screenshot_key is F2");
+    passed &= expect(screenshot_key_of("Escape") == 0x71u && screenshot_key_of("LCtrl") == 0x71u && screenshot_key_of("F1") == 0x71u,
+                     "a key that cannot take pictures is F2");
+    for (const auto& [key, line] : std::initializer_list<std::pair<unsigned, const char*>>{
+             {0x7Bu, "screenshot_key=F12"}, {0u, "screenshot_key=none"}, {0x71u, "screenshot_key=F2"}}) {
+        galaxy::RuntimeSettings chosen = galaxy::get_runtime_settings();
+        chosen.screenshot_key = static_cast<std::uint8_t>(key);
+        galaxy::set_runtime_settings(chosen);
+        passed &= expect(galaxy::save_runtime_settings_to_file() && read_text(settings_path).find(line) != std::string::npos,
+                         (std::string("saved as ") + line).c_str());
+        galaxy::load_runtime_settings_from_file();
+        passed &= expect(galaxy::get_runtime_settings().screenshot_key == key, (std::string("and read again: ") + line).c_str());
+    }
     galaxy::set_background_muted(true);
     passed &= expect(galaxy::background_muted(), "background mute set");
     galaxy::set_background_muted(false);

@@ -10,6 +10,7 @@
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/System/Arenas.hpp"
 #include "Game/System/NebulaArena.hpp"
+#include "Game/System/NebulaState.hpp"
 #include <nebula_shader_rows.h>
 
 extern "C" const NebulaHostServices* nebula_host(void);
@@ -570,8 +571,8 @@ namespace {
             mesh.stride = 0;
             mesh.indices = pIndices;
             mesh.index_count = indices;
-            const NebulaHostServices* pHost = nebula_host();
-            const u32 id = pHost->mesh_register(pHost->user, &mesh);
+            mesh.kind = NEBULA_MESH_PLAIN;
+            const u32 id = NebulaState::meshRegister(&mesh);
             delete[] pIndices;
             if (id == 0) {
                 NEBULA_PANIC("the host made no index list for a site's pattern");
@@ -637,8 +638,7 @@ SiteMeshData::SiteMeshData()
 
 SiteMeshData::~SiteMeshData() {
     if (mId != 0) {
-        const NebulaHostServices* pHost = nebula_host();
-        pHost->mesh_free(pHost->user, mId);
+        NebulaState::meshFree(mId);
     }
     delete[] mVertices;
     delete[] mIndices;
@@ -695,14 +695,22 @@ void* SiteMeshData::stripData(u32 count) {
 }
 
 void SiteMeshData::send() {
+    sendAs(NEBULA_MESH_PLAIN);
+}
+
+void SiteMeshData::sendStanding() {
+    sendAs(NEBULA_MESH_STANDING);
+}
+
+void SiteMeshData::sendAs(u32 kind) {
     NebulaFrameMesh mesh;
     mesh.vertices = mVertices;
     mesh.vertex_bytes = mVertexCount * mStride;
     mesh.stride = mStride;
     mesh.indices = mIndices;
     mesh.index_count = mWritten;
-    const NebulaHostServices* pHost = nebula_host();
-    mId = pHost->mesh_register(pHost->user, &mesh);
+    mesh.kind = kind;
+    mId = NebulaState::meshRegister(&mesh);
     mIndexCount = mWritten;
     delete[] mVertices;
     delete[] mIndices;
@@ -716,12 +724,11 @@ SiteStateData::SiteStateData()
 }
 
 SiteStateData::~SiteStateData() {
-    const NebulaHostServices* pHost = nebula_host();
     if (mId != 0) {
-        pHost->mesh_free(pHost->user, mId);
+        NebulaState::meshFree(mId);
     }
     if (mBeforeId != 0) {
-        pHost->mesh_free(pHost->user, mBeforeId);
+        NebulaState::meshFree(mBeforeId);
     }
     delete[] mVertices;
     delete[] mIndices;
@@ -787,9 +794,8 @@ void SiteStateData::send() {
         return;
     }
     // The shape before stays one hand-over more: the next lists name it as their motion. The one before it goes.
-    const NebulaHostServices* pHost = nebula_host();
     if (mBeforeId != 0) {
-        pHost->mesh_free(pHost->user, mBeforeId);
+        NebulaState::meshFree(mBeforeId);
     }
     mBeforeId = mId;
     mMotionId = mId;
@@ -806,7 +812,8 @@ void SiteStateData::send() {
     mesh.stride = mStride;
     mesh.indices = mIndices;
     mesh.index_count = mIndexCount;
-    mId = pHost->mesh_register(pHost->user, &mesh);
+    mesh.kind = NEBULA_MESH_PLAIN;
+    mId = NebulaState::meshRegister(&mesh);
     if (bytes > mSentVertexRoom) {
         delete[] mSentVertices;
         mSentVertices = new u8[bytes];

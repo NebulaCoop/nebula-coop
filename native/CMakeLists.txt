@@ -11,11 +11,8 @@ if(NEBULA_PROFILE_GENERATE)
     string(APPEND CMAKE_CXX_FLAGS " -fprofile-instr-generate")
     string(APPEND CMAKE_SHARED_LINKER_FLAGS " -fprofile-instr-generate")
 endif()
-# The game's version, from the main project's file.
-file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../CMakeLists.txt" nebula_project_line REGEX "^project\\(Nebula VERSION ")
-string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" nebula_version "${nebula_project_line}")
 include("${CMAKE_CURRENT_LIST_DIR}/../cmake/nebula_options.cmake")
-add_compile_definitions(NEBULA_VERSION="${nebula_version}${NEBULA_VERSION_SUFFIX}")
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/nebula_version.cmake")
 
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     message(FATAL_ERROR "The game module is built with clang's GNU driver (clang++, not clang-cl).")
@@ -103,6 +100,18 @@ foreach(source IN LISTS game_sources)
         list(APPEND module_sources "${source}")
     endif()
 endforeach()
+
+# The version (cmake/nebula_version.cmake): the title screen's file and the copy of it the rows module compiles.
+set(nebula_title_source "${petari}/src/Game/Screen/TitleSequenceProduct.cpp")
+set(nebula_title_files)
+list(FIND luma_copied_sources "${nebula_title_source}" nebula_title_at)
+if(NOT nebula_title_at EQUAL -1)
+    list(GET luma_copied_copies ${nebula_title_at} nebula_title_files)
+endif()
+if(NOT petari STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/petari")
+    list(APPEND nebula_title_files "${nebula_title_source}")
+endif()
+nebula_version_define(${nebula_title_files})
 
 # The type rows (docs/modding/reference/lumascript/the-game-by-name.md): every record, field, base, alias and global of the game's headers,
 # from one libclang parse of all of them with a game unit's command (tools/lumacore/gen_types.py). The numbers are the
@@ -570,11 +579,11 @@ endif()
 
 # The native game's host (host/host_main.cpp): loads the module and serves it. Built with the host's own C++ library.
 # The mods' virtual disc (galaxy::mods) serves this host's disc reads as the windowed host's.
-add_executable(nebula_native_host host/host_main.cpp ../runtime/src/whole_lines.cpp ../runtime/src/host_extension.cpp ../runtime/src/luma_services_host.cpp ../runtime/src/luma_system.cpp ../runtime/src/live_pause.cpp ../runtime/src/luma_mods.cpp ../runtime/src/luma_fs.cpp ../runtime/src/luma_net.cpp ../runtime/src/luma_net_reach.cpp ../runtime/src/luma_assets.cpp ../runtime/src/luma_audio.cpp ../runtime/src/luma_capture.cpp
+add_executable(nebula_native_host host/host_main.cpp ../runtime/src/whole_lines.cpp ../runtime/src/host_extension.cpp ../runtime/src/luma_services_host.cpp ../runtime/src/luma_system.cpp ../runtime/src/live_pause.cpp ../runtime/src/luma_mods.cpp ../runtime/src/luma_fs.cpp ../runtime/src/luma_net.cpp ../runtime/src/luma_net_reach.cpp ../runtime/src/luma_presence.cpp ../runtime/src/luma_assets.cpp ../runtime/src/luma_audio.cpp ../runtime/src/wiimote_speaker.cpp ../runtime/src/luma_capture.cpp
     ../runtime/src/luma_input.cpp ../runtime/src/input/mod_actions.cpp ../runtime/src/input_bindings.cpp
     ../runtime/src/mod_log.cpp ../runtime/src/mod_check.cpp ../runtime/src/luma_game_store.cpp ../runtime/src/mod_screens.cpp ../runtime/src/mod_start_check.cpp ../runtime/src/mod_plugins.cpp ../runtime/src/game_module.cpp host/luma_guard.cpp host/crash_watch.cpp
     ../runtime/src/luma.cpp ../runtime/src/dev_session.cpp ../runtime/src/mods.cpp ../runtime/src/mod_consent.cpp ../runtime/src/texture_categories.cpp ../runtime/src/dolphin_pack.cpp ../runtime/src/mod_xml.cpp ../runtime/src/atomic_file.cpp ../runtime/src/save_files.cpp ../runtime/src/asset_store.cpp ../runtime/src/async_read.cpp
-    ../runtime/src/crash_report.cpp ../runtime/src/discord_presence.cpp ../runtime/src/mii_import.cpp
+    ../runtime/src/crash_report.cpp ../runtime/src/discord_presence.cpp ../runtime/src/strict_json.cpp ../runtime/src/mii_import.cpp
     ../runtime/src/mii_formats.cpp ../runtime/src/pointer_control.cpp ../runtime/src/coop_menu.cpp ../runtime/src/coop_saves.cpp ../runtime/src/coop_mods.cpp
     ../runtime/src/coop_session.cpp ../runtime/src/coop_snapshot.cpp ../runtime/src/benchmark_coop.cpp ../runtime/src/coop_chat.cpp
     ../runtime/src/coop_commands.cpp ../runtime/src/coop_teleport.cpp ../runtime/src/coop_popups.cpp ../runtime/src/coop_world.cpp ../runtime/src/runtime_settings.cpp
@@ -623,6 +632,29 @@ if(CMAKE_CROSSCOMPILING AND NOT (CMAKE_SYSTEM_NAME STREQUAL CMAKE_HOST_SYSTEM_NA
                                  AND CMAKE_SYSTEM_PROCESSOR STREQUAL CMAKE_HOST_SYSTEM_PROCESSOR))
     set(nebula_runs_its_programs OFF)
 endif()
+# svc.state (NebulaState.cpp): the writable globals of the game's sources go into named sections, so a snapshot of the world can keep
+# them (NebulaStateSections.h says which kind). The mods' kernel, the sound engine and the arenas' own file have none.
+foreach(source IN LISTS game_sources)
+    if(NOT source MATCHES "\\.cpp$" OR source MATCHES "/(AudioLib|GameAudio|Sound|Speaker|RhythmLib|generated)/"
+       OR source MATCHES "/Luma[^/]*\\.cpp$" OR source MATCHES "/System/Nebula(Arena|State|HostHandles)\\.cpp$")
+        continue()
+    endif()
+    if(source MATCHES "/(Render|Ui|Mii)/" OR source MATCHES "/Nebula[^/]*\\.cpp$" OR source MATCHES "/System/(GameAssets|GameFrame|Arenas)\\.cpp$"
+       OR source MATCHES "/Util/MotionSignal\\.cpp$")
+        set(state_section 2)
+    else()
+        set(state_section 1)
+    endif()
+    set(state_files "${source}")
+    list(FIND luma_copied_sources "${source}" state_at)
+    if(NOT state_at EQUAL -1)
+        list(GET luma_copied_copies ${state_at} state_copy)
+        list(APPEND state_files "${state_copy}")
+    endif()
+    set_property(SOURCE ${state_files} APPEND PROPERTY COMPILE_OPTIONS "-include${petari}/include/Game/System/NebulaStateSections.h")
+    set_property(SOURCE ${state_files} APPEND PROPERTY COMPILE_DEFINITIONS "NEBULA_STATE_SECTION=${state_section}")
+endforeach()
+
 if(NEBULA_NATIVE_TESTS AND NOT ANDROID AND NOT IOS AND nebula_runs_its_programs)
     include(tests/CMakeLists.txt)
 endif()

@@ -282,6 +282,21 @@ void Material::calc() {
     mSources.calcMatrices();
 }
 
+bool Material::readsSource(u32 source, u32 index) const {
+    const NebulaModelView& rView = mData->mView;
+    for (u32 i = 0; i < mFile->form_count; i++) {
+        const NebulaModelFormEntry& rForm = mData->getForm(mFile->first_form + i);
+        for (u32 k = 0; k < rForm.vertex_row_count + rForm.pixel_row_count; k++) {
+            const u32 at = k < rForm.vertex_row_count ? rForm.first_vertex_row + k : rForm.first_pixel_row + (k - rForm.vertex_row_count);
+            const NebulaModelRowSource& rRow = mData->entry< NebulaModelRowSource >(rView.sources_at, rView.source_stride, at);
+            if (rRow.source == source && rRow.index == index) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 s32 Material::findForm(const FormKey& rKey) const {
     const u8 flags = static_cast< u8 >((rKey.mNormalCoord ? NEBULA_FORM_NORMAL_COORD : 0) | (rKey.mLit ? NEBULA_FORM_LIT : 0) |
                                        (rKey.mFogLinear ? NEBULA_FORM_FOG_LINEAR : 0));
@@ -558,8 +573,30 @@ namespace {
     }
 }  // namespace
 
+namespace {
+    // The matrix of `coord` that a view's own camera makes anew, or null: the step gave it the game camera's.
+    const CoordMatrix* viewMatrix(const Material* pMaterial, u32 coord) {
+        const MaterialCoord* pCoord = pMaterial->mSources.findCoord(coord);
+        if (pCoord == nullptr || pCoord->mMatrix == NEBULA_COORD_IDENTITY) {
+            return nullptr;
+        }
+        const CoordMatrix* pMatrix = pMaterial->getCoordMatrix(pCoord->mMatrix);
+        return pMatrix != nullptr && pMatrix->getCamera() != CoordCamera_None ? pMatrix : nullptr;
+    }
+
+    u32 viewMatrices(const Material* pMaterial) {
+        u32 count = 0;
+        for (u32 c = 0; ModelSys::mViewEffect != nullptr && c < pMaterial->mSources.getSlotCount(); c++) {
+            count += viewMatrix(pMaterial, c) != nullptr ? 1 : 0;
+        }
+        return count;
+    }
+}  // namespace
+
 const NebulaFrameSource* MaterialDraw::ownSources(u32* pCount) const {
-    u32 count = 0;
+    const Material* pMaterial = getMaterial();
+    const u32 ofView = viewMatrices(pMaterial);
+    u32 count = ofView;
     for (const CoordEdit* pEdit = mCoordEdits; pEdit != nullptr; pEdit = pEdit->mNext) {
         count++;
     }
@@ -610,6 +647,20 @@ const NebulaFrameSource* MaterialDraw::ownSources(u32* pCount) const {
         }
         if (!shadowed) {
             add(NEBULA_SOURCE_COORD, pEdit->mCoord, 3, pEdit->mRows[0]);
+        }
+    }
+    for (u32 c = 0; ofView != 0 && c < pMaterial->mSources.getSlotCount(); c++) {
+        const CoordMatrix* pMatrix = viewMatrix(pMaterial, c);
+        bool edited = false;
+        for (const CoordEdit* pEdit = mCoordEdits; pEdit != nullptr && !edited; pEdit = pEdit->mNext) {
+            edited = pEdit->mCoord == c;
+        }
+        if (pMatrix != nullptr && !edited) {
+            Mtx44 effect;
+            Mtx made;
+            ModelSys::mViewEffect(pMatrix->getCamera(), effect);
+            pMatrix->makeWith(effect, made);
+            add(NEBULA_SOURCE_COORD, c, 3, made[0]);
         }
     }
     *pCount = n;
@@ -669,7 +720,7 @@ u32 MaterialDraw::constantsOf(s32 formIndex, const NebulaModelFormEntry& rForm) 
     const u32 ambient = pState->mReadsAmbient ? Frame::currentAmbient() : NEBULA_NONE32;
     // The camera whose view each picture takes for the record: a billboard's eye rows, an anchored fog's range.
     const u32 camera = pState->mEyeRows || (mEdits & Edit_FogAnchor) != 0 ? ModelSys::currentCamera() : NEBULA_NONE32;
-    const bool own = mEdits != 0 || mHasOverride;
+    const bool own = mEdits != 0 || mHasOverride || viewMatrices(pMaterial) != 0;
     // Draws of one form in a frame with nothing of their own share one record.
     if (!own && pState->mNewList == Frame::listId() && pState->mNewInstance == instance && pState->mNewAmbient == ambient &&
         pState->mNewCamera == camera) {
@@ -693,13 +744,14 @@ u32 MaterialDraw::tableOf(s32 formIndex, const NebulaModelFormEntry& rForm) {
     Material* pMaterial = getMaterial();
     Material::FormState* pState = pMaterial->formState(formIndex);
     ModelData* pData = pMaterial->mData;
-    if (mImageEdits == nullptr && pState->mTable != NEBULA_NONE32 && pState->mTableStamp == pMaterial->mSources.getTextureStamp() &&
+    const Material::TextureSwap* const pOwnSwap = pMaterial->mSwap;
+    if (mImageEdits == nullptr && pOwnSwap == nullptr && pState->mTable != NEBULA_NONE32 && pState->mTableStamp == pMaterial->mSources.getTextureStamp() &&
         pState->mTableDataStamp == pData->getTextureStamp()) {
         return pState->mTable;
     }
     // A draw that swaps one map's image (PlayerModel, overrideCoordinate): the form keeps that swap's table, its list
     // built and registered once.
-    const ImageEdit* pSwap = mImageEdits != nullptr && mImageEdits->mNext == nullptr ? mImageEdits : nullptr;
+    const ImageEdit* pSwap = pOwnSwap == nullptr && mImageEdits != nullptr && mImageEdits->mNext == nullptr ? mImageEdits : nullptr;
     if (pSwap != nullptr) {
         const u32 kept = pState->mSwaps.find(pSwap->mMap, pSwap->mTexture, mCoordinateTexture, pMaterial->mSources.getTextureStamp(),
                                              pData->getTextureStamp());
@@ -719,6 +771,9 @@ u32 MaterialDraw::tableOf(s32 formIndex, const NebulaModelFormEntry& rForm) {
             rOut.texture = pData->getTextureId(number);
             setFrameSampler(rOut, pData->getTexture(number)->mSampler);
         }
+        if (pOwnSwap != nullptr && map < 8 && pOwnSwap->mTexture[map] != nullptr && number == pOwnSwap->mFileIndex[map]) {
+            rOut.texture = pOwnSwap->mTexture[map]->frameTexture().texture;  // with the material's own sampler
+        }
         const ImageEdit* pImage = findImage(map);
         if (pImage != nullptr) {
             rOut.texture = pImage->mTexture;
@@ -733,7 +788,10 @@ u32 MaterialDraw::tableOf(s32 formIndex, const NebulaModelFormEntry& rForm) {
         }
     }
     const u32 table = Frame::textureTable(list, rForm.texture_count);
-    if (mImageEdits == nullptr) {
+    if (pOwnSwap != nullptr) {
+        // Built each draw: the texture's number is the renderer's, which may change.
+        pState->mTable = NEBULA_NONE32;
+    } else if (mImageEdits == nullptr) {
         pState->mTable = table;
         pState->mTableStamp = pMaterial->mSources.getTextureStamp();
         pState->mTableDataStamp = pData->getTextureStamp();

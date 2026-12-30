@@ -1,5 +1,5 @@
 /* J's anim conformance mods (contract animation 7; native/include/luma_anim.h), one case each (-DCASE=n). Run steps
-   call MR::getRandom(0, 3600 + k) and the hook gives 1; k 1 to 6 are the case's steps. Each call's status is the fact
+   call MR::getRandom(0, 3600 + k) and the hook gives 1; k 1 to 8 are the case's steps. Each call's status is the fact
    mod.<id>.<name>. A play's events come to on_event with user = which play of the case (1, 2): facts ev<n>_mark<i>
    (how many times mark i came), ev<n>_end_status, ev<n>_end_why, ev<n>_ends.
    The model <mod>:sway is make_sway.py's cube (layers/base/assets/sway.gltf): Nod (once, 30 frames), Sway (loop, 60),
@@ -24,7 +24,20 @@
    ja-param   (9) 3401 (content.model 1.1 set_param, plan 3.4): k 1 attach the cube, then the refusals: a null material
                    ("null_material"), a null param ("null_param"), null rgba ("null_rgba"), a NaN ("nan"), handle 999999
                    ("bad_handle"), a parameter the cube has none of ("missing": LUMA_E_NOT_FOUND, Content.MissingParam);
-                   k 2 detach, then set_param on it ("ended"). */
+                   k 2 detach, then set_param on it ("ended").
+   ja-rate    (11) 3621 (anim 1.2): k 1 attach the cube, play Sway ("play"); k 2 set_rate 0 ("hold"), frame ("at");
+                   k 3 frame again ("held": 1 when unchanged), set_frame 30 ("jump"), frame ("thirty": 1 when 30);
+                   set_rate -1, 17 and NaN, set_frame -1, 61 and NaN, both on play 999999; k 4 set_rate 2 ("go"), stop;
+                   k 5 set_rate and set_frame of the ended play.
+   ja-mask    (12) 3622 (anim 1.2): the mod's chain (layers/base/assets/chain.gltf: 20 blocks, clip Bend: joints j5
+                   and j15 turned 60 degrees): k 1 attach it right of the player, play Bend with mask_joint "j10"
+                   ("play": only the bend at j15 shows); k 2 stop it (the chain is straight), a mask joint the chain
+                   lacks ("missing": LUMA_E_NOT_FOUND); k 6 Bend with mask_joint "j10" held at its middle, fading in
+                   over 600 frames ("fading": still straight 4 frames later), k 7 without a fade ("at_once": bent), k 8
+                   stop it ("stop_held"); k 3 play Bend whole ("whole": both bends); k 4 play the player's
+                   "Run" with mask_joint "Spine1" while he stands ("player": the arms run, the legs stand); k 5 its
+                   frame has moved ("moved"), set_rate 0 ("freeze"); the test then takes the mod out (the player and
+                   the chain as they were). */
 #include "../loader/lt.h"
 #include <luma_anim.h>
 #include <luma_content_model.h>
@@ -94,6 +107,8 @@ __attribute__((unused)) static void on_event(void* user, const LumaEvent* event)
 #define MODEL "ja-again:sway"
 #elif CASE == 9
 #define MODEL "ja-param:sway"
+#elif CASE == 11
+#define MODEL "ja-rate:sway"
 #endif
 
 /* ja-many1 to ja-many9 (10, -DMANY=1..9) 3620 (M-087): nine mods, each with LUMA_CONTENT_MODEL_MOST cubes attached and
@@ -186,7 +201,7 @@ static int32_t look(LumaCall* call, void* user) {
 static int32_t trigger(LumaCall* call, void* user) {
     (void)user;
     const int32_t k = LUMA_ARG(call, 2, int32_t) - 3600;
-    if (k < 1 || k > 6) return 0;
+    if (k < 1 || k > 8) return 0;
 #if CASE == 1
     if (k == 1) {
         static const float at[4] = {0.0f, 10.0f, 20.0f, 999.0f};
@@ -313,6 +328,76 @@ static int32_t trigger(LumaCall* call, void* user) {
         const LumaAnimHow how = {.size = sizeof(LumaAnimHow), .loop = LUMA_ANIM_ONCE, .mark_count = 1, .marks = at};
         lt_fact("play", an->play(lt_mod, it, "Walk", &how, on_event, (void*)1, &play1));
     }
+#elif CASE == 11
+    {
+        static float held_at;
+        float at = -1.0f, last = -1.0f;
+        if (k == 1) {
+            const LumaAnimHow how = {.size = sizeof(LumaAnimHow), .loop = LUMA_ANIM_LOOP};
+            lt_fact("attach", attach());
+            lt_fact("play", an->play_on_model(lt_mod, model, "Sway", &how, on_event, (void*)1, &play1));
+        } else if (k == 2) {
+            lt_fact("hold", an->set_rate(lt_mod, play1, 0.0f));
+            lt_fact("at", an->frame(lt_mod, play1, &held_at, 0));
+        } else if (k == 3) {
+            (void)an->frame(lt_mod, play1, &at, 0);
+            lt_fact("held", at == held_at && at > 0.0f);
+            lt_fact("jump", an->set_frame(lt_mod, play1, 30.0f));
+            (void)an->frame(lt_mod, play1, &at, &last);
+            lt_fact("thirty", at == 30.0f);
+            lt_fact("rate_low", an->set_rate(lt_mod, play1, -1.0f));
+            lt_fact("rate_high", an->set_rate(lt_mod, play1, 17.0f));
+            lt_fact("rate_nan", an->set_rate(lt_mod, play1, __builtin_nanf("")));
+            lt_fact("frame_low", an->set_frame(lt_mod, play1, -1.0f));
+            lt_fact("frame_high", an->set_frame(lt_mod, play1, last + 1.0f));
+            lt_fact("frame_nan", an->set_frame(lt_mod, play1, __builtin_nanf("")));
+            lt_fact("rate_handle", an->set_rate(lt_mod, 999999, 1.0f));
+            lt_fact("frame_handle", an->set_frame(lt_mod, 999999, 1.0f));
+        } else if (k == 4) {
+            lt_fact("go", an->set_rate(lt_mod, play1, 2.0f));
+        } else if (k == 5) {
+            (void)an->frame(lt_mod, play1, &at, 0);
+            lt_fact("moved", at != 30.0f);
+            lt_fact("stop", an->stop(lt_mod, play1));
+            lt_fact("rate_ended", an->set_rate(lt_mod, play1, 1.0f));
+            lt_fact("frame_ended", an->set_frame(lt_mod, play1, 1.0f));
+        }
+    }
+#elif CASE == 12
+    {
+        static float first;
+        float at = -1.0f;
+        LumaAnimHow how = {.size = sizeof(LumaAnimHow), .loop = LUMA_ANIM_LOOP};
+        if (k == 1) {
+            const LumaPlace place = {.size = sizeof(LumaPlace), .offset = {200.0f, 0.0f, 0.0f}, .turn = {0.0f, 0.0f, 0.0f}};
+            lt_fact("attach", md->attach(lt_mod, player(), "ja-mask:chain", LUMA_CONTENT_MODEL_ACTOR, 0, &place, &model));
+            how.mask_joint = "j10";
+            lt_fact("play", an->play_on_model(lt_mod, model, "Bend", &how, on_event, (void*)1, &play1));
+        } else if (k == 2) {
+            lt_fact("stop", an->stop(lt_mod, play1));
+            how.mask_joint = "JmNoJoint";
+            lt_fact("missing", an->play_on_model(lt_mod, model, "Bend", &how, on_event, (void*)1, &play1));
+        } else if (k == 3) {
+            lt_fact("whole", an->play_on_model(lt_mod, model, "Bend", &how, on_event, (void*)1, &play2));
+        } else if (k == 6 || k == 7) {
+            if (k == 7) (void)an->stop(lt_mod, play1);
+            how.mask_joint = "j10";
+            how.start = 30.0f; /* the middle of the clip */
+            how.blend = k == 6 ? 600 : 0;
+            lt_fact(k == 6 ? "fading" : "at_once", an->play_on_model(lt_mod, model, "Bend", &how, on_event, (void*)1, &play1));
+            (void)an->set_rate(lt_mod, play1, 0.0f);
+        } else if (k == 8) {
+            lt_fact("stop_held", an->stop(lt_mod, play1));
+        } else if (k == 4) {
+            how.mask_joint = "Spine1";
+            lt_fact("player", an->play(lt_mod, player(), "Run", &how, on_event, (void*)2, &play1));
+            (void)an->frame(lt_mod, play1, &first, 0);
+        } else if (k == 5) {
+            (void)an->frame(lt_mod, play1, &at, 0);
+            lt_fact("moved", at != first);
+            lt_fact("freeze", an->set_rate(lt_mod, play1, 0.0f));
+        }
+    }
 #elif CASE == 10
     if (k == 1) {
         long long attached = 0, played = 0;
@@ -355,7 +440,9 @@ static int32_t trigger(LumaCall* call, void* user) {
 }
 
 static const LumaImport imports[] = {
-#if CASE == 8
+#if CASE >= 11
+    LUMA_SERVICE(an, LUMA_ANIM_NAME, "1.2"),
+#elif CASE == 8
     LUMA_SERVICE(an, LUMA_ANIM_NAME, "1.1"),
 #else
     LUMA_SERVICE(an, LUMA_ANIM_NAME, "1.0"),

@@ -212,6 +212,10 @@ struct SchemeTuning {
     bool mouse_shake = false;
     bool gyro_pointer = false;
     float gyro_sensitivity = 1.0f;  // 1: a picture width per 40 degrees of turn
+    // A family with no motion of its own, while the device's sensors stand in for them (input/device_motion.h): its
+    // pointer by the gyroscope, and what its shake does.
+    bool stand_in_pointer = true;
+    MotionShake stand_in_shake = MotionShake::Remote;
     // The touch surface (scheme_has_touch) moves the pointer as a finger moves on it: the surface's width
     // `touch_sensitivity` picture widths.
     bool touch_pointer = false;
@@ -368,6 +372,9 @@ bool apply_controls_setting(ControlsConfig& config, std::string_view key, std::s
 // All `bind.*` and `tune.*` lines, '\n'-terminated, C locale.
 [[nodiscard]] std::string format_controls_settings(const ControlsConfig& config);
 [[nodiscard]] ControlsConfig sanitize_controls_config(ControlsConfig config) noexcept;
+
+// The Windows virtual key a key's name stands for ("A", "F5", "Space", "LShift"), as a key option takes it.
+[[nodiscard]] std::optional<std::uint8_t> key_from_name(std::string_view name) noexcept;
 
 // What a scheme's physical inputs ask of the Wii Remote + Nunchuk this report.
 struct LogicalInput {

@@ -1501,8 +1501,8 @@ bool RenderCore::item_culled(const NebulaFrameItem& item, const NebulaFramePass&
 
 // G10.15: far scenery by the span of its bound on the picture shown (the bound item_culled tests, from its nearest point)
 // against the eased level's thresholds (eased_detail_share: none under the level's pixels, all from twice them, a fade
-// between): all of it at level 0, none at the last (the console's picture). One the walk cannot size (no bound, an
-// orthographic view, the eye inside its bound) is drawn at every level but the last.
+// between): all of it at level 0, all but the smallest at the last. One the walk cannot size (no bound, an orthographic
+// view, the eye inside its bound) is drawn at every level.
 unsigned RenderCore::far_fade(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
                               const core::GpuMesh* mesh, const WalkView& view) const noexcept {
     // A solid the game fades: its own share, whatever the detail level.
@@ -1517,14 +1517,17 @@ unsigned RenderCore::far_fade(const NebulaFrameItem& item, const NebulaFramePass
     const unsigned near_steps = (item.flags >> NEBULA_ITEM_FAR_NEAR_SHIFT) & 0xFu;
     const float near_share =
         near_steps >= NEBULA_ITEM_FAR_NEAR_STEPS ? 1.0f : static_cast<float>(near_steps) / NEBULA_ITEM_FAR_NEAR_STEPS;
-    const auto fade = [this, near_share](float span) {
-        const float share = eased_detail_share(kDetailFarPixels, span, detail_eased_);
-        return detail_fade(share + near_share * (1.0f - share));
-    };
+    const float share = eased_detail_share(kDetailFarPixels, far_span(item, pass, state, mesh, view), detail_eased_);
+    const unsigned steps = detail_fade(share + near_share * (1.0f - share));
+    return kFarFadesCut ? cut_fade(steps) : steps;
+}
+
+float RenderCore::far_span(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
+                           const core::GpuMesh* mesh, const WalkView& view) const noexcept {
     constexpr float kUnsized = std::numeric_limits<float>::infinity();
     const std::array<float, 4>* bound = view.pixel_scale > 0.0f ? cull_bound(item, pass, state, mesh) : nullptr;
     if (bound == nullptr) {
-        return fade(kUnsized);
+        return kUnsized;
     }
     const std::uint32_t camera = walk_.now->list->blocks[item.block].camera;
     const float* rows = walk_cameras_[camera].data();
@@ -1532,9 +1535,9 @@ unsigned RenderCore::far_fade(const NebulaFrameItem& item, const NebulaFramePass
     const float radius = (*bound)[3] * walk_camera_stretch_[camera];
     const float nearest = depth - radius;
     if (!(nearest > 0.0f) || !std::isfinite(nearest) || !std::isfinite(radius)) {
-        return fade(kUnsized);
+        return kUnsized;
     }
-    return fade(2.0f * radius * view.pixel_scale / nearest);
+    return 2.0f * radius * view.pixel_scale / nearest;
 }
 
 // The pipeline a fading draw takes: the game's with its stencil a test of the stipple's steps (core::stencil_state). It is
@@ -2169,7 +2172,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                 continue;
             }
             const NebulaFrameItem& item = list.items[i];
-            if (!core::item_in_picture(item, traced_picture_)) {
+            if (!core::item_in_picture(item, traced_picture_, console_distance_)) {
                 ++i;
                 continue;
             }
@@ -2342,7 +2345,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                 (void)pattern_made(aux, made);
             }
             if (far_item) {
-                if (!state_stencil(state)) {
+                if (!state_stencil(state) && (!kFarFadesCut || (item.flags & NEBULA_ITEM_FADE) != 0u)) {
                     ask_fade_forms(item.pipeline, entry, rt_stencil_parked_);
                 }
                 fade = far_fade(item, pass, state, mesh, view);
@@ -2401,9 +2404,12 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
             // structures and the visibility buffer do not hold (audit 02 2.7), one with a stencil of its own included.
             const bool refinable = mesh != nullptr && !ring && !instanced && curved_refine_ && mesh->site_stride == 0u &&
                                    mesh->refined_index_count != 0u && (item.flags & NEBULA_ITEM_PLAIN_MESH) == 0u;
-            const unsigned refine = refinable ? kFadeSteps : 0u;
+            // Without tracing a small far object is drawn from its plain mesh (kFarRefinePixels): nothing else holds its shape.
+            const bool far_plain = refinable && !traced_picture_ && (item.flags & NEBULA_ITEM_FAR) != 0u &&
+                                   far_span(item, pass, state, mesh, view) < kFarRefinePixels;
+            const bool refined = refinable && !far_plain;
+            const unsigned refine = refined ? kFadeSteps : 0u;
             const unsigned far_chosen = fade;  // what the run's instances must match
-            const bool refined = refinable;
 
             // Consecutive draws of one mesh under one material are one instanced draw.
             std::uint32_t instances = 1u;
@@ -2444,6 +2450,8 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
                                             (rt_zero_walk_ && !rt_zeroes_stencil(i + instances)) || rt_solid_site(i + instances) != rt_solid_site(i) ||
                                             rt_early_item(i + instances) != rt_early_item(i))) ||
                         (far_item && far_fade(next, pass, state, mesh, view) != far_chosen) ||
+                        (refinable && !traced_picture_ && (next.flags & NEBULA_ITEM_FAR) != 0u &&
+                         (far_span(next, pass, state, mesh, view) < kFarRefinePixels) != far_plain) ||
                         (rt_water_vis_walk_ && !rt_water_vis_item(i + instances))) {
                         break;  // a traced drop shadow's volume (left out when its turn comes), or another fade's step
                     }
@@ -2459,7 +2467,7 @@ void RenderCore::walk_draw_items(const NebulaFramePass& pass, Draws& encoder) {
 
             if (count_draws_) [[unlikely]] {
                 for (std::uint32_t k = 0; k < instances; ++k) {
-                    note_fade_seen(list.items[i + k], pass_index, far_chosen, refinable ? refine : 0xFFu, fade_unmade);
+                    note_fade_seen(list.items[i + k], pass_index, far_chosen, refined ? refine : 0xFFu, fade_unmade);
                 }
                 count_draw(item, mesh, pass, pipeline, instances, ring ? ring_index_count : 0u, refined);
                 draw_counts_.faded_draws += fade != kFadeSteps ? 1u : 0u;
@@ -2829,12 +2837,23 @@ void RenderCore::walk_scene_begin(const NebulaFramePass& pass) {
             scene_mip_bias_ += static_cast<float>(std::log2(static_cast<double>(render_width) / output_width));
         }
     }
-    motion_scene_ = renderer_.begin_motion_scene();
+    // Several views in one list (NEBULA_FRAME_SPLIT_VIEWS): no ray tracing, whose histories and structures follow one
+    // camera (the views show the raster looks), and nothing of one view's history in another.
+    const bool split = (list.flags & NEBULA_FRAME_SPLIT_VIEWS) != 0u;
+    bool traces = false;
+#if defined(NEBULA_RT_HOST)
+    traces = rt::rt_active();
+#endif
+    motion_scene_ = !(split && traces) && renderer_.begin_motion_scene();
     traced_picture_ = motion_scene_ && renderer_.vis_scene();
     // F5: the temporal histories start over on a shot's first picture alone (core/temporal_continuity.h), not on each
     // picture of its list (four at 240 Hz).
     walk_resets_ = continuity_.picture(walk_.now->list->game_frame, walk_.time.t, walk_.now->cut || walk_.time.reset,
                                        walk_.now->cut ? CutReason::GameCut : CutReason::Resume);
+    if (split) {
+        walk_resets_.upscaler = true;
+        walk_resets_.rt = true;
+    }
     if (walk_resets_.upscaler) {
         renderer_.reset_temporal_history();
     }
@@ -2957,7 +2976,10 @@ void RenderCore::walk_scene_end() {
     }
     // HDR output: the HUD and menus from here in the scene's 10-bit format, ending at the paper white.
     renderer_.begin_layer_2d();
-    note_layer_2d_lines(renderer_.frame_map().height);
+    // The game lays out by the screen's lines, not by a screenshot's frame.
+    if (!renderer_.screenshot_frame()) {
+        note_layer_2d_lines(renderer_.frame_map().height);
+    }
     ++walk_view_stamp_;
 }
 
@@ -3262,19 +3284,7 @@ void RenderCore::walk_list(ListData& now, ListData* before, const WalkTime& time
         now.plan_dropped = core::plan_frame(list, now.plan_runs, get_render_config().bloom == 0u);
         core::plan_depth_needs(list, now.plan_runs, now.scene_depth);
         now.color_fresh = core::written_whole_first(list, NEBULA_KEY_FRAME_COLOR);
-        now.copies_unmade.clear();
-        for (std::uint32_t p = 0; p < list.pass_count; ++p) {
-            if (!core::list_only_copy(list.passes[p])) {
-                continue;
-            }
-            bool drawn = false;
-            for (const core::PlannedRun& run : now.plan_runs) {
-                drawn = drawn || (p >= run.first && p < run.end);
-            }
-            if (!drawn) {
-                now.copies_unmade.push_back(p);
-            }
-        }
+        core::owed_copies(list, now.plan_runs, now.copies_unmade);
         now.records_parallel = false;
         for (const core::PlannedRun& run : now.plan_runs) {
             for (std::uint32_t p = run.first; p < run.end && !now.records_parallel; ++p) {
@@ -3366,7 +3376,7 @@ void RenderCore::report_draw_counts() {
                  "ring-index-bytes=%.0f light-sets=%.1f lights=%.1f world-lights=%.1f far=%.1f far-out=%.1f faded-draws=%.1f "
                  "fade-unmade=%.1f fade-patterns=%.1f cross-fades=%.1f detail=%.2f copies-unmade=%.2f copies-filled=%llu "
                  "far-pops=%llu far-pops-level=%llu curve-pops=%llu curve-pops-level=%llu pops-cut=%llu "
-                 "pops-far-flag=%llu pops-unmade=%llu pops-in-fade=%llu pops-hitch=%llu\n",
+                 "pops-far-flag=%llu pops-unmade=%llu pops-in-fade=%llu pops-hitch=%llu fade-forms=%zu\n",
                  static_cast<unsigned long long>(c.walks), c.draw_passes / w, c.recorded_passes / w, c.target_passes / w, c.items / w, c.culled / w,
                  c.draws / w, c.instances / w, c.tris_asked / w, c.tris_drawn / w, c.asked_scene / w, c.drawn_scene / w,
                  c.asked_target / w, c.drawn_target / w, c.refined_draws / w, c.refined_extra / w, c.pipeline_changes / w,
@@ -3382,7 +3392,7 @@ void RenderCore::report_draw_counts() {
                  static_cast<unsigned long long>(c.far_pops_level), static_cast<unsigned long long>(c.curve_pops),
                  static_cast<unsigned long long>(c.curve_pops_level), static_cast<unsigned long long>(c.pops_cut),
                  static_cast<unsigned long long>(c.pops_far_flag), static_cast<unsigned long long>(c.pops_unmade),
-                 static_cast<unsigned long long>(c.pops_in_fade), static_cast<unsigned long long>(c.pops_hitch));
+                 static_cast<unsigned long long>(c.pops_in_fade), static_cast<unsigned long long>(c.pops_hitch), fade_ids_.size());
     report_uploads(renderer_, c.walks);  // Direct3D 11's uploads (R3.12)
     draws_reported_ += c.draws;
     draw_counts_ = DrawCounts{};
@@ -3472,9 +3482,10 @@ void RenderCore::count_fade_pops() {
     fades_frame_[0] = fades_frame_[1];
 }
 
-void RenderCore::walk_copy_frame(std::uint32_t target, std::uint32_t channels, bool before_frame) {
+void RenderCore::walk_copy_frame(std::uint32_t target, std::uint32_t channels, bool before_frame, bool wide) {
     FramePassRequest request{};
     request.key = target;
+    request.wide = wide;
     if (walk_.between) {
         request.key |= kGeneratedPicture;
         note_generated_written(target);
@@ -3518,6 +3529,7 @@ void RenderCore::walk_pass(ListData& now, std::uint32_t p, std::uint32_t& target
         if (!target_open_) {
             fill_unmade_copies(list, pass);
         }
+        core::owed_written(list, pass, unmade_copies_[walk_.between ? 1u : 0u]);
         switch (pass.kind) {
         case NEBULA_PASS_DRAW:
             if (pass.layer == NEBULA_LAYER_TARGET && pass.load != 0u) {
@@ -3533,6 +3545,11 @@ void RenderCore::walk_pass(ListData& now, std::uint32_t p, std::uint32_t& target
             const bool starts_scene = !target_open_ && (pass.clear_channels & 5u) == 5u &&
                 p + 1u < list.pass_count && list.passes[p + 1u].kind == NEBULA_PASS_SCENE_BEGIN;
             const bool starts_hdr = starts_scene && wide_scene_ && !renderer_.temporal_mode();
+            if (starts_scene && (list.flags & NEBULA_FRAME_SPLIT_VIEWS) != 0u && renderer_.output_scene_active()) {
+                // svc.viewport: the next view's scene after the last one's end. Its clear is the scene's targets', not
+                // the finished picture's (walk_scene_begin would leave them holding the last view's depth).
+                renderer_.end_output_scene();
+            }
             if (starts_scene) {
                 // The scene's pass opens with this clear: in dynamic resolution's rectangle.
                 renderer_.begin_scene_rectangle();
@@ -3567,10 +3584,10 @@ void RenderCore::walk_pass(ListData& now, std::uint32_t p, std::uint32_t& target
             for (std::uint32_t q = 0; q < p && before_frame; ++q) {
                 before_frame = list.passes[q].kind == NEBULA_PASS_COPY_FRAME;
             }
-            walk_copy_frame(pass.target, pass.channels, before_frame);
-            auto& unmade = unmade_copies_[walk_.between ? 1u : 0u];
-            unmade.erase(std::remove_if(unmade.begin(), unmade.end(), [&](const auto& u) { return u.first == pass.target; }),
-                         unmade.end());
+            walk_copy_frame(pass.target, pass.channels, before_frame, (pass.arg0 & NEBULA_COPY_WIDE) != 0u);
+            if ((pass.arg0 & NEBULA_COPY_XR_EYE) != 0u && !walk_.between) {
+                renderer_.xr_eye(pass.target, (pass.arg0 >> NEBULA_COPY_XR_EYE_SHIFT) & 1u, pass.arg1);
+            }
             break;
         }
         case NEBULA_PASS_COPY_DEPTH: {
@@ -3710,7 +3727,20 @@ void RenderCore::walk_post(const NebulaFrameList& list, const NebulaFramePass& p
     if (!picture) {
         return;
     }
-    renderer_.record_mod_post(*program, constants, picture, depth);
+    // The pass's pictures (draw.post 1.1): four texture ids in the row after the params.
+    TextureHandle images[kModPostImages]{};
+    if (pass.item_count >= 5u && list.instance_row_count - pass.first_item >= 5u) {
+        std::uint32_t ids[kModPostImages];
+        static_assert(sizeof(ids) == sizeof(*list.instance_rows));
+        std::memcpy(ids, list.instance_rows + pass.first_item + 4u, sizeof(ids));
+        for (std::uint32_t i = 0; i < kModPostImages; ++i) {
+            if (ids[i] != 0u && !TextureStore::is_target(ids[i])) {
+                images[i] = texture_store_.handle(drawn_picture(ids[i]));
+                texture_store_.touch(drawn_picture(ids[i]));
+            }
+        }
+    }
+    renderer_.record_mod_post(*program, constants, picture, depth, images, texture_store_);
     display_pictures_.release_texture(std::move(picture), width, height);
 }
 
@@ -3804,6 +3834,7 @@ void RenderCore::walk_show() {
     ++walk_view_stamp_;
     picture->pointer_response = render_pointer_response_;
     picture->still_run = render_still_run_;
+    picture->for_screenshot = renderer_.screenshot_due();
     picture->prerecorded_movie = render_movie_content_;
     display_pictures_.mark_display_copied(*picture, frame_index_);
     if (real) {

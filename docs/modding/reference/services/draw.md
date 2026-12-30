@@ -11,13 +11,39 @@ The `draw` service lets your mod draw at the game's draw points. In LumaScript, 
 
 Everything your mod draws is drawn the frame it asks and never again: nothing stays in the renderer, and a mod that is off draws nothing from that frame. Text uses the game's fonts or your mod's own, in every language.
 
-2-D drawing uses the game's layout units, the frame its HUD is laid out in: (0, 0) is the screen's top left, x goes right and y goes down. The frame is 456 units high and as wide as the screen's shape makes it: 608 at 4:3, 832 at 16:9, more on wider screens. The HUD's 608 by 456 frame, centered in it, is the safe frame. 3-D drawing uses the game's world units (centimeters) and axes, and is depth tested.
+2-D drawing uses the game's layout units, the frame its HUD is laid out in: (0, 0) is the screen's top left, x goes right and y goes down. The frame is 456 units high and as wide as the screen's shape makes it: 608 at 4:3, 832 at 16:9, more on wider screens. The HUD's 608 by 456 frame, centered in it, is the safe frame. 3-D drawing uses the game's world units (centimeters) and axes, and is depth tested. From 1.2, `world_to_screen` gives the screen place of a point of the world and `screen_to_ray` the way the camera looks through a point of the screen, on any screen shape.
 
 | Service | Version | Permission | C import | LumaScript |
 |---|---|---|---|---|
-| `draw` | 1.0 | None | `LUMA_SERVICE(slot, "draw", "1.0")` | `use svc.draw` |
+| `draw` | 1.2 | None | `LUMA_SERVICE(slot, "draw", "1.2")` | `use svc.draw` |
 
 The header is `native/include/luma_draw.h`. In LumaScript, a service is called by the last part of its name, such as `draw.` for `draw`. Each function below shows its LumaScript form first and its C form second. For how the forms are made, see [Calling services](calling-services.md). A C mod may import an earlier minor version when it calls only what that version has: each function says the version it needs when it is not 1.0.
+
+### Example
+
+A marker that stays over a point of the world, and a line where the middle of the screen looks (draw 1.2).
+
+```lumascript
+// A marker over the point 200 units above the player, and where the middle of the screen looks.
+use svc.draw
+
+on draw draw.Point.HudAfter {
+    guard holds("player"), let p = MR::getPlayerPos() else {
+        return
+    }
+    if let at = draw.world_to_screen(draw.Vec3 { x: p.x, y: p.y + 200.0, z: p.z }) {
+        draw.rect(draw.Rect { x: at.x - 4.0, y: at.y - 4.0, w: 8.0, h: 8.0 }, #FF4040)
+    }
+    let s = draw.screen()
+    if let ray = draw.screen_to_ray(s.w / 2.0, s.h / 2.0) {
+        // ray.origin is the camera; 500 units along ray.dir is a point straight ahead.
+        let ahead = draw.Vec3 {
+            x: ray.origin.x + ray.dir.x * 500.0, y: ray.origin.y + ray.dir.y * 500.0, z: ray.origin.z + ray.dir.z * 500.0
+        }
+        draw.line3(ahead, draw.Vec3 { x: ahead.x, y: ahead.y + 50.0, z: ahead.z }, 4.0, #FFFFFF)
+    }
+}
+```
 
 ## Limits and constants
 
@@ -36,7 +62,7 @@ The header is `native/include/luma_draw.h`. In LumaScript, a service is called b
 
 | Name | Declaration | Description |
 |---|---|---|
-| `LumaDrawTexture` | `typedef LumaHandle LumaDrawTexture;` | A texture: by content name (texture) or from pixels (texture_from_pixels). Owned by the mod until texture_free or its end. |
+| `LumaDrawTexture` | `typedef LumaHandle LumaDrawTexture;` | A texture: by content name (texture) or from pixels (texture_from_pixels). Owned by the mod until texture_free or its end. From Nebula 2.0.1 a library mod the owner needs may draw and measure it too (image, billboard, texture_size): a picture handed to kit.hud or kit.ui. Updating and freeing it stay the owner's. |
 | `LumaDrawFont` | `typedef LumaHandle LumaDrawFont;` | A font: by name (font). Kept until the mod's end. |
 | `LumaDrawFn` | `typedef void (*LumaDrawFn)(void* user, const LumaDrawScreen* screen);` | A point's function: called on the game thread at that point of every frame while it is set, through the kernel's guard (a fault takes the mod out); `screen` valid during the call only. The draw calls are valid inside it only. |
 
@@ -66,7 +92,7 @@ Text placing (text, text_measure): where x is on each line.
 | `LUMA_DRAW_CENTRE = 1` | Lines centered on x. |
 | `LUMA_DRAW_RIGHT = 2` | Lines end at x. |
 
-### Other constants
+### `LUMA_DRAW_TEXTURE_` constants
 
 `texture_from_pixels` flags.
 
@@ -108,6 +134,15 @@ The 2-D frame now (screen, and the second argument of a point's function).
 | `float w, h` | The 2-D frame, layout units (h is 456). |
 | `float safe_x, safe_y, safe_w, safe_h` | The HUD's 4:3 frame in it. |
 | `uint32_t reserved[2]` | 0. |
+
+### `LumaDrawRay`
+
+1.2. A ray in the world: where it starts (the camera) and which way it goes (length 1).
+
+| Name | Description |
+|---|---|
+| `LumaDrawVec3 origin` |  |
+| `LumaDrawVec3 dir` |  |
 
 ## `draw` functions
 
@@ -388,6 +423,60 @@ int32_t billboard(const LumaMod* mod, LumaDrawTexture texture, const LumaDrawVec
 ```
 
 `texture` on a w x h quad centered at `pos`, facing the camera, times `colour`. A texture freed: the placeholder, `LUMA_E_HANDLE` (reported).
+
+### `set_life_icon`
+
+```lumascript
+draw.set_life_icon(texture: draw.Texture) -> bool
+```
+
+```c
+int32_t set_life_icon(const LumaMod* mod, LumaDrawTexture texture);
+```
+
+Needs `draw` 1.1 or later.
+
+Call it on the game thread. The HUD's life counter shows `texture` as the player's portrait until clear_life_icon, in the pane's own box. `texture` may be another mod's (a library shows the icon its caller gave); it is kept alive while shown, also past texture_free. The newest call of all mods holds; a mod's end takes its own away. `LUMA_OK`; a handle that is no texture: `LUMA_E_HANDLE` (reported).
+
+### `clear_life_icon`
+
+```lumascript
+draw.clear_life_icon() -> bool
+```
+
+```c
+int32_t clear_life_icon(const LumaMod* mod);
+```
+
+Needs `draw` 1.1 or later.
+
+Call it on the game thread. This mod's portrait goes: the newest other mod's shows, or the game's own. `LUMA_OK`.
+
+### `world_to_screen`
+
+```lumascript
+draw.world_to_screen(pos: draw.Vec3) -> draw.Vec3?
+```
+
+```c
+int32_t world_to_screen(const LumaMod* mod, const LumaDrawVec3* pos, LumaDrawVec3* out);
+```
+
+---- The camera (anywhere on the game thread, in a scene) ---- Both read the picture's camera as it stands: its view, and its projection with the screen's shape and any shake, so they agree with what is drawn on 4:3, 16:9 and wider screens. No scene's camera: `LUMA_E_STATE`, not reported. Off the game thread: `LUMA_E_THREAD`. 1.2. Where the world's point `pos` is on the screen: out-&gt;x and out-&gt;y in the 2-D units above (outside 0..w or 0..h when off the screen), out-&gt;z how far ahead of the camera along its view, game units. `LUMA_OK`. A point at or behind the camera: `LUMA_E_NOT_FOUND` (an answer, not reported), out-&gt;x and out-&gt;y 0, out-&gt;z as measured. A null or not finite pos, a null out: `LUMA_E_ARGUMENT` (reported).
+
+### `screen_to_ray`
+
+```lumascript
+draw.screen_to_ray(x: f32, y: f32) -> draw.Ray?
+```
+
+```c
+int32_t screen_to_ray(const LumaMod* mod, float x, float y, LumaDrawRay* out);
+```
+
+Needs `draw` 1.2 or later.
+
+The ray from the camera through the screen's point (x, y), in the 2-D units above: out-&gt;origin the camera, out-&gt;dir a way of length 1. `LUMA_OK`. x or y not finite, a null out: `LUMA_E_ARGUMENT` (reported).
 
 ## Further reading
 

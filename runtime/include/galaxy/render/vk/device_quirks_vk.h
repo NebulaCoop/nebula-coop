@@ -63,6 +63,9 @@ struct DeviceQuirks {
     bool clear_by_command = false;
     // Scene depth D24S8, not D32F with stencil (Adreno's 32-bit depth clears have no effect).
     bool depth_d24 = false;
+    // The same where the device cannot ray trace (ARM's driver): a tile-based GPU keeps half as many bytes of depth and
+    // stencil on chip and writes half as many. A device that can trace keeps D32F: the setting changes in play.
+    bool depth_d24_untraced = false;
     // No pipeline cache file is read or written (MoltenVK compiles every shader of a cache it is given as it reads it,
     // on the thread that made the cache; Metal keeps what it compiled itself).
     bool no_cache_file = false;
@@ -83,12 +86,24 @@ struct DeviceQuirks {
     // allocated whole would be walked whole at every draw. On the Android emulator, whose SwiftShader runs in the
     // emulator's own process, the first draw froze the whole emulator (N-1075).
     bool bound_tables = false;
+    // ARM's driver: no secondary command buffers in the scene's passes (no held pass, no parallel recording). A precaution
+    // against the black 3D scene some Mali phones showed (r49p1); not shown to be its cause. A scene pass's depth, and with
+    // MSAA its samples, are then stored where a later pass of the list would have let them be dropped.
+    bool no_secondary_passes = false;
 };
 
 [[nodiscard]] DeviceIdentity identify(VkPhysicalDevice physical, bool has_driver_properties);
 [[nodiscard]] DeviceQuirks quirks_for(const DeviceIdentity& identity);
 // The same for a system given (the tests run both): `windows` is whether the program runs on Windows.
 [[nodiscard]] DeviceQuirks quirks_for(const DeviceIdentity& identity, bool windows);
+// Whether a scene pass is held in secondary command buffers where the list `wants` it.
+[[nodiscard]] inline bool scene_pass_held(const DeviceQuirks& quirks, bool wants) noexcept {
+    return wants && !quirks.no_secondary_passes;
+}
+// Whether the scene depth is D24S8, by the quirks and whether the device can ray trace.
+[[nodiscard]] inline bool scene_depth_d24(const DeviceQuirks& quirks, bool can_trace) noexcept {
+    return quirks.depth_d24 || (quirks.depth_d24_untraced && !can_trace);
+}
 [[nodiscard]] const char* driver_kind_name(DriverKind kind) noexcept;
 // "Adreno (TM) 840, Qualcomm proprietary 512.842.19 (Driver Build: ...), Vulkan 1.4"
 [[nodiscard]] std::string describe(const DeviceIdentity& identity);

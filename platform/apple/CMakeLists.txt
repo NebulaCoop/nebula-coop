@@ -196,6 +196,15 @@ endif()
 execute_process(COMMAND ${nebula_apple_metal_environment} xcrun -sdk ${nebula_apple_metal_sdk} -f metal
     RESULT_VARIABLE nebula_apple_no_metal_compiler OUTPUT_QUIET ERROR_QUIET)
 set(nebula_apple_program_libraries)
+# What a kept Metal library depends on beside its inputs (cmake/metal_kept.cmake).
+include("${nebula_root}/cmake/metal_kept.cmake")
+set(nebula_apple_metal_salt)
+if(NEBULA_METAL_PREBUILT AND NOT nebula_apple_no_metal_compiler)
+    execute_process(COMMAND ${nebula_apple_metal_environment} xcrun -sdk ${nebula_apple_metal_sdk} metal --version
+        OUTPUT_VARIABLE nebula_apple_metal_version ERROR_QUIET COMMAND_ERROR_IS_FATAL ANY)
+    string(REGEX MATCH "[^\n]+" nebula_apple_metal_version "${nebula_apple_metal_version}")
+    set(nebula_apple_metal_salt ${nebula_apple_metal_sdk} ${nebula_apple_metal_min_os} "${nebula_apple_metal_version}")
+endif()
 if(nebula_apple_no_metal_compiler)
     message(STATUS "Nebula: no Metal compiler on this machine: the app carries its programs as text")
     set(nebula_apple_programs_blob "${nebula_apple_programs_msl}")
@@ -205,8 +214,12 @@ else()
     set(nebula_apple_programs_blob "${CMAKE_BINARY_DIR}/generated/programs_metal.bin")
     set(nebula_apple_program_libraries
         "${CMAKE_BINARY_DIR}/generated/programs_2_4.metallib" "${CMAKE_BINARY_DIR}/generated/programs_3_0.metallib")
+    nebula_metal_kept(nebula_apple_programs_kept
+        INPUTS "${nebula_apple_programs_msl}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
+        OUTPUTS "${nebula_apple_programs_blob}" ${nebula_apple_program_libraries}
+        SALT ${nebula_apple_metal_salt})
     add_custom_command(OUTPUT "${nebula_apple_programs_blob}" ${nebula_apple_program_libraries}
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
+        COMMAND ${nebula_apple_programs_kept} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
                 --programs "${nebula_apple_programs_msl}" --out-blob "${nebula_apple_programs_blob}"
                 --out-dir "${CMAKE_BINARY_DIR}/generated" --work "${CMAKE_BINARY_DIR}/generated/metallib"
                 --sdk ${nebula_apple_metal_sdk} --min-os ${nebula_apple_metal_min_os}
@@ -218,3 +231,11 @@ endif()
 add_custom_target(nebula_apple_programs_msl_file DEPENDS "${nebula_apple_programs_blob}")
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/metal.cmake")
+# The tools a build for another processor runs (NEBULA_HOST_TOOLS), without the rest of this one: build_macos.sh -S.
+if(nebula_apple_builds_tools)
+    add_custom_target(nebula_apple_host_tools DEPENDS nebula_apple_native_spirv nebula_apple_utility_spirv
+        nebula_apple_programs_msl nebula_apple_utility_msl)
+    if(TARGET nebula_apple_spirv_cross)
+        add_dependencies(nebula_apple_host_tools nebula_apple_spirv_cross)
+    endif()
+endif()

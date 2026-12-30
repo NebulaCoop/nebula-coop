@@ -65,8 +65,12 @@ crates/nebula-import/include/**	build,unit,start,pictures
 tools/dev/shader_cache.py	build,unit,start,pictures
 # CTest starts these itself: only the unit tests see a fault in them (A4-44).
 tools/check_apple_gpu_features*.py	build,unit
+tools/check_file_moves*.py	build,unit
+tools/check_gpu_shared*.py	build,unit
+tools/check_path_text*.py	build,unit
 tools/check_rt_character_light*.py	build,unit
 tools/check_sdk_headers.py	build,unit
+tools/check_vertex_stages*.py	build,unit
 tools/check_win7_imports*.py	build,unit
 tools/dev/dev_tools_test.py	build,unit
 tools/dev/fast_build*.py	build,unit
@@ -76,6 +80,7 @@ tools/rt_colour_invariants*.py	build,unit
 tools/rt_pass_times*.py	build,unit
 tools/rt_raster_rows*.py	build,unit
 tools/verify/self_draw_inventory*.py	build,unit
+tools/verify/come_back_rules*.py	build,unit
 tools/gate/unit_list.py	build,unit
 tools/rt_verify/**	build,unit
 tools/verify/v2_judges/**	build,unit
@@ -111,10 +116,12 @@ native/petari/src/Game/Screen/NebulaModPanels.cpp	modui
 native/petari/src/Game/Screen/NebulaSettingsMenu.cpp	modui
 runtime/src/ui/**	modui
 runtime/include/galaxy/ui/**	modui
+tools/lumacore/every_call.py	mods
 tools/lumacore/mod_tests.py	mods,modui
 # The mod engine, what makes it and what plays its tests: the same list as ENGINE in mod_tests.py (tools/gate/tests/mods_scope_test.py compares them).
 native/include/**	mods
 native/host/luma_guard*	mods
+native/host/luma_system*	mods
 native/petari/src/Game/System/Luma*	mods
 native/petari/include/Game/**Luma*	mods
 native/petari/include/Game/System/generated/lumacore*	mods
