@@ -5,6 +5,11 @@
 
 You need your own copy of the game. Not affiliated with or endorsed by Nintendo. (Please don't hurt me Nintendo.)
 
+> [!NOTE]
+> **AI-generated code.** Nebula Co-Op is largely AI-generated: its co-op code, tools and documentation were written by
+> an AI coding agent (Anthropic's Claude), directed, reviewed and playtested by its maintainers. Upstream Nebula was
+> made the same way. See [AI disclosure](#ai-disclosure).
+
 [Website](https://nebula.mackery.com) · 
 [Download](https://github.com/NebulaCoop/nebula-coop/releases/latest) ·
 [Playing online](#playing-online) ·
@@ -13,6 +18,7 @@ You need your own copy of the game. Not affiliated with or endorsed by Nintendo.
 [Controls](docs/KEYBOARD_CONTROLS.md) ·
 [Upstream Nebula](https://github.com/keepvaibin/nebula) ·
 [Security](SECURITY.md) ·
+[AI disclosure](#ai-disclosure) ·
 [Discord](https://discord.gg/hNbgFtaRHv) ·
 [Discord (Nebula)](https://discord.gg/2fJEdhAw2f)
 
@@ -135,11 +141,22 @@ Report co-op problems on this repository's [issue tracker](https://github.com/Ne
 game closed unexpectedly, attach its crash report from `%LOCALAPPDATA%\NebulaCoop\crashes`. Please don't report co-op
 problems to upstream Nebula.
 
-## How it was made
+## AI disclosure
 
-Nebula's host, renderer, installer, tests and documentation were written with AI coding agents (Anthropic's Claude),
-directed, reviewed and tested by its author. Much of Nebula Co-Op's co-op code was written the same way. The game's own
-logic is the Petari decompilation, compiled for the PC.
+This project is AI-generated, and we'd rather you know that up front.
+
+- **Nebula Co-Op's own work** (the co-op netcode, rooms and NebulaNet, the shared world, chat, pop-ups, the menus it
+  adds, CI, the installer changes and this documentation) was written almost entirely by an AI coding agent,
+  Anthropic's Claude. Commits it wrote name Claude as their author or co-author.
+- **Upstream Nebula's** host, renderers, installer, tests and documentation were also written with AI coding agents,
+  directed, reviewed and tested by its author, keepvaibin.
+- **People** decide what gets made, review the changes and playtest them before they're merged. Contributions from
+  people, AI-assisted or not, are welcome.
+- **The game's own logic** is not AI-generated: it is the community's [Petari](https://github.com/SMGCommunity/Petari)
+  decompilation, compiled for the PC, and the art, sound and levels come from your own copy of the game.
+
+AI-written code can have mistakes a person would not make. If you find one, please
+[open an issue](https://github.com/NebulaCoop/nebula-coop/issues).
 
 ## License
 
