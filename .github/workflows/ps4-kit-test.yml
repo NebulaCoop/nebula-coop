@@ -1,0 +1,83 @@
+# Experiment (not part of NebulaCoop's build): builds ps4-kit's kit-test sample, the toolchain, RADV and pkg checks
+# a homebrew PS4 port would stand on, so it can be run on a jailbroken PS4 to see that its firmware works.
+# Runs only on pushes to this branch that change this file, or by hand. Nothing here gates anything.
+name: PS4 kit test (experiment)
+
+on:
+  push:
+    branches: ['claude/project-thread-5oc44t']
+    paths: ['.github/workflows/ps4-kit-test.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kit-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      # ps4-kit (MIT, github.com/iHaiDeeZ/ps4-kit) at a fixed commit.
+      KIT_REF: a59130492a134443ba7ce747e56968127fe11142
+      KIT_TEST_VERSION: '00.01'
+    steps:
+      - name: Host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q pacman-package-manager makepkg libarchive-tools ninja-build cmake glslang-tools \
+            python3-venv pkg-config git curl
+          curl -fsSL https://apt.llvm.org/llvm.sh -o llvm.sh
+          sudo bash llvm.sh 21
+          sudo apt-get install -y -q clang-21 lld-21 llvm-21
+          clang-21 --version | head -1
+          dotnet --list-runtimes || true
+
+      - name: OpenOrbis toolchain (PacBrew)
+        run: |
+          printf '\n[pacbrew]\nSigLevel = Optional TrustAll\nServer = https://pacman.mydedibox.fr/pacbrew/packages/\n' | sudo tee -a /etc/pacman.conf
+          sudo pacman -Sy --noconfirm
+          sudo pacman -S --noconfirm ps4-openorbis ps4-openorbis-portlibs
+          ls /opt/pacbrew/ps4/openorbis /opt/pacbrew/ps4/openorbis/bin/linux
+          find /opt/pacbrew/ps4 -name 'libz.a'
+
+      - name: ps4-kit
+        run: |
+          git clone -q https://github.com/iHaiDeeZ/ps4-kit.git "$HOME/ps4-kit-src"
+          git -C "$HOME/ps4-kit-src" checkout -q "$KIT_REF"
+          git -C "$HOME/ps4-kit-src" log -1 --format='ps4-kit %H %cd'
+
+      - name: Sysroot (libc++ 21, libc overlay, zlib)
+        run: |
+          mkdir -p "$HOME/ps4kit-build/sysroot/lib" "$HOME/ps4kit-build/sysroot/libc-overlay"
+          cd "$HOME/ps4-kit-src"
+          bash toolchain/build-libcxx.sh
+          bash scripts/seed-build-tree.sh
+          cp "$(find /opt/pacbrew/ps4 -name libz.a | head -1)" "$HOME/ps4kit-build/sysroot/lib/libz.a"
+          ls -la "$HOME/ps4kit-build/sysroot/lib"
+
+      - name: Mesa RADV for the PS4
+        run: bash "$HOME/ps4-kit/gpu/build-mesa.sh" || { tail -60 "$HOME/ps4kit-build/logs/"mesa*.log; exit 1; }
+
+      - name: kit-test pkg
+        run: |
+          cd "$HOME/ps4-kit"
+          # No SMB/NFS shares in the test (their libraries aren't in this sysroot).
+          sed -i 's|-DKIT_TEST_VERSION="$VERSION"|-DKIT_TEST_VERSION="$VERSION" -DPS4_KIT_NETFS=OFF|' samples/kit-test/build.sh
+          bash samples/kit-test/build.sh || { tail -80 "$HOME/ps4kit-build/logs/"kit-test-*.log; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$HOME/ps4-kit/out/"*.pkg "$GITHUB_WORKSPACE/out/"
+          cp "$HOME/ps4kit-build/oelf/"* "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
+
+      - name: Logs
+        if: always()
+        run: mkdir -p "$GITHUB_WORKSPACE/logs" && cp -r "$HOME/ps4kit-build/logs/." "$GITHUB_WORKSPACE/logs/" 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ps4-kit-test
+          path: |
+            out/
+            logs/
+          if-no-files-found: ignore
+          retention-days: 14
