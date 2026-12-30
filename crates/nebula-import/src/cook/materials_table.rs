@@ -519,7 +519,7 @@ pub fn shared_exponent(c: [f32; 3]) -> u32 {
     let c = c.map(|v| if v > 0.0 { v.min(65408.0) } else { 0.0 });
     let most = c[0].max(c[1]).max(c[2]).max(1.0 / 65536.0);
     // The power of two at or under it stands in its own bits: no logarithm is asked for, millions of times a sky.
-    let mut e = (most.to_bits() >> 23) - 127 + 16;
+    let mut e = (most.to_bits() >> 23) + 16 - 127;  // NebulaCoop: 16 first, or a debug build overflows under 1.0
     let step = |e: u32| f32::from_bits((e + 127 - 24) << 23);
     if (most / step(e) + 0.5) as u32 == 512 {
         e += 1;
