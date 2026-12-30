@@ -283,10 +283,10 @@ fn usable(bytes: &[u8], how: Use) -> Option<((u32, u32), Option<Vec<u8>>)> {
     if how == Use::AsIs {
         return Some((size, None));
     }
-    let mut decoder = png::Decoder::new(bytes);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
-    let mut pixels = vec![0u8; reader.output_buffer_size()];
+    let mut pixels = vec![0u8; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut pixels).ok()?;
     let channels = match info.color_type {
         png::ColorType::Rgba => 4,
@@ -327,8 +327,8 @@ mod tests {
     }
 
     fn pixel(bytes: &[u8]) -> [u8; 4] {
-        let mut r = png::Decoder::new(bytes).read_info().unwrap();
-        let mut b = vec![0; r.output_buffer_size()];
+        let mut r = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+        let mut b = vec![0; r.output_buffer_size().unwrap()];
         r.next_frame(&mut b).unwrap();
         [b[0], b[1], b[2], b[3]]
     }
