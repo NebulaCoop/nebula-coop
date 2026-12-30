@@ -319,6 +319,12 @@ void LiveActor::initSound(int, bool) {
 }
 void Nerve::executeOnEnd(Spine*) const {
 }
+// NebulaCoop: nerves name themselves by id for the co-op copies (Nerve.cpp's table); the small world needs none.
+namespace NebulaNerves {
+    bool add(const Nerve*, u32) {
+        return true;
+    }
+};  // namespace NebulaNerves
 ActorStateKeeper::ActorStateKeeper() {
 }
 void ActorStateKeeper::startState(const Nerve*) {

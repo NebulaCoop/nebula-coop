@@ -667,7 +667,11 @@ bool handle_incoming(Pipe& pipe, std::string& buffer, Replies& replies) {
             }
         }
     }
-    // A frame longer than any Discord sends isn't Discord's: the connection starts again.
+    // A frame longer than any Discord sends isn't Discord's: the connection starts again, at once (its header says so).
+    if (buffer.size() >= 8u) {
+        const auto byte = [&buffer](std::size_t i) { return static_cast<std::uint32_t>(static_cast<unsigned char>(buffer[i])); };
+        if ((byte(4u) | byte(5u) << 8u | byte(6u) << 16u | byte(7u) << 24u) > kFrameMost) return false;
+    }
     return buffer.size() <= kFrameMost + 8u;
 }
 
@@ -678,6 +682,7 @@ void worker() {
     Replies answers;
     bool registered = false;
     bool subscribed = false;  // to join requests (ACTIVITY_JOIN_REQUEST), while a mod listens
+    bool join_subscribed = false;  // to a Join pressed (ACTIVITY_JOIN), while the status has a Join button or a mod listens
     std::deque<std::chrono::steady_clock::time_point> updates;  // the SET_ACTIVITY of the last 20 s
     bool pending = false;  // a status still to send
     std::uint32_t nonce = 1u;
@@ -755,11 +760,6 @@ void worker() {
                 continue;
             }
             std::fprintf(stderr, "[discord] connected\n");
-            // A Join pressed in Discord (or an invite's) comes as ACTIVITY_JOIN.
-            if (!pipe.write(frame(kOpFrame, subscribe_json("ACTIVITY_JOIN", nonce++)))) {
-                pipe.close();
-                continue;
-            }
             if (!registered) {
                 registered = true;
                 register_launch(client_id, launch_command);
@@ -767,11 +767,20 @@ void worker() {
             dirty = true;
             in = std::move(ready);  // the READY frame, and what may follow it
             subscribed = false;
+            join_subscribed = false;
         }
         s.state.store(static_cast<std::uint32_t>(State::Connected));
         bool ok = true;
-        // Join requests: asked for after READY, while a mod listens (a Join itself, ACTIVITY_JOIN, always: the room's).
-        if (const bool wanted = s.listening.load(); wanted != subscribed) {
+        // A Join pressed in Discord (or an invite's) comes as ACTIVITY_JOIN: asked for after READY while the status shows
+        // a Join button (the room's or a mod's) or a mod listens. Join requests: while a mod listens.
+        if (const bool wanted = s.listening.load() || !activity.party.join_secret.empty() || !activity.join_secret.empty();
+            wanted != join_subscribed) {
+            ok = pipe.write(frame(kOpFrame, wanted ? subscribe_json("ACTIVITY_JOIN", nonce++)
+                                                   : std::string("{\"cmd\":\"UNSUBSCRIBE\",\"args\":{},\"evt\":\"ACTIVITY_JOIN\",\"nonce\":\"") +
+                                                         std::to_string(nonce++) + "\"}"));
+            join_subscribed = wanted;
+        }
+        if (const bool wanted = s.listening.load(); ok && wanted != subscribed) {
             ok = pipe.write(frame(kOpFrame, std::string("{\"cmd\":\"") + (wanted ? "SUBSCRIBE" : "UNSUBSCRIBE") +
                                                 "\",\"evt\":\"ACTIVITY_JOIN_REQUEST\",\"args\":{},\"nonce\":\"" +
                                                 std::to_string(nonce++) + "\"}"));

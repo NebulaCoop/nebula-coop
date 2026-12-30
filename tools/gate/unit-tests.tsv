@@ -372,6 +372,7 @@ unit/game	native_layout_pick_tests
 unit/game	native_list_key_tests
 unit/game	native_load_slice_tests
 unit/game	native_look_choices_tests
+unit/game	native_luigi_text_tests
 unit/game	native_luma_table_tests
 unit/game	native_luma_text_points_tests
 unit/game	native_luma_weak_tests
