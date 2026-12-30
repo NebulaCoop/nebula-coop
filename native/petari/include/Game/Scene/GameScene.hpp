@@ -57,6 +57,10 @@ public:
     void initEffect();
     void drawMirror() const;
     void draw3D() const;
+    // draw3D's scene (sceneBegin to the world's post programs), and the mirror and the scene for one view of
+    // svc.viewport.
+    void drawScene() const;
+    void drawView() const;
     void draw2D() const;
     bool isValidScenarioOpeningCamera() const;
     // A scene a benchmark run asked for starts in play: no opening tour, no flight in, no welcome. Known before the first

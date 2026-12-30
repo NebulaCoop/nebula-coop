@@ -582,6 +582,9 @@ namespace {
     // before it: closed, a draw pass of its own open, or as it found it (it opened and closed nothing).
     enum : u8 { cEndsClosed = 0, cEndsOpen = 1, cEndsThrough = 2 };
 
+    // NebulaFramePass.reserved: a pass that marks a layer drawn twice (Frame::layerBegin).
+    enum : u8 { cLayerBegin = 1, cLayerEnd = 2, cLayerAgain = 3 };
+
     // Where a chunk's records go in the list that holds it (G3.6 part 2c): its store, the main store's pass, item and
     // category-run counts when it began, how the main writer's stretch before it ends, and how the chunk ends.
     struct ChunkMark {
@@ -678,6 +681,9 @@ namespace {
         u32 mViewIndex;
         // The move views are listed with now (Frame::moveBegin): 1 + its index in the list's moves, 0 none.
         u32 mMove = 0;
+        // Frame::window: the part of the screen the frame's views are listed inside.
+        f32 mWindow[4];
+        bool mWindowed = false;
 
         // The lights now: each number's record as a draw last took it, and its stamp (0: none), as many as the game has
         // used (the highest number, plus one); the words saying which follow the camera. A light set of the list holds
@@ -1212,6 +1218,7 @@ namespace {
         R.mSortRun = NEBULA_NONE32;
         R.mViewListed = false;
         R.mMove = 0;
+        R.mWindowed = false;
         R.mLightsDirty = true;
         R.mLightSet = NEBULA_NONE32;
         R.mAmbientPair = NEBULA_NONE32;
@@ -1359,6 +1366,8 @@ namespace Frame {
     static void seedRecorder(Recorder& rTo, const Recorder& rFrom) {
         rTo.mView = rFrom.mView;
         rTo.mViewListed = false;
+        rTo.mWindowed = rFrom.mWindowed;
+        memcpy(rTo.mWindow, rFrom.mWindow, sizeof(rTo.mWindow));
         copyGrown(rTo.mLights, rFrom.mLights);
         copyGrown(rTo.mLightStamps, rFrom.mLightStamps);
         copyGrown(rTo.mLightFollow, rFrom.mLightFollow);
@@ -1849,6 +1858,70 @@ namespace Frame {
         setObject(0, 0);
     }
 
+    // The passes between the last layerBegin and its layerEnd once more, right after layerAgain. A pass is a record that
+    // names its items: the items are drawn again, not made again.
+    static void repeatLayer(Store* pStore) {
+        u32 begin = NEBULA_NONE32;
+        u32 end = NEBULA_NONE32;
+        u32 again = NEBULA_NONE32;
+        for (u32 i = 0; i < pStore->mPasses.mCount; i++) {
+            const u8 mark = pStore->mPasses.mData[i].reserved;
+            if (mark == cLayerBegin) {
+                begin = i;
+            } else if (mark == cLayerEnd) {
+                end = i;
+            } else if (mark == cLayerAgain) {
+                again = i;
+            }
+        }
+        if (begin == NEBULA_NONE32 || end == NEBULA_NONE32 || again == NEBULA_NONE32 || begin > end || end > again) {
+            return;
+        }
+        const u32 count = end - begin - 1u;
+        const u32 after = pStore->mPasses.mCount - again - 1u;
+        if (count == 0) {
+            return;
+        }
+        (void)pStore->mPasses.addRun(count);
+        NebulaFramePass* const pPasses = pStore->mPasses.mData;
+        memmove(pPasses + again + 1u + count, pPasses + again + 1u, after * sizeof(NebulaFramePass));
+        memcpy(pPasses + again + 1u, pPasses + begin + 1u, count * sizeof(NebulaFramePass));
+        // The sort runs name passes by number and stay in pass order: the layer's runs once more for its second
+        // drawing, then those of the passes that moved up.
+        const u32 runs = pStore->mSortRuns.mCount;
+        u32 head = 0;
+        while (head < runs && pStore->mSortRuns.mData[head].pass <= again) {
+            head++;
+        }
+        u32 repeated = 0;
+        for (u32 r = 0; r < head; r++) {
+            const u32 pass = pStore->mSortRuns.mData[r].pass;
+            if (pass > begin && pass < end) {
+                repeated++;
+            }
+        }
+        if (repeated != 0) {
+            (void)pStore->mSortRuns.addRun(repeated);
+        }
+        NebulaFrameSortRun* const pRuns = pStore->mSortRuns.mData;
+        if (repeated != 0) {
+            memmove(pRuns + head + repeated, pRuns + head, (runs - head) * sizeof(NebulaFrameSortRun));
+        }
+        for (u32 r = head + repeated; r < runs + repeated; r++) {
+            if (pRuns[r].pass != NEBULA_NONE32) {
+                pRuns[r].pass += count;
+            }
+        }
+        u32 to = head;
+        for (u32 r = 0; r < head && to < head + repeated; r++) {
+            if (pRuns[r].pass > begin && pRuns[r].pass < end) {
+                pRuns[to] = pRuns[r];
+                pRuns[to].pass = again + (pRuns[r].pass - begin);
+                to++;
+            }
+        }
+    }
+
     void end() {
         if (sChunk != nullptr) {
             chunkEnd();
@@ -1861,6 +1934,7 @@ namespace Frame {
         if (pStore->mMarks.mCount != 0) {
             joinChunks(pStore);
         }
+        repeatLayer(pStore);
         NebulaFrameList& rList = pStore->mList;
         rList.passes = pStore->mPasses.mData;
         rList.items = pStore->mItems.mData;
@@ -2193,6 +2267,13 @@ namespace Frame {
             for (u32 i = 0; i < 4; i++) {
                 rView.viewport[i] = R.mView.mViewport[i] * NEBULA_FRAME_UNITS;
                 rView.scissor[i] = R.mView.mScissor[i] * NEBULA_FRAME_UNITS;
+            }
+            if (R.mWindowed && R.mTarget == 0) {
+                for (u32 i = 0; i < 4; i++) {
+                    const f32 origin = i < 2 ? R.mWindow[i] * NEBULA_FRAME_UNITS : 0.0f;
+                    rView.viewport[i] = origin + rView.viewport[i] * R.mWindow[2 + (i & 1)];
+                    rView.scissor[i] = origin + rView.scissor[i] * R.mWindow[2 + (i & 1)];
+                }
             }
             rView.viewport[4] = R.mView.mViewport[4];
             rView.viewport[5] = R.mView.mViewport[5];
@@ -2842,6 +2923,40 @@ namespace Frame {
         rPass.arg0 = listOnly ? NEBULA_COPY_LIST_ONLY : 0u;
     }
 
+    void copyEye(const void* pKey, u32 eye, u32 serial) {
+        const u32 texture = RenderTexture::idOf(pKey);
+        NebulaFramePass& rPass = addPass(NEBULA_PASS_COPY_FRAME);
+        rPass.target = texture;
+        rPass.arg0 = NEBULA_COPY_XR_EYE | (eye & 1u) << NEBULA_COPY_XR_EYE_SHIFT;
+        rPass.arg1 = serial;
+    }
+
+    void copyFrameWide(const void* pKey) {
+        const u32 texture = RenderTexture::idOf(pKey);
+        NebulaFramePass& rPass = addPass(NEBULA_PASS_COPY_FRAME);
+        rPass.target = texture;
+        rPass.arg0 = NEBULA_COPY_WIDE;
+    }
+
+    // The layer's ends are marks on passes (NebulaFramePass.reserved), so that they hold through the chunks' join.
+    static void layerMark(u8 mark) {
+        NebulaFramePass& rPass = addPass(NEBULA_PASS_DRAW);
+        rPass.first_item = store()->mItems.mCount;
+        rPass.reserved = mark;
+    }
+
+    void layerBegin() {
+        layerMark(cLayerBegin);
+    }
+
+    void layerEnd() {
+        layerMark(cLayerEnd);
+    }
+
+    void layerAgain() {
+        layerMark(cLayerAgain);
+    }
+
     void copyDepth(const void* pKey) {
         const u32 texture = RenderTexture::idOf(pKey);
         NebulaFramePass& rPass = addPass(NEBULA_PASS_COPY_DEPTH);
@@ -3002,6 +3117,26 @@ namespace Frame {
         setObject(0, 0);
     }
 
+    void splitViews() {
+        store()->mList.flags |= NEBULA_FRAME_SPLIT_VIEWS;
+    }
+
+    void window(f32 left, f32 top, f32 width, f32 height) {
+        Recorder& R = rec();
+        R.mWindow[0] = left;
+        R.mWindow[1] = top;
+        R.mWindow[2] = width;
+        R.mWindow[3] = height;
+        R.mWindowed = true;
+        R.mViewListed = false;
+    }
+
+    void windowEnd() {
+        Recorder& R = rec();
+        R.mWindowed = false;
+        R.mViewListed = false;
+    }
+
     void mirror(bool begin) {
         Recorder& R = rec();
         R.mMainLayer = begin ? NEBULA_LAYER_MIRROR : NEBULA_LAYER_SCENE;
@@ -3136,14 +3271,19 @@ namespace Frame {
         __builtin_memcpy(&rPass.arg1, &ring, sizeof(rPass.arg1));
     }
 
-    void post(u32 program, const f32 (*pRows)[4]) {
+    void post(u32 program, const f32 (*pRows)[4], const u32* pTextures) {
         Grown< InstanceRow >& rRows = store()->mInstanceRows;
         const u32 first = rRows.mCount;
-        memcpy(rRows.addRun(4), pRows, 4 * sizeof(InstanceRow));
+        const u32 count = pTextures != nullptr ? 5u : 4u;
+        InstanceRow* const pTo = rRows.addRun(count);
+        memcpy(pTo, pRows, 4 * sizeof(InstanceRow));
+        if (pTextures != nullptr) {
+            memcpy(pTo + 4, pTextures, sizeof(InstanceRow));  // the pass's four pictures' texture ids (draw.post 1.1)
+        }
         NebulaFramePass& rPass = addPass(NEBULA_PASS_POST);
         rPass.arg0 = program;
         rPass.first_item = first;
-        rPass.item_count = 4;
+        rPass.item_count = count;
     }
 
     void native(u32 point, void (*fn)(void*, const NebulaFrame*), void* pUser) {

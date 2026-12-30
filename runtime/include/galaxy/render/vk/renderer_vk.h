@@ -41,6 +41,7 @@
 #include "galaxy/render/vk/compose_rows_vk.h"
 #include "galaxy/render/vk/scene_camera_vk.h"
 #include "galaxy/render/vk/game_bloom_vk.h"
+#include "galaxy/render/vk/gpu_fault_watch.h"
 #include "galaxy/render/vk/post_process_vk.h"
 #include "galaxy/render/vk/shader_compile_vk.h"
 #include "galaxy/render/vk/utility_spirv.h"
@@ -250,7 +251,7 @@ public:
     // draw.post (mod_post.h, mod_post_vk.cpp): `program` full screen over `picture` (the frame so far, from
     // take_frame_picture) into the scene target, in a pass of its own; `depth_known` the walker could give the depth terms.
     void record_mod_post(const ModPostProgram& program, ModPostConstants constants, const gpu::TextureRef& picture,
-                         bool depth_known);
+                         bool depth_known, const TextureHandle* images, const TextureStore& store);
     // draw.native (luma_draw_native.h): `call` with the device and the command buffer between passes, the scene target
     // (with its depth at a scene point); the projection's y row turned for Vulkan's clip space.
     void record_native_call(const NebulaCall& call, LumaDrawNativeFrame& frame, bool scene_point);
@@ -397,6 +398,8 @@ public:
     [[nodiscard]] bool draw_depth_pass(std::uint64_t key, TextureStore& textures) {
         return publish_scene_depth_copy(key, textures);
     }
+    // svc.xr: picture `key` into the headset's eye `eye`, drawn from located frame `serial` (galaxy/render/xr_bridge.h).
+    void xr_eye(std::uint64_t key, std::uint32_t eye, std::uint32_t serial);
     [[nodiscard]] bool draw_frame_pass(const FramePassRequest& params, TextureStore& textures,
                                        vk::Texture* source = nullptr);
     // A frame copy made before the list writes the frame: the frame is still the picture shown last (`shown`), as a
@@ -428,6 +431,10 @@ public:
     void begin_layer_2d();
     void end_layer_2d();
     [[nodiscard]] bool output_scene_active() const noexcept { return output_scene_active_; }
+    // This frame is composed for a screenshot: its size is not the screen's (RendererD3D12).
+    [[nodiscard]] bool screenshot_frame() const noexcept { return !shot_output_.empty(); }
+    // The picture this frame makes is one a screenshot waits for, whatever its size.
+    [[nodiscard]] bool screenshot_due() const noexcept { return shot_due_; }
     // Temporal upscaling (RendererD3D12's).
     [[nodiscard]] bool scene_temporal_begin(float& jitter_x, float& jitter_y);
     [[nodiscard]] bool begin_motion_scene();
@@ -525,7 +532,10 @@ public:
     [[nodiscard]] bool present_held_to_moment() const;
     // The present `back` presents back from the newest queued (1: the newest), 0 when none; three back at most.
     [[nodiscard]] std::uint64_t present_id_back(unsigned back) const noexcept;
-    void judge_presents_in_flight(std::int64_t wait_start, std::int64_t wait_end, std::int64_t held);
+    void judge_presents_in_flight(std::int64_t wait_start, std::int64_t wait_end, std::int64_t held, unsigned back);
+    // The rate the presents are paced to, the pictures in flight and why, in the log: once for a swap chain and again when
+    // one of them changes.
+    void log_present_pace(bool waits);
     // True once when the presentation times lower the depth by one picture fewer: the next slot is skipped
     // (PresentSlots::take_skip).
     [[nodiscard]] bool take_present_skip() noexcept { return present_timing_.slots.take_skip(); }
@@ -850,7 +860,12 @@ private:
     bool swapchain_fsr_ = false;
     bool fg_hudless_ready_ = false;
     galaxy::ContentViewport fsr_rect_{};
+    // AMD's swap chain was refused (create_swapchain): the ordinary one runs until the setting is chosen again.
+    bool fsr_swapchain_refused_ = false;
     [[nodiscard]] bool fsr_generation_wanted() const;
+    // The device idle. AMD's swap chain is made quiet first: its threads submit to queues of the device, and Vulkan allows no
+    // submission beside vkDeviceWaitIdle.
+    void drain_device() noexcept;
     // FSR 3's frame generation context for this frame's sizes, made at the frame's start (P-050).
     void prepare_frame_generation();
     // The sizes (render, display) a context was last refused for: not tried again until they change or the swap chain is
@@ -871,6 +886,11 @@ private:
     [[nodiscard]] bool wants_ten_bit() const;
     void read_display_hdr();
     void apply_hdr_metadata(const PostOutput& levels);
+    void blit_picture(VkCommandBuffer commands, VkPipeline pipeline, const vk::Texture& picture, const VkRect2D& area,
+                      VkSurfaceTransformFlagBitsKHR transform);
+    // The player's screenshot of `picture`, shown in `content` of the window (render/screenshot.h).
+    void record_screenshot(VkCommandBuffer commands, const vk::Texture& picture, const galaxy::ContentViewport& content,
+                           const vk::PostProcessorVk::SetAllocator& allocate);
     // A capture while the swap chain is HDR10 is the SDR picture, drawn again into hdr_capture_ and copied out.
     [[nodiscard]] bool capture_sdr_picture(VkCommandBuffer commands, const vk::Texture& picture, const galaxy::ContentViewport& content,
                                            const vk::PostProcessorVk::SetAllocator& allocate);
@@ -1060,6 +1080,13 @@ private:
     std::uint64_t turn_source_frame_ = ~std::uint64_t{0};
     // The output scene target (begin_output_scene) and its size; they trade places with *live_ and scene_target_scale_ while it is active.
     SceneSet alt_scene_;
+    SceneSet shot_scene_;
+    FrameMap shot_scene_map_{};
+    FrameMap shot_scene_extent_{};
+    bool shot_scene_storage_ = false;
+    bool shot_due_ = false;
+    FrameMap shot_output_{};   // this frame's screenshot size; empty: none
+    bool shot_set_in_ = false;  // shot_scene_ stands in alt_scene_'s place
     FrameMap alt_scene_map_{};
     FrameMap alt_scene_extent_{};  // its allocated size (alt_scene_map_: the part drawn), traded with *live_extent_
     // The open target pass's set (begin_target_pass) while the scene target holds it, and each key's set between passes
@@ -1182,6 +1209,10 @@ private:
     // The upscaler's own picture (upscaled_), where the internal resolution is not the output's.
     [[nodiscard]] bool ensure_upscaled(const FrameMap& map, bool storage);
     [[nodiscard]] bool ensure_output_set(const FrameMap& output, bool storage);
+    // A screenshot's frame (screenshot.h), composed as for a window of the internal size in an output set of its own,
+    // which goes when the frame has been shown (RendererD3D12::begin_screenshot_frame).
+    void begin_screenshot_frame();
+    void use_shot_set(bool use);
     std::unique_ptr<vk::TemporalUpscaler> temporal_;
     std::future<std::unique_ptr<vk::TemporalUpscaler>> temporal_pending_;
     UpscalerReport upscaler_report_{UpscalerApi::Vulkan};
@@ -1270,6 +1301,8 @@ private:
     unsigned msaa_max_samples_ = 1u;  // create_layouts: the most the scene target's formats render and sample
     VkPipeline depth_resolve_pipeline_ = VK_NULL_HANDLE;
     VkPipeline blit_pipeline_ = VK_NULL_HANDLE;
+    VkPipeline screenshot_blit_pipeline_ = VK_NULL_HANDLE;  // the same into rgba8_pass_: made by the first screenshot with post_process = 0
+    gpu::TextureRef xr_image_;  // svc.xr: the eye's picture in RGBA8 on its way to the runtime's image
     // The platform overlay over the picture (render/touch_overlay.h, G10.12): its pipeline (PresentVs, OverlayPs, blended), the
     // texture its pieces are packed into (touch_overlay::pack), the publication last taken and its sheet, and a staging buffer
     // per frame slot.
@@ -1359,7 +1392,7 @@ private:
     // The display's rate is read again twice a second on the clock, whatever the present rate (an unlimited one presents
     // thousands a second).
     galaxy::ClockInterval display_refresh_{500, true};
-    std::int64_t measured_present_window_qpc_ = 0;
+    PresentRate present_rate_;
     std::int64_t swap_present_qpc_ = 0;   // every present's (last_present_qpc)
     // VK_KHR_present_id / present_wait: the id of each present on a FIFO swap chain (rising for the renderer's life), and the
     // last one and the one before it that went in on this swap chain (0: none, nothing to wait for); present_swapchain_image
@@ -1376,6 +1409,14 @@ private:
     std::uint64_t present_id_two_before_ = 0;
     std::int64_t last_present_call_qpc_ = 0;
     galaxy::render::PresentsInFlight presents_in_flight_;
+    struct PresentPace {
+        double rate = 0.0;
+        unsigned depth = 0u;
+        bool probe = false;
+        bool waits = false;
+        bool operator==(const PresentPace&) const = default;
+    };
+    PresentPace logged_pace_;  // log_present_pace's last line
     unsigned present_wait_timeouts_ = 0u;
     // A present wait on a present of this swap chain, 100 ms at most (`timeout_ns` less): present wait 2's form or 1's.
     VkResult wait_for_present(std::uint64_t id, std::uint64_t timeout_ns);
@@ -1383,7 +1424,6 @@ private:
     // present shown at once out of its turn (FIFO relaxed), whose time is off the vblanks.
     std::int64_t present_stamp_qpc_ = 0;
     std::uint64_t relaxed_present_id_ = 0;
-    std::uint64_t measured_present_count_ = 0;
 
     // Persistent tables and dropped target slots' colour inputs come back to these once the frame slot that retired them
     // passes its fence (retire_ring_).
@@ -1503,6 +1543,18 @@ private:
     } stats_;
     VkQueryPool timestamps_ = VK_NULL_HANDLE;
     std::array<bool, kFramesInFlight> timestamp_pending_{};
+    // The silent GPU fault's watch (gpu_fault_watch.h) and what its line tells of the failing frame.
+    struct FrameShape {
+        std::uint64_t frame = 0u;
+        std::uint32_t passes = 0u, held = 0u, parallel = 0u;
+    };
+    static constexpr std::size_t kPipelineHistory = 64u;
+    vk::GpuFaultWatch fault_watch_;
+    FrameShape frame_shape_;  // the frame being recorded
+    std::array<FrameShape, kFramesInFlight> frame_shapes_{};
+    std::array<std::uint64_t, kPipelineHistory> pipeline_history_{};  // pipelines made so far, at each frame's read
+    std::uint64_t timestamp_reads_ = 0u;
+    void report_gpu_fault(VkResult result, const std::uint64_t (&ticks)[2]);
     double timestamp_period_ns_ = 0.0;
     // --diagnostics present-records (G10.11): what each frame slot's last frame waited on, for its G line (renderer_vk.cpp
     // write_frame_record): the runtime's clock before the submission, the wall time in image acquire and in the wait for

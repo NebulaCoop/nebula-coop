@@ -1,6 +1,7 @@
 #include "galaxy/coop_saves.h"
 
 #include "galaxy/atomic_file.h"
+#include "galaxy/path_text.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -69,7 +70,7 @@ std::vector<SaveInfo> SaveStore::list() const {
     std::vector<SaveInfo> saves;
     std::error_code error;
     for (fs::directory_iterator it(root_, error), end; !error && it != end; it.increment(error)) {
-        const std::string id = it->path().filename().string();
+        const std::string id = galaxy::path_text(it->path().filename());
         if (!valid_id(id) || !it->is_directory(error)) continue;
         if (std::optional<SaveInfo> info = read_info(it->path(), id)) saves.push_back(std::move(*info));
     }
@@ -102,7 +103,7 @@ std::string SaveStore::create(std::string_view name, unsigned file) {
     // The next number no folder has: an erased save's isn't given again while a later one remains.
     unsigned long next = 1u;
     for (fs::directory_iterator it(root_, error), end; !error && it != end; it.increment(error)) {
-        const std::string id = it->path().filename().string();
+        const std::string id = galaxy::path_text(it->path().filename());
         if (valid_id(id)) next = std::max(next, std::strtoul(id.c_str() + 4, nullptr, 10) + 1u);
     }
     SaveInfo info;

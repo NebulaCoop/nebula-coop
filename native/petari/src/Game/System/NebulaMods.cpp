@@ -1,3 +1,4 @@
+#include "Game/System/LumaGameMore.hpp"
 #include "Game/System/NebulaMods.hpp"
 #include "Game/Player/NebulaCharacters.hpp"
 #include "Game/Player/NebulaCharacter.hpp"
@@ -7,6 +8,7 @@
 #include "Game/System/NebulaAchievements.hpp"
 #include "Game/System/LumaCore.hpp"
 #include "Game/System/NebulaModCalls.hpp"
+#include "Game/System/LumaPlayer.hpp"
 #include "nebula_text_tags.h"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/System/LumaEvents.hpp"
@@ -88,8 +90,9 @@ namespace NebulaMods {
 }  // namespace NebulaMods
 
 namespace {
-    // A list grows in its owner's arena; a static one (outside every arena, it lasts the run) in the root arena,
-    // whichever arena a plugin's call finds current.
+    // A list grows in its owner's arena; a static one (outside every arena, it lasts the run) in the kept arena,
+    // whichever arena a plugin's call finds current: no save state puts that one back (NebulaArena::kept), so a plugin
+    // that subscribes during a stage keeps its list whole through a restore.
     template < typename T >
     class List {
     public:
@@ -97,7 +100,7 @@ namespace {
             if (mCount == mCapacity) {
                 const int capacity = mCapacity == 0 ? 8 : mCapacity * 2;
                 NebulaArena* const pArena = NebulaArena::findFromRoot(this);
-                T* pItems = new (pArena != nullptr ? pArena : NebulaArena::root(), 0) T[capacity];
+                T* pItems = new (pArena != nullptr ? pArena : NebulaArena::kept(), 0) T[capacity];
                 for (int i = 0; i < mCount; i++) {
                     pItems[i] = mItems[i];
                 }
@@ -172,7 +175,7 @@ namespace {
     List< NebulaPowerUpClass > sPowerUps;
 
     // A mod's text kept: for the run (the root arena: tables, and names the next scene reads), or with pArena.
-    const char* copyText(const char* pText, NebulaArena* pArena = NebulaArena::root()) {
+    const char* copyText(const char* pText, NebulaArena* pArena = NebulaArena::kept()) {
         if (pText == nullptr) {
             return nullptr;
         }
@@ -334,16 +337,21 @@ namespace {
         s32 mWhere;
         const char* mObject;
         const char* mBecomes;
+        const LumaMod* mOwner;  // null: a mod of the old API
     };
     List< ObjectChange > sObjectChanges;
 
-    int32_t apiSetObjectChange(int32_t where, const char* pObject, const char* pBecomes) {
+    int32_t addObjectChange(int32_t where, const char* pObject, const char* pBecomes, const LumaMod* pOwner) {
         if (where < 0 || where >= NEBULA_OBJECTS_IN_COUNT || pObject == nullptr || pObject[0] == '\0') {
             return -1;
         }
-        const ObjectChange change = {where, copyText(pObject), pBecomes != nullptr ? copyText(pBecomes) : nullptr};
+        const ObjectChange change = {where, copyText(pObject), pBecomes != nullptr ? copyText(pBecomes) : nullptr, pOwner};
         sObjectChanges.add(change);
         return 0;
+    }
+
+    int32_t apiSetObjectChange(int32_t where, const char* pObject, const char* pBecomes) {
+        return addObjectChange(where, pObject, pBecomes, nullptr);
     }
 
     struct CometLimit {
@@ -366,7 +374,7 @@ namespace {
         if (dome < 1 || ppGalaxies == nullptr || pCoins == nullptr || count <= 0) {
             return -1;
         }
-        GalaxyCometTimePaper* pPaper = new (NebulaArena::root(), 0) GalaxyCometTimePaper[static_cast< size_t >(count) + 1];
+        GalaxyCometTimePaper* pPaper = new (NebulaArena::kept(), 0) GalaxyCometTimePaper[static_cast< size_t >(count) + 1];
         for (s32 i = 0; i < count; i++) {
             pPaper[i].mGalaxyName = copyText(ppGalaxies[i]);
             pPaper[i].mCategory = pCoins[i];
@@ -390,7 +398,7 @@ namespace {
 
     // UTF-8 with the game's message tags written in brackets (nebula_text_tags.h) built in runs, kept for the run (the
     // message API serves them, MessageHolder).
-    const TextRunBuffer* wordsOf(const char* pUtf8, NebulaArena* pArena = NebulaArena::root()) {
+    const TextRunBuffer* wordsOf(const char* pUtf8, NebulaArena* pArena = NebulaArena::kept()) {
         TextRunBuffer* const pRuns = new (pArena, 0) TextRunBuffer();
         TextRunSink sink = {pRuns};
         nebula_text::parse(pUtf8, sink);
@@ -401,7 +409,7 @@ namespace {
         if (pId == nullptr || pUtf8 == nullptr) {
             return -1;
         }
-        ModText text = {copyText(pId), wordsOf(pUtf8, NebulaArena::root()), nullptr};
+        ModText text = {copyText(pId), wordsOf(pUtf8, NebulaArena::kept()), nullptr};
         sTexts.add(text);
         return 0;
     }
@@ -762,27 +770,39 @@ namespace NebulaMods {
             const bool swing = player && MR::isPlayerSwingAction();
             const bool ground = player && MR::isOnGroundPlayer();
             const bool rising = player && MR::isPlayerJumpRising();
+            void* const pPlayer = player ? MarioAccess::getPlayerActor() : nullptr;
             if (swing && !sSwingBefore) {
-                fire(NEBULA_MOD_EVENT_PLAYER_SPIN);
+                fire(NEBULA_MOD_EVENT_PLAYER_SPIN, 0, pPlayer);
             }
             if (rising && !sRisingBefore) {
-                fire(NEBULA_MOD_EVENT_PLAYER_JUMP);
+                fire(NEBULA_MOD_EVENT_PLAYER_JUMP, 0, pPlayer);
             }
             if (ground && !sGroundBefore) {
-                fire(NEBULA_MOD_EVENT_PLAYER_LAND);
+                fire(NEBULA_MOD_EVENT_PLAYER_LAND, 0, pPlayer);
             }
             sSwingBefore = swing;
             sGroundBefore = ground;
             sRisingBefore = rising;
         }
         fire(NEBULA_MOD_EVENT_STAGE_FRAME);
+        luma::player::stageFrame();
     }
 
-    const char* objectBecomes(s32 where, const char* pName) {
+    const char* objectBecomes(s32 where, const char* pName, const LumaMod** ppOwner) {
+        if (ppOwner != nullptr) {
+            *ppOwner = nullptr;
+        }
+        // A change made during play (svc.game 1.2) covers one made at the start.
+        if (const char* pBecomes = nullptr; luma::game::runtimeObjectChange(where, pName, &pBecomes, ppOwner)) {
+            return pBecomes;
+        }
         // The last said is the mod highest on the list's.
         for (int i = sObjectChanges.mCount - 1; i >= 0; i--) {
             const ObjectChange& rChange = sObjectChanges.mItems[i];
             if (rChange.mWhere == where && MR::isEqualStringCase(rChange.mObject, pName)) {
+                if (ppOwner != nullptr) {
+                    *ppOwner = rChange.mOwner;
+                }
                 return rChange.mBecomes;
             }
         }
@@ -809,8 +829,8 @@ namespace NebulaMods {
         return apiSetEventFlag(pName, kind, a, b, pFirst, pSecond);
     }
 
-    int32_t setObjectChange(int32_t where, const char* pObject, const char* pBecomes) {
-        return apiSetObjectChange(where, pObject, pBecomes);
+    int32_t setObjectChange(int32_t where, const char* pObject, const char* pBecomes, const LumaMod* pOwner) {
+        return addObjectChange(where, pObject, pBecomes, pOwner);
     }
 
     u32 cometTimeLimit(const char* pGalaxy, s32 mission) {

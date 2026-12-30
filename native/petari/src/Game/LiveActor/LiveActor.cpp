@@ -1,5 +1,6 @@
 #include "Game/LiveActor/LiveActor.hpp"
 #include "Game/System/NebulaCoopWorld.hpp"
+#include "Game/LiveActor/ClippingJudge.hpp"
 #include "Game/System/NebulaMods.hpp"
 #include "Game/Util/MotionSignal.hpp"
 #include "Game/AudioLib/AudAnmSoundObject.hpp"
@@ -24,6 +25,8 @@
 #include "Game/Util/LiveActorUtil.hpp"
 #include "Game/System/NebulaArena.hpp"
 #include "Game/System/ResourceHolder.hpp"
+#include "Game/System/ResourceHolderManager.hpp"
+#include "Game/Util/SingletonHolder.hpp"
 #include "Game/Util/FileUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/ModelUtil.hpp"
@@ -219,7 +222,7 @@ void LiveActor::calcViewAndEntry() {
         return;
     }
 
-    setModelFar(MR::isDrawnFar(this));
+    setModelFar(!ClippingJudge::isConsoleDistance() && MR::isDrawnFar(this));
     mModelManager->calcView();
 }
 
@@ -229,6 +232,14 @@ void LiveActor::setModelFar(bool shownFar, bool again) {
         return;
     }
     constexpr u8 kWhole = static_cast< u8 >(NEBULA_ITEM_FAR_NEAR_STEPS);
+    if (ClippingJudge::isConsoleDistance()) {
+        // Nothing is far: a model that was is whole at once, never left fading in under a flag the walk leaves out.
+        pModel->onFlag(ModelFlag_FarKnown);
+        pModel->mFarNearBefore = kWhole;
+        pModel->mFarNear = kWhole;
+        pModel->offFlag(ModelFlag_Far);
+        return;
+    }
     if (!pModel->checkFlag(ModelFlag_FarKnown)) {
         // First seen: from drawn whole (it may have been drawn before this call), one step toward far if far.
         pModel->onFlag(ModelFlag_FarKnown);
@@ -341,8 +352,10 @@ LiveActor::ClipScope LiveActor::sClipScope = LiveActor::ClipScope_All;
 u64 LiveActor::sDeathCount = 0;
 #endif
 
+// An actor clipped with its host (a flower of its group, a body part) has the host's scope: it stays drawn when the host does.
 void LiveActor::startClipped() {
     mFlag.mIsClipped = true;
+    mFlag.mIsDrawnClipped = sClipScope == ClipScope_Run;
 
     if (sClipScope != ClipScope_Seen) {
         if (getSensorKeeper() != nullptr) {
@@ -368,8 +381,9 @@ void LiveActor::startClipped() {
 }
 
 void LiveActor::endClipped() {
-    if (sClipScope == ClipScope_All) {
-        mFlag.mIsDrawnClipped = false;
+    mFlag.mIsDrawnClipped = sClipScope == ClipScope_Seen;
+    if (mFlag.mIsDrawnClipped && mFlag.mIsInvalidClipping) {
+        prepareDrawClipped();
     }
 
     if (sClipScope != ClipScope_Seen) {
@@ -420,6 +434,13 @@ void LiveActor::initModelManagerWithAnm(const char* pModelName, const char* pAni
     pModelName = NebulaMods::modelFor(mName, pModelName);
     if (pAnimName != nullptr) {
         pAnimName = NebulaMods::modelFor(mName, pAnimName);
+    }
+    // A mod can place an object by a name or a number that has no model ("AstroDome" as dome -1): the placeholder stands there.
+    ResourceHolderManager* const pModels = SingletonHolder< ResourceHolderManager >::get();
+    if (!pModels->isModel(pModelName) && pModels->isModel("NebulaPlaceholder")) {
+        nebula_log("actor: there is no model %s for %s; the placeholder is drawn\n", pModelName, mName);
+        pModelName = "NebulaPlaceholder";
+        pAnimName = nullptr;
     }
     mModelManager->init(pModelName, pAnimName, deferMaterials);
 

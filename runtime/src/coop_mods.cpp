@@ -1,6 +1,7 @@
 #include "galaxy/coop_mods.h"
 
 #include "galaxy/atomic_file.h"
+#include "galaxy/path_text.h"
 
 #include <algorithm>
 #include <bit>
@@ -40,8 +41,7 @@ std::uint64_t round(std::uint64_t acc, std::uint64_t lane) {
 }
 
 std::string utf8_of(const fs::path& path) {
-    const std::u8string u = path.generic_u8string();
-    return std::string(u.begin(), u.end());
+    return galaxy::generic_path_text(path);
 }
 
 fs::path path_of(std::string_view utf8) {
@@ -363,7 +363,7 @@ std::optional<fs::path> ModCache::finish(const SharedMod& mod) const {
         return std::nullopt;
     }
     fs::remove_all(to, error);
-    fs::rename(from, to, error);
+    galaxy::io::move_path(from, to, error);
     if (error) {
         fs::remove_all(from, error);
         return std::nullopt;

@@ -3,14 +3,24 @@
 # libraries they link are cmake/runtime_libs.cmake's; the archive libraries and BoringSSL come from the including build.
 #
 # galaxy_test(name SOURCES ... [LIBS ...] [ARGS ...]): an executable from SOURCES linked with LIBS, registered with
-# ctest (run with ARGS). The tests compile warning-free with every warning the compiler gives an error.
+# ctest (run with ARGS). The tests compile warning-free with every warning the compiler gives an error. Each has a data
+# folder of its own (galaxy_test_own_folder): none can write over the settings and saves of whoever runs it.
 include_guard(GLOBAL)
 include("${CMAKE_CURRENT_LIST_DIR}/runtime_libs.cmake")
 
 enable_testing()
+# test_own_folder.cpp compiled once, its object linked into every test: in a static library a test that names nothing of it
+# would go without its initialiser.
+add_library(galaxy_test_own_folder OBJECT "${galaxy_root}/runtime/src/test_own_folder.cpp")
+target_include_directories(galaxy_test_own_folder PRIVATE "${galaxy_root}/runtime/include")
+target_compile_features(galaxy_test_own_folder PRIVATE cxx_std_20)
+target_link_libraries(galaxy_test_own_folder PRIVATE galaxy_runtime_abi)
+if(MSVC)
+    target_compile_options(galaxy_test_own_folder PRIVATE /W4 ${NEBULA_WARNINGS_AS_ERRORS} /permissive- /EHsc)
+endif()
 function(galaxy_test name)
     cmake_parse_arguments(arg "" "" "SOURCES;LIBS;ARGS" ${ARGN})
-    add_executable(${name} ${arg_SOURCES})
+    add_executable(${name} $<TARGET_OBJECTS:galaxy_test_own_folder> ${arg_SOURCES})
     target_include_directories(${name} PRIVATE "${galaxy_root}/runtime/include")
     target_compile_features(${name} PRIVATE cxx_std_20)
     target_link_libraries(${name} PRIVATE galaxy_runtime_abi ${arg_LIBS})
@@ -21,14 +31,30 @@ function(galaxy_test name)
         find_package(Threads REQUIRED)
         target_link_libraries(${name} PRIVATE Threads::Threads)
     endif()
-    add_test(NAME ${name} COMMAND ${name} ${arg_ARGS})
+    add_test(NAME ${name} COMMAND ${name} ${arg_ARGS} ${${name}_ARGS})
 endfunction()
+
+# The settings' walk from rows to files waits for the disk after every change: five minutes in one process on GitHub's
+# runners. Its two walks are parts of their own, which tools/ci_unit_parts.py runs side by side; the test of the program's
+# own name (CMakeLists.txt) runs the rest, and the last one refuses a list of parts that is not the whole.
+if(TARGET galaxy_render)
+    set(galaxy_settings_transaction_tests_ARGS rest)
+    set(settings_parts rest)
+    foreach(walk values pairs)
+        foreach(part RANGE 1 4)
+            add_test(NAME galaxy_settings_transaction_${walk}_${part}_tests COMMAND galaxy_settings_transaction_tests ${walk} ${part} 4)
+            list(APPEND settings_parts ${walk} ${part} 4)
+        endforeach()
+    endforeach()
+    add_test(NAME galaxy_settings_transaction_parts_tests COMMAND galaxy_settings_transaction_tests parts ${settings_parts})
+endif()
 
 set(rt "${galaxy_rt}")
 set(render_src "${galaxy_rt}/render")
 
 # The unit tests' wait for another thread (galaxy/test_wait.h): the event itself, a deadline that only reports (N-1073).
 galaxy_test(galaxy_test_wait_tests SOURCES ${rt}/test_wait_tests.cpp)
+galaxy_test(galaxy_test_own_folder_tests SOURCES ${rt}/test_own_folder_tests.cpp)
 if(NOT WIN32 AND NOT ANDROID)
     # The fatal signal's report (platform/sdl/crash_log.cpp): signal-safe, and written for a stack overflow (P-017, P-280).
     galaxy_test(galaxy_crash_log_tests SOURCES "${galaxy_root}/platform/sdl/crash_log_tests.cpp"
@@ -123,6 +149,10 @@ galaxy_test(galaxy_coop_teleport_tests SOURCES ${rt}/coop_teleport_tests.cpp LIB
 galaxy_test(galaxy_coop_world_tests SOURCES ${rt}/coop_world_tests.cpp LIBS galaxy_net)
 # The benchmark's players step (a room of simulated players on this machine) and its connection check.
 galaxy_test(galaxy_benchmark_coop_tests SOURCES ${rt}/benchmark_coop_tests.cpp LIBS galaxy_net)
+# A mod's session save (save.session): where the game's save requests go.
+galaxy_test(galaxy_launch_payload_tests SOURCES ${rt}/launch_payload_tests.cpp)
+galaxy_test(galaxy_session_saves_tests SOURCES ${rt}/session_saves_tests.cpp)
+target_include_directories(galaxy_session_saves_tests PRIVATE "${galaxy_root}/native/include")
 galaxy_test(galaxy_achievements_tests SOURCES ${rt}/achievements_tests.cpp LIBS galaxy_runtime_settings)
 galaxy_test(galaxy_achievement_hook_tests SOURCES ${rt}/achievement_hook_tests.cpp LIBS galaxy_runtime_settings)
 galaxy_test(galaxy_live_pause_tests SOURCES ${rt}/live_pause_tests.cpp LIBS galaxy_runtime_settings)
@@ -166,6 +196,9 @@ if(WIN32)
     galaxy_test(galaxy_controller_hid_tests SOURCES ${rt}/controller_hid_tests.cpp ${rt}/controller_hid.cpp ${rt}/switch2_ble_win.cpp
         ${rt}/input/rumble_route.cpp ${rt}/audio_device_wasapi.cpp
         LIBS galaxy_runtime_settings galaxy_native_input galaxy_audio_mixer cfgmgr32 hid ole32 setupapi windowsapp winusb Xinput9_1_0)
+    # It measures the reader's thread and the sound's in milliseconds, so it has the machine to itself: beside 15 other tests it once
+    # failed on a full PC (12-28).
+    set_tests_properties(galaxy_controller_hid_tests PROPERTIES RUN_SERIAL TRUE)
 else()
     galaxy_test(galaxy_controller_hid_tests SOURCES ${rt}/controller_hid_tests.cpp LIBS galaxy_native_input)
 endif()
@@ -202,6 +235,8 @@ galaxy_test(galaxy_dev_session_tests SOURCES ${rt}/dev_session_tests.cpp ${rt}/d
 galaxy_test(galaxy_luma_net_reach_tests SOURCES ${rt}/luma_net_reach_tests.cpp ${rt}/luma_net_reach.cpp)
 # A swap chain's size where the surface sets none (Wayland): follows the window (galaxy/render/vk/swapchain_extent.h).
 galaxy_test(galaxy_vk_swapchain_extent_tests SOURCES ${rt}/render/vk/swapchain_extent_tests.cpp)
+# The known-crashing implicit Vulkan layers turned off in this process alone (galaxy/render/vk/vk_layers.h).
+galaxy_test(galaxy_vk_layers_tests SOURCES ${rt}/render/vk/vk_layers_tests.cpp ${rt}/render/vk/vk_layers.cpp ${rt}/strict_json.cpp)
 # The devices the system took away: an unplugged camera SDL still lists while open ends with LUMA_E_IO (galaxy/capture_removals.h).
 galaxy_test(galaxy_capture_removals_tests SOURCES ${rt}/capture_removals_tests.cpp)
 # Where crash dumps and reports go: the data folder for a player's program, the Linux SDL host's too (galaxy/crash_folder.h).
@@ -213,6 +248,13 @@ galaxy_test(galaxy_capture_handover_tests SOURCES ${rt}/capture_handover_tests.c
 galaxy_test(galaxy_vk_present_refresh_tests SOURCES ${rt}/render/vk/present_refresh_tests.cpp)
 # The pictures in flight on a FIFO swap chain held by present wait: more, up to three, while a wait costs a refresh.
 galaxy_test(galaxy_present_in_flight_tests SOURCES ${rt}/render/present_in_flight_tests.cpp)
+# The rate the pictures are paced to, from the display mode's and its timed vblanks, and the clock that times them: 75 Hz of
+# vblanks on a 165 Hz monitor are never the monitor's (galaxy/render/display_rate.h, header only).
+galaxy_test(galaxy_display_rate_tests SOURCES ${render_src}/display_rate_tests.cpp)
+# Whole launches on simulated monitors, fixed and variable, by every renderer's rules: they end at the monitor's rate or the
+# player's limit whatever the start ran at (the guard against a pacing loop that feeds on the game's own output).
+galaxy_test(galaxy_present_pacing_tests SOURCES ${render_src}/present_pacing_tests.cpp ${render_src}/frame_schedule.cpp
+            ${render_src}/present_slots.cpp ${rt}/frame_phase.cpp)
 # The desktop SDL host's displays and the window's choice and placement (galaxy/render/desktop_display.h).
 galaxy_test(galaxy_desktop_display_tests SOURCES ${render_src}/desktop_display_tests.cpp)
 # Mod support in a build, and the settings pages it takes away (galaxy/mod_support.h).
@@ -230,6 +272,19 @@ galaxy_test(galaxy_unicode_paths_tests SOURCES ${rt}/unicode_paths_tests.cpp ${r
     LIBS galaxy_atomic_file nebula_archive)
 # Console mods the tests read as files (runtime/tests).
 target_compile_definitions(galaxy_mods_tests PRIVATE MODS_FIXTURES_DIR="${galaxy_root}/runtime/tests")
+# svc.xr's host side against the tests' stand-in OpenXR runtime (render/xr/xr_bridge_tests.cpp).
+if(WIN32 AND TARGET nebula_vulkan_headers)
+    add_library(galaxy_xr_test_runtime MODULE "${galaxy_root}/tools/test_driver/extension/xr_fake_runtime.cpp")
+    target_compile_features(galaxy_xr_test_runtime PRIVATE cxx_std_20)
+    target_include_directories(galaxy_xr_test_runtime SYSTEM PRIVATE "${galaxy_root}/third_party/openxr/include")
+    target_link_libraries(galaxy_xr_test_runtime PRIVATE nebula_vulkan_headers dxgi)
+    galaxy_test(galaxy_xr_bridge_tests SOURCES ${render_src}/xr/xr_bridge_tests.cpp ${render_src}/xr/xr_bridge.cpp
+        ${rt}/strict_json.cpp LIBS nebula_vulkan_headers d3d11 d3d12 dxgi advapi32)
+    target_include_directories(galaxy_xr_bridge_tests SYSTEM PRIVATE "${galaxy_root}/third_party/openxr/include")
+    target_include_directories(galaxy_xr_bridge_tests PRIVATE "${galaxy_root}/native/include")
+    target_compile_definitions(galaxy_xr_bridge_tests PRIVATE "XR_TEST_RUNTIME_DLL=L\"$<TARGET_FILE:galaxy_xr_test_runtime>\"")
+    add_dependencies(galaxy_xr_bridge_tests galaxy_xr_test_runtime)
+endif()
 # draw.post's registry (mod_post.cpp) without a device.
 galaxy_test(galaxy_mod_post_tests SOURCES ${render_src}/mod_post_tests.cpp ${render_src}/mod_post.cpp)
 
@@ -267,7 +322,7 @@ if(APPLE)
     target_link_libraries(galaxy_connectivity_tests PRIVATE "-framework Network")
 endif()
 galaxy_test(galaxy_diag_report_tests SOURCES ${rt}/diag_report_tests.cpp ${rt}/diag_report.cpp ${rt}/diag_seal.cpp ${rt}/strict_json.cpp
-    ${render_src}/gpu_pass_times.cpp LIBS nebula_archive nebula_bssl_crypto)
+    ${render_src}/gpu_pass_times.cpp LIBS galaxy_atomic_file nebula_archive nebula_bssl_crypto)
 target_compile_definitions(galaxy_diag_report_tests PRIVATE
     NEBULA_BENCHMARK_FIXTURE="${galaxy_root}/tools/telemetry/testdata/benchmark.json"
     NEBULA_BENCHMARK_PLAYED_FIXTURE="${galaxy_root}/tools/telemetry/testdata/benchmark_played.json")
@@ -303,7 +358,8 @@ if(WIN32)
         "${galaxy_root}/native/host/crash_watch_tests.cpp")
     target_link_libraries(galaxy_settings_benchmark_page_tests PRIVATE shell32)
 endif()
-galaxy_test(galaxy_discord_presence_tests SOURCES ${rt}/discord_presence_tests.cpp ${rt}/discord_presence.cpp)
+galaxy_test(galaxy_discord_presence_tests SOURCES ${rt}/discord_presence_tests.cpp ${rt}/discord_presence.cpp ${rt}/strict_json.cpp ${rt}/luma_presence.cpp)
+target_include_directories(galaxy_discord_presence_tests PRIVATE "${galaxy_root}/native/include")
 
 # The renderer's parts that need no device.
 galaxy_test(galaxy_frame_interpolation_tests SOURCES ${render_src}/frame_interpolation_tests.cpp
@@ -339,6 +395,8 @@ if(ffx_headers)
     target_include_directories(galaxy_fsr_generation_tests SYSTEM PRIVATE ${ffx_headers})
     target_compile_definitions(galaxy_fsr_generation_tests PRIVATE
         GALAXY_RENDERER_D3D12_CPP="${galaxy_root}/runtime/src/render/renderer_d3d12.cpp"
+        GALAXY_RENDERER_VK_CPP="${galaxy_root}/runtime/src/render/vk/renderer_vk.cpp"
+        GALAXY_RENDERER_VK_FRAME_CPP="${galaxy_root}/runtime/src/render/vk/renderer_vk_frame.cpp"
         GALAXY_FSR_GENERATION_VK_CPP="${galaxy_root}/runtime/src/render/vk/fsr_frame_generation_vk.cpp")
 endif()
 # The GPU's time by pass, one copy for the four renderers (P-022).
@@ -387,6 +445,8 @@ galaxy_test(galaxy_pass_cull_tests SOURCES ${render_src}/core/pass_cull_tests.cp
 target_include_directories(galaxy_pass_cull_tests PRIVATE "${galaxy_root}/runtime/src")
 # FSR 3's memory type on Vulkan: a device whose device-local memory is all host-visible (lavapipe) has one (P-366).
 galaxy_test(galaxy_ffx_memory_type_tests SOURCES ${render_src}/vk/ffx_memory_type_tests.cpp)
+# A texture's image without host copies where the device refuses it with them (render/vk/host_copy_image.h, report 130).
+galaxy_test(galaxy_vk_host_copy_image_tests SOURCES ${render_src}/vk/host_copy_image_tests.cpp)
 # Set 0's constant buffers on Vulkan: one no draw named since a reset is the renderer's stand-in, never null.
 galaxy_test(galaxy_constants_standin_tests SOURCES ${render_src}/core/constants_standin_tests.cpp)
 # The dynamic state of each part of a graphics pipeline library: a fading draw's stencil reference is the fragment part's.
@@ -443,10 +503,19 @@ galaxy_test(galaxy_movie_upscale_tests SOURCES ${render_src}/movie_upscale_tests
 
 # What the written materials draw, from their own files on Windows' software device (material_shader_harness.h).
 if(WIN32)
+    # The Direct3D 11 replay binds only what a draw changes (d3d11/bound_state.h).
+    galaxy_test(galaxy_d3d11_bound_state_tests SOURCES ${render_src}/core/d3d11_bound_state_tests.cpp)
+    target_include_directories(galaxy_d3d11_bound_state_tests PRIVATE "${galaxy_root}/runtime/src")
     galaxy_test(galaxy_material_shader_tests SOURCES ${render_src}/material_shader_tests.cpp ${render_src}/movie_upscale.cpp)
     target_compile_definitions(galaxy_material_shader_tests PRIVATE
         GALAXY_MATERIALS_DIR="${galaxy_root}/runtime/src/render/materials")
     target_link_libraries(galaxy_material_shader_tests PRIVATE d3d11 d3dcompiler)
+    # The same materials drawn as shapes: the shape program's vertex stage joined with their colour stages.
+    galaxy_test(galaxy_shape_material_tests SOURCES ${render_src}/shape_material_tests.cpp)
+    target_compile_definitions(galaxy_shape_material_tests PRIVATE
+        GALAXY_MATERIALS_DIR="${galaxy_root}/runtime/src/render/materials")
+    target_include_directories(galaxy_shape_material_tests PRIVATE "${galaxy_root}/native/include")
+    target_link_libraries(galaxy_shape_material_tests PRIVATE d3d11 d3dcompiler)
 endif()
 
 # RtEmitterList::bin, the emitters' screen tiles (audit 05 section 4.3): the sort it replaced as the reference on random

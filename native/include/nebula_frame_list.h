@@ -129,6 +129,14 @@ typedef struct NebulaFrameBlock {
     uint32_t normals_from;     /* the earlier block whose normal rows it reads, or NEBULA_NONE32 */
 } NebulaFrameBlock;
 
+/* What a mesh is to the tracer. */
+enum {
+    NEBULA_MESH_PLAIN = 0,    /* its corners are gathered anew for each picture that traces it */
+    NEBULA_MESH_STANDING = 1  /* a shape that never changes, its vertices a place, a normal and a coordinate (eight floats),
+                                 drawn by its indices: the tracer builds it once, as a model's mesh, and places it by its
+                                 draw's matrix */
+};
+
 /* Vertices and indices built once (mesh_register): one interleaved stream. */
 typedef struct NebulaFrameMesh {
     const void* vertices;
@@ -136,6 +144,7 @@ typedef struct NebulaFrameMesh {
     uint32_t stride;
     const uint32_t* indices;
     uint32_t index_count;
+    uint32_t kind; /* NEBULA_MESH_* */
 } NebulaFrameMesh;
 
 /* A source written (FRAME-MODEL 2.11): a value a material's rows are made from, by what NebulaModelRowSource names
@@ -433,7 +442,8 @@ typedef enum NebulaPassKind {
     NEBULA_PASS_SHOW,       /* the frame drawn so far is the picture this frame shows */
     NEBULA_PASS_SCENE_BEGIN, /* the 3D scene starts: `scene_camera`, `scene_view` */
     NEBULA_PASS_POST,        /* draw.post: program `arg0` (post_register) over the frame into a new picture, the frame
-                                from here; its params the 4 rows of instance_rows from `first_item` */
+                                from here; its params the 4 rows of instance_rows from `first_item`; with `item_count` 5 the
+                                row after them holds four texture ids (bits, 0 none): the pass's pictures */
     NEBULA_PASS_NATIVE,      /* draw.native: native_calls[first_item] called with the frame at draw point `arg0` */
     NEBULA_PASS_COPY_DEPTH,  /* the frame's depth so far becomes `target`'s picture at full precision, in the host's
                                 encoding (reversed: 1 nearest, 0 far); the frame goes on */
@@ -444,6 +454,12 @@ typedef enum NebulaPassKind {
    the target (render/core/frame_plan.h); where the next list reads it before its own copy, the renderer makes it there,
    from the frame as it stands (or the picture shown last before the list draws the frame). */
 #define NEBULA_COPY_LIST_ONLY 1u
+/* svc.xr: the picture also goes to eye (arg0 >> NEBULA_COPY_XR_EYE_SHIFT) & 1 of the headset, drawn from the located
+   frame whose serial is arg1. */
+#define NEBULA_COPY_XR_EYE 2u
+#define NEBULA_COPY_XR_EYE_SHIFT 2u
+/* The picture keeps the frame's light past white where the frame has it (a view of svc.viewport under HDR output). */
+#define NEBULA_COPY_WIDE 16u
 
 /* A NEBULA_ITEM_FAR item's flags, bits NEBULA_ITEM_FAR_NEAR_SHIFT and up (4 bits, above the category's): the share of
    the drawn-whole it still keeps, in steps of 1 / NEBULA_ITEM_FAR_NEAR_STEPS, 0 none (its far share alone). A model
@@ -452,6 +468,10 @@ typedef enum NebulaPassKind {
 #define NEBULA_ITEM_FAR_NEAR_SHIFT 24u
 #define NEBULA_ITEM_FAR_NEAR_STEPS 12u
 #define NEBULA_ITEM_FADE_STEPS 16u
+
+/* NebulaFrameItem::part of a mod's Mii head (svc.mii), from this number up: placed in the world, its meshes standing
+   ones, so the tracer takes it as it takes a model. The game's own Mii characters keep their numbers below. */
+#define NEBULA_PART_MOD_MII 64u
 
 /* draw.native (services/draw.md): what a native call is given, valid only during it (one struct with the mods'). */
 typedef LumaDrawNativeFrame NebulaFrame;
@@ -517,6 +537,9 @@ enum {
     NEBULA_FRAME_HAS_SCENE = 1u << 1,  /* draws a 3D scene */
     NEBULA_FRAME_HOLD = 1u << 2,       /* nothing new to show: the picture shown stays */
     NEBULA_FRAME_CAMERA_IN_WATER = 1u << 3, /* the scene's camera is inside a body of water (the game's water areas) */
+    /* The list draws its scene once for each of several views (svc.viewport, svc.xr), each copied from the frame after
+       its end: no history of one picture goes into the next, and no ray tracing. */
+    NEBULA_FRAME_SPLIT_VIEWS = 1u << 4,
 };
 
 /* Draws the game orders far to near at a camera (FRAME-MODEL 2.15, R7.2): a run of `entry_count` entries from

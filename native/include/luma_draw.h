@@ -22,7 +22,7 @@ extern "C" {
 
 #define LUMA_DRAW_NAME "draw"
 #define LUMA_DRAW_MAJOR 1u
-#define LUMA_DRAW_MINOR 0u
+#define LUMA_DRAW_MINOR 2u
 
 /* Per mod. Primitives a frame (a rect, line, triangle, image, glyph or 3-D primitive each counts 1; a mesh its
    triangles): past it the call draws nothing and returns LUMA_E_LIMIT (reported once a frame, Service.Limit). */
@@ -53,7 +53,8 @@ typedef enum LumaDrawPoint {
 #define LUMA_DRAW_POINTS 7u
 
 /* A texture: by content name (texture) or from pixels (texture_from_pixels). Owned by the mod until texture_free or
-   its end. */
+   its end. From Nebula 2.0.1 a library mod the owner needs may draw and measure it too (image, billboard,
+   texture_size): a picture handed to kit.hud or kit.ui. Updating and freeing it stay the owner's. */
 typedef LumaHandle LumaDrawTexture;
 /* A font: by name (font). Kept until the mod's end. */
 typedef LumaHandle LumaDrawFont;
@@ -80,6 +81,12 @@ typedef struct LumaDrawScreen {
     float safe_x, safe_y, safe_w, safe_h; /* the HUD's 4:3 frame in it */
     uint32_t reserved[2]; /* 0 */
 } LumaDrawScreen;
+
+/* 1.2. A ray in the world: where it starts (the camera) and which way it goes (length 1). */
+typedef struct LumaDrawRay {
+    LumaDrawVec3 origin;
+    LumaDrawVec3 dir;
+} LumaDrawRay;
 
 /* A point's function: called on the game thread at that point of every frame while it is set, through the kernel's
    guard (a fault takes the mod out); `screen` valid during the call only. The draw calls are valid inside it only. */
@@ -201,6 +208,27 @@ typedef struct LumaDrawService {
        placeholder, LUMA_E_HANDLE, reported. */
     int32_t (*billboard)(const LumaMod* mod, LumaDrawTexture texture, const LumaDrawVec3* pos, float w, float h,
                          LumaColor colour);
+    /* 1.1. Game thread. The HUD's life counter shows `texture` as the player's portrait until clear_life_icon, in the
+       pane's own box. `texture` may be another mod's (a library shows the icon its caller gave); it is kept alive while
+       shown, also past texture_free. The newest call of all mods holds; a mod's end takes its own away. LUMA_OK; a
+       handle that is no texture: LUMA_E_HANDLE, reported. */
+    int32_t (*set_life_icon)(const LumaMod* mod, LumaDrawTexture texture);
+    /* 1.1. Game thread. This mod's portrait goes: the newest other mod's shows, or the game's own. LUMA_OK. */
+    int32_t (*clear_life_icon)(const LumaMod* mod);
+
+    /* ---- The camera (anywhere on the game thread, in a scene) ----
+       Both read the picture's camera as it stands: its view, and its projection with the screen's shape and any shake,
+       so they agree with what is drawn on 4:3, 16:9 and wider screens. No scene's camera: LUMA_E_STATE, not reported.
+       Off the game thread: LUMA_E_THREAD. */
+
+    /* 1.2. Where the world's point `pos` is on the screen: out->x and out->y in the 2-D units above (outside 0..w or
+       0..h when off the screen), out->z how far ahead of the camera along its view, game units. LUMA_OK. A point at or
+       behind the camera: LUMA_E_NOT_FOUND (an answer, not reported), out->x and out->y 0, out->z as measured. A null
+       or not finite pos, a null out: LUMA_E_ARGUMENT, reported. */
+    int32_t (*world_to_screen)(const LumaMod* mod, const LumaDrawVec3* pos, LumaDrawVec3* out);
+    /* 1.2. The ray from the camera through the screen's point (x, y), in the 2-D units above: out->origin the camera,
+       out->dir a way of length 1. LUMA_OK. x or y not finite, a null out: LUMA_E_ARGUMENT, reported. */
+    int32_t (*screen_to_ray)(const LumaMod* mod, float x, float y, LumaDrawRay* out);
 } LumaDrawService;
 
 #ifdef __cplusplus

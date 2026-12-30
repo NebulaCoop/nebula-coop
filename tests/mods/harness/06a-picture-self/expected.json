@@ -1,8 +1,9 @@
 {
   "verdict": "pass",
   "references": {
-    "d3d12": "8c2fd72cc0195037 (looked at by Agent 2 2026-11-17: the same title, with the version label v2.0.0 at the bottom right)",
-    "vulkan": "943d7aef5ee1ca0c (run 19, looked at by G 2026-11-11)"
+    "d3d12": "d36d15fb68d99c3e (looked at 2026-12-28: the title of 2.0.1 to the pixel, but for the version label, v2.0.2)",
+    "vulkan": "a3bd75704b77c580 (the same)",
+    "d3d11": "d36d15fb68d99c3e (the same)"
   },
   "note": "Passes against refs/<renderer>/title.png; a renderer without one is a harness-error naming it, until `luma_test.py refs` writes it after a person looked at the run's picture."
 }

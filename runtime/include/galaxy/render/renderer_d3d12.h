@@ -51,6 +51,7 @@
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/upscaler_status.h"
 #include "galaxy/render/frame_schedule.h"
+#include "galaxy/render/present_rate.h"
 #include "galaxy/render/present_slots.h"
 #include "galaxy/render/window_owner.h"
 #include "galaxy/render_api.h"
@@ -510,11 +511,15 @@ public:
     // draw.post (mod_post.h, mod_post_d3d12.cpp): `program` full screen over `picture` (the frame so far, from
     // take_frame_picture) into the scene target; `depth_known` the walker could give the depth terms.
     void record_mod_post(const ModPostProgram& program, ModPostConstants constants, const gpu::TextureRef& picture,
-                         bool depth_known);
+                         bool depth_known, const TextureHandle* images, const TextureStore& store);
     // draw.native (luma_draw_native.h): `call` with the device, the open list and the scene target (with its depth at
     // a scene point); the scene's state is set again after it.
     void record_native_call(const NebulaCall& call, LumaDrawNativeFrame& frame, bool scene_point);
     [[nodiscard]] bool output_scene_active() const noexcept { return output_scene_active_; }
+    // This frame is composed for a screenshot: its size is not the screen's.
+    [[nodiscard]] bool screenshot_frame() const noexcept { return !shot_output_.empty(); }
+    // The picture this frame makes is one a screenshot waits for, whatever its size.
+    [[nodiscard]] bool screenshot_due() const noexcept { return shot_due_; }
     // Whether the targets for `scale` fit the adapter's video-memory budget
     // next to everything already resident.
     // Whether the device's memory takes the picture's sizes (resolution_fit.h picture_fits): the scene, the internal
@@ -652,6 +657,8 @@ public:
     [[nodiscard]] bool draw_depth_pass(std::uint64_t key, TextureStore& textures) {
         return publish_scene_depth_copy(key, textures);
     }
+    // svc.xr: picture `key` into the headset's eye `eye`, drawn from located frame `serial` (galaxy/render/xr_bridge.h).
+    void xr_eye(std::uint64_t key, std::uint32_t eye, std::uint32_t serial);
     [[nodiscard]] bool draw_frame_pass(
         const FramePassRequest& params,
         TextureStore& textures,
@@ -772,7 +779,7 @@ private:
     [[nodiscard]] UINT present_sync_interval(unsigned configured, float max_fps);
     // The display's rate for pacing; `read_mode`: the mode's rate read again (the display changed).
     void refresh_display_rate(bool read_mode, bool ask);
-    void wait_for_gpu();            // shutdown, resize and finish_pictures only
+    void wait_for_gpu();            // shutdown, resize, finish_pictures and the end of a VR session only
     // Applies a pending window resize (the extent mailbox in renderer_d3d12.cpp).
     // Called only from begin_frame(), between command-list recordings.
     void apply_pending_resize();
@@ -808,6 +815,10 @@ private:
     // spatial upscaler's internal resolution where one is chosen.
     [[nodiscard]] bool record_scene_finish(ID3D12Resource* source, const FrameMap& size);
     [[nodiscard]] bool ensure_output_scene(const FrameMap& map);
+    // A screenshot's frame (screenshot.h): composed as for a window of the internal size, its output in a set of its own
+    // (the usual output target is left as it is), which goes when the frame has been shown.
+    void begin_screenshot_frame();
+    void use_shot_set(bool use);
     void swap_scene_sets();
     // The open pass's attachments: the slot's set, or the scene's again.
     struct TargetSlot;
@@ -829,6 +840,9 @@ private:
     FrameMap upscale_output_{};
     // The output the pictures are made for: the window's content, as apply_window_size last saw it (an edge drag settles first).
     FrameMap content_output_{};
+    bool shot_due_ = false;
+    FrameMap shot_output_{};   // this frame's screenshot size; empty: none
+    bool shot_set_in_ = false;  // shot_scene_ stands in alt_scene_'s place
     Microsoft::WRL::ComPtr<ID3D12Resource> upscaled_;  // a colour target and unordered access, ColorWrite between uses
     std::uint64_t upscaled_used_step_ = 0u;            // idle_clock() when it was last asked for
     // Hands changed presentation settings (overlay or config) to the
@@ -1052,6 +1066,9 @@ private:
         std::size_t conv_ring = ~std::size_t{0};  // the conv_scene_tables_ entry its views are in after a swap_scene_color
     };
     SceneTargetSet alt_scene_;
+    SceneTargetSet shot_scene_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> shot_rtv_heap_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> shot_dsv_heap_;
     // The scene's own set: its targets, map and allocated size, views and conversion entry (conv_scene_tables_; an entry
     // a set holds is never free).
     SceneTargetSet scene_set_;
@@ -1290,8 +1307,7 @@ private:
     std::array<bool, kFramesInFlight> frame_scene_drawn_{};
     std::array<bool, kFramesInFlight> frame_generated_{};
     std::atomic<double> measured_present_hz_{0.0};
-    std::int64_t measured_present_window_qpc_ = 0;
-    std::uint32_t measured_present_count_ = 0;
+    PresentRate present_rate_;
     // Render target 1 bound next to the scene target (0 none, 1 the motion target, 2 the reactive mask).
     std::uint8_t bound_rt_aux_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> reactive_target_;
@@ -1307,6 +1323,7 @@ private:
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,
         kSwapChainBuffers> backbuffers_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> blit_pipeline_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> xr_rtv_heap_;  // svc.xr's eye image
     // rt_apply's multiply blend, rt_add's add and rt_over's alpha over, two scene colour formats each (made at the first use).
     enum class RtBlit : unsigned { Multiply, Add, Over, Count };
     void rt_blit(void* texture, unsigned width, unsigned height, RtBlit mode);
@@ -1458,6 +1475,9 @@ private:
     // The SDR picture of the frame for a capture while the swap chain is HDR: the post chain's last write again, into an
     // R8G8B8A8 target of the swap chain's size (kept). Null when the target cannot be made.
     [[nodiscard]] ID3D12Resource* hdr_capture_picture(const DisplayTexture& source, const D3D12_VIEWPORT& viewport);
+    // The player's screenshot of `source`, shown `view_width` x `view_height` on the screen (render/screenshot.h).
+    void record_screenshot(const DisplayTexture& source, int view_width, int view_height);
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> screenshot_rtv_heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> hdr_capture_target_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> hdr_capture_rtv_heap_;
     UINT last_stats_present_count_ = 0;

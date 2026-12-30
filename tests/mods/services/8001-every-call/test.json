@@ -1,0 +1,57 @@
+{
+  "harness": 1,
+  "name": "8001-every-call",
+  "about": "every function of every service called over and over with odd values, in play and while drawing: the game goes on",
+  "proves": [
+    "services.game"
+  ],
+  "mods": [
+    "../mods/every-call"
+  ],
+  "stage": {
+    "name": "EggStarGalaxy",
+    "scenario": 1
+  },
+  "limit_seconds": 900,
+  "steps": [
+    {
+      "at": 60,
+      "call": "MR::getRandom",
+      "signature": "s32(s32, s32)",
+      "args": [
+        0,
+        8001
+      ]
+    },
+    {
+      "after": {
+        "fact": "mod.every-call.done",
+        "is": 1
+      },
+      "timeout": 60000,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "fact": "mod.every-call.done",
+      "is": 1
+    },
+    {
+      "fact": "mod.every-call.calls",
+      "at_least": 200000
+    },
+    {
+      "fact": "mod.every-call.functions",
+      "at_least": 350
+    },
+    {
+      "fact": "mod.every-call.answered",
+      "at_least": 180
+    },
+    {
+      "fact": "mod.every-call.past",
+      "is": 0
+    }
+  ]
+}

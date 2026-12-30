@@ -6,7 +6,9 @@
 // it, its display's refresh rate, the settings menu's per-present step, and (Vulkan) its surface. Implemented by
 // host_window_win32.cpp (Windows) and the SDL host's window (platform/sdl).
 
+#include "galaxy/render/gpu_api.h"
 #include "galaxy/picked_files.h"
+#include "galaxy/render/present_rate.h"
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/variable_refresh.h"
 #include "galaxy/render/window_owner.h"
@@ -56,8 +58,12 @@ private:
 // The swap chain's size (the client area), set by the renderer at start and on resize; any thread reads it.
 extern SharedDimension backbuffer_width;
 extern SharedDimension backbuffer_height;
-// Swap-chain presents per second (any source), for the FRAME RATE row.
+// The game's own swap-chain presents per second, and the pictures per second the screen shows (the same number, or more
+// while frames are generated: present_rate.h). The FPS counter, the FRAME RATE row and the benchmark's live figure are shown_hz.
 extern std::atomic<double> measured_present_hz;
+extern std::atomic<double> measured_shown_hz;
+[[nodiscard]] inline double shown_hz() noexcept { return measured_shown_hz.load(std::memory_order_relaxed); }
+void note_present_rate(const PresentRate& rate) noexcept;  // the render thread, once a second
 // The mouse wheel's turn the game has not taken yet (pointer_wheel in nebula_game_api.h), in 120ths of a notch,
 // positive away from the player; the settings menu takes the wheel itself while it shows.
 extern std::atomic<std::int32_t> pointer_wheel;
@@ -127,7 +133,8 @@ void show_window(NativeWindow window) noexcept;
 // visible on any screen (macOS). The Vulkan and Metal renderers skip acquiring and presenting while it holds, as
 // Direct3D does on DXGI_STATUS_OCCLUDED; they ask at most every 100 ms. Any thread.
 [[nodiscard]] bool window_unseen(NativeWindow window) noexcept;
-// The refresh rate of the display the window is on, or 0 when unknown.
+// The refresh rate of the display the window is on, or 0 when unknown (Windows: the mode's own, made exact by its timed
+// vblanks and never theirs alone: render/display_rate.h).
 [[nodiscard]] double display_refresh_hz(NativeWindow window) noexcept;
 // The display mode's own rate, never its vblanks' (Windows: the mode's whole hertz; a display whose refreshes follow the
 // presents times them at the presents' rate); elsewhere the rate above. 0 when unknown.
@@ -138,7 +145,8 @@ void show_window(NativeWindow window) noexcept;
 // (seconds; 0 otherwise). Render thread.
 [[nodiscard]] RefreshKind system_refresh_kind(NativeWindow window, double* shortest_s = nullptr) noexcept;
 // The display's vblanks: the latest and the interval between them, on galaxy::qpc_now()'s clock (Windows: timed on
-// the window's monitor; Android: Choreographer's); false while not known.
+// the window's monitor, and none while they do not fit its mode, render/display_rate.h; Android: Choreographer's); false
+// while not known.
 // An event set when the window is minimised or restored and when it closes (the main thread sleeps on it).
 void set_state_wake(void* event) noexcept;
 // The grid as last timed, without starting the timing.
@@ -206,7 +214,7 @@ void open_folder(const std::filesystem::path& folder);
 struct UpscalerCaps {
     bool dlss = false, xess = false, frame_generation = false, frame_generation_dynamic = false, fsr_frame_generation = false;
     bool dlss_rr = false;  // DLSS Ray Reconstruction (with the tracer and the DLSS upscaler)
-    unsigned frame_generation_max = 0, frames_presented = 1;
+    unsigned frame_generation_max = 0;
 };
 [[nodiscard]] UpscalerCaps upscaler_caps() noexcept;
 [[nodiscard]] unsigned dlss_min_width(unsigned quality, unsigned width, unsigned height) noexcept;

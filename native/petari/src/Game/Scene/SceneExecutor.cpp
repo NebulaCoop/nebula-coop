@@ -1,3 +1,5 @@
+#include "Game/System/LumaViewport.hpp"
+#include "Game/System/LumaMii.hpp"
 #include "Game/Map/Air.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Util/MotionSignal.hpp"
@@ -238,6 +240,7 @@ void SceneFunction::executeDrawListOpa() {
     CategoryList::execute(MR::DrawType_WaterPlant);
     CategoryList::execute(MR::DrawType_BigBubbleGoal);
     CategoryList::execute(MR::DrawType_MiiFacePartsHolder);
+    luma::mii::draw();  // the mods' Mii heads, lit as these
     CategoryList::execute(MR::DrawType_AstroDomeOrbit);
     MR::loadLightPlayer();
     CategoryList::execute(MR::DrawType_Player);
@@ -300,6 +303,7 @@ void SceneFunction::executeDrawAfterIndirect() {
     CategoryList::execute(MR::DrawType_EffectDrawIndirect);
     CategoryList::execute(MR::DrawType_EffectDrawAfterIndirect);
     CategoryList::execute(MR::DrawType_OceanRingPipeInside);
+    luma::mii::drawFaded(false);  // the mods' faded Mii heads, over all that writes depth
     CategoryList::execute(MR::DrawType_WaterCameraFilter);
 }
 
@@ -327,11 +331,14 @@ void SceneFunction::executeDrawImageEffect() {
 void SceneFunction::executeDrawList2DNormal() {
     MR::drawInitFor2DModel();
     // The lens flare's models, the list's only ones, as much as the sight of their bright object lets them show.
-    const bool flare = MR::beginLensFlareDraw();
-    CategoryList::drawOpa(MR::DrawBufferType_Model3DFor2D);
-    CategoryList::drawXlu(MR::DrawBufferType_Model3DFor2D);
-    if (flare) {
-        MR::endLensFlareDraw();
+    // svc.viewport and svc.xr: each view draws its own over its picture (LensFlareDirector::drawViewFlare).
+    if (!luma::viewport::on()) {
+        const bool flare = MR::beginLensFlareDraw();
+        CategoryList::drawOpa(MR::DrawBufferType_Model3DFor2D);
+        CategoryList::drawXlu(MR::DrawBufferType_Model3DFor2D);
+        if (flare) {
+            MR::endLensFlareDraw();
+        }
     }
     CategoryList::execute(MR::DrawType_CometScreenFilter);
     CategoryList::execute(MR::DrawType_GalaxyNamePlate);

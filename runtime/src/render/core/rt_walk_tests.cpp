@@ -18,6 +18,7 @@
 #include "render/core/material_block.h"
 #include "render/core/picture_eye.h"
 #include "render/core/rt_map_places.h"
+#include "render/core/rt_mii.h"
 #include "render/core/rt_paint.h"
 #include "render/core/rt_particles.h"
 #include "render/core/rt_program_tint.h"
@@ -5574,6 +5575,105 @@ bool a_code_drawn_props_painted_corners_stay_painted() {
     return ok;
 }
 
+// A mod's Mii head (rt_mii.h): its parts' meshes as the tracer's streams, what each part's constants say it is, its
+// surface's colour and matter, and where in the drawn face's picture a ray reads.
+bool a_mods_mii_head_is_a_solid_of_the_scene() {
+    namespace pbr = galaxy::pbr;
+    bool ok = true;
+    // Two vertices as the game writes them: the places in one stream, then normal, white and coordinate.
+    const float from[2][8] = {{1.0f, 2.0f, 3.0f, 0.0f, 1.0f, 0.0f, 0.25f, 0.75f}, {-4.0f, 5.0f, 6.0f, 0.0f, 0.0f, -1.0f, 1.5f, 2.0f}};
+    std::array<std::byte, 2u * (kStandingPlaceBytes + kStandingAttributeBytes)> streams{};
+    static_assert(sizeof(from) == 2u * kStandingStride);
+    standing_streams(reinterpret_cast<const std::byte*>(from), 2u, streams.data());
+    float places[6], normal[3], coordinate[2];
+    std::uint32_t colour = 0u;
+    std::memcpy(places, streams.data(), sizeof(places));
+    std::memcpy(normal, streams.data() + 24u + 24u, sizeof(normal));
+    std::memcpy(&colour, streams.data() + 24u + 24u + 12u, sizeof(colour));
+    std::memcpy(coordinate, streams.data() + 24u + 24u + 16u, sizeof(coordinate));
+    ok &= expect(places[0] == 1.0f && places[2] == 3.0f && places[3] == -4.0f && places[5] == 6.0f, "mii: the places stand alone, one after another");
+    ok &= expect(normal[2] == -1.0f && colour == 0xFFFFFFFFu && coordinate[0] == 1.5f && coordinate[1] == 2.0f,
+                 "mii: the second vertex's normal, white and coordinate follow the first's");
+
+    const auto part_of = [](float form, float substance) {
+        const float rows[5][4] = {{0.5f, 0.25f, 0.75f, 1.0f}, {form, 2.0f, 1.0f, substance}, {}, {}, {0.0f, 0.0f, 2.0f, 1.0f}};
+        return rt_mii_part(rows, 5u);
+    };
+    ok &= expect(!rt_mii_part(nullptr, 5u).known && !part_of(6.0f, 0.0f).known && !part_of(-1.0f, 0.0f).known && !part_of(0.0f, 5.0f).known &&
+                     !part_of(std::nanf(""), 0.0f).known,
+                 "mii: constants that are no part's are none");
+    const float short_rows[5][4]{};
+    ok &= expect(rt_mii_part(short_rows, 5u).known && !rt_mii_part(short_rows, 4u).known, "mii: a part has five rows");
+    unsigned cut = 0u, finished = 0u, painted = 0u;
+    for (unsigned form = 0u; form < RtMiiPart::Forms; ++form) {
+        const RtMiiPart part = part_of(static_cast<float>(form), 0.0f);
+        cut |= part.cut() ? 1u << form : 0u;
+        finished |= part.finished() ? 1u << form : 0u;
+        painted |= part.painted() ? 1u << form : 0u;
+    }
+    ok &= expect(cut == 0b111000u && finished == 0b110100u, "mii: the drawn face, nose line and glasses are cut by their pictures; face, line and glasses have a finished one");
+    ok &= expect(painted == 0b011000u, "mii: the drawn face and the nose line are paint, in no light's way; glasses are not");
+
+    // Colours: a plain part its own, the cap half itself and half times its picture, a finished picture as it is.
+    const auto near_to = [](float a, float b) { return std::fabs(a - b) < 0.01f; };
+    constexpr std::uint32_t kMap = 77u | 1u << 23u | 2u << 25u;
+    const pbr::SurfaceNumbers hair = pbr::unpack_surface(rt_mii_record(part_of(0.0f, 1.0f), pbr::kNoTexture));
+    ok &= expect(near_to(hair.base.x, 0.5f) && near_to(hair.base.y, 0.25f) && near_to(hair.base.z, 0.75f) && near_to(hair.gain.x, 0.0f) && hair.fibre &&
+                     (hair.texture[0] & pbr::kNoTexture) == pbr::kNoTexture,
+                 "mii: hair is its colour, of strands");
+    const pbr::SurfaceNumbers cap = pbr::unpack_surface(rt_mii_record(part_of(1.0f, 2.0f), kMap));
+    ok &= expect(near_to(cap.base.x, 0.25f) && near_to(cap.gain.z, 0.375f) && (cap.texture[0] & 0x07FFFFFFu) == kMap && cap.roughness > 0.9f && cap.sheen.x > 0.05f,
+                 "mii: the cap is half its colour and half times its picture, of cloth");
+    const pbr::SurfaceNumbers face = pbr::unpack_surface(rt_mii_record(part_of(2.0f, 0.0f), kMap));
+    ok &= expect(near_to(face.gain.x, 1.0f) && near_to(face.base.x, 0.0f) && near_to(face.roughness, 0.45f), "mii: the face shows its finished picture, of skin");
+    const pbr::SurfaceNumbers bare = pbr::unpack_surface(rt_mii_record(part_of(2.0f, 0.0f), pbr::kNoTexture));
+    ok &= expect(near_to(bare.base.y, 0.25f), "mii: a face with no picture is its skin's colour");
+    const pbr::SurfaceNumbers lens = pbr::unpack_surface(rt_mii_record(part_of(5.0f, 4.0f), kMap));
+    ok &= expect(lens.roughness < 0.2f && lens.two_sided, "mii: glasses are smooth, seen from both sides");
+
+    // The drawn face's levels, by the same places as the game lays them (Game/Mii/MiiFaceLevels.hpp, mii_levels.hlsli).
+    const auto place = [](const RtMiiRows& rows, float u, float v) {
+        return std::array<float, 2>{rows[0][0] * u + rows[0][1] * v + rows[0][2] + rows[0][3], rows[1][0] * u + rows[1][1] * v + rows[1][2] + rows[1][3]};
+    };
+    const auto first = place(rt_mii_face_rows(1024u, 0u), 0.5f, 1.0f), third = place(rt_mii_face_rows(1024u, 2u), 0.0f, 0.0f),
+               third_end = place(rt_mii_face_rows(1024u, 2u), 1.0f, 1.0f);
+    ok &= expect(near_to(first[0], 0.5f) && near_to(first[1], 1024.0f / 1536.0f), "mii: the first level is the picture's top square");
+    ok &= expect(near_to(third[0] * 1024.0f, 512.0f) && near_to(third[1] * 1536.0f, 1024.0f) && near_to(third_end[0] * 1024.0f, 768.0f) &&
+                     near_to(third_end[1] * 1536.0f, 1280.0f),
+                 "mii: the third is 256 texels at 512 of the strip under it");
+    const float whole = kRtMiiFaceUnits / 1024.0f;  // a pixel of one texel
+    ok &= expect(rt_mii_face_level(1024u, whole, 0.0f) == 0u && rt_mii_face_level(1024u, 0.1f * whole, 0.0f) == 0u, "mii: near by, the first level");
+    ok &= expect(rt_mii_face_level(1024u, 4.0f * whole, 0.0f) == 2u && rt_mii_face_level(1024u, 4.0f * whole, -1.0f) == 1u, "mii: four texels a pixel, the third; under an upscaler a finer one");
+    ok &= expect(rt_mii_face_level(1024u, 1.0e9f, 0.0f) == 7u && rt_mii_face_level(1024u, std::nanf(""), 0.0f) == 0u && rt_mii_face_level(8u, 1.0f, 0.0f) == 0u,
+                 "mii: far off the smallest, and no level of what is no size");
+    // svc.mii's look (rows 5 and 6): the record's gain and base as the program tints, its own light, and no faded part.
+    const auto looked = [](float form, float alpha, float mix, float glow) {
+        const float rows[7][4] = {{0.5f, 0.25f, 0.75f, 1.0f}, {form, 2.0f, 1.0f, 0.0f}, {}, {}, {0.0f, 0.0f, 2.0f, 1.0f},
+                                  {0.5f, 1.0f, 0.25f, alpha}, {glow, 0.0f, 0.0f, mix}};
+        return rt_mii_part(rows, 7u);
+    };
+    ok &= expect(looked(0.0f, 1.0f, 0.0f, 0.0f).known && !looked(0.0f, 0.35f, 0.0f, 0.0f).known && !looked(0.0f, 0.0f, 0.0f, 0.0f).known,
+                 "mii: a faded part is not of the traced scene");
+    const float plain_rows[7][4] = {{0.5f, 0.25f, 0.75f, 1.0f}, {1.0f, 2.0f, 1.0f, 2.0f}, {}, {}, {0.0f, 0.0f, 2.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {}};
+    const pbr::SurfaceRecord record_a = rt_mii_record(rt_mii_part(plain_rows, 7u), kMap), record_b = rt_mii_record(part_of(1.0f, 2.0f), kMap);
+    ok &= expect(std::memcmp(&record_a, &record_b, sizeof(record_a)) == 0,
+                 "mii: no tint is the same record");
+    const pbr::SurfaceNumbers tinted = pbr::unpack_surface(rt_mii_record(looked(1.0f, 1.0f, 0.6f, 0.0f), kMap));
+    ok &= expect(near_to(tinted.gain.x, 0.25f * 0.5f * 0.4f) && near_to(tinted.base.x, 0.25f * 0.5f * 0.4f + 0.5f * 0.6f) &&
+                     near_to(tinted.base.y, 0.125f * 0.4f + 0.6f) && tinted.emission.x == 0.0f,
+                 "mii: a tinted cap's gain and base follow the program");
+    // Light of 1.0 added to a lowish value (0.3) is linear(1.3) - linear(0.3) of white, 1.75; its own colour, not the part's.
+    const pbr::SurfaceNumbers lit = pbr::unpack_surface(rt_mii_record(looked(0.0f, 1.0f, 0.0f, 1.0f), pbr::kNoTexture));
+    ok &= expect(std::fabs(lit.emission.x - 175.0f) < 3.0f && lit.emission.y == 0.0f &&
+                     (lit.texture[3] & pbr::kSlotBits) != (lit.texture[0] & pbr::kSlotBits) && (lit.texture[3] & pbr::kNoTexture) == pbr::kNoTexture &&
+                     (hair.texture[3] & pbr::kSlotBits) == (hair.texture[0] & pbr::kSlotBits),
+                 "mii: a part's own light is a share of white by what it adds to a lowish value, not times the part's colour");
+
+    const auto finished_place = place(kRtMiiFinishedRows, 2.0f, 1.0f);
+    ok &= expect(near_to(finished_place[0], 1.0f) && near_to(finished_place[1], 0.5f), "mii: a finished picture holds two whole coordinates");
+    return ok;
+}
+
 // A normal-mapped object's maps (rt_normal_map_maps): its colour map (texture 2, through coordinate matrix 2) and its
 // object-space relief (texture 0, the mesh's own coordinate) both reach the tracer.
 // Fur (FurCtrl::drawFur): the shells' parts name their shape past the model's own meshes' numbers; the skin's own draw
@@ -6244,6 +6344,7 @@ int main(int argc, char** argv) {
     ok &= the_effect_rows_are_read();
     ok &= the_game_passes_the_trace_stands_for_are_left_out();
     ok &= the_code_drawn_props_are_lit_and_traced();
+    ok &= a_mods_mii_head_is_a_solid_of_the_scene();
     ok &= a_band_stands_where_the_raster_draws_it();
     ok &= a_code_drawn_props_painted_corners_stay_painted();
     ok &= a_normal_mapped_object_keeps_its_colour_and_relief();

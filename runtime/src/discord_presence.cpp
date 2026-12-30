@@ -1,11 +1,14 @@
 #include "galaxy/discord_presence.h"
 
+#include "galaxy/strict_json.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -56,6 +59,10 @@ constexpr std::uint32_t kOpFrame = 1u;
 constexpr std::uint32_t kOpClose = 2u;
 constexpr std::uint32_t kOpPing = 3u;
 constexpr std::uint32_t kOpPong = 4u;
+// Discord takes 5 SET_ACTIVITY in 20 s.
+constexpr std::size_t kUpdatesMost = 5u;
+constexpr std::int64_t kUpdatesTimeMs = 20000;
+std::atomic<std::int64_t> g_updates_time_ms{kUpdatesTimeMs};
 
 // RC9: never destroyed, so the worker never meets a destroyed mutex or activity while the process ends; it is joined
 // from the shutdown (stop) after it has cleared the status and closed the pipe.
@@ -65,6 +72,15 @@ struct Shared {
     std::condition_variable ended_wake;
     std::string client_id;
     Activity activity;
+    Activity override_activity;
+    bool overridden = false;
+    std::deque<std::pair<std::string, bool>> replies;  // join requests answered: user id, accepted
+    std::atomic<std::uint32_t> state{0u};
+    // The listener, under a mutex of its own: held while it runs, so listen(nullptr) returns after the last call.
+    std::mutex listener_mutex;
+    void (*listener)(void*, const Event&) = nullptr;
+    void* listener_user = nullptr;
+    std::atomic<bool> listening{false};
     bool (*enabled_provider)() = nullptr;
     bool dirty = true;
     bool started = false;
@@ -270,22 +286,46 @@ std::string set_activity_json(std::uint32_t pid, const Activity& activity, std::
         field("details", activity.details);
         field("state", activity.state);
         json += first ? "" : ",";
-        json += "\"timestamps\":{\"start\":" + std::to_string(start_seconds) + "}";
-        json += ",\"assets\":{\"large_image\":\"smg\",\"large_text\":\"Super Mario Galaxy (Nebula)\"}";
-        // An online room: its party ("2 of 8" beside the status) and, with a secret, the Join button.
-        const Party& party = activity.party;
-        const bool counted = party.size > 0u && party.max >= party.size;
-        if (!party.id.empty() || counted) {
-            json += ",\"party\":{";
-            if (!party.id.empty()) json += "\"id\":" + json_string(party.id);
-            if (counted) {
-                json += party.id.empty() ? "" : ",";
-                json += "\"size\":[" + std::to_string(party.size) + "," + std::to_string(party.max) + "]";
-            }
-            json += "}";
+        json += "\"timestamps\":{\"start\":" +
+                std::to_string(activity.start != 0 ? activity.start : start_seconds);
+        if (activity.end != 0) json += ",\"end\":" + std::to_string(activity.end);
+        json += "}";
+        json += ",\"assets\":{\"large_image\":\"smg\",\"large_text\":" +
+                json_string(activity.large_text.empty() ? "Super Mario Galaxy (Nebula)" : activity.large_text);
+        if (!activity.small_image.empty()) {
+            json += ",\"small_image\":" + json_string(activity.small_image);
+            if (!activity.small_text.empty()) json += ",\"small_text\":" + json_string(activity.small_text);
         }
-        if (!party.id.empty() && !party.join_secret.empty()) {
-            json += ",\"secrets\":{\"join\":" + json_string(party.join_secret) + "}";
+        json += "}";
+        // A mod's party (svc.presence) stands over the online room's.
+        const Party& party = activity.party;
+        std::string secret;
+        if (!activity.party_id.empty() || !activity.join_secret.empty()) {
+            if (!activity.party_id.empty()) {
+                json += ",\"party\":{\"id\":" + json_string(activity.party_id);
+                if (activity.party_max != 0u) {
+                    json += ",\"size\":[" + std::to_string(activity.party_size) + "," +
+                            std::to_string(activity.party_max) + "]";
+                }
+                json += "}";
+            }
+            secret = activity.join_secret;
+        } else {
+            // An online room: its party ("2 of 8" beside the status) and, with a secret, the Join button.
+            const bool counted = party.size > 0u && party.max >= party.size;
+            if (!party.id.empty() || counted) {
+                json += ",\"party\":{";
+                if (!party.id.empty()) json += "\"id\":" + json_string(party.id);
+                if (counted) {
+                    json += party.id.empty() ? "" : ",";
+                    json += "\"size\":[" + std::to_string(party.size) + "," + std::to_string(party.max) + "]";
+                }
+                json += "}";
+            }
+            if (!party.id.empty()) secret = party.join_secret;
+        }
+        if (!secret.empty()) {
+            json += ",\"secrets\":{\"join\":" + json_string(secret) + "}";
             // Where a Join can start the game: without it Discord offers no "Invite to play" and no Join button
             // (Discord's game invites guide: "check if Rich Presence has party, secret, and platforms set").
             if (platforms) json += ",\"supported_platforms\":[\"desktop\"]";
@@ -294,6 +334,48 @@ std::string set_activity_json(std::uint32_t pid, const Activity& activity, std::
     }
     json += "},\"nonce\":\"" + std::to_string(nonce) + "\"}";
     return json;
+}
+
+bool read_event(std::string_view json, Event& out) {
+    galaxy::json::Value root;
+    if (json.size() > kFrameMost || !galaxy::json::parse_utf8(json, root)) return false;
+    const auto text = [](const galaxy::json::Value* v) -> const std::string* {
+        return v != nullptr && v->type == galaxy::json::Value::String ? &v->text : nullptr;
+    };
+    const std::string* const command = text(root.find("cmd"));
+    const std::string* const event = text(root.find("evt"));
+    const galaxy::json::Value* const data = root.find("data");
+    if (command == nullptr || *command != "DISPATCH" || event == nullptr || data == nullptr) return false;
+    // A secret or a name goes to the mod as a C text: none with a zero byte or a control character.
+    const auto plain = [](const std::string& s, std::size_t most) {
+        if (s.empty() || s.size() > most) return false;
+        for (const char c : s) {
+            if (static_cast<unsigned char>(c) < 0x20u || c == 0x7F) return false;
+        }
+        return true;
+    };
+    out = Event{};
+    if (*event == "ACTIVITY_JOIN") {
+        const std::string* const secret = text(data->find("secret"));
+        if (secret == nullptr || !plain(*secret, kSecretMost)) return false;
+        out.kind = Event::Join;
+        out.secret = *secret;
+        return true;
+    }
+    if (*event != "ACTIVITY_JOIN_REQUEST") return false;
+    const galaxy::json::Value* const user = data->find("user");
+    if (user == nullptr) return false;
+    const std::string* const id = text(user->find("id"));
+    const std::string* name = text(user->find("global_name"));
+    if (name == nullptr || name->empty()) name = text(user->find("username"));
+    if (id == nullptr || id->empty() || id->size() > 24u || id->find_first_not_of("0123456789") != std::string::npos ||
+        name == nullptr || !plain(*name, 127u)) {
+        return false;
+    }
+    out.kind = Event::JoinRequest;
+    out.user_id = *id;
+    out.user_name = *name;
+    return true;
 }
 
 #if defined(_WIN32) || NEBULA_DISCORD_SOCKET
@@ -548,6 +630,14 @@ bool handle_incoming(Pipe& pipe, std::string& buffer, Replies& replies) {
         }
         if (opcode == kOpClose) return false;
         if (opcode != kOpFrame) continue;
+        // A mod that listens (svc.presence) hears Join and join-request events too.
+        if (Shared& s = shared(); s.listening.load()) {
+            Event heard;
+            if (read_event(json, heard)) {
+                const std::lock_guard<std::mutex> lock(s.listener_mutex);
+                if (s.listener != nullptr) s.listener(s.listener_user, heard);
+            }
+        }
         const std::optional<std::string> event = json_field(json, "evt");
         const std::string command = json_field(json, "cmd").value_or("");
         if (!event) {
@@ -577,17 +667,24 @@ bool handle_incoming(Pipe& pipe, std::string& buffer, Replies& replies) {
             }
         }
     }
-    // A frame that says it is huge isn't Discord's: start again rather than keep it.
-    if (buffer.size() > (1u << 20u)) buffer.clear();
-    return true;
+    // A frame longer than any Discord sends isn't Discord's: the connection starts again, at once (its header says so).
+    if (buffer.size() >= 8u) {
+        const auto byte = [&buffer](std::size_t i) { return static_cast<std::uint32_t>(static_cast<unsigned char>(buffer[i])); };
+        if ((byte(4u) | byte(5u) << 8u | byte(6u) << 16u | byte(7u) << 24u) > kFrameMost) return false;
+    }
+    return buffer.size() <= kFrameMost + 8u;
 }
 
 void worker() {
     Shared& s = shared();
     Pipe pipe;
-    std::string incoming;
-    Replies replies;
+    std::string in;  // what Discord has sent and is not yet a whole frame
+    Replies answers;
     bool registered = false;
+    bool subscribed = false;  // to join requests (ACTIVITY_JOIN_REQUEST), while a mod listens
+    bool join_subscribed = false;  // to a Join pressed (ACTIVITY_JOIN), while the status has a Join button or a mod listens
+    std::deque<std::chrono::steady_clock::time_point> updates;  // the SET_ACTIVITY of the last 20 s
+    bool pending = false;  // a status still to send
     std::uint32_t nonce = 1u;
     const std::int64_t start = std::chrono::duration_cast<std::chrono::seconds>(
                                    std::chrono::system_clock::now().time_since_epoch()).count();
@@ -598,13 +695,15 @@ void worker() {
         Activity activity;
         std::filesystem::path::string_type launch_command;
         bool enabled = false, dirty = false, stopping = false;
+        std::deque<std::pair<std::string, bool>> replies;
         {
             std::unique_lock<std::mutex> lock(s.mutex);
             s.wake.wait_for(lock, std::chrono::seconds(1), [&s] { return s.dirty || s.stopping; });
             stopping = s.stopping;
             client_id = s.client_id;
-            activity = s.activity;
+            activity = s.overridden ? s.override_activity : s.activity;
             launch_command = s.launch_command;
+            replies.swap(s.replies);
             // The provider reads the settings, which may be going away once stopping: not asked then.
             enabled = !stopping && (s.enabled_provider == nullptr || s.enabled_provider());
             dirty = s.dirty;
@@ -622,6 +721,7 @@ void worker() {
             break;
         }
         if (!enabled || client_id.empty()) {
+            s.state.store(static_cast<std::uint32_t>(State::Off));
             if (pipe.is_open()) {
                 // Leaving: Discord is told on a best effort, the pipe closes either way.
                 if (shown) (void)pipe.write(frame(kOpFrame, set_activity_json(process_id(), {}, start, nonce++, true)));
@@ -633,6 +733,7 @@ void worker() {
             continue;
         }
         if (!pipe.is_open()) {
+            s.state.store(static_cast<std::uint32_t>(State::Waiting));
             if (std::chrono::steady_clock::now() < next_attempt) continue;
             next_attempt = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             if (!pipe.open()) continue;
@@ -659,36 +760,62 @@ void worker() {
                 continue;
             }
             std::fprintf(stderr, "[discord] connected\n");
-            incoming.clear();
-            // A Join pressed in Discord (or an invite's) comes as ACTIVITY_JOIN.
-            if (!pipe.write(frame(kOpFrame, subscribe_json("ACTIVITY_JOIN", nonce++)))) {
-                pipe.close();
-                continue;
-            }
             if (!registered) {
                 registered = true;
                 register_launch(client_id, launch_command);
             }
             dirty = true;
+            in = std::move(ready);  // the READY frame, and what may follow it
+            subscribed = false;
+            join_subscribed = false;
         }
-        if (std::exchange(replies.send_again, false)) dirty = true;
-        if (dirty) {
-            if (!pipe.write(frame(kOpFrame, set_activity_json(process_id(), activity, start, nonce++, false,
-                                                              replies.platforms)))) {
-                pipe.close();
-                shown = false;
-                continue;
+        s.state.store(static_cast<std::uint32_t>(State::Connected));
+        bool ok = true;
+        // A Join pressed in Discord (or an invite's) comes as ACTIVITY_JOIN: asked for after READY while the status shows
+        // a Join button (the room's or a mod's) or a mod listens. Join requests: while a mod listens.
+        if (const bool wanted = s.listening.load() || !activity.party.join_secret.empty() || !activity.join_secret.empty();
+            wanted != join_subscribed) {
+            ok = pipe.write(frame(kOpFrame, wanted ? subscribe_json("ACTIVITY_JOIN", nonce++)
+                                                   : std::string("{\"cmd\":\"UNSUBSCRIBE\",\"args\":{},\"evt\":\"ACTIVITY_JOIN\",\"nonce\":\"") +
+                                                         std::to_string(nonce++) + "\"}"));
+            join_subscribed = wanted;
+        }
+        if (const bool wanted = s.listening.load(); ok && wanted != subscribed) {
+            ok = pipe.write(frame(kOpFrame, std::string("{\"cmd\":\"") + (wanted ? "SUBSCRIBE" : "UNSUBSCRIBE") +
+                                                "\",\"evt\":\"ACTIVITY_JOIN_REQUEST\",\"args\":{},\"nonce\":\"" +
+                                                std::to_string(nonce++) + "\"}"));
+            subscribed = wanted;
+        }
+        for (const auto& [user, accept] : replies) {
+            ok = ok && pipe.write(frame(kOpFrame, std::string("{\"cmd\":\"") +
+                                                      (accept ? "SEND_ACTIVITY_JOIN_INVITE" : "CLOSE_ACTIVITY_REQUEST") +
+                                                      "\",\"args\":{\"user_id\":" + json_string(user) +
+                                                      "},\"nonce\":\"" + std::to_string(nonce++) + "\"}"));
+        }
+        if (std::exchange(answers.send_again, false)) dirty = true;
+        pending = pending || dirty;
+        const auto now = std::chrono::steady_clock::now();
+        const std::chrono::milliseconds updates_time(g_updates_time_ms.load());
+        while (!updates.empty() && now - updates.front() >= updates_time) updates.pop_front();
+        if (ok && pending && updates.size() < kUpdatesMost) {
+            ok = pipe.write(frame(kOpFrame, set_activity_json(process_id(), activity, start, nonce++, false,
+                                                              answers.platforms)));
+            if (ok) {
+                pending = false;
+                updates.push_back(now);
+                shown = true;
+                answers.show_answer = !activity.party.join_secret.empty() || !activity.join_secret.empty();
+                std::fprintf(stderr, "[discord] status: %s | %s%s\n", activity.details.c_str(), activity.state.c_str(),
+                             activity.party.size == 0u ? ""
+                             : activity.party.join_secret.empty() ? " (in a room)"
+                                                                   : " (in a room, Join on)");
             }
-            shown = true;
-            replies.show_answer = !activity.party.join_secret.empty();
-            std::fprintf(stderr, "[discord] status: %s | %s%s\n", activity.details.c_str(), activity.state.c_str(),
-                         activity.party.size == 0u ? ""
-                         : activity.party.join_secret.empty() ? " (in a room)"
-                                                               : " (in a room, Join on)");
         }
-        if (!pipe.drain(&incoming) || !handle_incoming(pipe, incoming, replies)) {
+        ok = ok && pipe.drain(&in) && handle_incoming(pipe, in, answers);
+        if (!ok) {
             pipe.close();
             shown = false;
+            pending = false;
             std::lock_guard<std::mutex> lock(s.mutex);
             s.dirty = true;  // shown again once Discord is back
         }
@@ -696,6 +823,7 @@ void worker() {
     {
         const std::lock_guard<std::mutex> lock(s.mutex);
         s.ended = true;
+        s.state.store(static_cast<std::uint32_t>(State::Off));
     }
     s.ended_wake.notify_all();
 }
@@ -791,6 +919,7 @@ void set_activity(const Activity& activity) {
     // The party stays the room's (set_party).
     s.activity.details = activity.details;
     s.activity.state = activity.state;
+    if (s.overridden) return;  // a mod's status is shown
     s.dirty = true;
     s.wake.notify_one();
 }
@@ -800,6 +929,17 @@ void set_party(const Party& party) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.activity.party == party) return;
     s.activity.party = party;
+    if (s.overridden) return;  // a mod's status is shown
+    s.dirty = true;
+    s.wake.notify_one();
+}
+
+void set_override(const Activity* activity) {
+    Shared& s = shared();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (activity == nullptr ? !s.overridden : s.overridden && s.override_activity == *activity) return;
+    s.overridden = activity != nullptr;
+    s.override_activity = activity != nullptr ? *activity : Activity{};
     s.dirty = true;
     s.wake.notify_one();
 }
@@ -819,7 +959,28 @@ std::optional<std::string> take_join_secret() {
     return std::exchange(shared().join_secret, std::nullopt);
 }
 
+void listen(void (*fn)(void* user, const Event& event), void* user) {
+    Shared& s = shared();
+    {
+        const std::lock_guard<std::mutex> lock(s.listener_mutex);
+        s.listener = fn;
+        s.listener_user = user;
+        s.listening.store(fn != nullptr);
+    }
+    s.wake.notify_one();
+}
+
+void reply(std::string user_id, bool accept) {
+    Shared& s = shared();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.state.load() != static_cast<std::uint32_t>(State::Connected) || s.replies.size() >= 16u) return;
+    s.replies.emplace_back(std::move(user_id), accept);
+}
+
+State state() noexcept { return static_cast<State>(shared().state.load()); }
+
 namespace detail {
+void set_updates_time_for_tests(std::int64_t milliseconds) { g_updates_time_ms.store(milliseconds); }
 void set_pipe_for_tests(std::string name) {
     std::lock_guard<std::mutex> lock(shared().mutex);
     shared().pipe_for_tests = std::move(name);

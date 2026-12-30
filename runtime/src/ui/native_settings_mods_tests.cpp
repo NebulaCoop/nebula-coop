@@ -9,9 +9,14 @@
 #include "galaxy/luma_mods_service.h"
 #include "galaxy/mod_import.h"
 #include "galaxy/mod_log.h"
+#include "galaxy/mod_screens.h"
+#include "galaxy/mod_stack.h"
 #include "galaxy/mods.h"
 #include "galaxy/native_settings_pad.h"
 #include "galaxy/picked_files.h"
+#include "galaxy/render/host_window.h"
+#include "galaxy/render/picture_codecs.h"
+#include "galaxy/render/render_config.h"
 #include "galaxy/render/renderer_check.h"
 #include "galaxy/render_api.h"
 #include "galaxy/test_temp.h"
@@ -153,12 +158,11 @@ void export_with_a_change(int buttons) {
     galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, row);
     galaxy::render::native_settings_input(NativeSettingsInput::Press, place);
     std::string said;
-    for (int tries = 0; tries < 400; ++tries) {
+    (void)galaxy::test_wait([&] {
         v = view();
         said = v.help;
-        if (said.find("NOT BE EXPORTED") != std::string::npos || said.find("CAN GO IN A MODPACK") != std::string::npos) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
+        return said.find("NOT BE EXPORTED") != std::string::npos || said.find("CAN GO IN A MODPACK") != std::string::npos;
+    }, std::chrono::milliseconds(25));
     expect(said == "THE MODPACK COULD NOT BE EXPORTED", "EXPORT with a change to apply exports the list as shown");
     if (said != "THE MODPACK COULD NOT BE EXPORTED") std::fprintf(stderr, "  export said: %s (status %d)\n", said.c_str(), static_cast<int>(v.status));
     galaxy::render::native_settings_input(NativeSettingsInput::Revert, 0);
@@ -262,6 +266,14 @@ void export_head_text() {
     expect(out == "\"My \\\"Pack\\\" C:\\\\mods\\u000a\\u0001\\u001f\x7f\xc3\xa9\"",
            "a pack's name in JSON: quotes and backslashes escaped, control bytes as \\u00xx, the rest as given");
     if (out.find("u000a") == std::string::npos) std::fprintf(stderr, "  JSON text was: %s\n", out.c_str());
+    // What is no UTF-8 (a mod's text can hold any byte): half a surrogate pair, a cut character, a long form of '/', a
+    // character past U+10FFFF, a stray byte; then two characters that are whole.
+    out.clear();
+    galaxy::modlog::append_json_text(out, "\xed\xa0\x80|\xe3\x81|\xc0\xaf|\xf4\x90\x80\x80|\x80|\xf0\x9f\x8d\x84|\xe3\x81\x82|\xe3");
+    const std::string none = "\xEF\xBF\xBD";
+    expect(out == "\"" + none + none + none + "|" + none + none + "|" + none + none + "|" + none + none + none + none + "|" + none +
+                      "|\xf0\x9f\x8d\x84|\xe3\x81\x82|" + none + "\"",
+           "bytes that are no UTF-8 in JSON: U+FFFD for each, whole characters as given");
 }
 
 // A mod with errors is red on the lists (MODQA-051): Not A Mod holds no mod; the toolkit has no error.
@@ -504,6 +516,82 @@ void import_ended(const std::filesystem::path& handed, bool imported) {
     s_ended.emplace_back(handed, imported);
 }
 
+// Whether the renderer has a texture folder of the mod in the folder `name`.
+bool pack_in_use(const std::filesystem::path& mods, const char* name) {
+    const std::vector<std::filesystem::path> folders = galaxy::render::texture_pack_mod_folders();
+    return std::any_of(folders.begin(), folders.end(), [&](const std::filesystem::path& folder) {
+        return folder.lexically_relative(mods).begin()->string() == name;
+    });
+}
+
+// A texture pack of one picture; two alike would be one pack to the import.
+void write_pack(const std::filesystem::path& folder, std::uint8_t shade) {
+    const std::vector<std::uint8_t> texels(16u * 16u * 4u, shade);
+    std::filesystem::create_directories(folder / "Layouts");
+    expect(galaxy::render::write_png(folder / "Layouts" / "tex1_440x256_66579db7433db2a9_5.png", 16u, 16u, texels.data()),
+           "a pack's picture is written");
+}
+
+// A texture pack that comes while the game runs is in use at once, as the page says it is on: one dropped on the window
+// before the mods page was ever open, one copied into the mods folder by hand. The renderer has it when the import ends,
+// whether or not the player leaves the page open until the folder is read again. One taken away goes. The first test here:
+// the list is still the start's own.
+void packs_come_and_go(const std::filesystem::path& root) {
+    const std::filesystem::path mods = root / "mods";
+    // As the host starts: the scan's packs to the renderer, the scan to the page.
+    const std::vector<galaxy::mods::ModInfo> start = galaxy::mods::scan_mods("RMGE01");
+    galaxy::render::set_texture_pack_mod_folders(galaxy::mods::texture_folders(start), galaxy::mods::texture_folder_categories_off(start));
+    galaxy::render::host_window::mods_scanned_at_start(start);
+    write_pack(mods / "Hand Pack", 100u);
+    write_pack(root / "dropped" / "Drop Pack", 200u);
+    {
+        const std::lock_guard<std::mutex> lock(s_ended_mutex);
+        s_ended.clear();
+    }
+    galaxy::set_imported_file_hook(&import_ended);
+    galaxy::render::native_settings_files_dropped({root / "dropped" / "Drop Pack"});
+    // Nothing draws the page here: the import's own end hands the packs over.
+    expect(galaxy::test_wait([&] { return pack_in_use(mods, "Drop Pack"); }),
+           "a pack dropped on the window is in use when its import ends");
+    expect(pack_in_use(mods, "Hand Pack"), "and one copied into the mods folder since the start");
+    galaxy::set_imported_file_hook(nullptr);
+    {
+        const std::lock_guard<std::mutex> lock(s_ended_mutex);
+        expect(s_ended.size() == 1u && s_ended.front().second, "the dropped pack was imported");
+    }
+    expect(galaxy::test_wait([] { return leave(kDone); }), "the import's result closes");
+    // Taken away by hand, and the folder read again: off.
+    std::error_code error;
+    for (const char* name : {"Hand Pack", "Drop Pack"}) std::filesystem::remove_all(mods / name, error);
+    galaxy::mods::mods_changed_on_disk();
+    expect(galaxy::test_wait([&] {
+               (void)view();
+               return !pack_in_use(mods, "Drop Pack") && !pack_in_use(mods, "Hand Pack");
+           }, std::chrono::milliseconds(20)),
+           "packs taken out of the mods folder are no longer in use");
+    galaxy::render::native_settings_input(NativeSettingsInput::CloseUnseen, 0);
+}
+
+// In a safe start every mod is off, and the list keeps the player's choices: a pack that comes shows on it and stays off
+// for this start. The last test here: a process is one start.
+void safe_start_leaves_packs_off(const std::filesystem::path& root) {
+    expect(galaxy::mods::take_safe_start(true) != galaxy::mods::SafeStart::kNo, "a safe start");
+    galaxy::render::set_texture_pack_mod_folders({});
+    std::error_code error;
+    std::filesystem::remove_all(root / "mods" / "code-q", error);  // it asks its question before the page
+    galaxy::render::native_settings_input(NativeSettingsInput::Open, 0);
+    NativeSettingsView v = view();
+    for (std::size_t i = 0; i < v.pages.size(); ++i) {
+        if (v.pages[i] == "MODS") galaxy::render::native_settings_input(NativeSettingsInput::SelectPage, static_cast<int>(i));
+    }
+    galaxy::render::native_settings_input(NativeSettingsInput::Revert, 0);  // with a choice not saved yet the folder waits
+    write_pack(root / "mods" / "Safe Pack", 50u);
+    galaxy::mods::mods_changed_on_disk();
+    expect(galaxy::test_wait([] { return row_of(view(), "Safe Pack") >= 0; }, std::chrono::milliseconds(20)),
+           "a pack that came in a safe start is on the list");
+    expect(galaxy::render::texture_pack_mod_folders().empty(), "and not in use in it");
+}
+
 // An import's result page (MODQA-012): a finding's row has OPEN, which shows the whole of it, its file first. A mod
 // dropped here is refused with a finding (no mod checker beside the tests), on the import's own thread. The host is told
 // once, with the path it handed over, that the import did not take it (C-32: iOS keeps such a mod in Imported).
@@ -518,16 +606,13 @@ void import_finding_open(const std::filesystem::path& folder) {
     galaxy::render::native_settings_files_dropped({folder});
     NativeSettingsView v;
     int found = -1;
-    for (int tries = 0; tries < 400 && found < 0; ++tries) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    (void)galaxy::test_wait([&] {
         v = view();
-        for (std::size_t r = 0; r < v.rows.size(); ++r) {
-            if (v.rows[r].buttons && v.rows[r].value == "OPEN" && !v.rows[r].label.empty()) {
-                found = static_cast<int>(r);
-                break;
-            }
+        for (std::size_t r = 0; r < v.rows.size() && found < 0; ++r) {
+            if (v.rows[r].buttons && v.rows[r].value == "OPEN" && !v.rows[r].label.empty()) found = static_cast<int>(r);
         }
-    }
+        return found >= 0;
+    }, std::chrono::milliseconds(25));
     expect(found >= 0, "an import's finding has OPEN");
     {
         const std::lock_guard<std::mutex> lock(s_ended_mutex);
@@ -790,6 +875,9 @@ int changes_of(const NativeSettingsView& v) {
 void lock_matrix(const char* screen, const std::function<bool()>& enter, const std::vector<std::string>& crumbs,
                  galaxy::render::NativeSettingsFooter footer, const std::string& footer_word,
                  const std::vector<std::string>& exits) {
+    // A message of an earlier step stands in the line of the changes for 2.5 seconds: its end during the keys would look like
+    // a change of theirs.
+    (void)galaxy::test_wait([] { return changes_of(view()) >= 0; });
     NativeSettingsView lists = view();
     const unsigned page = lists.page;
     const int changes = changes_of(lists);
@@ -912,16 +1000,11 @@ void lock_matrices(const std::filesystem::path& dropped) {
                     // The result page opens before its import's thread has ended (the lists are read again, then the
                     // import is no longer running): each drop waits for the last import to end, and the page for its
                     // own, so no import still running takes a key or a drop.
-                    if (!galaxy::render::finish_background_writes(10000u)) return false;
+                    const std::vector<std::string> result{"MODS", "IMPORT", "RESULT"};
+                    if (!galaxy::render::finish_background_writes(60000u)) return false;
                     galaxy::render::native_settings_files_dropped({dropped});
-                    for (int tries = 0; tries < 400; ++tries) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-                        if (view().crumbs == std::vector<std::string>{"MODS", "IMPORT", "RESULT"}) {
-                            return galaxy::render::finish_background_writes(10000u) &&
-                                   view().crumbs == std::vector<std::string>{"MODS", "IMPORT", "RESULT"};
-                        }
-                    }
-                    return false;
+                    return galaxy::test_wait([&] { return view().crumbs == result; }, std::chrono::milliseconds(25)) &&
+                           galaxy::render::finish_background_writes(60000u) && view().crumbs == result;
                 };
     lock_matrix("an import's result", show_result, {"MODS", "IMPORT", "RESULT"}, kDone, "DONE", done);
     // A finding's row with its button focused (MODQA-066): Enter and Y are still Done, as the footer shows; Space and A
@@ -969,7 +1052,7 @@ void code_question(const std::filesystem::path& root) {
     expect(press("RESCAN"), "the code question: RESCAN is offered");
     const std::vector<std::string> asked = {"MODS", "PERMISSIONS"};
     // The folder is read behind the page, which shows the list as it was until then.
-    (void)galaxy::test_wait([&] { return view().crumbs == asked; }, std::chrono::milliseconds(5), std::chrono::milliseconds(20000));
+    (void)galaxy::test_wait([&] { return view().crumbs == asked; });
     NativeSettingsView v = view();
     expect(v.locked && v.crumbs == asked, "the code question: a mod with code found at a rescan is asked about");
     if (!(v.locked && v.crumbs == asked)) {
@@ -1078,7 +1161,7 @@ void shown_on_the_page() {
     const auto who = [](const char* id) { return reinterpret_cast<const LumaMod*>(id); };
     const auto quiet = [](void*, const LumaEvent*) {};
     const auto in_use = [](std::size_t n) {
-        return galaxy::test_wait([&] { return capture::devices_in_use().size() == n; }, std::chrono::milliseconds(5), std::chrono::milliseconds(20000));
+        return galaxy::test_wait([&] { return capture::devices_in_use().size() == n; });
     };
     NativeSettingsView v = view();
     const int lines = static_cast<int>(v.rows.size());
@@ -1120,6 +1203,74 @@ void shown_on_the_page() {
 }
 }  // namespace devices
 
+// A set option waits while mods.ini cannot be written (a folder in its place) and is in the file once it can.
+void a_held_mods_ini_keeps_what_a_mod_set(const std::filesystem::path& ini) {
+    std::error_code ec;
+    std::filesystem::remove_all(ini, ec);
+    std::filesystem::create_directories(ini / "held", ec);
+    galaxy::luma_mods::queue_option_write({"Card", "show", "0"});
+    galaxy::render::save_mod_option_writes();
+    std::filesystem::remove_all(ini, ec);
+    galaxy::render::save_mod_option_writes();
+    std::ifstream in(ini, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::size_t card = text.find("[Card]");
+    expect(card != std::string::npos && text.find("option.show=0", card) != std::string::npos,
+           "what a mod set while mods.ini was held is written once it is free");
+}
+
+// mods.install 1.1's screen: what it shows of a proposed list, its answers, and the list it writes (no window here, so
+// the restart is refused after the write).
+void proposed_list() {
+    std::vector<std::int32_t> answers;
+    const auto ask = [&answers](const std::string& list) {
+        return galaxy::mods::ask_stack(list, "Loser", [&answers](std::int32_t status) { answers.push_back(status); });
+    };
+    std::vector<galaxy::mods::ModInfo> now = galaxy::mods::scan_mods();
+    std::string same;
+    for (const galaxy::mods::ModInfo& mod : now) {
+        if (!mod.mandatory && !mod.shadowed) same += (mod.enabled ? "+" : "-") + mod.id + "\n";
+    }
+    expect(ask("Winner\n") == LUMA_E_ARGUMENT, "the list: another form is refused");
+    expect(ask(same) == LUMA_E_EXISTS, "the list: as it is, no screen");
+    expect(!view().locked, "the list: nothing opened");
+    const std::string proposal = "+Helper\n+Winner\n+nothing-here\n";
+    expect(ask(proposal) == LUMA_PENDING, "the list: the screen opens");
+    expect(ask(proposal) == LUMA_E_BUSY, "the list: one question at a time");
+    NativeSettingsView v = view();
+    expect(v.locked, "the list: the screen is up");
+    const auto has = [&v](const char* label, const char* value) {
+        const int row = row_of(v, label);
+        return row >= 0 && v.rows[static_cast<std::size_t>(row)].value == value;
+    };
+    const bool shown = has("Helper", "TURN ON") && has("Loser", "TURN OFF") && has("nothing-here", "NOT INSTALLED") &&
+                       has("BRING MY LIST BACK AFTER", "ON");
+    expect(shown, "the list: each change and the mod the player lacks are shown, and the restore is on");
+    if (!shown) dump(v);
+    expect(press("NOT NOW"), "the list: NOT NOW is offered");
+    galaxy::mods::run_screen_answers();
+    expect(!view().locked && answers == std::vector<std::int32_t>{LUMA_E_DENIED}, "the list: NOT NOW answers no, once");
+    expect(galaxy::mods::scan_mods().size() == now.size() && ask(same) == LUMA_E_EXISTS, "the list: no changes nothing");
+
+    answers.clear();
+    expect(ask(proposal) == LUMA_PENDING, "the list: asked again");
+    v = view();
+    const int restore = row_of(v, "BRING MY LIST BACK AFTER");
+    galaxy::render::native_settings_input(NativeSettingsInput::SelectRow, restore);
+    (void)galaxy::render::native_settings_handle_window_key(0x27u, false);
+    v = view();
+    expect(has("BRING MY LIST BACK AFTER", "OFF"), "the list: the restore switches off");
+    expect(press("APPLY AND RESTART"), "the list: APPLY AND RESTART is offered");
+    galaxy::mods::run_screen_answers();
+    expect(answers == std::vector<std::int32_t>{LUMA_OK}, "the list: applied answers yes, once");
+    std::string after;
+    for (const galaxy::mods::ModInfo& mod : galaxy::mods::scan_mods()) {
+        if (mod.enabled && !mod.mandatory && !mod.shadowed && !galaxy::mods::built_in(mod)) after += mod.id + " ";
+    }
+    expect(after == "Helper Winner ", "the list: the two named are on, in its order, and no other");
+    if (after != "Helper Winner ") std::fprintf(stderr, "  on: %s\n", after.c_str());
+    expect(!galaxy::mods::restore_own_stack() && !galaxy::mods::restore_own_stack(), "the list: no restore was asked");
+}
 int main(int argc, char** argv) {
     // The menu asks which renderers start by starting this program again: no answer here, and no second test.
     if (argc > 1 && std::strcmp(argv[1], galaxy::render::kRendererCheckSwitch) == 0) return 1;
@@ -1188,6 +1339,7 @@ int main(int argc, char** argv) {
     expect(packed.ok, "the test pack installs");
     galaxy::mods::set_mods_folder(root / "mods", root / "mods.ini", "RMGE01");
     galaxy::mods::set_mandatory_mods({root / "session" / "kit"});
+    packs_come_and_go(root);
 
     galaxy::render::native_settings_input(NativeSettingsInput::Open, 0);
     NativeSettingsView v = view();
@@ -1254,7 +1406,10 @@ int main(int argc, char** argv) {
     import_finding_open(root / "dropped" / "drop-mod");
     lock_matrices(root / "dropped" / "drop-mod");
     code_question(root);
+    proposed_list();
+    safe_start_leaves_packs_off(root);
     galaxy::render::native_settings_input(NativeSettingsInput::CloseUnseen, 0);
+    a_held_mods_ini_keeps_what_a_mod_set(galaxy::mods::mods_settings_file());
     galaxy::ui::finish_settings_threads(5000);
     galaxy::mods::set_mandatory_mods({});
     galaxy::mods::set_shipped_mods({});

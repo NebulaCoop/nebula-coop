@@ -33,6 +33,10 @@ bool unlock_mod(std::string_view key);
 [[nodiscard]] bool unlocked(std::string_view id);
 // When it was unlocked, in seconds since 1970 (UTC); 0 when locked or unlocked at a time that cannot be read.
 [[nodiscard]] std::int64_t unlocked_time(std::string_view id);
+// Who or what gave an unlock, for one a mod made itself (svc.achievements unlock): kept as a "#by <id>=<text>" line, a
+// comment to any build that does not know it. Ignored for an achievement not unlocked, or that has one already.
+void set_unlocked_by(std::string_view id, std::string_view by);
+[[nodiscard]] std::string unlocked_by(std::string_view id);
 // The day it was unlocked, in the player's time zone: year * 10000 + month * 100 + day; 0 when locked; 1 when
 // unlocked on a day that cannot be read.
 [[nodiscard]] int unlocked_date(std::string_view id);

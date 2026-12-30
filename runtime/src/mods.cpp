@@ -4,6 +4,7 @@
 // RiivolutionPatcher.cpp, GPL-2.0-or-later): external paths, filename-only disc paths, option parameters, config
 // defaults and patch order are Riivolution's as Dolphin reproduces them.
 
+#include "galaxy/mod_stack.h"
 #include "galaxy/mods.h"
 #include "galaxy/mod_consent.h"
 #include "galaxy/mod_crash.h"
@@ -58,8 +59,7 @@ std::string lower(std::string_view s) {
 bool same_name(std::string_view a, std::string_view b) { return lower(a) == lower(b); }
 
 std::string utf8_name(const fs::path& path) {
-    const std::u8string u = path.filename().u8string();
-    return std::string(u.begin(), u.end());
+    return galaxy::path_text(path.filename());
 }
 
 fs::path from_utf8(std::string_view s) {
@@ -470,11 +470,12 @@ std::string language_of(std::string_view disc_path) {
 // Notes beside a mod's files: never placed on the disc.
 bool mod_note(const fs::path& file) {
     const std::string extension = lower(galaxy::path_text(file.extension()));
-    for (const char* known : {".txt", ".md", ".pdf", ".url", ".htm", ".html", ".rtf", ".png", ".jpg", ".jpeg",
+    // The disc has no .png and no .dds: such a file is a picture of the mod or of its texture pack.
+    for (const char* known : {".txt", ".md", ".pdf", ".url", ".htm", ".html", ".rtf", ".png", ".dds", ".jpg", ".jpeg",
                               ".webp", ".gif", ".nfo", ".xml", ".ini", ".db", ".zip", ".7z", ".rar"}) {
         if (extension == known) return true;
     }
-    return false;
+    return lower(utf8_name(file)) == "manifest.json";  // a texture pack's (read_pack)
 }
 
 // A folder the game has at its root, or one language's.
@@ -494,6 +495,27 @@ bool has_disc_folder(const fs::path& dir) {
         if (child_any_case(dir, folder, true)) return true;
     }
     return false;
+}
+
+// Whether `dir` holds files for the disc in the disc's folders. Pictures and notes alone are none: a texture pack is often
+// sorted into folders of the disc's names (LayoutData/Buttons/tex1_...png).
+bool holds_disc_files(const fs::path& dir) {
+    if (!has_disc_folder(dir)) return false;
+    bool pictures = false;
+    std::error_code error;
+    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, error);
+         !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
+        std::error_code kind;
+        if (it->is_directory(kind)) {
+            if (utf8_name(it->path()) == ".dolphin") it.disable_recursion_pending();  // a converted pack's own files
+            continue;
+        }
+        if (!it->is_regular_file(kind)) continue;
+        if (!mod_note(it->path())) return true;
+        const std::string extension = lower(utf8_name(it->path().extension()));
+        pictures = pictures || extension == ".png" || extension == ".dds";
+    }
+    return !pictures;
 }
 
 // Every file below `dir`, as paths relative to it ("/StageData/A.arc", lower case).
@@ -575,13 +597,13 @@ void convert_dolphin_textures(const fs::path& textures, const std::string& id) {
     for (const std::string& file : done.failed) std::fprintf(stderr, "[mods] %s: not converted: %s\n", id.c_str(), file.c_str());
 }
 
-// A texture pack without a textures/ folder, within a few folders of `dir`: a tex1_ file, a game folder (RMGE01, RMG)
-// or a converted pack's .dolphin/ folder.
+// A texture pack without a textures/ folder, within a few folders of `dir`: a tex1_ file, any .dds, a game folder (RMGE01,
+// RMG) or a converted pack's .dolphin/ folder.
 bool has_pack_textures(const fs::path& dir) {
     std::error_code error;
     for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, error);
          !error && it != fs::recursive_directory_iterator(); it.increment(error)) {
-        if (it.depth() > 4) {
+        if (it.depth() > 8) {
             it.disable_recursion_pending();
             continue;
         }
@@ -591,7 +613,7 @@ bool has_pack_textures(const fs::path& dir) {
             if (name == ".dolphin" || name == "rmg" || (name.size() == 6u && name.starts_with("rmg"))) return true;
             continue;
         }
-        if (name.starts_with("tex1_") && (name.ends_with(".png") || name.ends_with(".dds"))) return true;
+        if (name.ends_with(".dds") || (name.starts_with("tex1_") && name.ends_with(".png"))) return true;
     }
     return false;
 }
@@ -626,6 +648,7 @@ void read_pack(ModInfo& mod, const fs::path& textures) {
         list->push_back(texture);
     });
     mod.pack_textures = std::move(list);
+    mod.pack_unmatched = fs::exists(textures / ".dolphin" / "unmatched.txt", error);
     // A resource pack's manifest, in the mod or one folder down.
     std::vector<fs::path> places{mod.path, textures};
     for (const auto& entry : entries_of(mod.path)) {
@@ -722,10 +745,11 @@ luma::Situation situation_of(const ModInfo& mod, const std::string& game_id, con
                          return plugin.binaries.count(std::string(luma::plugin_target())) != 0u;
                      });
     for (const ModOption& option : mod.options) {
-        if (option.kind == "number") {
+        if (option.kind == "number" || option.kind == "color" || option.kind == "mii") {
             situation.options[option.key] = option.text;  // number_text's, as a layer's `when` writes a number
             continue;
         }
+        if (option.kind == "button") continue;  // it has no value
         situation.options[option.key] =
             option.selected != 0u && option.selected <= option.choice_ids.size() ? option.choice_ids[option.selected - 1u] : std::string("off");
     }
@@ -774,7 +798,7 @@ ModLayout layout_of(const fs::path& mod) {
     // riivolution/ in the mod, or one folder down (an archive's own top folder).
     std::vector<fs::path> roots{mod};
     for (const auto& entry : entries_of(mod, &layout.unreadable)) {
-        if (entry.is_directory(error)) roots.push_back(entry.path());
+        if (entry.is_directory(error) && utf8_name(entry.path()) != ".dolphin") roots.push_back(entry.path());
     }
     for (const fs::path& root : roots) {
         if (std::optional<fs::path> riiv = child_any_case(root, "riivolution", true)) {
@@ -791,13 +815,14 @@ ModLayout layout_of(const fs::path& mod) {
     }
     if (std::optional<fs::path> files = child_any_case(mod, "files", true)) {
         layout.files_root = *files;
-    } else if (has_disc_folder(mod)) {
+    } else if (holds_disc_files(mod)) {
         layout.files_root = mod;
     } else if (layout.xmls.empty()) {
-        // The disc's folders one folder down (an archive's own top folder): that folder, when only one has them.
+        // The disc's folders one folder down (an archive's own top folder): that folder, when only one has them. Never a
+        // converted Dolphin pack's own files (.dolphin/), whatever its folders are called.
         std::vector<fs::path> with;
         for (const auto& entry : entries_of(mod, &layout.unreadable)) {
-            if (entry.is_directory(error) && has_disc_folder(entry.path())) with.push_back(entry.path());
+            if (entry.is_directory(error) && utf8_name(entry.path()) != ".dolphin" && holds_disc_files(entry.path())) with.push_back(entry.path());
         }
         if (with.size() == 1u) layout.files_root = with.front();
     }
@@ -812,8 +837,9 @@ ModLayout layout_of(const fs::path& mod) {
             }
         }
         std::sort(layout.loose.begin(), layout.loose.end());
-        // A texture pack without a textures/ folder (its RMGE01 or RMG folder, or tex1_ files themselves).
-        if (layout.textures.empty() && layout.loose.empty() && has_pack_textures(mod)) layout.textures = mod;
+        // A texture pack without a textures/ folder (its RMGE01 or RMG folder, or its files themselves), alone or with loose
+        // files beside it.
+        if (layout.textures.empty() && has_pack_textures(mod)) layout.textures = mod;
     }
     return layout;
 }
@@ -923,7 +949,11 @@ std::string mods_signature(std::span<const ModInfo> mods) {
     for (const ModInfo* m : sorted) {
         if (!m->enabled || !changes_game_files(*m)) continue;
         out += m->id + (m->own_text ? "" : " text=game") + (m->code_allowed ? " code" : "") + '\n';
-        for (const ModOption& o : m->options) out += o.key + '=' + (o.kind == "number" ? o.text : std::to_string(o.selected)) + '\n';
+        for (const ModOption& o : m->options) {
+            // A color, mii or button option chooses no layer: the mod reads it, and it applies at once.
+            if (o.kind == "color" || o.kind == "mii" || o.kind == "button") continue;
+            out += o.key + '=' + (o.kind == "number" ? o.text : std::to_string(o.selected)) + '\n';
+        }
     }
     return out;
 }
@@ -1194,8 +1224,7 @@ std::string code_hash(const fs::path& library) {
     if (files.empty()) return {};
     Sha256 hash;
     for (const fs::path& file : files) {
-        const std::u8string name = file.filename().u8string();
-        hash.part({reinterpret_cast<const char*>(name.data()), name.size()});
+        hash.part(utf8_name(file));
         const std::string content = file_hash(file);
         if (content.empty()) return {};
         hash.part(content);
@@ -1252,8 +1281,8 @@ std::string old_code_hash(const fs::path& library) {
         for (std::size_t i = 0; i < size; ++i) hash = (hash ^ static_cast<unsigned char>(bytes[i])) * 1099511628211ull;
     };
     for (const fs::path& file : files) {
-        const std::u8string name = file.filename().u8string();
-        add(reinterpret_cast<const char*>(name.c_str()), name.size() + 1u);
+        const std::string name = utf8_name(file);
+        add(name.c_str(), name.size() + 1u);
         std::ifstream in(file, std::ios::binary);
         if (!in) return {};
         char buffer[65536];
@@ -1332,6 +1361,113 @@ bool is_builtin_mod(std::string_view id) {
         if (id == entry.mod) return true;
     }
     return false;
+}
+
+namespace {
+
+std::mutex g_given_lock;
+std::atomic<std::uint64_t> g_given_count{0};
+// By "<mod id>\t<key>"; read from the file once for each file (tests move it).
+std::map<std::string, std::vector<GivenChoice>> g_given;  // under g_given_lock
+fs::path g_given_from;                                     // under g_given_lock
+
+fs::path given_file() {
+    Settings& s = settings();
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    return s.file.empty() ? fs::path() : s.file.parent_path() / "mod-choices.ini";
+}
+
+// With g_given_lock. A line: mod, key, id, name, apart by tabs.
+void read_given_locked() {
+    const fs::path file = given_file();
+    if (file == g_given_from) return;
+    g_given_from = file;
+    g_given.clear();
+    std::istringstream in(file.empty() ? std::string() : read_text(file));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::size_t a = line.find('\t');
+        const std::size_t b = a == std::string::npos ? a : line.find('\t', a + 1);
+        const std::size_t c = b == std::string::npos ? b : line.find('\t', b + 1);
+        if (c == std::string::npos || b == a + 1 || c == b + 1) continue;
+        g_given[line.substr(0, b)].push_back({line.substr(b + 1, c - b - 1), line.substr(c + 1)});
+    }
+}
+
+}  // namespace
+
+std::vector<GivenChoice> given_choices(std::string_view mod_id, std::string_view key) {
+    const std::lock_guard<std::mutex> lock(g_given_lock);
+    read_given_locked();
+    const auto it = g_given.find(std::string(mod_id) + "\t" + std::string(key));
+    return it == g_given.end() ? std::vector<GivenChoice>() : it->second;
+}
+
+bool set_given_choices(std::string_view mod_id, std::string_view key, std::vector<GivenChoice> choices) {
+    const std::lock_guard<std::mutex> lock(g_given_lock);
+    read_given_locked();
+    const std::string at = std::string(mod_id) + "\t" + std::string(key);
+    if (choices.empty()) {
+        if (g_given.erase(at) == 0u) return true;
+    } else {
+        std::vector<GivenChoice>& now = g_given[at];
+        const auto same = [](const GivenChoice& x, const GivenChoice& y) { return x.id == y.id && x.name == y.name; };
+        if (std::equal(now.begin(), now.end(), choices.begin(), choices.end(), same)) return true;
+        now = std::move(choices);
+    }
+    g_given_count.fetch_add(1, std::memory_order_release);
+    if (g_given_from.empty()) return false;
+    std::string text;
+    for (const auto& [name, list] : g_given) {
+        for (const GivenChoice& choice : list) text += name + "\t" + choice.id + "\t" + choice.name + "\n";
+    }
+    return io::write_file_atomically(g_given_from, text);
+}
+
+std::uint64_t given_choices_count() noexcept { return g_given_count.load(std::memory_order_acquire); }
+
+void forget_given_choices(std::string_view mod_id) {
+    std::vector<std::string> keys;
+    {
+        const std::lock_guard<std::mutex> lock(g_given_lock);
+        read_given_locked();
+        const std::string prefix = std::string(mod_id) + "\t";
+        for (const auto& [name, list] : g_given) {
+            if (name.starts_with(prefix)) keys.push_back(name.substr(prefix.size()));
+        }
+    }
+    for (const std::string& key : keys) (void)set_given_choices(mod_id, key, {});
+}
+
+void apply_given_choices(ModInfo& mod) {
+    for (ModOption& option : mod.options) {
+        if (option.kind != "choice") continue;
+        std::vector<GivenChoice> given = given_choices(mod.id, option.key);
+        if (given.empty()) continue;
+        const bool chosen = option.selected != 0u && option.selected <= option.choice_ids.size();
+        const std::string id = chosen ? option.choice_ids[option.selected - 1u] : std::string();
+        const std::string name = chosen ? option.choices[option.selected - 1u] : std::string();
+        option.choices.clear();
+        option.choice_ids.clear();
+        option.selected = option.must_choose ? 1u : 0u;  // an option with Off keeps it
+        option.gone = 0u;
+        bool found = false;
+        for (GivenChoice& choice : given) {
+            if (choice.id == id) {
+                found = true;
+                option.selected = static_cast<unsigned>(option.choice_ids.size()) + 1u;
+            }
+            option.choices.push_back(std::move(choice.name));
+            option.choice_ids.push_back(std::move(choice.id));
+        }
+        if (chosen && !found) {
+            option.choices.push_back(name);
+            option.choice_ids.push_back(id);
+            option.selected = option.gone = static_cast<unsigned>(option.choice_ids.size());
+        }
+        option.other_region.assign(option.choices.size(), false);
+    }
 }
 
 std::string mods_game_id() {
@@ -2047,6 +2183,20 @@ std::vector<ModInfo> scan(const std::string& requested_game_id, const DraftFiles
                         mod.options.push_back(std::move(option));
                         continue;
                     }
+                    if (entry.kind == "color" || entry.kind == "mii" || entry.kind == "button") {
+                        // Picked in their own screens, or pressed: the value in .text (mods.ini choice.<key>), a button's
+                        // none. A kept value the option no longer takes starts on the default.
+                        option.name = entry.name.in(words);
+                        option.section = entry.description.in(words);
+                        option.text = entry.fallback;
+                        if (s != nullptr && entry.kind != "button") {
+                            if (const auto it_id = s->choice_ids.find(entry.id); it_id != s->choice_ids.end()) {
+                                option.text = luma::option_value(entry, it_id->second).value_or(entry.fallback);
+                            }
+                        }
+                        mod.options.push_back(std::move(option));
+                        continue;
+                    }
                     if (entry.kind == "number") {
                         // A range, stepped on the Mods page: its value in .text (mods.ini choice.<key>), no choices.
                         option.name = entry.name.in(words);
@@ -2067,22 +2217,42 @@ std::vector<ModInfo> scan(const std::string& requested_game_id, const DraftFiles
                     option.name = entry.name.in(words);
                     option.section = entry.description.in(words);
                     unsigned start = 0u;
-                    for (const luma::Choice& choice : entry.choices) {
+                    const std::vector<GivenChoice> own =
+                        entry.kind == "choice" ? given_choices(mod.id, entry.id) : std::vector<GivenChoice>();
+                    for (const GivenChoice& choice : own) {
+                        option.choices.push_back(choice.name);
+                        option.choice_ids.push_back(choice.id);
+                        if (choice.id == entry.fallback) start = static_cast<unsigned>(option.choices.size());
+                    }
+                    if (!own.empty()) start = std::max(start, 1u);
+                    for (const luma::Choice& choice : own.empty() ? entry.choices : std::vector<luma::Choice>()) {
                         if (choice.id == "off") continue;
                         option.choices.push_back(choice.name.in(words));
                         option.choice_ids.push_back(choice.id);
                         if (choice.id == entry.fallback) start = static_cast<unsigned>(option.choices.size());
                     }
                     option.other_region.assign(option.choices.size(), false);
-                    option.must_choose = option.choices.size() == entry.choices.size();
+                    option.must_choose = std::none_of(entry.choices.begin(), entry.choices.end(),
+                                                      [](const luma::Choice& c) { return c.id == "off"; });
                     if (option.must_choose && start == 0u) start = 1u;
                     option.selected = start;
                     // A choice is kept by its id, so an update that adds choices doesn't move anyone's.
                     if (s != nullptr) {
                         if (const auto it_id = s->choice_ids.find(entry.id); it_id != s->choice_ids.end()) {
                             if (it_id->second == "off" && !option.must_choose) option.selected = 0u;
+                            bool found = false;
                             for (std::size_t c = 0; c < option.choice_ids.size(); ++c) {
-                                if (option.choice_ids[c] == it_id->second) option.selected = static_cast<unsigned>(c + 1u);
+                                if (option.choice_ids[c] == it_id->second) {
+                                    option.selected = static_cast<unsigned>(c + 1u);
+                                    found = true;
+                                }
+                            }
+                            // A given choice that is gone stays the player's (set_given_choices).
+                            if (!found && !own.empty()) {
+                                option.choices.push_back(it_id->second);
+                                option.choice_ids.push_back(it_id->second);
+                                option.other_region.push_back(false);
+                                option.selected = option.gone = static_cast<unsigned>(option.choice_ids.size());
                             }
                         } else if (const auto it_old = s->options.find(entry.id); it_old != s->options.end()) {
                             option.selected = std::min(it_old->second, static_cast<unsigned>(option.choices.size()));
@@ -2100,6 +2270,14 @@ std::vector<ModInfo> scan(const std::string& requested_game_id, const DraftFiles
                         for (ModOption& option : mod.options) {
                             if (option.key == entry.id && option.kind == "text") option.text = typed->second;
                         }
+                    }
+                }
+                for (ModOption& option : mod.options) {
+                    for (const luma::Option& entry : manifest->options) {
+                        if (entry.id != option.key) continue;
+                        option.group = entry.section.in(words);
+                        option.help = entry.help.in(words);
+                        option.reason = entry.disabled_reason.in(words);
                     }
                 }
                 if (manifest->save_player_can_change && manifest->save_mode != luma::SaveMode::Shared) {
@@ -2667,13 +2845,18 @@ constexpr std::string_view kMainSaveCopy = ".copy-main-save";
 
 std::string mod_settings_text(std::span<const ModInfo> mods) { return settings_text(mods, {}); }
 
-bool save_mod_settings(std::span<const ModInfo> mods, ui::EngineCaller) {
+namespace {
+// mods.ini written now: save_mod_settings, and the proposed list's own two writes (mod_stack.h).
+bool write_mod_list(std::span<const ModInfo> mods) {
     const fs::path file = mods_settings_file();
     if (file.empty() || made_unread(mods)) return false;
     const std::lock_guard<std::mutex> writing(settings::files_mutex());
     const std::optional<std::string> text = with_mods_not_listed(mod_settings_text(mods), file);
     return text && io::write_file_atomically(file, *text);
 }
+}  // namespace
+
+bool save_mod_settings(std::span<const ModInfo> mods, ui::EngineCaller) { return write_mod_list(mods); }
 
 std::string mod_profile_text(std::span<const ModInfo> mods) {
     std::ostringstream out;
@@ -2826,6 +3009,69 @@ bool take_profile(ModSettings& settings, unsigned n) {
     return true;
 }
 
+namespace {
+
+const luma::Option* manifest_option(const ModInfo& mod, std::string_view key) {
+    if (!mod.luma) return nullptr;
+    for (const luma::Option& entry : mod.luma->options) {
+        if (entry.id == key) return &entry;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+std::optional<std::string> mod_option_value(const ModInfo& mod, std::string_view key) {
+    const luma::Option* const entry = manifest_option(mod, key);
+    if (entry == nullptr || entry->kind == "key" || entry->kind == "button") return std::nullopt;
+    for (const ModOption& option : mod.options) {
+        if (option.key != key) continue;
+        if (entry->kind == "choice" || entry->kind == "toggle") {
+            const std::string id = option.selected != 0u && option.selected <= option.choice_ids.size()
+                                       ? option.choice_ids[option.selected - 1u]
+                                       : std::string("off");
+            if (entry->kind == "toggle") return std::string(id == "on" ? "1" : "0");
+            return id;
+        }
+        if (entry->kind == "text" && option.text.empty()) return entry->fallback;
+        return option.text;
+    }
+    return std::nullopt;
+}
+
+bool set_mod_option(ModInfo& mod, std::string_view key, std::string_view value) {
+    const luma::Option* const entry = manifest_option(mod, key);
+    if (entry == nullptr) return false;
+    for (ModOption& option : mod.options) {
+        if (option.key != key) continue;
+        if (entry->kind == "choice" || entry->kind == "toggle") {
+            const std::string_view id = entry->kind == "toggle" ? std::string_view(value == "1" ? "on" : "off") : value;
+            const auto found = std::find(option.choice_ids.begin(), option.choice_ids.end(), id);
+            option.selected = found == option.choice_ids.end() ? 0u : static_cast<unsigned>(found - option.choice_ids.begin()) + 1u;
+            // A given list may not have the manifest's default: its first stands then.
+            if (option.selected == 0u && option.must_choose && !option.choice_ids.empty()) option.selected = 1u;
+        } else {
+            option.text = value;
+        }
+        return true;
+    }
+    return false;
+}
+
+void reset_mod_options(ModInfo& mod) {
+    if (!mod.luma) return;
+    for (const luma::Option& entry : mod.luma->options) {
+        if (entry.kind == "key" || entry.kind == "button") continue;
+        if (entry.kind == "text") {
+            (void)set_mod_option(mod, entry.id, {});
+        } else if (entry.kind == "toggle") {
+            (void)set_mod_option(mod, entry.id, entry.fallback == "on" ? "1" : "0");
+        } else {
+            (void)set_mod_option(mod, entry.id, entry.fallback);
+        }
+    }
+}
+
 void reset_pack(ModSettings& settings, std::string_view pack_id) {
     if (pack_id.empty()) return;
     const DraftFiles draft{settings_text(settings.list, pack_id), &settings.blocked};
@@ -2947,6 +3193,10 @@ void write_answers(std::ostream& out, const ModInfo& mod) {
             if (answer == mod.permission_answers.end()) continue;
             write_answer(permission.name, answer->second);
         }
+        // And the servers the player allowed it (net.internet's request_host), which no manifest declares.
+        for (const auto& [name, answer] : mod.permission_answers) {
+            if (name.starts_with("net.host:")) write_answer(name, answer);
+        }
     } else {
         for (const auto& [name, answer] : mod.permission_answers) {
             write_answer(name, answer);
@@ -2964,8 +3214,9 @@ void write_choices(std::ostream& out, const ModInfo& mod) {
             if (o.kind == "text" && !o.text.empty()) out << "text." << escape_key(o.key) << '=' << escape_key(o.text) << '\n';
             continue;
         }
-        if (o.kind == "number") {
-            // The value itself (a range has no choice to number).
+        if (o.kind == "button") continue;
+        if (o.kind == "number" || o.kind == "color" || o.kind == "mii") {
+            // The value itself (a range has no choice to number); no Mii is the default's.
             if (!o.text.empty()) out << "choice." << escape_key(o.key) << '=' << o.text << '\n';
             continue;
         }
@@ -3039,8 +3290,10 @@ bool update_pack_categories(ModInfo& mod) {
     mod.game_textures = game_textures;
     mod.categories_final = sorted;
     // A texture pack (not a .luma) with none of this game's textures is for another game (or another release's other
-    // art). A .luma's own pictures are each said in the log instead, and never keep its other changes out.
-    if (sorted && !mod.package && game_textures == 0u && !mod.pack_textures->empty() && mod.own_problem.empty()) {
+    // art); a Dolphin pack's are in its .dolphin/ then, not among its pictures. A .luma's own pictures are each said in the
+    // log instead, and never keep its other changes out; nor do pictures beside loose files.
+    if (sorted && !mod.package && !mod.loose && game_textures == 0u && (!mod.pack_textures->empty() || mod.pack_unmatched) &&
+        mod.own_problem.empty()) {
         mod.own_problem = "THESE TEXTURES ARE FOR ANOTHER GAME";
         if (mod.problem.empty()) mod.problem = mod.own_problem;
     }
@@ -3642,12 +3895,17 @@ ModPlan plan_mod_changes(const galaxy::assets::AssetStore& store, const std::str
     for (auto& [key, file] : chosen) plan.files.push_back(std::move(file));
     grant_libraries_for_users(plan.plugins, libraries.all);
     // The plan is lines of tab-separated fields: a name holding a tab or a line end would be read as other fields or
-    // another line by the cooker, so such a file is left out and named.
+    // another line by the cooker, and one that is no text (path_has_text) names no file there, so such a file is left out
+    // and named.
     const auto plain = [](const std::string& text) { return text.find_first_of("\t\r\n") == std::string::npos; };
+    const auto why = [](const fs::path& host) {
+        return galaxy::path_has_text(host) ? "its name holds a tab or a line end" : "its name is no valid text";
+    };
+    const auto plain_host = [&plain](const fs::path& host) { return galaxy::path_has_text(host) && plain(galaxy::path_text(host)); };
     const auto keep_files = [&](std::vector<ModPlan::File>& list, const char* what) {
         std::erase_if(list, [&](const ModPlan::File& file) {
-            if (plain(file.disc) && plain(galaxy::path_text(file.host))) return false;
-            plan.notes.push_back(std::string(what) + " " + galaxy::path_text(file.host) + " is not used: its name holds a tab or a line end");
+            if (plain(file.disc) && plain_host(file.host)) return false;
+            plan.notes.push_back(std::string(what) + " " + galaxy::path_text(file.host) + " is not used: " + why(file.host));
             return true;
         });
     };
@@ -3655,13 +3913,13 @@ ModPlan plan_mod_changes(const galaxy::assets::AssetStore& store, const std::str
     keep_files(plan.merges, "the merge file");
     keep_files(plan.materials, "the material file");
     std::erase_if(plan.patches, [&](const ModPlan::Patch& patch) {
-        if (plain(patch.entry) && plain(patch.disc) && plain(galaxy::path_text(patch.host))) return false;
-        plan.notes.push_back(patch.mod_id + ": " + galaxy::path_text(patch.host) + " is not used: its name holds a tab or a line end");
+        if (plain(patch.entry) && plain(patch.disc) && plain_host(patch.host)) return false;
+        plan.notes.push_back(patch.mod_id + ": " + galaxy::path_text(patch.host) + " is not used: " + why(patch.host));
         return true;
     });
     std::erase_if(plan.textures, [&](const ModPlan::Patch& texture) {
-        if (plain(texture.entry) && plain(galaxy::path_text(texture.host))) return false;
-        plan.notes.push_back(texture.mod_id + ": " + galaxy::path_text(texture.host) + " is not checked: its name holds a tab or a line end");
+        if (plain(texture.entry) && plain_host(texture.host)) return false;
+        plan.notes.push_back(texture.mod_id + ": " + galaxy::path_text(texture.host) + " is not checked: " + why(texture.host));
         return true;
     });
     if (!record_session) return plan;
@@ -3883,6 +4141,156 @@ bool write_code_layers_record(const CodeLayers& record) {
 std::filesystem::path code_layers_restart_file() {
     const fs::path file = code_layers_file();
     return file.empty() ? fs::path() : fs::path(file).replace_filename("code-layers.started-again");
+}
+
+// ---- A proposed mod list (galaxy/mod_stack.h) ----
+
+namespace {
+
+// <mods>/.stack-proposal: "restore <0|1|2>" (0 none asked, 1 asked, 2 the proposal has had its start), then the list the
+// proposal left, as a profile's text.
+fs::path proposal_file() {
+    const fs::path folder = mods_folder();
+    return folder.empty() ? folder : folder / ".stack-proposal";
+}
+
+struct Proposal {
+    int restore = 0;
+    std::string applied;
+};
+
+std::optional<Proposal> read_proposal() {
+    const fs::path file = proposal_file();
+    std::error_code error;
+    if (file.empty() || !fs::is_regular_file(file, error)) return std::nullopt;
+    const std::string text = read_text(file);
+    const std::size_t end = text.find('\n');
+    if (end == std::string::npos || !text.starts_with("restore ") || end < 9u) return std::nullopt;
+    Proposal proposal;
+    proposal.restore = text[8] == '2' ? 2 : text[8] == '1' ? 1 : 0;
+    proposal.applied = text.substr(end + 1u);
+    return proposal;
+}
+
+bool write_proposal(const Proposal& proposal) {
+    const fs::path file = proposal_file();
+    return !file.empty() && io::write_file_atomically(file, "restore " + std::to_string(proposal.restore) + "\n" + proposal.applied);
+}
+
+}  // namespace
+
+std::optional<std::vector<StackEntry>> parse_stack(std::string_view text) {
+    std::vector<StackEntry> entries;
+    std::set<std::string> ids;
+    while (!text.empty()) {
+        const std::size_t end = text.find('\n');
+        std::string_view line = text.substr(0, end);
+        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1u);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.empty()) continue;
+        if ((line.front() != '+' && line.front() != '-') || line.size() < 2u || line.size() > 68u) return std::nullopt;
+        const std::string_view id = line.substr(1);
+        if (std::any_of(id.begin(), id.end(), [](char c) { return static_cast<unsigned char>(c) < 0x20u || c == 0x7f; })) {
+            return std::nullopt;
+        }
+        if (!ids.insert(std::string(id)).second || entries.size() >= kStackEntriesMost) return std::nullopt;
+        entries.push_back({std::string(id), line.front() == '+'});
+    }
+    if (entries.empty()) return std::nullopt;
+    return entries;
+}
+
+bool StackPlan::changes_anything() const {
+    return std::any_of(changes.begin(), changes.end(), [](const StackChange& c) { return c.kind != StackChange::Kind::kMissing; });
+}
+
+namespace {
+// The name the Mods page shows a mod by.
+const std::string& stack_title(const ModInfo& mod) { return mod.pack_title.empty() ? mod.id : mod.pack_title; }
+}  // namespace
+
+StackPlan plan_stack(std::span<const ModInfo> now, std::span<const StackEntry> entries) {
+    StackPlan plan;
+    const auto fixed = [](const ModInfo& mod) { return mod.mandatory || mod.shadowed; };
+    std::vector<bool> taken(now.size(), false);
+    std::vector<std::size_t> from;  // the place each mod of the new list had
+    for (const StackEntry& entry : entries) {
+        std::size_t i = 0;
+        while (i < now.size() && (taken[i] || fixed(now[i]) || now[i].id != entry.id)) ++i;
+        if (i == now.size()) {
+            // One the player cannot turn (Official Dev Mode's) is there and stays as it is.
+            if (std::none_of(now.begin(), now.end(), [&](const ModInfo& mod) { return fixed(mod) && mod.id == entry.id; })) {
+                plan.changes.push_back({StackChange::Kind::kMissing, entry.id, entry.id});
+            }
+            continue;
+        }
+        taken[i] = true;
+        from.push_back(i);
+        plan.list.push_back(now[i]);
+        ModInfo& mod = plan.list.back();
+        if (mod.enabled != entry.on) {
+            plan.changes.push_back({entry.on ? StackChange::Kind::kOn : StackChange::Kind::kOff, mod.id, stack_title(mod)});
+            mod.enabled = entry.on;
+        }
+    }
+    const std::size_t named = plan.list.size();
+    for (std::size_t i = 0; i < now.size(); ++i) {
+        if (taken[i]) continue;
+        from.push_back(i);
+        plan.list.push_back(now[i]);
+        ModInfo& mod = plan.list.back();
+        if (!fixed(mod) && mod.enabled) {
+            plan.changes.push_back({StackChange::Kind::kOff, mod.id, stack_title(mod)});
+            mod.enabled = false;
+        }
+    }
+    // A move is told for a mod that stays on and now loads before one of those it loaded after.
+    for (std::size_t a = 0; a < named; ++a) {
+        const ModInfo& mod = plan.list[a];
+        if (!mod.enabled || !now[from[a]].enabled) continue;
+        for (std::size_t b = a + 1u; b < named; ++b) {
+            if (plan.list[b].enabled && now[from[b]].enabled && from[b] < from[a]) {
+                plan.changes.push_back({StackChange::Kind::kMove, mod.id, stack_title(mod)});
+                break;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < plan.list.size(); ++i) plan.list[i].order = static_cast<unsigned>(i + 1u);
+    return plan;
+}
+
+bool apply_stack(const StackPlan& plan, std::span<const ModInfo> now, bool restore) {
+    const std::optional<Proposal> last = read_proposal();
+    const std::string current = mod_profile_text(now);
+    const bool own = !last || profile_compared(last->applied) != profile_compared(current);
+    if (own) {
+        const fs::path file = profile_file(kOwnList);
+        std::error_code error;
+        if (file.empty()) return false;
+        fs::create_directories(file.parent_path(), error);
+        if (error || !io::write_file_atomically(file, current)) return false;
+    }
+    // Written first: a game that ends between the two leaves a note about a list that never took, which the next
+    // proposal sees is not the one playing.
+    if (!write_proposal({restore ? 1 : 0, mod_profile_text(plan.list)})) return false;
+    return write_mod_list(plan.list);
+}
+
+bool restore_own_stack() {
+    std::optional<Proposal> proposal = read_proposal();
+    if (!proposal || proposal->restore == 0) return false;
+    if (proposal->restore == 1) {
+        proposal->restore = 2;
+        (void)write_proposal(*proposal);
+        return false;
+    }
+    ModSettings settings;
+    settings.list = scan_mods();
+    settings.blocked = blocked_mods();
+    if (!take_profile(settings, kOwnList) || !write_mod_list(settings.list)) return false;  // asked again next start
+    proposal->restore = 0;
+    (void)write_proposal(*proposal);
+    return true;
 }
 
 }  // namespace galaxy::mods

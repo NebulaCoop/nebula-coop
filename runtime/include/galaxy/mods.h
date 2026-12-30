@@ -6,7 +6,8 @@
 //                      the top of the mod (or of its only subfolder) count as files/ too.
 //   loose files        files with nothing else beside them (Mario.arc). Each replaces every game file with that name,
 //                      like a Riivolution path without a '/'.
-//   textures/          a texture pack (tex1_ names). A mod holding only tex1_ files is a pack.
+//   textures/          a texture pack (tex1_ names or the game's own). Without that folder, a mod holding tex1_ or .dds
+//                      files, or a game folder (RMGE01, RMG), is a pack itself, also beside loose files.
 //   movies/            HD videos for the game's movies (movie_playback.h).
 // If a mod's text lacks the language being played, its text in a near language is shown (the same language from
 // another region, else English), unless its TEXT choice keeps the game's text.
@@ -59,6 +60,13 @@ struct ModOption {
     // text.<key>; empty: the manifest's default). Filled by the Mods page.
     std::string kind;
     std::string text;
+    // Format 1.2, in the language played: the option's section title, help line and why it is disabled.
+    std::string group;
+    std::string help;
+    std::string reason;
+    // A choice the mod no longer offers (set_given_choices) that the player's setting still holds: its 1-based place,
+    // the last of `choices`; 0 none.
+    unsigned gone = 0;
 };
 
 // What two enabled mods both change: game files, textures, and settings (tunables, table cells, lines, constants;
@@ -170,6 +178,7 @@ struct ModInfo {
     // Texture pack details: its textures, counts per category and of this game's textures, and the categories turned
     // off (category_bit). A pack's manifest.json gives its title, author and description.
     std::shared_ptr<const std::vector<PackTexture>> pack_textures;
+    bool pack_unmatched = false;  // a Dolphin pack with a picture for none of the game's textures (kept in .dolphin/)
     galaxy::textures::CategoryCounts category_textures{};
     unsigned game_textures = 0;
     bool categories_final = false;  // the game's textures were known when these were counted
@@ -355,6 +364,30 @@ void set_mods(const ModSettings& next, const ui::CommitToken&);
 [[nodiscard]] bool take_profile(ModSettings& settings, unsigned n);
 // Pack `pack_id`'s members back to the pack author's choices; the player's answers about code and permissions stay.
 void reset_pack(ModSettings& settings, std::string_view pack_id);
+// A .luma option's value in `mod`'s list line as mods.option reads it (luma::option_value's form), for the rules of
+// enabled_when and visible_when; nothing for a key or button option or a key the mod has not.
+[[nodiscard]] std::optional<std::string> mod_option_value(const ModInfo& mod, std::string_view key);
+// Sets that line to `value`, in that form. False when the mod has no such option.
+bool set_mod_option(ModInfo& mod, std::string_view key, std::string_view value);
+// The choices a running mod gave one of its choice options (mods.set_option_choices), in place of its luma.json's.
+// Kept in mod-choices.ini beside the choices file, so the next start's page and the kept setting know them.
+struct GivenChoice {
+    std::string id;
+    std::string name;
+};
+// None given: empty (the manifest's own stand). Any thread.
+[[nodiscard]] std::vector<GivenChoice> given_choices(std::string_view mod_id, std::string_view key);
+// An empty list takes them away. False: the file could not be written (the run still has them). Any thread.
+bool set_given_choices(std::string_view mod_id, std::string_view key, std::vector<GivenChoice> choices);
+// Every list `mod_id` gave, dropped (the player forgot the removed mod's data).
+void forget_given_choices(std::string_view mod_id);
+// Counted up at every change by set_given_choices: the Mods page rebuilds its lists then.
+[[nodiscard]] std::uint64_t given_choices_count() noexcept;
+// `mod`'s choice options rebuilt by given_choices, each keeping the id it has chosen; one the list no longer has stays,
+// last and marked (ModOption::gone).
+void apply_given_choices(ModInfo& mod);
+// Every option of `mod`'s luma.json back to its default (a modpack member's: the pack's).
+void reset_mod_options(ModInfo& mod);
 // The profile `settings.list` is (matching_mod_profile), an own list not written yet among them.
 [[nodiscard]] std::optional<unsigned> profile_of(const ModSettings& settings);
 // The mods folder read as if mods.ini held `list` and the blocklist `blocked`.

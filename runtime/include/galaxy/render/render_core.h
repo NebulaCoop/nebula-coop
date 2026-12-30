@@ -5,6 +5,7 @@
 // between lists at the times the display wants. A full queue blocks the producer. A render-thread failure is rethrown from the
 // render_frame() call rather than leaving a frozen display.
 
+#include "galaxy/render/gpu_api.h"
 #include "galaxy/platform_time.h"
 #include "galaxy/render/list_still.h"
 #include "galaxy/render/game_bloom_shape.h"
@@ -209,6 +210,7 @@ public:
                 g_rt_pipelines_making.load(std::memory_order_acquire), pipelines_.warm(), pipelines_.compiles()};
     }
     void set_pipelines_hurried(bool hurried) noexcept { pipelines_.set_hurried(hurried); }
+    void request_pipeline_save() noexcept { pipelines_.request_save(); }
     void set_start_prepared() noexcept { start_prepared_.store(true, std::memory_order_release); }
     // Taken by the render thread's next queueing of the registered pipelines (render_api.h).
     void drain_pipelines() noexcept { pipelines_drain_.store(true, std::memory_order_release); }
@@ -676,7 +678,7 @@ private:
     void walk_list(core::ListData& now, core::ListData* before, const core::WalkTime& time);
     void walk_pass(core::ListData& now, std::uint32_t index, std::uint32_t& target_channels);
     // NEBULA_PASS_COPY_FRAME: the frame so far, or before the list draws it the picture shown last, as `target`'s.
-    void walk_copy_frame(std::uint32_t target, std::uint32_t channels, bool before_frame);
+    void walk_copy_frame(std::uint32_t target, std::uint32_t channels, bool before_frame, bool wide = false);
     // A list-only copy the list before left unmade, read by `pass` before this list's own: made here (frame_plan.h).
     void fill_unmade_copies(const NebulaFrameList& list, const NebulaFramePass& pass);
     void set_scene_sky(const NebulaFramePass& scene_begin);
@@ -686,6 +688,9 @@ private:
     void walk_draw_items(const NebulaFramePass& pass, Draws& encoder);
     // G10.15: far scenery's (NEBULA_ITEM_FAR) share of the eased detail level as a fade (detail_fade: kFadeSteps all of it,
     // 0 none), by its bound's span on the picture shown.
+    // The pixels a far item's bound spans on the picture shown, from its nearest point; infinite where it cannot be sized.
+    [[nodiscard]] float far_span(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
+                                 const core::GpuMesh* mesh, const WalkView& view) const noexcept;
     [[nodiscard]] unsigned far_fade(const NebulaFrameItem& item, const NebulaFramePass& pass, std::uint32_t state,
                                     const core::GpuMesh* mesh, const WalkView& view) const noexcept;
     // A game pipeline's fading form (core/fade_stencil.h: kStateFadeBelow, or kStateFadeParked beside the traced fill's
@@ -1028,9 +1033,9 @@ private:
     bool interp_stopping_ = false;        // render thread draining for a stop
     // A native overlay (the HOME Menu, the settings) up while no interpolated frames run, at a present rate above
     // 60 Hz (the interpolation's slots, or none at an unlimited rate): the latest frame presents again at each slot
-    // without a present of its own (overlay_idle_due_qpc_: the next; 0 outside).
+    // without a present in it (frame_schedule.h StillSlots).
     [[nodiscard]] bool overlay_idle_presents() const noexcept;
-    std::int64_t overlay_idle_due_qpc_ = 0;
+    StillSlots overlay_slots_;
     // Presents by the vblanks since the one before (0, 1, 2, 3 or more), against the display's vblank grid, and the
     // range of the time from a present's slot (the moment it shows) to the vblank that shows it.
     std::array<std::uint64_t, 4> interp_vblank_steps_{};
@@ -1113,6 +1118,7 @@ private:
     // (one generated frame or the real frame when due; `flush` presents the real
     // frame now and drops the remaining generated frames).
     void advance_interp_sequence(bool flush);
+    void show_interp_picture(const SchedulePicture& picture, std::int64_t now, bool flush);
     bool render_generated_frame(float t);
     // A walk of `entry` at t: its motion from the picture the temporal history holds (the one walked last), else a new
     // history. `count`: a presented picture, counted in the interpolation stats.
@@ -1275,6 +1281,7 @@ private:
     // G10.15: the eased detail level (g_detail_eased, dynamic_resolution.h), sampled at each frame start; the fading forms
     // of the game's pipelines (id << 1, their ids) and the dither pattern's pipelines (its four bits, the erase).
     float detail_eased_ = 0.0f;
+    bool console_distance_ = false;  // console_draw_distance of this picture's settings
     // What each item of the walk before and of this one drew (--diagnostics gpu-passes, real pictures only): its far share
     // and its refined share, 0 to kFadeSteps (0xFF: not curved), keyed by its slot, part, pass, mesh and material and its
     // turn among the walk's items of that key (count_fade_pops).
@@ -1310,9 +1317,12 @@ private:
     // Texture-pack settings last applied (render config and the mods' folders, polled at frame begin).
     TexturePackSettings texture_pack_settings_{};
     bool texture_pack_settings_applied_ = false;
-    // The most a texture pack's replacements may hold on this device (0: no limit known): a share of the memory budget its
-    // back end reports, taken at start and after a device change (cap_texture_packs). texture_pack_budget_mb applies below it.
+    // The most a texture pack's replacements may hold on this device (0: no limit known): half the memory budget its back end
+    // reports, taken at start and after a device change (cap_texture_packs). A texture_pack_budget_mb the player chose applies
+    // below it; with none chosen, texture_pack_room_ is what they may hold.
     std::uint64_t texture_pack_cap_bytes_ = 0u;
+    TexturePackRoom texture_pack_room_;
+    std::uint64_t texture_pack_room_at_ = 0u;  // the game frame of its next look
     void cap_texture_packs();
     std::uint64_t texture_pack_mods_generation_ = ~0ull;
     // Dev Mode's textures reload (mod_plugins.h): the number last taken from texture_reload_asked, and the last served.

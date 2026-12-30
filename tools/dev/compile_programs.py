@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import shader_cache  # noqa: E402
+import spirv_index_check  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MATERIALS = os.path.join(ROOT, "runtime", "src", "render", "materials")
@@ -38,7 +39,8 @@ tex_modulate water_plant ocean_ring_pipe_inside ocean_sphere ocean_sphere_env oc
 ocean_ring_pipe_outside color_tex_alpha vertex_color dd_texture dd_texture_color tex_vertex_alpha tex_alpha_lerp trample_star
 tex_const_alpha font_text j2d_picture fur particle ocean_bowl_bloom mii_face mii_texture image_effect gaussian_blur dof_final
 normal_map movie water_camera frame_ripple - - glyph_instances flare_sight flare_blend
-shape_instances warp_tube shadow_oval particle_shapes field_mask fade_pattern silhouette_rim snow_field snow_surface""".split()
+shape_instances warp_tube shadow_oval particle_shapes field_mask fade_pattern silhouette_rim snow_field snow_surface
+view_compose""".split()
 # `-`: a retired id (NEBULA_SHADER_RETIRED_*), no program.
 # Vertex stages of another's pixel stage, never widened: particle_shapes (particle.hlsl's pixel stage), glyph_instances
 # (font_text.hlsl's), shape_instances (the TDDraw site's own: vertex_color.hlsl, dd_texture.hlsl and the like).
@@ -398,6 +400,11 @@ def main():
         result = subprocess.run(command_of(backend, spirv_tool, source, stage, entry, temp, defines), capture_output=True, text=True)
         if result.returncode != 0 or not os.path.exists(temp):
             return f"{source} {stage} {' '.join(defines)}\n{result.stdout[:800]}{result.stderr[:1500]}"
+        if backend == "spirv":
+            with open(temp, "rb") as f:
+                outside = spirv_index_check.refused(f.read())
+            if outside:
+                return f"{source} {stage} {' '.join(defines)} (tools/dev/spirv_index_check.py)\n" + "\n".join(outside)
         # The key is the text read above: a stage of another text must not be kept under it.
         if stamp(source) != stamps[source]:
             return f"{source} was edited while it was compiled: build again"

@@ -30,6 +30,7 @@
 
 #include "galaxy/render/display_wait.h"
 #include "galaxy/render/present_clock.h"
+#include "galaxy/render/screenshot.h"
 #include "galaxy/portable.h"
 #include "galaxy/render/render_core.h"
 #include "render/core/frame_plan.h"
@@ -154,6 +155,7 @@ std::atomic<unsigned> s_layer_2d_lines{0u};
 std::atomic<bool> g_lose_device{false};
 // RenderCore::restart_device runs: a new graphics device is being made (device_rebuilding).
 std::atomic<bool> g_device_rebuilding{false};
+std::atomic<std::uint32_t> g_devices_remade{0u};
 
 // Render thread: the game frame of the newest list drawn (NebulaFrameList.game_frame).
 std::uint32_t g_drawn_game_frame = 0u;
@@ -208,6 +210,10 @@ void lose_gpu_device() noexcept {
 
 bool device_rebuilding() noexcept {
     return g_device_rebuilding.load(std::memory_order_acquire);
+}
+
+std::uint32_t devices_remade() noexcept {
+    return g_devices_remade.load(std::memory_order_acquire);
 }
 
 void RenderCore::reset_session_state() {
@@ -990,7 +996,12 @@ bool RenderCore::ScheduleView::old_governors() const {
 }
 
 void RenderCore::start_interp_sequence(ListEntry& entry, std::int64_t arrived, std::int64_t step) {
-    // A list before the waiting one began: that one begins now, replacing the playing one.
+    // A list before the waiting one began: that one begins now, replacing the playing one, whose frame is shown first
+    // when nothing of it was.
+    const std::int64_t now = galaxy::qpc_now();
+    if (const SchedulePicture unseen = schedule_.show_unseen(now); unseen.kind != SchedulePicture::Kind::None) {
+        show_interp_picture(unseen, now, false);
+    }
     begin_waiting_interp_sequence();
     schedule_.start(galaxy::qpc_now(), arrived, step, interp_stopping_);
     if (schedule_.waiting()) {
@@ -1030,7 +1041,7 @@ void RenderCore::supersede_interp_sequence() {
 bool RenderCore::overlay_idle_presents() const noexcept {
     static const std::int64_t frequency = galaxy::qpc_frequency();
     return (native_settings_overlay_visible() || home_menu_visible()) && !schedule_.busy() &&
-           (schedule_.unbounded() || (schedule_.slot_period() > 0 && schedule_.slot_period() * 61 < frequency));
+           (schedule_.unbounded() || (schedule_.still_period() > 0 && schedule_.still_period() * 61 < frequency));
 }
 
 // Render thread: the last part of the wait to a present slot (at most about 2 ms, after the coarse wait), ended on the
@@ -1143,6 +1154,11 @@ void RenderCore::advance_interp_sequence(bool flush) {
         note_schedule_stall(now);
         return;
     }
+    show_interp_picture(picture, now, flush);
+}
+
+// Draws and presents the picture the schedule gave at `now`.
+void RenderCore::show_interp_picture(const SchedulePicture& picture, std::int64_t now, bool flush) {
     interp_picture_qpc_ = now;
     const std::int64_t slot = picture.slot;
     const double t = picture.t;
@@ -1784,6 +1800,8 @@ bool RenderCore::restart_device() {
         lap(steps.starts);
         device_gate_.end_rebuild(rebuilding);
         lifted = restore_threads.end();
+        // A list the game records from here on is drawn on this device.
+        g_devices_remade.fetch_add(1u, std::memory_order_acq_rel);
     } catch (...) {
         device_gate_.give_up();
         const std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -1869,9 +1887,9 @@ void RenderCore::render_loop() {
             // game's 60 Hz frame rate.
             overlay_idle = !hidden && !stop_render_thread_ && overlay_idle_presents();
             if (!overlay_idle) {
-                overlay_idle_due_qpc_ = 0;
-            } else if (overlay_idle_due_qpc_ == 0) {
-                overlay_idle_due_qpc_ = galaxy::qpc_now() + schedule_.slot_period();
+                overlay_slots_.leave();
+            } else {
+                overlay_slots_.enter(galaxy::qpc_now(), schedule_.still_period(), renderer_.last_present_qpc());
             }
             if (schedule_.busy() && frame_queue_.empty() && !stop_render_thread_) {
                 // Coarse and interruptible to about 1.5 ms before the slot
@@ -1892,13 +1910,13 @@ void RenderCore::render_loop() {
             } else if (overlay_idle && frame_queue_.empty()) {
                 const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::PacingSleep);
                 static const std::int64_t frequency = galaxy::qpc_frequency();
-                const std::int64_t remaining_us = (overlay_idle_due_qpc_ - galaxy::qpc_now()) * 1'000'000 / frequency;
+                const std::int64_t remaining_us = (overlay_slots_.due() - galaxy::qpc_now()) * 1'000'000 / frequency;
                 if (remaining_us > 2000) {
                     queue_cv_.wait_for(lock, std::chrono::microseconds(remaining_us - 1500), [this] {
                         return stop_render_thread_ || !frame_queue_.empty() || pictures_finish_asked_.load(std::memory_order_relaxed);
                     });
                 } else if (remaining_us > 0) {
-                    const std::int64_t due = overlay_idle_due_qpc_;
+                    const std::int64_t due = overlay_slots_.due();
                     lock.unlock();
                     // The picture again asks no time (it has no slot's moment): its wait ends on the moment.
                     interp_wait_until(due, false);
@@ -2012,22 +2030,15 @@ void RenderCore::render_loop() {
                 }
             } else if (overlay_idle) {
                 // A due slot presents again the picture last presented (never a newer one between the game's own
-                // presents) unless a present of the game's own landed in it.
+                // presents) unless a present of the game's own landed in it. An unlimited rate has no slot clock: again
+                // as soon as the last present is done (a period of 0: a slot is always due).
                 const std::int64_t now = galaxy::qpc_now();
-                if (schedule_.unbounded()) {
-                    // No slot clock (an unlimited rate): again as soon as the last present is done.
-                    present_cached_display_on_thread(false, false,
-                                                     last_presented_slot_.load(std::memory_order_relaxed));
-                    overlay_idle_due_qpc_ = now;
-                } else if (now >= overlay_idle_due_qpc_) {
-                    const std::int64_t period = schedule_.slot_period();
-                    if (renderer_.last_present_qpc() < overlay_idle_due_qpc_ - period) {
-                        present_cached_display_on_thread(false, false,
-                                                     last_presented_slot_.load(std::memory_order_relaxed));
-                    }
-                    overlay_idle_due_qpc_ += period;
-                    if (now >= overlay_idle_due_qpc_) {
-                        overlay_idle_due_qpc_ += ((now - overlay_idle_due_qpc_) / period + 1) * period;
+                const std::int64_t period = schedule_.unbounded() ? 0 : schedule_.still_period();
+                if (now >= overlay_slots_.due() &&
+                    (overlay_slots_.take(now, period, renderer_.last_present_qpc()) || period == 0)) {
+                    present_cached_display_on_thread(false, false, last_presented_slot_.load(std::memory_order_relaxed));
+                    if (StillSlots::every_slot(get_render_config().vsync_interval != 0u)) {
+                        overlay_slots_.presented(renderer_.last_present_qpc());
                     }
                 }
             }
@@ -2276,9 +2287,9 @@ void RenderCore::release_lists_before(const ListEntry& entry) noexcept {
 // enforce_budget). A host extension's vram_budget_mb replaces the budget with that many megabytes of the same reading.
 // One line when the budget or what is left out changes (looked at once a second), and one an hour (at 60 frames a second) whatever
 // changed.
-// Half the device's memory budget: the replacements stand beside the game's own textures (kept for when one is evicted), the
-// scene targets, meshes, rings and staging, and on a shared-memory device beside the game's and the host's RAM too (board
-// rc.md, item 4). A dedicated card's budget (4 GB and up) leaves the 2 GB default as it is.
+// At most half the device's memory budget: the replacements stand beside the game's own textures (kept for when one is evicted),
+// the scene targets, meshes, rings and staging, and on a shared-memory device beside the game's and the host's RAM too (board
+// rc.md, item 4).
 void RenderCore::cap_texture_packs() {
     std::uint64_t usage = 0u;
     std::uint64_t budget = 0u;
@@ -2289,6 +2300,8 @@ void RenderCore::cap_texture_packs() {
         budget = asked;
     }
     texture_pack_cap_bytes_ = budget / 2u;
+    texture_pack_room_.restart();
+    texture_pack_room_at_ = 0u;
     // The settings are compared again at the next frame.
     texture_pack_settings_applied_ = false;
     if (budget != 0u) {
@@ -2308,6 +2321,15 @@ void RenderCore::enforce_video_memory() {
     }
     set_device_video_budget(budget);
     texture_store_.enforce_budget(usage, budget);
+    if (budget != 0u && list_serial_ >= texture_pack_room_at_) {
+        texture_pack_room_at_ = list_serial_ + 60u;
+        const std::uint64_t held = texture_store_.texture_pack_bytes();
+        if (texture_pack_room_.look(budget, usage, held, device_unified_memory()) && get_render_config().texture_packs) {
+            std::fprintf(stderr, "[texture-pack] room for %llu MB of replacements (budget %llu MB, the rest of the game %llu MB)\n",
+                         static_cast<unsigned long long>(texture_pack_room_.now() >> 20u), static_cast<unsigned long long>(budget >> 20u),
+                         static_cast<unsigned long long>((usage > held ? usage - held : 0u) >> 20u));
+        }
+    }
     // Looked at once a second and reported once an hour (game frames), or when the budget or what it left out changes.
     const std::uint64_t game_frame = list_serial_;
     if (game_frame >= vram_log_at_) {
@@ -2471,6 +2493,7 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
     effects_lit_ = lights_effects(render);
     pixel_lit_ = lights_at_pixel(render);
     curved_refine_ = render.curved_surfaces;
+    console_distance_ = console_draw_distance(render);
     // G10.15: the renderer's last choice (dynamic_resolution.h: 0 in a run of fixed steps unless a test's switch walks it).
     detail_eased_ = g_detail_eased.load(std::memory_order_relaxed);
     wide_scene_ = scene_wide(render);
@@ -2571,6 +2594,9 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
             mods_moved = true;
         }
         std::uint64_t budget_bytes = static_cast<std::uint64_t>(render.texture_pack_budget_mb) << 20u;
+        if (render.texture_pack_budget_mb == RenderConfig::kTexturePackBudgetAutomatic && texture_pack_room_.now() != 0u) {
+            budget_bytes = texture_pack_room_.now();
+        }
         if (texture_pack_cap_bytes_ != 0u && budget_bytes > texture_pack_cap_bytes_) {
             budget_bytes = texture_pack_cap_bytes_;
         }
@@ -2762,7 +2788,9 @@ void RenderCore::walk_frame(ListEntry& entry, const core::WalkTime& time, bool p
             renderer_.set_debug_capture_paths(snapshot_path);
         }
         galaxy::pacing::shows_still_run(presented_still_run(*selected));
+        screenshot::set_in_between(!real);
         renderer_.present(selected, !snapshot_path.empty());
+        screenshot::set_in_between(false);
         if (!snapshot_path.empty()) {
             renderer_.set_debug_capture_paths({});
         }

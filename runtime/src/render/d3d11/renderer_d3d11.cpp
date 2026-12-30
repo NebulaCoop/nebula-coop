@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The Direct3D 11 renderer (d3d11/renderer_d3d11.h): device, swap chain, frames, present, the draws' replay, samplers and
 // tables. The scene target, its passes, copies, pictures and the renderer's parts are renderer_d3d11_scene.cpp.
+#include "galaxy/render/xr_bridge.h"
+#include "galaxy/render/screenshot.h"
 #include "galaxy/game_step.h"
 #include "galaxy/render/gpu_drains.h"
 #include "galaxy/render/display_wait.h"
 #include "galaxy/render/present_clock.h"
 #include "galaxy/render/d3d11/renderer_d3d11.h"
 #include "render/core/sampler_renewal.h"
+#include "render/d3d11/bound_state.h"
 #include "../dxgi_pacing.h"
 
 #include "galaxy/content_viewport.h"
@@ -196,6 +199,10 @@ bool RendererD3D11::create_device() {
     program_use_bound_tables(true);
     draw_layout_ = d3d11::RenderLayout{};
     draw_layout_.max_samples = std::clamp(caps.max_samples, 1u, 8u);
+    galaxy::xr::Graphics graphics;  // what svc.xr's start holds the headset's runtime against
+    graphics.api = galaxy::xr::Api::D3D11;
+    graphics.device = context.device();
+    galaxy::xr::set_device(graphics);
     return true;
 }
 
@@ -516,6 +523,7 @@ RendererD3D11::Kept RendererD3D11::take_apart_lost_device() {
 void RendererD3D11::shutdown() {
     gpu_drains::end_play("d3d11");
     release_wait();  // what the worker still holds goes before the context
+    galaxy::xr::release_graphics();
     memory_.release();
     set_mod_post_compiler(nullptr, false);
     d3d11::Context& context = d3d11::Context::get();
@@ -544,6 +552,7 @@ void RendererD3D11::shutdown() {
         pictures_.clear();
         frame_pass_targets_.clear();
         captures_.clear();
+        screenshot::abandon_all();
         for (Frame& frame : frames_) {
             frame = Frame{};
         }
@@ -681,6 +690,7 @@ void RendererD3D11::begin_frame() {
     host_window::watch_render_config_file();
     follow_window_and_resize();
     apply_window_size();
+    begin_screenshot_frame();
     upscaler_report_.frame(get_render_config().upscaler, 0u, false, false, true);
     apply_dynamic_resolution();
     frame_slot_ = static_cast<unsigned>(frame_index_ % kFramesInFlight);
@@ -879,22 +889,15 @@ std::uint64_t RendererD3D11::end_frame(bool present_swap_chain, SubmissionCallba
     frame.generated = generated;
     last_submitted_ = fence;
     captures_.submitted(fence);
+    galaxy::xr::frame_done();  // the eyes to the headset (svc.xr; one load with no runtime)
     if (on_submitted != nullptr) {
         on_submitted(submission_context, fence);
     }
     if (presenting) {
         // Presents per second over the last second (the FRAME RATE row).
-        ++measured_present_count_;
-        if (measured_present_window_qpc_ == 0) {
-            measured_present_window_qpc_ = swap_present_qpc_;
-            measured_present_count_ = 0u;
-        } else if (swap_present_qpc_ - measured_present_window_qpc_ >= galaxy::qpc_frequency()) {
-            const double hz = static_cast<double>(measured_present_count_) * static_cast<double>(galaxy::qpc_frequency()) /
-                              static_cast<double>(swap_present_qpc_ - measured_present_window_qpc_);
-            measured_present_hz_.store(hz, std::memory_order_relaxed);
-            host_window::measured_present_hz.store(hz, std::memory_order_relaxed);
-            measured_present_window_qpc_ = swap_present_qpc_;
-            measured_present_count_ = 0u;
+        if (present_rate_.note(swap_present_qpc_, galaxy::qpc_frequency(), 1u)) {
+            measured_present_hz_.store(present_rate_.presents_hz(), std::memory_order_relaxed);
+            host_window::note_present_rate(present_rate_);
         }
         report_present_stats(pace_wait_ms, present_ms);
         if (!window_shown_ && window_ != nullptr && !host_window::hidden_window_mode_enabled()) {
@@ -1257,8 +1260,7 @@ void RendererD3D11::flush_draws() {
     root_first_.assign(pass_ops_.size(), 0u);
     std::size_t written = write_roots(0u, true);
     bind_root(root_carried_first_);
-    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    const d3d11::Pipeline* bound = nullptr;  // its depth and stencil state takes a StencilReference's value
+    d3d11::BoundState<ID3D11DeviceContext> bound(ctx);
     for (std::size_t index = 0; index < pass_ops_.size(); ++index) {
         const gpu::DrawOp& op = pass_ops_[index];
         switch (op.kind) {
@@ -1267,18 +1269,8 @@ void RendererD3D11::flush_draws() {
             if (pipeline == nullptr) {
                 break;
             }
-            ctx->IASetInputLayout(pipeline->input.Get());
-            ctx->VSSetShader(pipeline->vertex.Get(), nullptr, 0u);
-            ctx->PSSetShader(pipeline->pixel.Get(), nullptr, 0u);
-            ctx->OMSetBlendState(pipeline->blend.Get(), nullptr, pipeline->sample_mask);
-            ctx->RSSetState(pipeline->rasterizer.Get());
-            ctx->OMSetDepthStencilState(pipeline->depth_stencil.Get(), pipeline->stencil_reference);
-            bound = pipeline;
+            bound.pipeline(*pipeline);
             plain_pipeline_ = pipeline;
-            if (pipeline->topology != topology) {
-                topology = pipeline->topology;
-                ctx->IASetPrimitiveTopology(topology);
-            }
             break;
         }
         case gpu::DrawOp::Kind::View:
@@ -1317,11 +1309,10 @@ void RendererD3D11::flush_draws() {
             const auto* textures = reinterpret_cast<const d3d11::BoundTable*>(static_cast<std::uintptr_t>(op.a[0]));
             const auto* samplers = reinterpret_cast<const d3d11::BoundTable*>(static_cast<std::uintptr_t>(op.a[1]));
             if (textures != nullptr) {
-                ctx->PSSetShaderResources(0u, textures->count,
-                                          reinterpret_cast<ID3D11ShaderResourceView* const*>(textures->items.data()));
+                bound.textures(*textures);
             }
             if (samplers != nullptr) {
-                ctx->PSSetSamplers(0u, samplers->count, reinterpret_cast<ID3D11SamplerState* const*>(samplers->items.data()));
+                bound.samplers(*samplers);
             }
             break;
         }
@@ -1336,9 +1327,7 @@ void RendererD3D11::flush_draws() {
             break;
         }
         case gpu::DrawOp::Kind::StencilReference:
-            if (bound != nullptr) {
-                ctx->OMSetDepthStencilState(bound->depth_stencil.Get(), op.w[0]);
-            }
+            bound.stencil_reference(op.w[0]);
             break;
         case gpu::DrawOp::Kind::Viewport: {
             gpu::ViewportRect rect;
@@ -1654,6 +1643,39 @@ gpu::Address RendererD3D11::zero_stream(std::uint32_t bytes) {
 
 // ---- present ----
 
+// svc.xr: the eye's image is the picture's size; the runtime scales it to the headset through the eye's field of view.
+void RendererD3D11::xr_eye(std::uint64_t key, std::uint32_t eye, std::uint32_t serial) {
+    const auto found = pictures_.find(key);
+    if (found == pictures_.end() || !found->second.viewed) {
+        return;
+    }
+    d3d11::Texture& source = *found->second.viewed;
+    galaxy::xr::Graphics graphics;
+    graphics.api = galaxy::xr::Api::D3D11;
+    graphics.device = d3d11::Context::get().device();
+    auto* const image = static_cast<ID3D11Texture2D*>(
+        galaxy::xr::eye_image(graphics, eye, serial, source.width, source.height));
+    if (image == nullptr) {
+        return;
+    }
+    end_scene_pass();
+    // The runtime's images are typeless (XR_KHR_D3D11_enable): the picture's encoded colour is written as it is.
+    D3D11_RENDER_TARGET_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+    if (FAILED(d3d11::Context::get().device()->CreateRenderTargetView(image, &view, &target))) {
+        return;
+    }
+    ID3D11DeviceContext* const ctx = context();
+    ctx->OMSetRenderTargets(1u, target.GetAddressOf(), nullptr);
+    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(source.width), static_cast<float>(source.height), 0.0f, 1.0f};
+    utility_draw(Utility::Blit, source.view.Get(), nullptr, 0u, viewport,
+                 gpu::rect(0, 0, static_cast<int>(source.width), static_cast<int>(source.height)));
+    ctx->OMSetRenderTargets(0u, nullptr, nullptr);
+    reset_draw_bindings();
+}
+
 // The picture as the window shows it: black, then the picture in its content rectangle.
 void RendererD3D11::draw_presented_picture(ID3D11RenderTargetView* target, const d3d11::Texture& picture, unsigned width,
                                            unsigned height, const galaxy::ContentViewport& content) {
@@ -1714,6 +1736,7 @@ bool RendererD3D11::present(const DisplayTexture* source, bool capture_backbuffe
     host_window::native_settings_present();
     reset_draw_bindings();
     // A test capture of the presented picture: the buffer as drawn, copied before the present takes it.
+    bool captured = false;
     if (capture_backbuffer && !present_black_ && !backbuffer_capture_path_.empty()) {
         d3d11::ComPtr<ID3D11Texture2D> buffer;
         if (SUCCEEDED(swap_chain_->GetBuffer(0u, IID_PPV_ARGS(&buffer)))) {
@@ -1724,11 +1747,52 @@ bool RendererD3D11::present(const DisplayTexture* source, bool capture_backbuffe
                 context()->CopyResource(staging.Get(), buffer.Get());
                 captures_.recorded({std::move(staging), 0u, backbuffer_capture_path_, desc.Width, desc.Height, 0u,
                                     desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM ? Captures::Form::TenBit : Captures::Form::Rgba8});
-                return true;
+                captured = true;
             }
         }
     }
-    return false;
+    // The player's screenshot (F2): into a target of its own, after everything the window is given.
+    if (!present_black_ && screenshot::take(source->picture_number, source->for_screenshot)) {
+        record_screenshot(*source, content);
+    }
+    return captured;
+}
+
+// The picture at the size the game renders it (screenshot::picture_size), as the window's last write draws it (SDR: this
+// renderer's swap chain has no HDR), without the window's black bars.
+void RendererD3D11::record_screenshot(const DisplayTexture& source, const galaxy::ContentViewport& content) {
+    const screenshot::Size size = screenshot::picture_size(
+        {source.width, source.height},
+        {static_cast<std::uint32_t>(content.width), static_cast<std::uint32_t>(content.height)});
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = size.width;
+    desc.Height = size.height;
+    desc.MipLevels = 1u;
+    desc.ArraySize = 1u;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1u;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    d3d11::ComPtr<ID3D11Texture2D> target;
+    d3d11::ComPtr<ID3D11RenderTargetView> view;
+    d3d11::ComPtr<ID3D11Device> device;
+    context()->GetDevice(&device);
+    const bool made = size.width != 0u && size.height != 0u && SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &target)) &&
+                      SUCCEEDED(device->CreateRenderTargetView(target.Get(), nullptr, &view));
+    d3d11::ComPtr<ID3D11Texture2D> staging =
+        made ? capture_staging(size.width, size.height, DXGI_FORMAT_R8G8B8A8_UNORM) : nullptr;
+    if (!staging) {
+        screenshot::abandon();
+        return;
+    }
+    const galaxy::ContentViewport whole{0, 0, static_cast<int>(size.width), static_cast<int>(size.height)};
+    draw_presented_picture(view.Get(), *source.texture, source.width, source.height, whole);
+    context()->OMSetRenderTargets(0u, nullptr, nullptr);
+    reset_draw_bindings();
+    context()->CopyResource(staging.Get(), target.Get());
+    Captures::Capture capture{std::move(staging), 0u, {}, size.width, size.height, 0u, Captures::Form::Rgba8};
+    capture.screenshot = true;
+    captures_.recorded(std::move(capture));
 }
 
 }  // namespace galaxy::render

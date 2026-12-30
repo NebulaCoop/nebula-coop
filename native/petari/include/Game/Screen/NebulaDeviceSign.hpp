@@ -5,4 +5,7 @@
 // mods' last point (LUMA_DRAW_PRESENT), so no mod can draw over it, and whatever else the screen shows.
 namespace NebulaDeviceSign {
     void draw();  // GameSystem::draw, right after luma::draw::point(LUMA_DRAW_PRESENT)
+    // Why the headset could not be used (svc.xr), at the top's middle for as long as the host gives it. GameSystem::draw,
+    // over the settings menu and whatever else the screen shows.
+    void drawNotice();
 }  // namespace NebulaDeviceSign

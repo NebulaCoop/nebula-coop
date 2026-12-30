@@ -28,7 +28,7 @@ extern "C" {
 
 /* Upstream Nebula's number for this interface. Co-op changes leave it as it is (docs/COOP_PLAN.md "Versions"): the
    host checks the module against the header's fingerprint (nebula_game_api_fingerprint), which the build works out. */
-#define NEBULA_GAME_API_VERSION 188u
+#define NEBULA_GAME_API_VERSION 191u
 
 
 /* The game's fixed step: nebula_game_run's loop runs this many steps a second (frame_wait paces them), whatever the
@@ -271,6 +271,8 @@ typedef enum NebulaShaderId {
                                           targets, in the enhanced and traced looks (W4d) */
     NEBULA_SHADER_SNOW_SURFACE = 54,   /* a snow floor's layer lit as snow from its height field in the enhanced and traced
                                           looks (W4d) */
+    NEBULA_SHADER_VIEW_COMPOSE = 55,   /* svc.viewport 1.1: the views over black through their shapes, masks, borders and
+                                          opacities, in one pass */
     NEBULA_SHADER_COUNT
 } NebulaShaderId;
 
@@ -393,15 +395,15 @@ enum {
     /* Launcher mode's home screen (docs/using-nebula/command-line-arguments.md --home), opened at the boot's title hold: 1 when the host opened
        it. While it is open and the HOME Menu is not, VIEW, POINT and CHOOSE are its own: the view has bit 16 set, bits
        0-7 the selected answer and bits 8-15 the page (0 the rows Play, Settings, Quit; 1 an update's notice, whose
-       answer is Back). */
+       answers are Skip this version and Later, with bit 18 Update before them). */
     NEBULA_HOME_MENU_LAUNCHER_OPEN,
     NEBULA_HOME_MENU_LAUNCHER_POLL, /* its choice: -1 none yet, 0 play (the boot goes on to the title), 1 quit, 2 the
                                        benchmark (the game quits; the host starts again into it) */
     NEBULA_HOME_MENU_LAUNCHER_TEXT, /* value: bits 16-31 which (0 the update's version, 1 its notes), bits 0-15 a
                                        position: its code point there, 0 past the end */
     /* The title's press: 1 when the host shows the update the start's check found, its notice alone over the title (the
-       launcher's view, page 1). LAUNCHER_POLL then answers 0 for Later (the game goes on) or 3 for Update. Once a
-       session. */
+       launcher's view, page 1). LAUNCHER_POLL then answers 0 for Later and Skip this version (the game goes on) or 3
+       for Update. Once a session. */
     NEBULA_HOME_MENU_LAUNCHER_NOTICE,
     /* Each frame no reset of the game's own runs, past the boot: once when the host asks the game back to its title
        through its reset (GameSystemRestartProcess), the saves read again and the file in play left blank (the benchmark
@@ -746,13 +748,19 @@ enum {
        tracer that could not start draws the enhanced look, 1). Draw code that only stands in for what the enhanced or
        traced picture does itself (the player's wall shade) reads it; game steps never do. */
     NEBULA_OPTION_LOOK,
-    /* 1 when an actor may show its distance model ("<name>Low", LodCtrl) where its view group says far: the far scenery
-       governor is on Auto and at its last level (the console's picture, detail_governor.h). 0: every actor keeps its full
-       model at every distance (nebula_view_policy.h). Read each step. */
+    /* 1 when an actor may show its distance model ("<name>Low", LodCtrl) where its view group says far: only in a
+       run of --diagnostics distance-models. 0 in play: every actor keeps its full model at every distance, for the
+       models save the GPU nothing (detail_governor.h, nebula_view_policy.h). Read each step. */
     NEBULA_OPTION_DISTANCE_MODELS,
     /* 1 where the system has on-screen controls (phones and tablets): a tap on the screen there turns a lost controller's
        Controller or Wii Remote mode into the touch controls (galaxy::host::touch_controls_present). 0 elsewhere. */
     NEBULA_OPTION_TOUCH_CONTROLS,
+    /* The graphics devices made after a loss since the start. Another number than the last read: every target drawn once
+       and kept is empty, and whoever keeps one draws it again in this frame. Draw code reads it; game steps never do. */
+    NEBULA_OPTION_DEVICES_REMADE,
+    /* 1: draw no further than the console did (the DRAW DISTANCE setting's Original, without ray tracing): an actor past
+       its distance is not kept drawn, nothing is flagged NEBULA_ITEM_FAR. Read once a step (ClippingJudge::movement). */
+    NEBULA_OPTION_CONSOLE_DISTANCE,
 };
 
 /* NEBULA_OPTION_HUD's shapes: the corner displays at the picture's edges, or as far apart as on a 16:9 or 21:9 picture. */
@@ -808,6 +816,9 @@ enum {
     NEBULA_SAVE_NO_FILE = -1,   /* read or delete of a file that is not there */
     NEBULA_SAVE_TOO_LARGE = -2, /* read: the file is longer than the buffer */
     NEBULA_SAVE_FAILED = -3,    /* the file system refused */
+    NEBULA_SAVE_SESSION_OFF = 0,       /* save_session: the player's files */
+    NEBULA_SAVE_SESSION_MEMORY = 1,    /* a session's files, in memory only */
+    NEBULA_SAVE_SESSION_RESTORING = 2, /* the player's files read again; none written */
     NEBULA_SAVE_HELD = -4,      /* read: the file is there and cannot be read now; not damaged and not missing */
 };
 typedef struct NebulaSaveRequest {
@@ -845,7 +856,9 @@ enum {
     NEBULA_SETTINGS_ROW_SHARED = 2048,   /* shown red: a binding with an input another control is bound to as well, or
                                             (with MOD_OFF or MOD_ON) a mod with errors */
     NEBULA_SETTINGS_ROW_CHANGED = 4096,  /* the player changed it and has not applied it: marked */
-    NEBULA_SETTINGS_ROW_TEXT = 8192,     /* NebulaCoop: a text (a name, an address); pressed, it is edited in place */
+    NEBULA_SETTINGS_ROW_OFF = 8192,      /* disabled: dimmed */
+    NEBULA_SETTINGS_ROW_SWATCH = 16384,  /* its button's word is a colour (#RRGGBB or #RRGGBBAA), shown beside it */
+    NEBULA_SETTINGS_ROW_TEXT = 32768,    /* NebulaCoop: a text (a name, an address); pressed, it is edited in place */
 };
 
 /* The game's button icons (its picture font's A, B, C, Z, 1, 2, Plus, Minus, HOME and Control Pad, in this order):
@@ -1037,6 +1050,11 @@ enum {
     NEBULA_SETTINGS_STATUS_DENOISER_RESTART, /* it is installed: restart now? yes: APPLY, later: CLOSE */
     NEBULA_SETTINGS_STATUS_DENOISER_NOT_INSTALLED, /* it is not, and nothing was applied: `status_number` 1 without an
                                                 internet connection. OK: APPLY or CLOSE */
+    NEBULA_SETTINGS_STATUS_MOD_RESET_ASK, /* reset a mod's settings to their defaults? `status_text` the mod's name.
+                                                yes: APPLY, no: CLOSE */
+    NEBULA_SETTINGS_STATUS_MOD_COLOR,     /* a mod's colour picker: `status_text` the option's name and value,
+                                                `long_text` the pick (nebula_color_wheel.h). keep: APPLY, put back:
+                                                CLOSE; a press on its picture: PICK */
 };
 /* A line of the leave question's list: which of its words are shown as they are, not translated. */
 #define NEBULA_SETTINGS_LEAVE_LINES 8
@@ -1110,6 +1128,12 @@ typedef struct NebulaSettingsRow {
     uint32_t flags; /* NEBULA_SETTINGS_ROW_* */
     uint16_t slider_steps;
     uint16_t slider_at;
+    const char* mii; /* a Mii's ID whose face stands beside the row's button (NebulaMiiIcons); "" none */
+    /* A card's picture (a choice with value_images): RGBA8, tightly packed, straight alpha; NULL none. With it, `mii` is the
+       face drawn over the picture's head. */
+    const uint8_t* thumb;
+    uint16_t thumb_width;
+    uint16_t thumb_height;
 } NebulaSettingsRow;
 
 /* The finger on a touch screen as Nebula's menus take it (menu_finger): the picture from -1 to 1 each way, left and top
@@ -1188,7 +1212,7 @@ typedef struct NebulaSettingsView {
     uint32_t pending;
     /* A screen of its own: where it is, `crumb_count` parts shown in order in the pages' buttons' place, which do not
        show ("MODS", "LOG"). Each part is a host text, translated as the rows' are; the last one is a name, shown as is,
-       when `crumb_last_name` is 1. With no parts the pages' buttons show. */
+       when `crumb_last_name` is 1, the one before it when 2. With no parts the pages' buttons show. */
     uint32_t crumb_count;
     const char* crumbs[NEBULA_SETTINGS_CRUMBS_MAX];
     uint32_t crumb_last_name;
@@ -1253,7 +1277,8 @@ enum {
     NEBULA_SETTINGS_PRESS,       /* arg: the selected row's button */
     NEBULA_SETTINGS_MOVE_MOD,    /* the selected mod dropped: arg >> 16 the list (1 off, 2 on), its low 16 bits the place */
     NEBULA_SETTINGS_SET_VALUE,   /* arg: the step the selected setting's slider is dragged to */
-    NEBULA_SETTINGS_MOVE,        /* the main menu: arg -1 up or 1 down a row (the game reads its D-pad itself) */
+    NEBULA_SETTINGS_PICK = 12,   /* arg: a press on the colour picker's picture (nebula_color::pack_press) */
+    NEBULA_SETTINGS_MOVE = 13,   /* NebulaCoop, the main menu: arg -1 up or 1 down a row (the game reads its D-pad itself) */
 };
 
 /* What a NebulaSettingsView shows (`kind`). */
@@ -1395,6 +1420,47 @@ typedef struct NebulaLoadCost {
     uint64_t convert_ns;     /* of register_ns: images turned on the CPU into a format the GPU samples (BC1 blocks
                                 where the GPU has no BC1); counted only under --diagnostics scene-loads */
 } NebulaLoadCost;
+
+/* device_sign's index for the other line the host puts over the picture: why the headset could not be used
+   (NebulaDeviceSign::drawNotice). 0 while there is none. (A screenshot's own words were here too, until its card had
+   them: screenshot_notice.) */
+#define NEBULA_SIGN_SCREENSHOT 0x80000000u
+
+/* What became of a screenshot (screenshot_notice). */
+#define NEBULA_SCREENSHOT_SAVED 1u  /* `file` was written; else the picture could not be saved */
+#define NEBULA_SCREENSHOT_FOLDER 2u /* its folder can be opened from the card (a computer, and the folder is there) */
+#define NEBULA_SCREENSHOT_OPENED 4u /* the card was clicked and the folder opened: it leaves */
+typedef struct NebulaScreenshotNotice {
+    uint32_t id; /* another for each screenshot, never 0 */
+    uint32_t flags;
+    char file[64]; /* the file's name, UTF-8; empty when none was written */
+} NebulaScreenshotNotice;
+
+/* svc.xr: what the host's OpenXR session located last (galaxy/render/xr_bridge.h). Metres, in the runtime's local space:
+   x right, y up, z back; orientations x, y, z, w; fov radians, all positive: left, right, up, down. */
+typedef struct NebulaXrEye {
+    float position[3];
+    float orientation[4];
+    float fov[4];
+} NebulaXrEye;
+
+typedef struct NebulaXrHand {
+    float position[3];
+    float orientation[4];
+    float stick[2];
+    float trigger, grip;
+    uint32_t buttons; /* LUMA_XR_BUTTON_* */
+    uint32_t tracked;
+} NebulaXrHand;
+
+typedef struct NebulaXrSample {
+    uint32_t serial; /* of the located frame; a frame list's eye pictures name it */
+    uint32_t ready;  /* 0: the session has located nothing yet */
+    float head_position[3];
+    float head_orientation[4];
+    NebulaXrEye eyes[2];
+    NebulaXrHand hands[2];
+} NebulaXrSample;
 
 typedef struct NebulaHostServices {
     uint32_t version;
@@ -1718,6 +1784,46 @@ typedef struct NebulaHostServices {
        "MouseMiddle", "Minus+Plus"). Written with its 0 into `text`; returns its length, 0 when the mod has no such
        action, it has nothing on that controller, or it does not fit in `capacity` bytes. Game thread. */
     uint32_t (*mod_action_keys)(void* user, const char* mod_id, const char* action, char* text, uint32_t capacity);
+    /* save.session (galaxy/session_saves.h), game thread: where the save requests that follow go. No request may be
+       pending. NEBULA_SAVE_SESSION_MEMORY starts from no files. 0, nothing changed: a benchmark runs on its own files. */
+    uint32_t (*save_session)(void* user, uint32_t mode);
+    /* svc.achievements, game thread. achievement_register: a mod's achievement ("mod:<mod_id>/<id>") from now to the
+       run's end, listed with the manifests' (mod_achievement); a key already listed takes the new words. 0: the host
+       keeps none, or the mod has its most. achievement_mod_unlock: 1 newly unlocked (its pop-up follows,
+       mod_achievement_unlocked), 0 already, -1 no such achievement. achievement_by: who gave an unlocked one. */
+    uint32_t (*achievement_register)(void* user, const char* mod_id, const char* id, const char* name,
+                                     const char* description, uint32_t hidden);
+    int32_t (*achievement_mod_unlock)(void* user, const char* key);
+    void (*achievement_by)(void* user, const char* id, const char* by);
+
+    /* ---- draw.view 1.4 ---- */
+    /* The graphics card's memory still free of what the system gives this process (the test's budget where one is set),
+       in bytes; UINT64_MAX where the renderer cannot say. Game thread. Read only when size reaches past it. */
+    uint64_t (*video_free_bytes)(void* user);
+
+    /* svc.xr (luma_xr.h): the player's OpenXR runtime. Game thread. xr_present: a runtime is registered (nothing is
+       loaded). xr_start: 0 when the runtime has started and has a headset. xr_sample: 0 when the runtime ended or failed
+       the session. */
+    int32_t (*xr_present)(void* user);
+    int32_t (*xr_start)(void* user);
+    void (*xr_stop)(void* user);
+    int32_t (*xr_sample)(void* user, NebulaXrSample* sample);
+    void (*xr_haptic)(void* user, uint32_t hand, float amplitude, float seconds);
+    /* A Wii Mii record (74 bytes, as a .mii file) and a NebulaMii, each made from the other (the mii service 1.1).
+       mii_decode takes any 74 bytes, applies what a Wii fixes before it keeps a Mii and checks nothing else: the game
+       checks the Mii (Mii::isValid) before it uses one. Any thread. */
+    void (*mii_decode)(void* user, const uint8_t* record, NebulaMii* mii);
+    void (*mii_encode)(void* user, const NebulaMii* mii, uint8_t* record);
+    /* The memory all save states together may take (svc.state; nebula_state_budget.h), 0: no limit. Game thread. */
+    uint64_t (*state_budget)(void* user);
+    /* What became of the player's last screenshot, for its card (NebulaScreenshotToast): 0 and nothing written while there
+       is none, or another one is on its way. The same one is given until the next: its id tells them apart. Asked each
+       frame. Game thread. */
+    uint32_t (*screenshot_notice)(void* user, NebulaScreenshotNotice* notice);
+    /* Before the card is drawn into a frame: its left, top, right and bottom sides across and down the picture, 0 to 1;
+       `opens` 1 when a click on it is to open the pictures' folder. 0: not now, a screenshot is about to be taken, and none
+       may show the card. `sides` null: the card is off the screen. Game thread. */
+    uint32_t (*screenshot_card)(void* user, const float* sides, uint32_t opens);
     /* Returns once a save_request's `status` has left NEBULA_SAVE_PENDING, the thread asleep meanwhile (an acquire
        load: the request's buffer and length are the host's result). Game thread. */
     void (*save_wait)(void* user, const int32_t* status);
@@ -1763,8 +1869,8 @@ enum {
     NEBULA_CONTEXT_TOUCH_TARGET,          /* each frame, on a touch screen, for each thing in reach the pointer grabs (a pull
                                              star): its circle on the screen, bits 0-11 x and 12-23 y (0..4095 across), bits
                                              24-31 the radius (255: the screen's height) */
-    NEBULA_CONTEXT_SCREEN_COVERED,        /* each frame: 1 while a system or scene wipe is fully closed (MR::isScreenCoveredByWipe):
-                                             the host holds the controls' context through what changes under it */
+    NEBULA_CONTEXT_SCREEN_COVERED,        /* each frame: 1 while a system or scene wipe is fully closed (MR::isScreenCoveredByWipe)
+                                             or a reset has faded the screen to black: the host holds the controls' context through what changes under it */
     NEBULA_CONTEXT_CORNER_BUTTONS,        /* each frame, on a touch screen, while the game shows its own buttons in the screen's
                                              top corners (the save select's Quit and Settings), for each: its bottom edge, 0..4095
                                              down the screen. The on-screen controls keep their HOME under them */

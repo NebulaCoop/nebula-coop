@@ -4,6 +4,7 @@
 
 #include "galaxy/render/texture_pack.h"
 #include "galaxy/cpu_count.h"
+#include "galaxy/path_text.h"
 #include "galaxy/texture_categories.h"
 
 #include "galaxy/crash_report.h"
@@ -20,153 +21,76 @@
 #include <cstring>
 #include <iostream>
 #include <system_error>
+#include <tuple>
 
 namespace galaxy::render {
 
 namespace {
 
-std::uint32_t read32(const std::uint8_t* p) noexcept {
-    return static_cast<std::uint32_t>(p[0]) | static_cast<std::uint32_t>(p[1]) << 8u |
-           static_cast<std::uint32_t>(p[2]) << 16u | static_cast<std::uint32_t>(p[3]) << 24u;
-}
-
-constexpr std::uint32_t fourcc(char a, char b, char c, char d) noexcept {
-    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(a)) |
-           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(b)) << 8u) |
-           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(c)) << 16u) |
-           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(d)) << 24u);
-}
-
-// DXGI_FORMAT values of a DX10 header.
-DdsFormat dds_dxgi(std::uint32_t dxgi) noexcept {
-    switch (dxgi) {
-    case 70: case 71: case 72: return DdsFormat::BC1;
-    case 73: case 74: case 75: return DdsFormat::BC2;
-    case 76: case 77: case 78: return DdsFormat::BC3;
-    case 79: case 80: return DdsFormat::BC4;
-    case 82: case 83: return DdsFormat::BC5;
-    case 97: case 98: case 99: return DdsFormat::BC7;
-    case 27: case 28: case 29: return DdsFormat::RGBA8;
-    case 87: case 90: case 91: return DdsFormat::BGRA8;
-    default: return DdsFormat::Unknown;
-    }
-}
-
-// Bytes of one 4x4 block, 0 for uncompressed formats (4 bytes a pixel).
-std::uint32_t dds_block_bytes(DdsFormat format) noexcept {
-    switch (format) {
-    case DdsFormat::BC1:
-    case DdsFormat::BC4: return 8u;
-    case DdsFormat::BC2:
-    case DdsFormat::BC3:
-    case DdsFormat::BC5:
-    case DdsFormat::BC7: return 16u;
-    default: return 0u;
-    }
-}
-
-}  // namespace
-
-bool parse_dds(std::span<const std::uint8_t> file, DdsLayout& out) noexcept {
-    // "DDS " magic, DDS_HEADER (124 bytes): size, flags, height, width, pitch, depth, mip count, reserved[11], pixel
-    // format (size, flags, fourCC, bit count, R/G/B/A masks), caps[4], reserved.
-    if (file.size() < 128u || read32(file.data()) != fourcc('D', 'D', 'S', ' ') || read32(file.data() + 4u) != 124u) {
-        return false;
-    }
-    const std::uint8_t* h = file.data() + 4u;
-    const std::uint32_t height = read32(h + 8u);
-    const std::uint32_t width = read32(h + 12u);
-    const std::uint32_t depth = read32(h + 20u);
-    std::uint32_t levels = read32(h + 24u);
-    const std::uint8_t* pf = h + 72u;
-    const std::uint32_t pf_flags = read32(pf + 4u);
-    const std::uint32_t code = read32(pf + 8u);
-    const std::uint32_t bits = read32(pf + 12u);
-    const std::uint32_t r_mask = read32(pf + 16u);
-    const std::uint32_t a_mask = read32(pf + 28u);
-    constexpr std::uint32_t kFourCC = 0x4u;
-    constexpr std::uint32_t kRgb = 0x40u;
-    std::size_t offset = 128u;
-    DdsFormat format = DdsFormat::Unknown;
-    if ((pf_flags & kFourCC) != 0u) {
-        if (code == fourcc('D', 'X', '1', '0')) {
-            // DDS_HEADER_DXT10: dxgi format, dimension (3 = 2D), misc, array size, misc2.
-            if (file.size() < 148u || read32(file.data() + 132u) != 3u || read32(file.data() + 140u) > 1u) return false;
-            format = dds_dxgi(read32(file.data() + 128u));
-            offset = 148u;
-        } else if (code == fourcc('D', 'X', 'T', '1')) {
-            format = DdsFormat::BC1;
-        } else if (code == fourcc('D', 'X', 'T', '2') || code == fourcc('D', 'X', 'T', '3')) {
-            format = DdsFormat::BC2;
-        } else if (code == fourcc('D', 'X', 'T', '4') || code == fourcc('D', 'X', 'T', '5')) {
-            format = DdsFormat::BC3;
-        } else if (code == fourcc('A', 'T', 'I', '1') || code == fourcc('B', 'C', '4', 'U')) {
-            format = DdsFormat::BC4;
-        } else if (code == fourcc('A', 'T', 'I', '2') || code == fourcc('B', 'C', '5', 'U')) {
-            format = DdsFormat::BC5;
-        }
-    } else if ((pf_flags & kRgb) != 0u && bits == 32u && a_mask == 0xFF000000u) {
-        format = r_mask == 0x00FF0000u ? DdsFormat::BGRA8 : r_mask == 0x000000FFu ? DdsFormat::RGBA8 : DdsFormat::Unknown;
-    }
-    const std::uint32_t block = dds_block_bytes(format);
-    if (format == DdsFormat::Unknown || width == 0u || height == 0u || width > 16384u || height > 16384u || depth > 1u) {
-        return false;
-    }
-    levels = std::clamp<std::uint32_t>(levels, 1u, NEBULA_TEXTURE_MAX_LEVELS);
-    levels = std::min(levels, static_cast<std::uint32_t>(std::bit_width(std::max(width, height))));
-    out = DdsLayout{};
-    out.format = format;
-    out.width = width;
-    out.height = height;
-    std::size_t at = offset;
-    std::uint32_t kept = 0;
-    for (std::uint32_t level = 0; level < levels; ++level) {
-        const std::uint32_t lw = std::max(1u, width >> level);
-        const std::uint32_t lh = std::max(1u, height >> level);
-        const std::uint32_t row_bytes = block != 0u ? ((lw + 3u) / 4u) * block : lw * 4u;
-        const std::uint32_t rows = block != 0u ? (lh + 3u) / 4u : lh;
-        const std::size_t bytes = static_cast<std::size_t>(row_bytes) * rows;
-        if (at + bytes > file.size()) break;
-        out.level_offset[level] = at;
-        out.row_bytes[level] = row_bytes;
-        out.rows[level] = rows;
-        at += bytes;
-        ++kept;
-    }
-    out.levels = kept;
-    return kept != 0u;
-}
-
-namespace {
-
 constexpr std::uint32_t kPreloadOutstanding = 8u;
+// Loads asked for at once for the textures in use: enough for the loader threads between two frames, few enough that what
+// is drawn next need not wait behind a whole scene, and that decoded pictures do not pile up.
+constexpr std::uint32_t kWantedOutstanding = 32u;
+// Frames between two looks at the wanted slots without room, when nothing was given back: what is drawn changes.
+constexpr std::uint64_t kWeighFrames = 30u;
 // Where a converted Dolphin pack keeps its own files (galaxy/dolphin_pack.h).
 constexpr std::string_view kDolphinKept = ".dolphin";
 
 // A name in lower case if it is ASCII (pack names are), else empty.
 std::string ascii_lower(const std::filesystem::path& name) {
-    const std::u8string text = name.u8string();
     std::string out;
-    for (const char8_t c : text) {
-        if (c == 0 || c > 0x7F) return {};
+    for (const char c : galaxy::path_text(name)) {
+        if (c == 0 || static_cast<unsigned char>(c) > 0x7F) return {};
         out.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c));
     }
     return out;
 }
 
-std::string display(const std::u8string& text) {
-    return std::string(reinterpret_cast<const char*>(text.data()), text.size());
-}
-
 std::string display(const std::filesystem::path& path) {
-    return display(path.u8string());
+    return galaxy::path_text(path);
 }
 
 std::filesystem::path from_utf8(std::string_view text) {
     return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.data()), text.size()));
 }
 
+// A PNG as RGBA8 levels, its custom lower levels in place of generated ones where their size is right. `odd`: one is not.
+bool load_png(const TexturePacks::Record& record, DecodedTexturePixels& out, std::string* error, bool& odd) {
+    odd = false;
+    if (!load_texture_pack_image(record.file, false, out, error)) return false;
+    for (std::size_t level = 1; level < record.mips.size() && level < out.levels.size(); ++level) {
+        if (record.mips[level].empty()) continue;
+        DecodedTexturePixels mip;
+        if (load_texture_pack_image(record.mips[level], false, mip, nullptr) && mip.width == std::max(1u, out.width >> level) &&
+            mip.height == std::max(1u, out.height >> level)) {
+            out.levels[level] = std::move(mip.levels[0]);
+        } else {
+            odd = true;  // the picture stays as it was before there was a smaller form
+        }
+    }
+    return true;
+}
+
 }  // namespace
+
+void TexturePacks::cook_later(const Record& record, const TexturePackCache::Key& key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stopping_ || !to_cook_.insert(key.file.native()).second) return;
+    cooks_.push_back([this, record, key] {
+        DecodedTexturePixels pixels;
+        bool odd = false;
+        const bool read = load_png(record, pixels, nullptr, odd);
+        const bool smaller = read && !odd && compress_texture_pack_pixels(pixels, block_forms_);
+        if (read) cache_.write(key, smaller ? &pixels : nullptr);
+        const std::lock_guard<std::mutex> done(mutex_);
+        to_cook_.erase(key.file.native());
+        cooked_now_ += smaller ? 1u : 0u;
+        if (cooks_.empty() && cooked_now_ != 0u) {
+            std::cerr << "[texture-pack] cooked " << std::exchange(cooked_now_, 0u) << " pictures for the next load\n";
+        }
+    });
+    wake_.notify_one();
+}
 
 void TexturePacks::start_workers() {
     if (!workers_.empty()) return;
@@ -189,19 +113,22 @@ void TexturePacks::shutdown() noexcept {
 void TexturePacks::stop_workers() noexcept {
     // A worker in a job finishes it at the normal priority: the caller waits for it (N-1072). Raised before the lock is
     // taken, as the pipeline workers are (P-333): a worker preempted inside it would hold the caller too.
-    for (std::thread& worker : workers_) {
-        if (worker.joinable()) galaxy::host::raise_waited_thread(worker);
-    }
+    hurry(true);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
         jobs_.clear();
+        cooks_.clear();
+        to_cook_.clear();
     }
     wake_.notify_all();
     for (std::thread& worker : workers_) {
         if (worker.joinable()) worker.join();
     }
     workers_.clear();
+    hurry(false);
+    scene_waits_ = false;
+    drawn_waits_.reset();
     for (auto& chunk : free_staging_) TextureBackend::release_upload_chunk(chunk);
     free_staging_.clear();
     free_staging_bytes_ = 0u;
@@ -220,24 +147,73 @@ void TexturePacks::submit(std::function<void()> job) {
     wake_.notify_one();
 }
 
+void TexturePacks::set_hurried(bool scene_waits) noexcept {
+    if (scene_waits == scene_waits_) return;
+    scene_waits_ = scene_waits;
+    hurry(scene_waits_ || drawn_is_late());
+}
+
+// True once a replacement of what is drawn has been on its way for kLate.
+bool TexturePacks::drawn_is_late() noexcept {
+    const bool coming = (outstanding_ != 0u || wanted_ != 0u) && std::any_of(slots_.begin(), slots_.end(), [this](const Slot& s) {
+        return (s.state == SlotState::Loading || (s.state == SlotState::Wanted && !s.no_room)) && worth(s) == Worth::Drawn;
+    });
+    if (!coming) {
+        drawn_waits_.reset();
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!drawn_waits_) drawn_waits_ = now;
+    return now - *drawn_waits_ > kLate;
+}
+
+void TexturePacks::hurry(bool on) noexcept {
+    const std::uint32_t changes = hurry_.load(std::memory_order_relaxed);
+    if (((changes & 1u) != 0u) == on) return;
+    hurry_.store(changes + 1u, std::memory_order_seq_cst);
+    if (!on) return;  // each lowers itself before its next job
+    // From outside: one at the lowest beside busy threads would not run to raise itself.
+    for (std::thread& worker : workers_) {
+        if (worker.joinable()) galaxy::host::raise_waited_thread(worker);
+    }
+}
+
+void TexturePacks::settle_priority(std::uint32_t& seen) noexcept {
+    // Read again after it is set: a raise may have come just before and been undone here.
+    do {
+        seen = hurry_.load(std::memory_order_seq_cst);
+        galaxy::host::set_current_thread_waited_for((seen & 1u) != 0u);
+    } while (hurry_.load(std::memory_order_seq_cst) != seen);
+}
+
 void TexturePacks::worker_main() {
     galaxy::host::name_current_thread(L"Nebula Texture Pack");
     // Nothing the frame waits on (replacements reach the renderer through ready_queue_ when done): below the frame's
-    // threads where a core is contended.
-    galaxy::host::lower_current_thread_priority();
+    // threads where a core is contended, but for a scene that waits (set_hurried).
+    std::uint32_t hurry = 0u;
+    settle_priority(hurry);
     for (;;) {
         std::function<void()> job;
+        bool cook = false;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            wake_.wait(lock, [this] { return stopping_ || !jobs_.empty(); });
+            wake_.wait(lock, [this] { return stopping_ || !jobs_.empty() || (!cooking_ && !cooks_.empty()); });
             if (stopping_) return;
-            job = std::move(jobs_.front());
-            jobs_.pop_front();
+            cook = jobs_.empty();
+            std::deque<std::function<void()>>& from = cook ? cooks_ : jobs_;
+            job = std::move(from.front());
+            from.pop_front();
+            if (cook) cooking_ = true;
         }
+        if (hurry_.load(std::memory_order_seq_cst) != hurry) settle_priority(hurry);
         try {
             job();
         } catch (const std::exception& error) {
             std::cerr << "[texture-pack] loader error: " << error.what() << '\n';
+        }
+        if (cook) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            cooking_ = false;
         }
     }
 }
@@ -310,7 +286,7 @@ void TexturePacks::configure(const TexturePackSettings& settings) {
         return;
     }
     if (!reindex) {
-        evict_to_budget(0u);
+        trim();
         return;
     }
     // The new index replaces the old one at a later pump; the old slots serve until then.
@@ -319,20 +295,41 @@ void TexturePacks::configure(const TexturePackSettings& settings) {
     const std::uint64_t generation = ++generation_;
     const std::uint64_t reload = settings_.reload;
     submit([this, packs, categories_off, generation, reload] {
-        std::shared_ptr<Index> index = build_index(packs, categories_off, generation);
+        std::shared_ptr<Index> index = read_packs(packs, categories_off, generation);
         index->reload = reload;
+        cache_.prune();
         std::lock_guard<std::mutex> lock(mutex_);
-        built_ = std::move(index);
+        // Two changes close together are read side by side: the one before, done last, never takes the last one's place.
+        if (!built_ || built_->generation < generation) built_ = std::move(index);
     });
 }
 
 void TexturePacks::clear_slots() noexcept {
     slots_.clear();
     ready_queue_.clear();
+    given_back_.clear();
     outstanding_ = 0;
+    wanted_ = 0;
+    weigh_at_ = 0;
+    reserved_bytes_ = 0;
+    refused_until_ = 0;
     preload_cursor_ = 0;
+    preload_full_ = false;
     resident_bytes_ = 0;
     resident_count_ = 0;
+}
+
+std::shared_ptr<TexturePacks::Index> TexturePacks::read_packs(std::span<const std::filesystem::path> packs,
+                                                              std::span<const std::uint32_t> categories_off,
+                                                              std::uint64_t generation) {
+    try {
+        return build_index(packs, categories_off, generation);
+    } catch (const std::exception& error) {
+        std::cerr << "[texture-pack] the packs could not be read, none is shown: " << error.what() << '\n';
+    }
+    auto none = std::make_shared<Index>();
+    none->generation = generation;
+    return none;
 }
 
 std::shared_ptr<TexturePacks::Index> TexturePacks::build_index(std::span<const std::filesystem::path> packs,
@@ -352,6 +349,7 @@ std::shared_ptr<TexturePacks::Index> TexturePacks::build_index(std::span<const s
         std::uint8_t level;
         bool arbitrary;
         bool dds;
+        bool plain;
         std::pair<std::size_t, std::size_t> folder;  // priority: a later folder (and within one, a later pack by name) wins a name
     };
     std::vector<Found> found;
@@ -362,12 +360,11 @@ std::shared_ptr<TexturePacks::Index> TexturePacks::build_index(std::span<const s
         if (!std::filesystem::is_directory(root, error)) continue;
         ++index->folders;
         // Game folders: <root>/<GameID>, its 3-letter region-free prefix, or the same one or two levels down (a pack
-        // unpacked into its own folder); the root itself when it is one or holds none (a mod's textures/ folder).
-        std::vector<std::filesystem::path> games;
+        // unpacked into its own folder). The root itself always counts too: it is one, holds none (a mod's textures/
+        // folder), or has a converted pack's files beside a game folder that was left or added later.
+        std::vector<std::filesystem::path> games{root};
         const std::string root_name = ascii_lower(root.filename());
-        if (root_name == id || root_name == region_free) {
-            games.push_back(root);
-        } else {
+        if (root_name != id && root_name != region_free) {
             for (auto it = std::filesystem::recursive_directory_iterator(
                      root, std::filesystem::directory_options::skip_permission_denied, error);
                  !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
@@ -384,50 +381,59 @@ std::shared_ptr<TexturePacks::Index> TexturePacks::build_index(std::span<const s
                     it.disable_recursion_pending();
                 }
             }
-            if (games.empty()) games.push_back(root);
         }
-        // Packs side by side in one folder: by name, a later one winning a name (as later folders do).
+        // Packs side by side in one folder: by name, a later one winning a name (as later folders do). The root is first:
+        // a game folder's file wins over one beside it.
         std::sort(games.begin(), games.end());
         for (std::size_t g = 0; g < games.size(); ++g) {
             const std::filesystem::path& game = games[g];
+            const bool beside = g == 0u && games.size() > 1u;  // what lies beside the game folders
             const auto priority = std::pair{f, g};
             for (auto it = std::filesystem::recursive_directory_iterator(
                      game, std::filesystem::directory_options::skip_permission_denied, error);
                  !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
                 std::error_code kind;
                 if (it->is_directory(kind)) {
-                    // A converted Dolphin pack's own files.
-                    if (ascii_lower(it->path().filename()) == kDolphinKept) it.disable_recursion_pending();
+                    // A converted Dolphin pack's own files; beside this game's folders, any release's folder.
+                    const std::string name = ascii_lower(it->path().filename());
+                    if (name == kDolphinKept ||
+                        (beside && name.starts_with(region_free) && (name.size() == region_free.size() || name.size() == id.size()))) {
+                        it.disable_recursion_pending();
+                    }
                     continue;
                 }
                 if (!it->is_regular_file(kind)) continue;
                 const std::string ext = ascii_lower(it->path().extension());
                 const bool dds = ext == ".dds";
                 if (!dds && ext != ".png") continue;
-                ++index->files;
                 const std::string stem = display(it->path().stem());
                 const std::filesystem::path relative = it->path().lexically_relative(game);
+                // Beside the game folders only the pictures of the game's textures are the pack's, not its other pictures.
+                if (!beside) ++index->files;
                 if (galaxy::textures::is_dolphin_pack_name(stem)) {
-                    index->dolphin.push_back(display(relative.generic_u8string()));
+                    if (!beside) index->dolphin.push_back(galaxy::generic_path_text(relative));
                     continue;
                 }
-                const std::string folder = display(relative.parent_path().generic_u8string());
+                const std::string folder = galaxy::generic_path_text(relative.parent_path());
                 const std::optional<galaxy::textures::PackFileName> name = galaxy::textures::parse_pack_file(folder, stem);
                 if (!name) continue;
                 std::array<std::uint64_t, 2> keys = name->keys;
                 if (index->named) {
                     const std::uint64_t key = galaxy::textures::pack_file_key(*name);
                     if (galaxy::textures::find_name(key) == nullptr) {
-                        if (name->level == 0u) index->unknown.push_back(display(relative.generic_u8string()));
+                        if (name->level == 0u && !beside) index->unknown.push_back(galaxy::generic_path_text(relative));
                         continue;
                     }
                     keys = {key, key};
                 }
-                if (off != 0u && (off & galaxy::textures::category_bit(
-                                            galaxy::textures::category_of_pack_texture(keys[0], folder))) != 0u) {
-                    continue;
-                }
-                found.push_back({it->path(), keys, name->level, name->arbitrary, dds, priority});
+                if (beside) ++index->files;
+                using galaxy::textures::Category;
+                const Category category = galaxy::textures::category_of_pack_texture(keys[0], folder);
+                if ((off & galaxy::textures::category_bit(category)) != 0u) continue;
+                // What is drawn texel for texel: its hard edges and small writing stay whole.
+                const bool plain = category == Category::Hud || category == Category::Menus || category == Category::Icons ||
+                                   category == Category::Fonts;
+                found.push_back({it->path(), keys, name->level, name->arbitrary, dds, plain, priority});
             }
         }
     }
@@ -451,6 +457,7 @@ std::shared_ptr<TexturePacks::Index> TexturePacks::build_index(std::span<const s
                 record.file = f.path;
                 record.dds = f.dds;
                 record.arbitrary = f.arbitrary;
+                record.plain = f.plain;
                 index->records.push_back(std::move(record));
                 added = true;
             }
@@ -498,7 +505,12 @@ void TexturePacks::add_user(std::uint32_t slot) {
     Slot& s = slots_[slot];
     ++s.users;
     s.last_use = frame_;
-    if (s.state == SlotState::Idle) request(slot);
+    if (s.state == SlotState::Idle) {
+        s.state = SlotState::Wanted;
+        s.no_room = false;
+        s.asked = ++asks_;
+        ++wanted_;
+    }
 }
 
 void TexturePacks::remove_user(std::uint32_t slot) noexcept {
@@ -506,19 +518,78 @@ void TexturePacks::remove_user(std::uint32_t slot) noexcept {
     Slot& s = slots_[slot];
     --s.users;
     s.last_use = frame_;
+    if (s.users == 0u) {
+        weigh_at_ = 0u;
+        if (s.state == SlotState::Wanted) {
+            s.state = SlotState::Idle;
+            --wanted_;
+        }
+    }
 }
 
 void TexturePacks::request(std::uint32_t slot) {
-    if (!index_ || slot >= slots_.size() || slots_[slot].state != SlotState::Idle) return;
-    slots_[slot].state = SlotState::Loading;
+    if (!index_ || slot >= slots_.size()) return;
+    Slot& s = slots_[slot];
+    if (s.state != SlotState::Idle && s.state != SlotState::Wanted) return;
+    if (s.state == SlotState::Wanted) --wanted_;
+    s.state = SlotState::Loading;
+    s.no_room = false;
+    s.reserved = s.bytes;
+    reserved_bytes_ += s.reserved;
     ++outstanding_;
     const std::shared_ptr<const Index> index = index_;
     const std::uint64_t generation = generation_;
     submit([this, index, slot, generation] {
-        std::unique_ptr<Load> result = load(index->records[slot], slot, generation);
+        std::unique_ptr<Load> result;
+        try {
+            result = load(index->records[slot], slot, generation);
+        } catch (const std::exception& error) {
+            std::cerr << "[texture-pack] skipped " << display(index->records[slot].file.filename()) << ": " << error.what() << '\n';
+        } catch (...) {
+            std::cerr << "[texture-pack] skipped " << display(index->records[slot].file.filename()) << '\n';
+        }
+        if (!result) {
+            // It has ended all the same: else its slot stays on its way, and one of the outstanding loads, for good.
+            result = std::make_unique<Load>();
+            result->slot = slot;
+            result->generation = generation;
+            result->failed = true;
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         finished_.push_back(std::move(result));
     });
+}
+
+// Asks for the loads of the wanted slots, those the scene draws first, else in the order they came. One the budget has no
+// room for, even in the place of all that is worth less, is not loaded: it is weighed again when room was given back, and
+// every kWeighFrames, for what is drawn changes.
+void TexturePacks::ask_wanted() {
+    if (wanted_ == 0u || !index_) return;
+    const bool weigh = frame_ >= weigh_at_;
+    std::vector<std::pair<Worth, std::uint32_t>> wanted;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].state == SlotState::Wanted && (weigh || !slots_[i].no_room)) wanted.emplace_back(worth(slots_[i]), i);
+    }
+    if (wanted.empty()) return;
+    if (weigh) weigh_at_ = frame_ + kWeighFrames;
+    std::sort(wanted.begin(), wanted.end(), [this](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : slots_[a.second].asked < slots_[b.second].asked;
+    });
+    const std::uint64_t most = budget();
+    const Less lesser = less();
+    for (const auto& [value, i] : wanted) {
+        Slot& s = slots_[i];
+        // A size not known yet counts as one byte: the load says it.
+        if (most != 0u && taken_bytes() + std::max<std::uint64_t>(s.bytes, 1u) > most + lesser.than(value)) {
+            s.no_room = true;
+            continue;
+        }
+        if (outstanding_ >= kWantedOutstanding) {
+            if (weigh) weigh_at_ = 0u;  // the rest is weighed when a load has ended
+            break;
+        }
+        request(i);
+    }
 }
 
 std::unique_ptr<TexturePacks::Load> TexturePacks::load(const Record& record, std::uint32_t slot,
@@ -530,36 +601,40 @@ std::unique_ptr<TexturePacks::Load> TexturePacks::load(const Record& record, std
     result->slot = slot;
     result->generation = generation;
     std::string error;
-    if (!load_texture_pack_image(record.file, record.dds, result->pixels, &error)) {
+    // A PNG arrives in its smaller form when the cache has it. Else it arrives as it is, and is cooked afterwards: no
+    // picture waits for the encoder, and none changes while it is shown.
+    TexturePackCache::Key key;
+    TexturePackCache::Found cached = TexturePackCache::Found::None;
+    if (!record.dds && !record.plain && (block_forms_.bc7 || block_forms_.rgb565) && cache_.on()) {
+        std::vector<std::filesystem::path> sources{record.file};
+        sources.insert(sources.end(), record.mips.begin(), record.mips.end());
+        key = cache_.key(sources, block_forms_);
+        cached = cache_.read(key, result->pixels);
+    }
+    bool odd = false;
+    if (cached == TexturePackCache::Found::Cooked) {
+        ++from_cache_;
+    } else if (record.dds ? !load_texture_pack_image(record.file, true, result->pixels, &error, block_forms_)
+                          : !load_png(record, result->pixels, &error, odd)) {
         std::cerr << "[texture-pack] skipped " << display(record.file.filename()) << ": " << error << '\n';
         result->failed = true;
-    } else {
-        // Custom lower levels (PNG _mip<n>) in place of generated ones, where their size is right.
-        for (std::size_t level = 1; level < record.mips.size() && level < result->pixels.levels.size(); ++level) {
-            if (record.mips[level].empty()) continue;
-            TexturePackPixels mip;
-            if (load_texture_pack_image(record.mips[level], false, mip, nullptr) &&
-                mip.width == std::max(1u, result->pixels.width >> level) &&
-                mip.height == std::max(1u, result->pixels.height >> level)) {
-                result->pixels.levels[level] = std::move(mip.levels[0]);
-            }
-        }
+    } else if (cached == TexturePackCache::Found::None && !key.file.empty() && !odd) {
+        cook_later(record, key);
     }
     if (!result->failed && stager_) {
         // Staged here: the render thread then only records the copies (a 2048x8192 chain is 89 MB to write).
         TexturePackPixels& pixels = result->pixels;
         pixels.level_count = static_cast<std::uint32_t>(pixels.levels.size());
-        const std::uint64_t size = texture_pack_staging_layout(pixels.width, pixels.height, pixels.level_count,
-                                                               pixels.offsets, pixels.pitches);
+        const std::uint64_t size = texture_pack_staging_layout(pixels.format, pixels.width, pixels.height,
+                                                               pixels.level_count, pixels.offsets, pixels.pitches);
         try {
             TextureBackend::UploadChunk chunk = take_staging(size);
             if (chunk.cpu_base != nullptr) {
                 for (std::uint32_t l = 0; l < pixels.level_count; ++l) {
-                    const std::uint32_t lw = std::max<std::uint32_t>(1u, pixels.width >> l);
-                    const std::uint32_t lh = std::max<std::uint32_t>(1u, pixels.height >> l);
-                    for (std::uint32_t row = 0; row < lh; ++row) {
+                    const std::uint32_t bytes = pixels.row_bytes(l);
+                    for (std::uint32_t row = 0; row < pixels.rows(l); ++row) {
                         std::memcpy(chunk.cpu_base + pixels.offsets[l] + static_cast<std::uint64_t>(row) * pixels.pitches[l],
-                                    pixels.levels[l].data() + static_cast<std::size_t>(row) * lw * 4u, lw * 4u);
+                                    pixels.levels[l].data() + static_cast<std::size_t>(row) * bytes, bytes);
                     }
                 }
                 pixels.levels.clear();
@@ -587,31 +662,89 @@ std::unique_ptr<TexturePacks::Load> TexturePacks::load(const Record& record, std
     return result;
 }
 
-void TexturePacks::evict_to_budget(std::uint64_t incoming) {
-    const std::uint64_t budget = settings_.budget_bytes;
-    if (budget == 0u) return;
-    while (resident_bytes_ + incoming > budget) {
-        std::uint32_t victim = kNone;
-        std::uint64_t oldest = ~0ull;
-        for (std::uint32_t i = 0; i < slots_.size(); ++i) {
-            const Slot& s = slots_[i];
-            if (s.state == SlotState::Resident && s.users == 0u && s.last_use < oldest) {
-                oldest = s.last_use;
-                victim = i;
-            }
-        }
-        if (victim == kNone) return;
-        Slot& s = slots_[victim];
-        resident_bytes_ -= s.replacement.bytes;
-        --resident_count_;
-        ++evictions_;
-        // Entries that bound it hold their own reference: the GPU keeps it until their fence.
-        s.replacement = {};
+std::uint64_t TexturePacks::budget() const noexcept {
+    const std::uint64_t set = settings_.budget_bytes;
+    if (frame_ >= refused_until_) return set;
+    return set == 0u ? refused_bytes_ : std::min(set, refused_bytes_);
+}
+
+TexturePacks::Less TexturePacks::less() const noexcept {
+    Less out;
+    for (const Slot& s : slots_) {
+        if (s.state != SlotState::Resident) continue;
+        const Worth value = worth(s);
+        if (value == Worth::Unused) out.than_held += s.replacement.bytes;
+        if (value != Worth::Drawn) out.than_drawn += s.replacement.bytes;
+    }
+    return out;
+}
+
+void TexturePacks::evict(std::uint32_t slot) {
+    Slot& s = slots_[slot];
+    resident_bytes_ -= s.replacement.bytes;
+    --resident_count_;
+    ++evictions_;
+    // Entries that bound it hold their own reference: the GPU keeps it until their fence.
+    s.replacement = {};
+    if (s.users == 0u) {
         s.state = SlotState::Idle;
+        return;
+    }
+    s.state = SlotState::Wanted;
+    s.no_room = true;
+    s.asked = ++asks_;
+    ++wanted_;
+    given_back_.push_back(slot);
+}
+
+void TexturePacks::evict_until(std::uint64_t incoming, std::vector<std::uint32_t> from) {
+    const auto rank = [this](std::uint32_t i) {
+        const Slot& s = slots_[i];
+        const std::uint64_t drawn = s.users == 0u || s.drawn == kNever ? 0u : s.drawn + 1u;
+        return std::tuple{worth(s), drawn, s.last_use, i};
+    };
+    std::sort(from.begin(), from.end(), [&rank](std::uint32_t a, std::uint32_t b) { return rank(a) < rank(b); });
+    for (const std::uint32_t slot : from) {
+        if (taken_bytes() + incoming <= budget()) break;
+        evict(slot);
     }
 }
 
-std::uint64_t texture_pack_staging_layout(std::uint32_t width, std::uint32_t height, std::uint32_t levels,
+bool TexturePacks::make_room(std::uint64_t incoming, Worth value) {
+    const std::uint64_t most = budget();
+    if (most == 0u || taken_bytes() + incoming <= most) return true;
+    if (taken_bytes() + incoming > most + less().than(value)) return false;
+    std::vector<std::uint32_t> lesser;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].state == SlotState::Resident && worth(slots_[i]) < value) lesser.push_back(i);
+    }
+    evict_until(incoming, std::move(lesser));
+    return true;
+}
+
+// The budget moved: over a smaller one, what is worth the least goes first, and what is drawn too when the rest is not enough.
+void TexturePacks::trim() {
+    weigh_at_ = 0u;
+    if (budget() == 0u || taken_bytes() <= budget()) return;
+    std::vector<std::uint32_t> all;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        if (slots_[i].state == SlotState::Resident) all.push_back(i);
+    }
+    evict_until(0u, std::move(all));
+}
+
+// A load that found no room: its staging buffer goes back to the loaders.
+void TexturePacks::drop_load(Slot& slot) {
+    if (slot.ready && slot.ready->pixels.staging) {
+        std::vector<TextureBackend::UploadChunk> unused;
+        unused.push_back(std::move(*slot.ready->pixels.staging));
+        slot.ready->pixels.staging.reset();
+        retire_uploads(std::move(unused));
+    }
+    slot.ready.reset();
+}
+
+std::uint64_t texture_pack_staging_layout(TexelFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t levels,
                                           std::vector<std::uint64_t>& offsets, std::vector<std::uint32_t>& pitches) {
     offsets.assign(levels, 0u);
     pitches.assign(levels, 0u);
@@ -622,8 +755,8 @@ std::uint64_t texture_pack_staging_layout(std::uint32_t width, std::uint32_t hei
         size = (size + TextureBackend::kPlacementAlignment - 1u) &
                ~static_cast<std::uint64_t>(TextureBackend::kPlacementAlignment - 1u);
         offsets[l] = size;
-        pitches[l] = (lw * 4u + TextureBackend::kPitchAlignment - 1u) & ~(TextureBackend::kPitchAlignment - 1u);
-        size += static_cast<std::uint64_t>(pitches[l]) * lh;
+        pitches[l] = (texel_row_bytes(format, lw) + TextureBackend::kPitchAlignment - 1u) & ~(TextureBackend::kPitchAlignment - 1u);
+        size += static_cast<std::uint64_t>(pitches[l]) * texel_rows(format, lh);
     }
     return size;
 }
@@ -659,7 +792,8 @@ bool TexturePacks::uploading(std::uint32_t slot) const noexcept {
 bool TexturePacks::coming(std::uint32_t slot) const noexcept {
     if (slot >= slots_.size()) return false;
     const SlotState state = slots_[slot].state;
-    return state == SlotState::Loading || state == SlotState::Ready || state == SlotState::Uploading;
+    return state == SlotState::Loading || state == SlotState::Ready || state == SlotState::Uploading ||
+           (state == SlotState::Wanted && !slots_[slot].no_room);
 }
 
 bool TexturePacks::pump(std::vector<std::pair<std::uint32_t, TexturePackPixels>>& uploads, std::uint64_t bytes_most) {
@@ -697,20 +831,38 @@ bool TexturePacks::pump(std::vector<std::pair<std::uint32_t, TexturePackPixels>>
         ++loads_;
         load_ms_ += load->ms;
         Slot& s = slots_[load->slot];
+        release(s);
+        weigh_at_ = 0u;
         if (load->failed) {
             ++load_failures_;
             --outstanding_;
             s.state = SlotState::Failed;
             continue;
         }
+        const TexturePackPixels& pixels = load->pixels;
+        s.bytes = 0u;
+        if (pixels.staging && pixels.level_count != 0u) {
+            const std::size_t last = pixels.level_count - 1u;
+            s.bytes = pixels.offsets[last] + static_cast<std::uint64_t>(pixels.pitches[last]) * pixels.rows(last);
+        }
+        for (const auto& level : pixels.levels) s.bytes += level.size();
+        s.reserved = s.bytes;
+        reserved_bytes_ += s.reserved;
         s.state = SlotState::Ready;
         ready_queue_.push_back(load->slot);
         s.ready = std::move(load);
     }
+    ask_wanted();
+    hurry(scene_waits_ || drawn_is_late());
+    // The rest of the packs, once what is in use is asked for, as far as there is room beside it.
     if (index_ && settings_.preload) {
-        while (preload_cursor_ < slots_.size() && outstanding_ < kPreloadOutstanding &&
-               (settings_.budget_bytes == 0u || resident_bytes_ < settings_.budget_bytes)) {
-            request(preload_cursor_++);
+        const std::uint64_t most = budget();
+        preload_full_ = false;
+        for (; preload_cursor_ < slots_.size() && outstanding_ < kPreloadOutstanding; ++preload_cursor_) {
+            if (slots_[preload_cursor_].state != SlotState::Idle) continue;
+            preload_full_ = most != 0u && taken_bytes() + std::max<std::uint64_t>(slots_[preload_cursor_].bytes, 1u) > most;
+            if (preload_full_) break;
+            request(preload_cursor_);
         }
     }
     std::uint64_t handed = 0;
@@ -721,34 +873,35 @@ bool TexturePacks::pump(std::vector<std::pair<std::uint32_t, TexturePackPixels>>
         Slot& s = slots_[i];
         if (s.state != SlotState::Ready || !s.ready) continue;
         --outstanding_;
-        std::uint64_t bytes = 0u;
-        if (s.ready->pixels.staging) {
-            std::vector<std::uint64_t> offsets;
-            std::vector<std::uint32_t> pitches;
-            bytes = texture_pack_staging_layout(s.ready->pixels.width, s.ready->pixels.height,
-                                               s.ready->pixels.level_count, offsets, pitches);
-        }
-        for (const auto& level : s.ready->pixels.levels) bytes += level.size();
-        evict_to_budget(bytes);
-        if (settings_.budget_bytes != 0u && resident_bytes_ + bytes > settings_.budget_bytes) {
-            // Over the budget with every resident replacement bound: the original stays.
-            s.ready.reset();
-            s.state = SlotState::Idle;
-            ++deferred_;
+        release(s);
+        if (!make_room(s.bytes, worth(s))) {
+            // No room, nor lesser ones enough to make it: the game's own texture stays, and it is asked for again when there
+            // is (ask_wanted). One nothing uses waits for the preload to come to it again.
+            drop_load(s);
+            if (s.users == 0u) {
+                s.state = SlotState::Idle;
+                preload_cursor_ = std::min(preload_cursor_, i);
+            } else {
+                s.state = SlotState::Wanted;
+                s.no_room = true;
+                ++wanted_;
+                ++deferred_;
+            }
             continue;
         }
+        s.reserved = s.bytes;
+        reserved_bytes_ += s.reserved;
         s.state = SlotState::Uploading;
         uploads.emplace_back(i, std::move(s.ready->pixels));
         s.ready.reset();
-        handed += bytes;
+        handed += s.bytes;
     }
     if (settings_.preload && preload_start_ns_ != 0u && outstanding_ == 0u &&
-        (preload_cursor_ >= slots_.size() ||
-         (settings_.budget_bytes != 0u && resident_bytes_ >= settings_.budget_bytes))) {
+        (preload_cursor_ >= slots_.size() || preload_full_)) {
         const auto now = static_cast<std::uint64_t>(
             std::chrono::steady_clock::now().time_since_epoch() / std::chrono::nanoseconds(1));
         std::cerr << "[texture-pack] preloaded resident=" << resident_count_ << " mb=" << (resident_bytes_ >> 20u)
-                  << " ms=" << (now - preload_start_ns_) / 1000000u << '\n';
+                  << " ms=" << (now - preload_start_ns_) / 1000000u << " from_cache=" << from_cache_.load() << '\n';
         preload_start_ns_ = 0;
     }
     return changed;
@@ -757,6 +910,7 @@ bool TexturePacks::pump(std::vector<std::pair<std::uint32_t, TexturePackPixels>>
 void TexturePacks::make_resident(std::uint32_t slot, TextureReplacement&& replacement) {
     if (slot >= slots_.size() || slots_[slot].state != SlotState::Uploading) return;
     Slot& s = slots_[slot];
+    release(s);
     if (!replacement.texture) {
         ++load_failures_;
         s.state = SlotState::Failed;
@@ -772,6 +926,23 @@ void TexturePacks::make_resident(std::uint32_t slot, TextureReplacement&& replac
     ++resident_count_;
     ++uploads_;
     upload_bytes_ += s.replacement.bytes;
+}
+
+void TexturePacks::refuse(std::uint32_t slot) noexcept {
+    if (slot >= slots_.size() || slots_[slot].state != SlotState::Uploading) return;
+    Slot& s = slots_[slot];
+    release(s);
+    ++deferred_;
+    if (++s.refusals >= 3u) {
+        s.state = SlotState::Failed;
+        ++load_failures_;
+        return;
+    }
+    refused_bytes_ = std::max<std::uint64_t>(resident_bytes_, 1u);
+    refused_until_ = frame_ + kRefusedFrames;
+    s.no_room = true;
+    s.state = s.users == 0u ? SlotState::Idle : SlotState::Wanted;
+    if (s.users != 0u) ++wanted_;
 }
 
 void TexturePacks::dump(std::uint64_t name, std::uint32_t width, std::uint32_t height, const std::uint8_t* rgba) {
@@ -808,8 +979,24 @@ void TexturePacks::dump(std::uint64_t name, std::uint32_t width, std::uint32_t h
     });
 }
 
+void TexturePacks::write_slots(std::ostream& out) const {
+    static constexpr const char* kStates[] = {"idle", "wanted", "loading", "loaded", "uploading", "resident", "failed"};
+    static constexpr const char* kWorths[] = {"unused", "held", "drawn"};
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        const Slot& s = slots_[i];
+        if (s.users == 0u || !index_) continue;
+        const std::filesystem::path& file = index_->records[i].file;
+        out << "[texture-pack] slot " << i << ' ' << display(file.parent_path().filename()) << '/' << display(file.filename())
+            << ' ' << kStates[static_cast<unsigned>(s.state)] << (s.state == SlotState::Wanted && s.no_room ? " no-room" : "")
+            << ' ' << kWorths[static_cast<unsigned>(worth(s))] << " users=" << s.users << " size=" << s.replacement.width << 'x'
+            << s.replacement.height << " levels=" << s.replacement.levels << " bytes=" << (s.replacement.bytes != 0u ? s.replacement.bytes : s.bytes)
+            << '\n';
+    }
+}
+
 TexturePacks::Stats TexturePacks::stats() const noexcept {
     Stats stats{};
+    stats.hurried = (hurry_.load(std::memory_order_relaxed) & 1u) != 0u;
     if (index_) {
         stats.names = index_->records.size();
         stats.files = index_->files;
@@ -827,6 +1014,15 @@ TexturePacks::Stats TexturePacks::stats() const noexcept {
     stats.resident = resident_count_;
     stats.evictions = evictions_;
     stats.deferred = deferred_;
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        const Slot& s = slots_[i];
+        if (s.users == 0u) continue;
+        ++stats.in_use;
+        stats.coming += coming(i) ? 1u : 0u;
+        stats.no_room += s.state == SlotState::Wanted && s.no_room ? 1u : 0u;
+    }
+    stats.budget_bytes = budget();
+    stats.loading = outstanding_;
     stats.load_ms = load_ms_;
     std::lock_guard<std::mutex> lock(mutex_);
     stats.dumped = dumped_count_;

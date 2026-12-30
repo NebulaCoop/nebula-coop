@@ -5,6 +5,7 @@
 
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/vk/vk_context.h"
+#include "galaxy/render/vk/vk_layers.h"
 
 #include "barriers_vk.h"
 
@@ -17,6 +18,9 @@
 #include <FidelityFX/host/ffx_fsr3.h>
 
 #include "../fsr_frame_generation_core.inl"
+
+// AMD's, in none of its headers (FrameInterpolationSwapchainVK_UiComposition.cpp, as cmake/fidelityfx_vulkan_fixes.cmake leaves it).
+void releaseUiBlitGpuResources(const VkAllocationCallbacks* pAllocator);
 #endif
 
 namespace galaxy::render {
@@ -82,6 +86,13 @@ bool FsrFrameGenerationVk::create_swap_chain(const VkSwapchainCreateInfoKHR& inf
     if (context.generation_present_queue() == VK_NULL_HANDLE || context.generation_acquire_queue() == VK_NULL_HANDLE) {
         return false;
     }
+    if (const std::string layer = loaded_unstable_layer(); !layer.empty()) {
+        // A program put it into the process itself, or NEBULA_KEEP_VK_LAYERS=1 kept it: it ends the game when AMD's swap chain
+        // presents on its own queue. The ordinary swap chain presents on the game's.
+        std::cerr << "[fsr3-fg] " << layer << " is loaded in this process and crashes with FSR 3 frame generation, so frame "
+                     "generation stays off; close the program it belongs to and start the game again\n";
+        return false;
+    }
     VkFrameInterpolationInfoFFX generation{};
     generation.physicalDevice = context.physical_device();
     generation.device = context.device();
@@ -140,17 +151,24 @@ bool FsrFrameGenerationVk::create(unsigned render_width, unsigned render_height,
     return !s.unavailable;
 }
 
+void FsrFrameGenerationVk::quiet(VkSwapchainKHR swap_chain) noexcept {
+    // Without a context generation was never on: AMD's swap chain has no thread then and presents inside the game's present.
+    if (swap_chain != VK_NULL_HANDLE && impl_->core.created()) {
+        impl_->core.configure(ffxGetSwapchainVK(swap_chain), false, FfxResource{}, 0u, 0u, 0u, 0u);
+        (void)ffxWaitForPresents(ffxGetSwapchainVK(swap_chain));
+    }
+}
+
 void FsrFrameGenerationVk::destroy(VkSwapchainKHR swap_chain) noexcept {
     FsrGenerationCore& core = impl_->core;
     if (!core.created()) {
         return;
     }
-    if (swap_chain != VK_NULL_HANDLE) {
-        core.configure(ffxGetSwapchainVK(swap_chain), false, FfxResource{}, 0u, 0u, 0u, 0u);
-        (void)ffxWaitForPresents(ffxGetSwapchainVK(swap_chain));
-    }
+    quiet(swap_chain);
     core.destroy();
 }
+
+void FsrFrameGenerationVk::release_composition() noexcept { releaseUiBlitGpuResources(nullptr); }
 
 bool FsrFrameGenerationVk::prepare(VkCommandBuffer commands, const TemporalUpscaleInputs& in) noexcept {
     if (commands == VK_NULL_HANDLE) {
@@ -189,6 +207,8 @@ bool FsrFrameGenerationVk::create_swap_chain(const VkSwapchainCreateInfoKHR&, Vk
 bool FsrFrameGenerationVk::matches(unsigned, unsigned, unsigned, unsigned, VkFormat, bool) const noexcept { return false; }
 bool FsrFrameGenerationVk::create(unsigned, unsigned, unsigned, unsigned, VkFormat, bool) noexcept { return false; }
 void FsrFrameGenerationVk::destroy(VkSwapchainKHR) noexcept {}
+void FsrFrameGenerationVk::quiet(VkSwapchainKHR) noexcept {}
+void FsrFrameGenerationVk::release_composition() noexcept {}
 bool FsrFrameGenerationVk::prepare(VkCommandBuffer, const TemporalUpscaleInputs&) noexcept { return false; }
 void FsrFrameGenerationVk::configure(VkSwapchainKHR, bool, const TemporalImage*, unsigned, unsigned, unsigned, unsigned) noexcept {}
 

@@ -209,6 +209,30 @@ void FrameSchedule::set_slot_period(std::int64_t period) noexcept {
     g_slot_period_qpc.store(period, std::memory_order_relaxed);
 }
 
+std::int64_t FrameSchedule::asked_slot_period() const {
+    const ScheduleSettings settings = display_.settings();
+    double cap = 0.0;
+    const bool variable = display_.variable_refresh(cap);
+    const double rate = floored_rate(variable && cap > 1.0 ? std::min(settings.present_rate, cap) : settings.present_rate);
+    std::int64_t vblank = 0;
+    std::int64_t period = 0;
+    if (!variable && (settings.vsync || std::isfinite(rate)) && display_.vblank_grid(vblank, period) && period > 0) {
+        return vblanks_per_slot(static_cast<double>(frequency_) / static_cast<double>(period), rate) * period;
+    }
+    return std::isfinite(rate) && rate > 0.0 ? static_cast<std::int64_t>(static_cast<double>(frequency_) / rate) : 0;
+}
+
+std::int64_t FrameSchedule::still_period() const {
+    if (slot_period_ <= 0 || asked_period_ <= 0) {
+        return slot_period_;
+    }
+    const std::int64_t asked = asked_slot_period();
+    if (asked <= 0 || std::llabs(asked - asked_period_) * 100 <= asked_period_) {
+        return slot_period_;
+    }
+    return std::llround(static_cast<double>(slot_period_) * static_cast<double>(asked) / static_cast<double>(asked_period_));
+}
+
 void FrameSchedule::follow_clock(std::int64_t now) noexcept {
     if (last_now_ != 0 && last_now_ - now > clock_horizon()) {
         shift_moments(now - last_now_);
@@ -229,7 +253,7 @@ void FrameSchedule::shift_moments(std::int64_t by) noexcept {
     }
     for (DrawnLead& drawn : drawn_leads_) move(drawn.slot);
     for (std::int64_t* moment :
-         {&slot_due_, &last_slot_, &frames_anchor_, &display_from_, &display_least_rose_, &start_slot_, &start_from_,
+         {&slot_due_, &last_slot_, &frames_anchor_, &display_from_, &display_least_rose_, &display_least_above_, &start_slot_, &start_from_,
           &locked_reference_, &locked_step_, &arrival_, &arbiter_.window, &arbiter_.settle_until, &arbiter_.trial_until,
           &arbiter_.next_try, &arbiter_.pressure_try, &arbiter_.missed_since, &arbiter_.kept_since, &arbiter_.alone_last, &gpu_warm_until_,
           &cadence_window_, &cadence_last_, &cadence_change_, &cadence_try_, &cadence_grace_until_,
@@ -390,6 +414,7 @@ void FrameSchedule::begin_waiting(std::int64_t now) {
     display_refresh_ = display_queue_ != 0u ? vblank_period : 0;
     ++serial_;
     ++counts_.started;
+    behind_ -= behind_ != 0u ? 1u : 0u;
     sequence_ = std::exchange(waiting_, ScheduleSequence{});
     const std::int64_t arrival = sequence_.frame_qpc;
     old_path_ = display_.old_governors();
@@ -428,6 +453,7 @@ void FrameSchedule::begin_waiting(std::int64_t now) {
     set_slot_period(on_vblanks ? slot_vblanks * vblank_period
                     : unbounded_ ? 0
                                  : std::max<std::int64_t>(1, static_cast<std::int64_t>(static_cast<double>(frequency) / rate)));
+    asked_period_ = asked_slot_period();
     // A lead needs pictures between the frames: none at 60 (every picture a real one) or with none generated.
     const std::int64_t slots = unbounded_ || sequence_.generated == 0u ? 0 : slots_per_step(rate);
     const bool locked_to_vblanks =
@@ -540,6 +566,7 @@ std::int64_t FrameSchedule::to_ns(std::int64_t ticks) const noexcept {
 std::int64_t FrameSchedule::display_lead_for(std::int64_t now, std::int64_t vblank_period) {
     std::int64_t shown = 0;
     if (vblank_period <= 0 || !display_.display_time(now, shown) || shown <= now) {
+        display_least_above_ = 0;
         return 0;
     }
     // At the least the time from a present made now to the refresh that shows it, in whole refreshes (the display's own
@@ -569,12 +596,25 @@ std::int64_t FrameSchedule::display_lead_for(std::int64_t now, std::int64_t vbla
     // schedule's in-between pictures stopped with it). On every renderer the lead is never above the queue's depth and two
     // refreshes (brief AD); with no queue (presents that ask their refresh, Android's compositor holding up to 2) the
     // display's most hold stands for it.
+    // One rise in play there is, where a queue paces the presents: the system began to hold every picture a refresh longer
+    // (a window it composes again, a card a refresh late with each picture). Held at the old least, no present reaches the
+    // slot after the one before it any more: every second slot is lost and the rate stays at half until the screen is next
+    // covered (165 Hz: 78 to 80 a second; a 240 Hz laptop's compositor did it for seconds at a time). The reports' own hold
+    // is the least of a whole second; standing above the held one for another, it is no stall's, and the least follows it
+    // up a refresh. It comes down as before, with the screen covered.
     const bool may_move = lead_covered() != 0;
     const std::int64_t top = (queue != 0 ? queue : DisplayModel::kStallHeld) + 2;
     std::int64_t least_units = std::min((least + unit - 1) / unit, top);
     if (display_least_units_ != 0) {
         if (!may_move) {
-            least_units = display_least_units_;
+            const bool above = queue != 0 && least_units > display_least_units_;
+            display_least_above_ = !above ? 0 : display_least_above_ != 0 ? display_least_above_ : now;
+            const bool follows = above && now - display_least_above_ >= kLeastFollowsSeconds * frequency_;
+            least_units = display_least_units_ + (follows ? 1 : 0);
+            if (follows) {
+                display_least_above_ = 0;
+                display_depth_.least_rose();
+            }
         } else if (least_units > display_least_units_) {
             const bool due = now - display_least_rose_ >= frequency_;
             least_units = display_least_units_ + (due ? 1 : 0);
@@ -584,6 +624,7 @@ std::int64_t FrameSchedule::display_lead_for(std::int64_t now, std::int64_t vbla
         }
     }
     display_least_units_ = least_units;
+    display_least_above_ = may_move ? 0 : display_least_above_;
     const std::int64_t least_ns = least_units * unit;
     const std::int64_t most = std::min(queue != 0 ? least_ns + queue * unit : 4 * kGameStepNs, top * unit);
     const std::int64_t depth = display_depth_.depth(queue != 0 ? least_ns : least_ns + unit, least_ns, most, unit);
@@ -1120,9 +1161,54 @@ unsigned FrameSchedule::step_up(unsigned generated) const {
     return frames_;
 }
 
+SchedulePicture FrameSchedule::show_unseen(std::int64_t now) {
+    SchedulePicture picture;
+    follow_clock(now);
+    if (!waiting_.active || !frame_owed()) {
+        return picture;
+    }
+    behind_ = kBehindSequences;
+    std::int64_t slot = now;
+    if (!unbounded_) {
+        std::int64_t vblank = 0;
+        std::int64_t period = 0;
+        const bool on_vblanks = lead_period_ != 0 && display_.vblank_grid(vblank, period) && period > 0;
+        std::int64_t reach = 0;
+        slot = display_queue_ != 0u && display_.queue_time(now, reach) ? reach : now + display_lead_;
+        if (on_vblanks) {
+            slot = first_tick_from(vblank, period, slot);
+        }
+        // Its own slot where that is sooner, and never the slot of the picture before it.
+        slot = std::min(slot, std::max(slot_due_, now));
+        if (last_slot_ != 0 && slot <= last_slot_) {
+            slot = last_slot_ + (on_vblanks ? period : slot_step());
+        }
+        // The frames' own clock goes on from here: at its old phase each frame after this one would wait again.
+        if (sequence_.generated == 0u && frames_anchor_ != 0) {
+            frames_anchor_ = slot;
+        }
+        slot_due_ = slot + slot_step();
+        last_slot_ = slot;
+        ++arbiter_.slots;
+    } else {
+        slot_due_ = now;
+        ++arbiter_.slots;
+    }
+    drawn_leads_[drawn_next_] = {slot, display_lead_};
+    drawn_next_ = (drawn_next_ + 1u) % drawn_leads_.size();
+    picture.kind = SchedulePicture::Kind::Frame;
+    picture.slot = slot;
+    picture.t = 1.0;
+    sequence_.active = false;
+    return picture;
+}
+
 bool FrameSchedule::supersede() noexcept {
     if (!sequence_.active) {
         return false;
+    }
+    if (sequence_.next == 0u) {
+        behind_ = kBehindSequences;
     }
     sequence_.active = false;
     ++counts_.superseded;
@@ -1135,6 +1221,7 @@ void FrameSchedule::forget() noexcept {
     shown_list_ = nullptr;
     locked_reference_ = locked_step_ = locked_period_ = 0;
     last_slot_ = 0;
+    behind_ = 0u;
 }
 
 double FrameSchedule::t_at(std::int64_t slot, std::int64_t reference, double lead) const noexcept {
@@ -1176,6 +1263,11 @@ SchedulePicture FrameSchedule::next(std::int64_t now, bool flush) {
             const std::int64_t missed = (later * display_refresh_ + slot_step() - 1) / slot_step();
             counts_.late_slots += static_cast<std::uint64_t>(missed);
             arbiter_.late += static_cast<std::uint64_t>(missed);
+            // Where a picture's work fits its slot, a start a refresh sooner reaches it: the depth's to answer (PresentDepth).
+            const double drawn = arbiter_.drawn != 0u ? static_cast<double>(arbiter_.spent) / static_cast<double>(arbiter_.drawn) : 0.0;
+            if (std::max(drawn, display_.generated_gpu_ms() * 1e-3 * static_cast<double>(frequency_)) < static_cast<double>(slot_step())) {
+                display_depth_.unreached();
+            }
         }
     }
     // With no slot clock (an unlimited rate) the picture shows the moment it is drawn for.
@@ -1199,10 +1291,14 @@ SchedulePicture FrameSchedule::next(std::int64_t now, bool flush) {
         // seen. Its frame shows first, and the waiting one begins at the next slot. Replaced, a slot clock on the frames'
         // own anchor (begin_waiting) whose ticks fall after the next list's reference replaced every sequence unseen
         // while the game went on (G10.5m: 2.5 s with no picture at 120 Hz, the cadence guard at no in-between pictures,
-        // 150 of 155 sequences superseded; the [schedule] line showed t 1.16 to 1.21 of a sequence never shown).
-        const bool frame_unseen = sequence_.active && sequence_.generated == 0u;
-        if (flush || !sequence_.active ||
-            (!frame_unseen && !edge_slot && t_at(slot, reference, sequence_.lead) > 1e-3)) {
+        // 150 of 155 sequences superseded; the [schedule] line showed t 1.16 to 1.21 of a sequence never shown). The same
+        // holds with generated pictures asked for where the GPU is behind (frame_owed).
+        const bool past = t_at(slot, reference, sequence_.lead) > 1e-3;
+        const bool owed = frame_owed();
+        if (!flush && past && owed && sequence_.generated != 0u) {
+            behind_ = kBehindSequences;
+        }
+        if (flush || !sequence_.active || (!owed && !edge_slot && past)) {
             picture.kind = SchedulePicture::Kind::Begin;
             picture.slot = slot;
             picture.flush = flush;

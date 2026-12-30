@@ -194,6 +194,16 @@ class Cases(unittest.TestCase):
         self.assertEqual(start["builds"], {"Nebula.exe": hashlib.sha256(b"the game").hexdigest(),
                                            "smg_game_plain.dll": hashlib.sha256(b"plain").hexdigest()})
 
+    def test_a_beta_is_asked_for_no_case_that_plays_mods(self):
+        setup = self.setup_package("Nebula-Beta-Setup.exe", {k: v for k, v in self.WINDOWS.items() if not k.endswith("smg_game.dll")})
+        rules, whole = rv.rules_for(setup), rv.verdict.load(rv.CASES)["packages"]["Setup.exe"]
+        self.assertTrue(any(c["selector"].startswith("mods/") for c in whole["cases"]))
+        self.assertFalse([c["id"] for c in rules["cases"] if c["selector"].startswith("mods/")])
+        self.assertLessEqual(set(rules["require"]["ids"]), {c["id"] for c in rules["cases"]})
+        self.assertIn("windows/gate", rules["require"]["ids"])
+        manifest = rv.manifest_of(setup, self.commit, rules)
+        self.assertEqual(rv.verdict.manifest_faults(manifest, rv.required(rules)), [])
+
     def test_a_package_that_lacks_a_program(self):
         setup = self.setup_package("Nebula-Setup.exe", {k: v for k, v in self.WINDOWS.items() if k != "app/NebulaVk.exe"})
         with self.assertRaisesRegex(rv.verdict.Bad, "NebulaVk.exe"):
@@ -216,6 +226,14 @@ class Cases(unittest.TestCase):
             manifest = {"schema": rv.verdict.MANIFEST, "candidate": {"commit": "ab" * 20, "dirty": False}, 
                         "cases": [dict(c, required=True, **({"builds": {p: "cd" * 32 for p in c["plays"]}} if "plays" in c else {})) for c in r["cases"]]}
             self.assertEqual(rv.verdict.manifest_faults(manifest, rv.required(r)), [], name)
+
+    # A case that names a test nobody has can never be shown, and the package never be signed.
+    def test_every_play_the_release_asks_for_is_a_test(self):
+        tests = HERE.parents[3] / "tests"
+        for name, r in rv.verdict.load(rv.CASES)["packages"].items():
+            for c in r["cases"]:
+                if c["runner"] in rv.verdict.HARNESS:
+                    self.assertTrue((tests / c["selector"] / "test.json").is_file(), "%s: %s" % (name, c["selector"]))
 
 
 if __name__ == "__main__":

@@ -50,8 +50,12 @@ endif()
 set(nebula_apple_utility_library)
 if(NOT nebula_apple_no_metal_compiler)
     set(nebula_apple_utility_library "${CMAKE_BINARY_DIR}/generated/utility.metallib")
+    nebula_metal_kept(nebula_apple_utility_kept
+        INPUTS "${nebula_apple_utility_texts}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
+        OUTPUTS "${nebula_apple_utility_library}"
+        SALT ${nebula_apple_metal_salt})
     add_custom_command(OUTPUT "${nebula_apple_utility_library}"
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
+        COMMAND ${nebula_apple_utility_kept} "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_metallib.py"
                 --utility "${nebula_apple_utility_texts}"
                 --out-dir "${CMAKE_BINARY_DIR}/generated" --work "${CMAKE_BINARY_DIR}/generated/metallib-utility"
                 --sdk ${nebula_apple_metal_sdk} --min-os ${nebula_apple_metal_min_os}
@@ -128,7 +132,7 @@ target_sources(galaxy_render_mtl PRIVATE
     "${nebula_root}/runtime/src/render/core/rt_emitters.cpp"
     "${nebula_root}/runtime/src/render/core/rt_records.cpp"
     "${nebula_root}/runtime/src/rt_game_bridge.cpp")
-target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_RT_HOST=1)
+target_compile_definitions(galaxy_render_mtl PUBLIC NEBULA_RT_HOST=1)  # its headers ask for it: one answer in the whole program
 target_link_libraries(galaxy_render_mtl PRIVATE galaxy_pbr galaxy_water ${CMAKE_DL_LIBS})  # rt_game_bridge.cpp finds the game module's record
 # What the tracer's MSL is made with (below): a dxc with SPIR-V code generation or SPIR-V
 # bound where there is one, SPIRV-Cross as a host tool, and Apple's compiler where the build machine has it.
@@ -233,10 +237,10 @@ if(NEBULA_METAL_RAY_TRACING)
         target_link_libraries(galaxy_rt_mtl_context_tests PRIVATE galaxy_render_mtl galaxy_water "-framework Metal" "-framework Foundation")
     endif()
 endif()
-# The game's version, from the main project's file (as platform/sdl reads it for its own targets).
-file(STRINGS "${nebula_root}/CMakeLists.txt" nebula_apple_project_line REGEX "^project\\(Nebula VERSION ")
-string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" nebula_apple_version "${nebula_apple_project_line}")
-target_compile_definitions(galaxy_render_mtl PUBLIC NEBULA_GPU_METAL NEBULA_VERSION="${nebula_apple_version}${NEBULA_VERSION_SUFFIX}")
+# The game's version, for the sources of this folder's targets that read it (platform/sdl gives it to its own).
+include("${nebula_root}/cmake/nebula_version.cmake")
+nebula_version_define()
+target_compile_definitions(galaxy_render_mtl PUBLIC NEBULA_GPU_METAL)
 if(TARGET nebula_archive)
     target_compile_definitions(galaxy_render_mtl PUBLIC NEBULA_MOD_IMPORT=1)
     target_link_libraries(galaxy_render_mtl PUBLIC nebula_archive)
@@ -366,7 +370,7 @@ file(GLOB_RECURSE nebula_apple_importer_sources CONFIGURE_DEPENDS "${nebula_root
 add_custom_command(OUTPUT "${nebula_apple_importer}"
     COMMAND "${CMAKE_COMMAND}" -E env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
             "IPHONEOS_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
-            "${NEBULA_CARGO}" rustc --profile dist --target "${nebula_apple_rust_triple}" -p nebula-import --lib --crate-type staticlib
+            "${NEBULA_CARGO}" rustc --locked --profile dist --target "${nebula_apple_rust_triple}" -p nebula-import --lib --crate-type staticlib
     WORKING_DIRECTORY "${nebula_root}"
     DEPENDS ${nebula_apple_importer_sources} "${nebula_root}/crates/nebula-import/Cargo.toml"
     USES_TERMINAL VERBATIM)
@@ -374,9 +378,10 @@ add_custom_target(nebula_apple_importer_file DEPENDS "${nebula_apple_importer}")
 # Every program that compiles mod_plugins.cpp (galaxy_render_vk, whose sources galaxy_render_mtl takes) or host_main.cpp
 # calls luma_validate_message and nebula_cook_overlay directly on Apple: main (MoltenVK on macOS, UIKit on iOS),
 # nebula_metal and nebula_native.
+# Network: each asks the system for a way to the internet (runtime/src/connectivity.cpp), for svc.system.
 foreach(program IN ITEMS main nebula_metal nebula_native)
     add_dependencies(${program} nebula_apple_importer_file)
-    target_link_libraries(${program} PRIVATE "${nebula_apple_importer}" "-liconv" "-lresolv" "-framework Security")
+    target_link_libraries(${program} PRIVATE "${nebula_apple_importer}" "-liconv" "-lresolv" "-framework Security" "-framework Network")
 endforeach()
 foreach(nebula_apple_renderer_test galaxy_rt_mtl_context_tests)
     if(TARGET ${nebula_apple_renderer_test})
@@ -397,14 +402,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     target_link_libraries(nebula_native PRIVATE "-framework Carbon")
     target_sources(nebula_native PRIVATE "${nebula_root}/runtime/src/update/update.cpp"
         "${nebula_root}/runtime/src/update/update_crypto.cpp" "${nebula_root}/runtime/src/update/update_probe_posix.cpp"
-        "${nebula_root}/runtime/src/vendor_download.cpp"
+        "${nebula_root}/runtime/src/connectivity.cpp" "${nebula_root}/runtime/src/vendor_download.cpp"
         ${nebula_apple_update_objc})
     set_source_files_properties(${nebula_apple_update_objc} TARGET_DIRECTORY nebula_native PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_compile_definitions(nebula_native PRIVATE NEBULA_UPDATE_CHECK=1)
     if(TARGET nebula_archive)
         # The diagnostics report modes (diag_report.h): zlib from the archive libraries, the update check's transport.
-        target_sources(nebula_native PRIVATE "${nebula_root}/runtime/src/connectivity.cpp" "${nebula_root}/runtime/src/diag_report.cpp"
-            "${nebula_root}/runtime/src/diag_seal.cpp")
+        target_sources(nebula_native PRIVATE "${nebula_root}/runtime/src/diag_report.cpp" "${nebula_root}/runtime/src/diag_seal.cpp")
         target_compile_definitions(nebula_native PRIVATE NEBULA_DIAG_REPORTS=1)
         # The report's seal (diag_seal.cpp): BoringSSL's HPKE.
         include("${nebula_root}/third_party/boringssl.cmake")

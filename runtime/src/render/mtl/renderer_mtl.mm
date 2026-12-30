@@ -3,6 +3,7 @@
 // The Metal renderer (mtl/renderer_mtl.h): device, the window's layer, frames and present. The scene target, draws,
 // and copies are renderer_mtl_scene.mm and renderer_mtl_draw.mm.
 #include "renderer_mtl_internal.h"
+#include "galaxy/render/screenshot.h"
 #include "galaxy/pacing_recorder.h"
 
 #include "galaxy/benchmark.h"
@@ -521,6 +522,7 @@ void RendererMtl::shutdown() {
         frame_pass_targets_.clear();
         capture_target_.reset();
         captures_.clear();
+        screenshot::abandon_all();
         for (Frame& frame : frames_) {
             if (frame.upload_blit != nullptr) {
                 [(__bridge id<MTLBlitCommandEncoder>)frame.upload_blit endEncoding];
@@ -759,6 +761,7 @@ void RendererMtl::begin_frame_in_pool() {
     host_window::watch_render_config_file();
     follow_window_and_resize();
     apply_window_size();
+    begin_screenshot_frame();
     grow_rings();
     prepare_temporal_upscaler();
     report_upscaler();
@@ -1017,17 +1020,9 @@ std::uint64_t RendererMtl::end_frame(bool present_swap_chain, SubmissionCallback
             stats_.pace_wait_max_ms = std::max(stats_.pace_wait_max_ms, pace_wait_ms);
         }
         // Presents per second over the last second (the FRAME RATE row).
-        ++measured_present_count_;
-        if (measured_present_window_qpc_ == 0) {
-            measured_present_window_qpc_ = present_end;
-            measured_present_count_ = 0u;
-        } else if (present_end - measured_present_window_qpc_ >= galaxy::qpc_frequency()) {
-            const double hz = static_cast<double>(measured_present_count_) * static_cast<double>(galaxy::qpc_frequency()) /
-                              static_cast<double>(present_end - measured_present_window_qpc_);
-            measured_present_hz_.store(hz, std::memory_order_relaxed);
-            host_window::measured_present_hz.store(hz, std::memory_order_relaxed);
-            measured_present_window_qpc_ = present_end;
-            measured_present_count_ = 0u;
+        if (present_rate_.note(present_end, galaxy::qpc_frequency(), 1u)) {
+            measured_present_hz_.store(present_rate_.presents_hz(), std::memory_order_relaxed);
+            host_window::note_present_rate(present_rate_);
         }
         report_present_stats();
         if (!window_shown_ && window_ != nullptr && !host_window::hidden_window_mode_enabled()) {
@@ -1315,6 +1310,21 @@ void RendererMtl::log_video_memory(const VideoMemoryOutside& outside) {
                  mb(outside.slot_bytes), static_cast<unsigned long long>(outside.pipelines));
 }
 
+// The picture into `area` of a `width` by `height` target as it is (no post chain).
+void RendererMtl::blit_picture(mtl::Object pass, mtl::Format format, const mtl::Texture& picture, std::uint32_t width,
+                               std::uint32_t height, const gpu::Rect& area) {
+    UtilityKey key;
+    key.vertex = mtl::UtilityShader::PresentVs;
+    key.fragment = mtl::UtilityShader::BlitPs;
+    key.colors[0] = format;
+    key.color_count = 1u;
+    key.write_mask = static_cast<std::uint8_t>(kWriteAll);
+    // The picture is not turned: the layer's drawables have the window's orientation.
+    const std::uint32_t transform[4] = {1u, 0u, 0u, 0u};
+    utility_draw(pass, utility_pipeline(key), DepthUse::None, width, height, area, transform, sizeof(transform), picture.texture,
+                 &area);
+}
+
 // The picture as the window shows it: black, then the picture in its content rectangle.
 void RendererMtl::draw_presented_picture(mtl::Object target, mtl::Format format, const mtl::Texture& picture,
                                          const galaxy::ContentViewport& content, bool) {
@@ -1329,18 +1339,62 @@ void RendererMtl::draw_presented_picture(mtl::Object target, mtl::Format format,
     if (step.pipeline != nullptr) {
         post_.finish_present(pass, step, area, layer_.hdr ? hdr_output_ : PostOutput{});
     } else if (!present_black_) {
-        UtilityKey key;
-        key.vertex = mtl::UtilityShader::PresentVs;
-        key.fragment = mtl::UtilityShader::BlitPs;
-        key.colors[0] = format;
-        key.color_count = 1u;
-        key.write_mask = static_cast<std::uint8_t>(kWriteAll);
-        // The picture is not turned: the layer's drawables have the window's orientation.
-        const std::uint32_t transform[4] = {1u, 0u, 0u, 0u};
-        utility_draw(pass, utility_pipeline(key), DepthUse::None, layer_.width, layer_.height, area, transform, sizeof(transform),
-                     picture.texture, &area);
+        blit_picture(pass, format, picture, layer_.width, layer_.height, area);
     }
     end_own_pass(pass);
+}
+
+// The picture at the size the game renders it (screenshot::picture_size), in SDR colours whatever the layer is, without
+// the window's black bars.
+void RendererMtl::record_screenshot(const mtl::Texture& picture, const galaxy::ContentViewport& content) {
+    const screenshot::Size size = screenshot::picture_size(
+        {picture.width, picture.height},
+        {static_cast<std::uint32_t>(content.width), static_cast<std::uint32_t>(content.height)});
+    constexpr std::uint32_t kLimit = 16384u;  // the largest 2D texture of the devices Nebula runs on
+    std::shared_ptr<mtl::Texture> target =
+        size.width != 0u && size.height != 0u && size.width <= kLimit && size.height <= kLimit
+            ? mtl::Context::get().create_texture(size.width, size.height, 1u, mtl::Format::Rgba8,
+                                                 mtl::kUseTarget | mtl::kUseSample, mtl::Storage::Private, "screenshot")
+            : nullptr;
+    std::shared_ptr<mtl::Buffer> readback =
+        target ? capture_buffer(static_cast<std::uint64_t>(size.width) * size.height * 4u, "screenshot") : nullptr;
+    if (!readback) {
+        screenshot::abandon();
+        return;
+    }
+    mtl::PostProcessor::PresentStep step{};
+    if (post_.ready()) {
+        step = post_.prepare_present(commands_, picture, picture.width, picture.height, size.width, size.height, mtl::Format::Rgba8,
+                                     layer_.hdr);
+    }
+    const mtl::Object pass = begin_color_pass(target->texture, true, "screenshot");
+    const gpu::Rect whole = gpu::rect(0, 0, static_cast<int>(size.width), static_cast<int>(size.height));
+    if (step.pipeline != nullptr) {
+        post_.finish_present(pass, step, whole, capture_output(hdr_output_));
+    } else {
+        // post_process = 0: the window shows the picture as it is, and the screenshot copies it as it is.
+        blit_picture(pass, mtl::Format::Rgba8, picture, size.width, size.height, whole);
+    }
+    end_own_pass(pass);
+    @autoreleasepool {
+        id<MTLBlitCommandEncoder> const blit = [commands_of(commands_) blitCommandEncoder];
+        blit.label = @"screenshot";
+        [blit copyFromTexture:texture_of(target)
+                         sourceSlice:0
+                         sourceLevel:0
+                        sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(size.width, size.height, 1)
+                            toBuffer:buffer_of(readback)
+                   destinationOffset:0
+              destinationBytesPerRow:NSUInteger{size.width} * 4u
+            destinationBytesPerImage:NSUInteger{size.width} * size.height * 4u];
+        [blit endEncoding];
+    }
+    Captures::Capture capture{std::move(readback), 0u, {}, size.width, size.height, size.width * 4u, Captures::Form::Rgba8};
+    capture.screenshot = true;
+    captures_.recorded(std::move(capture));
+    retire(std::move(target));
+    reset_draw_bindings();
 }
 
 bool RendererMtl::present(const DisplayTexture* source, bool capture_backbuffer, bool black) {
@@ -1359,7 +1413,7 @@ bool RendererMtl::present(const DisplayTexture* source, bool capture_backbuffer,
         surface_lock_ = {};
         return false;  // followed at the next frame boundary
     }
-    if (!capture_backbuffer && unseen_.now(window_, window_shown_)) {
+    if (!capture_backbuffer && !screenshot::pending() && unseen_.now(window_, window_shown_)) {
         // No drawable while the window cannot be seen (a hidden start, minimised, covered): the frame is drawn, nothing
         // is presented, as Direct3D's on DXGI_STATUS_OCCLUDED. A frame that takes a test picture still presents.
         window_unseen_ = true;
@@ -1480,7 +1534,11 @@ bool RendererMtl::present(const DisplayTexture* source, bool capture_backbuffer,
     }
     host_window::native_settings_present();
     reset_draw_bindings();
-    // Screenshots and test pictures: the same picture drawn again into a texture that can be read (a drawable is not).
+    // The player's screenshot (F2): into a texture of its own.
+    if (!present_black_ && screenshot::take(source->picture_number, source->for_screenshot)) {
+        record_screenshot(shown, content);
+    }
+    // Test pictures: the same picture drawn again into a texture that can be read (a drawable is not).
     if (capture_backbuffer && !backbuffer_capture_path_.empty()) {
         const std::uint32_t width = layer_.width;
         const std::uint32_t height = layer_.height;

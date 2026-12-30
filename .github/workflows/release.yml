@@ -598,17 +598,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           ref: ${{ needs.release.outputs.ref }}
+      # The action keeps each system's shaders as its own artifact (rt-spirv-metal, rt-spirv-linux), made again only when
+      # what they are made from changed. Both use $RUNNER_TEMP/rt-spirv: emptied between them.
       - uses: ./.github/actions/rt-spirv
-      - name: The tracer's shaders for the Linux build (rt_shaders_spirv.h)
-        shell: bash
-        run: |
-          python -X utf8 -I tools/dev/compile_rt_shaders.py spirv "$RUNNER_TEMP/dxc/bin/x64/dxc.exe" "$RUNNER_TEMP/rt-header/rt_shaders_spirv.h"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: rt-spirv-linux
-          path: ${{ runner.temp }}/rt-header/rt_shaders_spirv.h
-          retention-days: 7
-          if-no-files-found: error
+          system: metal
+      - name: Empty the shaders' folder for the Linux ones
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/rt-spirv"
+      - uses: ./.github/actions/rt-spirv
+        with:
+          system: linux
 
   # The Linux package is built on three machines: its game module for x86-64-v2 (linux-baseline) and everything else
   # (linux-build) at once, from the start of the run, then packed and checked (linux) once the LumaKit check has passed.

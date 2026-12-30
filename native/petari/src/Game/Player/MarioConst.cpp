@@ -3,6 +3,11 @@
 #include "Game/Util/StringUtil.hpp"
 #include <cstddef>
 
+// Builds whose sources go to no named sections have no save states (NebulaStateSections.h).
+#ifndef NEBULA_STATE_STAYS
+#define NEBULA_STATE_STAYS
+#endif
+
 static const MarioConstTable cMarioConstDefault = {
     /* mJumpHeight */ {22.0f, 26.0f, 36.0f, 24.0f, 32.0f, 15.0f, 32.0f, 22.0f, 1.0f},
     /* mGravityJumping */ {1.8f, 1.8f, 1.8f, 1.8f, 1.8f, 0.95f, 1.8f, 2.2f, 0.4f, 0.9f, 1.8f, 0.5f},
@@ -505,8 +510,8 @@ static const MarioConstTable cMarioConstDefault = {
 // Luigi plays as Mario does: both tables start from the same numbers. SMG's own for Luigi (lower traction, a longer
 // brake, a floatier jump, his Boo form's) are the built-in Character Movesets mod's (LumaLink-coop's
 // builtin/character-movesets), which sets them over his table as any mod's player_constants do.
-static MarioConstTable gMarioConstDefault = cMarioConstDefault;
-static MarioConstTable gMarioConstDefault2 = cMarioConstDefault;
+static NEBULA_STATE_STAYS MarioConstTable gMarioConstDefault = cMarioConstDefault;
+static NEBULA_STATE_STAYS MarioConstTable gMarioConstDefault2 = cMarioConstDefault;
 
 // The two tables as the game has them, before any mod changes a number: what a mod character copies from its base
 // (NebulaCharacters). Made after the tables above in this file, so from their first values.
@@ -542,6 +547,8 @@ namespace {
         return nullptr;
     }
 
+    void writeConstField(MarioConstTable* pTable, const ConstField& rField, s32 index, f32 value);
+
     // The character's table (NebulaCharacters): Mario's, Luigi's or a mod character's; null for no character.
     MarioConstTable* constTable(s32 character) {
         return NebulaCharacters::constTable(character);
@@ -569,15 +576,40 @@ bool setMarioConstant(s32 character, const char* pName, s32 index, f32 value) {
     if (pTable == nullptr || pField == nullptr || index < 0 || index >= pField->mCount || !(value - value == 0.0f)) {
         return false;
     }
-    u8* pPlace = reinterpret_cast< u8* >(pTable) + pField->mOffset;
-    switch (pField->mKind) {
+    writeConstField(pTable, *pField, index, value);
+    return true;
+}
+
+namespace {
+    void writeConstField(MarioConstTable* pTable, const ConstField& rField, s32 index, f32 value) {
+    u8* pPlace = reinterpret_cast< u8* >(pTable) + rField.mOffset;
+    switch (rField.mKind) {
     case 'f': reinterpret_cast< f32* >(pPlace)[index] = value; break;
     case 'H': reinterpret_cast< u16* >(pPlace)[index] = clampTo< u16 >(value, 0.0, 65535.0); break;
     case 'h': reinterpret_cast< s16* >(pPlace)[index] = clampTo< s16 >(value, -32768.0, 32767.0); break;
     case 'B': reinterpret_cast< u8* >(pPlace)[index] = clampTo< u8 >(value, 0.0, 255.0); break;
     default: reinterpret_cast< s32* >(pPlace)[index] = clampTo< s32 >(value, -2147483648.0, 2147483647.0); break;
     }
-    return true;
+    }
+}  // namespace
+
+void MarioConst::useTables(MarioConstTable* pFirst, MarioConstTable* pSecond) {
+    mTable[0] = pFirst != nullptr ? pFirst : &gMarioConstDefault;
+    mTable[1] = pSecond != nullptr ? pSecond : &gMarioConstDefault2;
+}
+
+// A player's own tables: the game's two as they are now, for tuneMarioTables to change.
+void copyMarioTables(MarioConstTable* pFirst, MarioConstTable* pSecond) {
+    *pFirst = gMarioConstDefault;
+    *pSecond = gMarioConstDefault2;
+}
+
+// As setMarioConstant, in the two tables given. The name and index were checked (hasMarioConstant).
+void tuneMarioTables(MarioConstTable* pFirst, MarioConstTable* pSecond, const char* pName, s32 index, f32 value) {
+    if (const ConstField* pField = findConstField(pName)) {
+        writeConstField(pFirst, *pField, index, value);
+        writeConstField(pSecond, *pField, index, value);
+    }
 }
 
 bool hasMarioConstant(const char* pName, s32 index) {

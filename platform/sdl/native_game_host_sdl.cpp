@@ -12,11 +12,14 @@
 
 #include "galaxy/content_viewport.h"
 #include "galaxy/input/co_star.h"
+#include "galaxy/input/device_motion.h"
 #include "galaxy/input/extension_devices.h"
+#include "galaxy/input/haptics_bus.h"
 #include "galaxy/input/host_input.h"
 #include "galaxy/input/live_controls_engine.h"
 #include "galaxy/input/stick_shape.h"
 #include "galaxy/input_bindings.h"
+#include "galaxy/luma_input_service.h"
 #include "galaxy/audio_mixer.h"
 #include "galaxy/native_audio.h"
 #include "galaxy/game_paths.h"
@@ -26,6 +29,7 @@
 #include "galaxy/runtime_settings.h"
 #include "galaxy/tilt.h"
 
+#include <luma_input.h>
 #if !defined(NEBULA_HOST_NATIVE_APPLE)
 #include <SDL3/SDL.h>
 #endif
@@ -40,6 +44,8 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <sstream>
 #include <vector>
 
@@ -69,11 +75,19 @@ constexpr float kTouchTargetPadDp = 24.0f;
 constexpr std::int32_t kStarPointerModeTitle = 4;
 
 const in::ControlsConfig& live_controls() {
-    static in::ControlsConfig config = in::get_controls_config();
+#if defined(__ANDROID__)
+    // With the device lending its sensors, the borrower's family plays by them (device_motion.h).
+    const int lent = in::g_lent_scheme.load(std::memory_order_relaxed);
+#else
+    constexpr int lent = -1;
+#endif
+    static int was_lent = lent;
+    static in::ControlsConfig config = in::device_motion_controls(lent, in::get_controls_config());
     static std::uint64_t generation = in::controls_config_generation();
-    if (const std::uint64_t now = in::controls_config_generation(); now != generation) {
-        config = in::get_controls_config();
+    if (const std::uint64_t now = in::controls_config_generation(); now != generation || lent != was_lent) {
+        config = in::device_motion_controls(lent, in::get_controls_config());
         generation = now;
+        was_lent = lent;
     }
     return config;
 }
@@ -199,10 +213,14 @@ controls::LookSample look_sample(const sdl::InputState& state, std::uint64_t rea
     return look;
 }
 
-std::uint32_t g_rumble_pad = 0;  // the gamepad the player used last (SDL id; 0: none)
-std::uint8_t g_rumble_percent = 100;  // its vibration strength, a percent (rumble.h; rumble_level_sdl.h)
-std::uint32_t g_co_star_pad = 0;  // player 2's gamepad in co-star mode (SDL id; 0: none)
-std::uint8_t g_co_star_percent = 0;
+// Each player's gamepad (SDL id; 0: none) and its vibration strength, a percent (rumble.h; rumble_level_sdl.h): the one
+// player 1 used last, the co-star's, input.seats' two more.
+struct RumblePad {
+    std::uint32_t pad = 0;
+    std::uint8_t percent = 0;
+};
+std::array<RumblePad, controls::kSeatPlayers> g_rumble_pads{};
+bool g_co_star_plays = false;  // the second is the co-star's, at the game's own level
 
 // The target a finger at window pixels x, y lands on, the closest of them.
 bool touch_target_under(const sdl::InputState& state, float x, float y, TouchTarget& out) {
@@ -280,6 +298,12 @@ bool present_gyro(float& x, float& y) noexcept {
     bool any = false;
     x = 0.0f;
     y = 0.0f;
+    // The phone's own gyroscope pointing (it moves only while that setting is on).
+    if (state.device_motion.imu_live) {
+        x += state.device_motion.gyro_x;
+        y += state.device_motion.gyro_y;
+        any = state.device_motion.gyro_x != 0.0f || state.device_motion.gyro_y != 0.0f;
+    }
     for (const sdl::PadMotion& motion : state.motion) {
         if (motion.imu_live) {
             x += motion.gyro_x;
@@ -596,6 +620,17 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
         live.touch_dy = motion.touch_dy;
         live.gravity_valid = motion.imu_live && motion.gravity_valid;
         live.gravity = motion.gravity;
+        // The device's accelerometer alone (it has no gyroscope): tilt and shake, the stick keeps the pointer.
+        live.gyro_missing = motion.imu_live && !motion.has_gyro;
+        live.raw_motion = motion.raw;
+        std::copy(motion.gyro_rad.begin(), motion.gyro_rad.end(), live.gyro_rad);
+        std::copy(motion.accel_g.begin(), motion.accel_g.end(), live.accel_g);
+        live.touch_surface = motion.has_touch;
+        live.touch_held = motion.touch_held;
+        std::copy(motion.touch_at.begin(), motion.touch_at.end(), live.touch_at);
+        // The system drives a Switch controller's motors at their own pitch.
+        live.lacks = LUMA_INPUT_CAN_HD_RUMBLE | (state.hardware[i].light ? 0u : LUMA_INPUT_CAN_LIGHT) |
+                     (state.hardware[i].motors ? 0u : LUMA_INPUT_CAN_RUMBLE);
         const bool shaking = motion.shake_until_us != 0u && now_us < motion.shake_until_us;
         live.shake_remote = shaking && tuning.motion_shake == in::MotionShake::Remote;
         live.shake_nunchuk = shaking && tuning.motion_shake == in::MotionShake::Nunchuk;
@@ -620,6 +655,26 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
                                sdl::co_star_mouse_offer(mouse_pointer, host_menu,
                                                         given.given ? &controls::extension_mouse_attached : &mouse_attached));
     const sdl::CoStarMouse co_star_mouse = sdl::co_star_mouse(co_star_route.by, finger, keys.mouse);
+    // input 1.6: players 3 and 4 (and 2 without co-star) take their controllers out of player 1's, when a mod asked.
+    static controls::Seats s_seats;
+    static controls::PadArrivals s_seat_arrivals;
+    std::array<controls::LivePad, sdl::kMaxPads + 1u> every_pad{};
+    std::size_t every_count = 0;
+    controls::SeatPads seat_pads{};
+    const std::size_t seats_wanted = galaxy::luma_input::seats_wanted();
+    if (galaxy::luma_input::hardware_wanted()) {
+        std::copy_n(pads.begin(), pad_count, every_pad.begin());
+        every_count = pad_count;
+        if (co_star_route.by == PlayerTwo::Controller) every_pad[every_count++] = co_star_route.pad;
+    }
+    if (seats_wanted >= 2u || s_seats.gave[1] || s_seats.gave[2] || s_seats.gave[3]) {
+        const std::span<controls::LivePad> left(pads.data(), pad_count);
+        (void)s_seat_arrivals.newest(left);
+        if (!host_menu) {
+            seat_pads = controls::take_seats(left, s_seat_arrivals.order(), seats_wanted,
+                                             co_star_route.by != PlayerTwo::Nobody, s_seats);
+        }
+    }
 
     controls::LiveControlsFrame controls_frame{config, {}};
     controls_frame.pads = std::span<const controls::LivePad>(pads.data(), pad_count);
@@ -639,6 +694,17 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
     controls_frame.extra = touch_logic(state);
     // No controller in hand: the device's own sensors are the remote's.
     if (pad_count == 0u) {
+#if defined(__ANDROID__)
+        if (galaxy::get_runtime_settings().phone_gyro_pointer && state.device_motion.imu_live && state.device_motion.has_gyro) {
+            controls_frame.device_pointing = true;
+            controls_frame.device_gyro_x = state.device_motion.gyro_x;
+            controls_frame.device_gyro_y = state.device_motion.gyro_y;
+            controls_frame.device_finger_down = state.finger_down;
+        }
+        if (now_us < state.recentre_until_us) {
+            controls_frame.extra.pressed |= in::game_input_bit(in::GameInput::PointerRecenter);
+        }
+#endif
         if (state.device_motion.gravity_valid) {
             controls_frame.device_up = &state.device_motion.gravity;
         }
@@ -649,6 +715,45 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
     SdlControlsHost host(finger, state, read, now, now_us);
     const controls::LiveControlsResult result = s_engine.sample(controls_frame, host);
     controls::play_co_star(co_star_route, config, co_star_mouse.player_two);
+    {
+        controls::PublishFrame publish{};
+        publish.pads = std::span<const controls::LivePad>(every_pad.data(), every_count);
+        publish.co_star = &co_star_route;
+        publish.seats = &seat_pads;
+        publish.config = &config;
+        publish.keys = &keys;
+        static std::array<in::ControllerInfo, in::kMaxControllers> s_infos;
+        if (galaxy::luma_input::hardware_wanted() && !given.given) {
+            const std::size_t infos = galaxy::host::connected_controllers(s_infos);
+            for (std::size_t i = 0; i < infos; ++i) {
+                const sdl::PadHardware& hardware = state.hardware[s_infos[i].slot];
+                if (hardware.wireless) s_infos[i].link = in::ControllerLink::Wireless;
+                if (hardware.name[0] != '\0') s_infos[i].model = hardware.name.data();
+            }
+            publish.infos = std::span<const in::ControllerInfo>(s_infos.data(), infos);
+        }
+        const std::optional<in::DeviceKey> last = galaxy::host::last_input_device();
+        if (last && last->scheme != in::ControlScheme::Keyboard && !given.given) publish.main = last;
+        publish.focused = state.window_focused;
+        publish.menu = host_menu;
+        publish.motors = true;
+        publish.lights = true;
+        controls::publish_players(publish, s_seats);
+        // The lights mods chose (set_light), on the players' gamepads.
+        std::array<std::optional<in::DeviceKey>, controls::kSeatPlayers> devices{};
+        devices[0] = publish.main;
+        if (co_star_route.by == PlayerTwo::Controller) {
+            devices[1] = in::DeviceKey{co_star_route.pad.sample.scheme, co_star_route.pad.device_slot};
+        }
+        for (std::size_t player = 1; player < devices.size(); ++player) {
+            if (seat_pads[player]) devices[player] = in::DeviceKey{seat_pads[player]->sample.scheme, seat_pads[player]->device_slot};
+        }
+        for (std::size_t player = 0; player < devices.size(); ++player) {
+            const in::haptics::Light light = in::haptics::bus().read(static_cast<std::uint32_t>(player));
+            const bool lit = light.set && devices[player] && devices[player]->slot < sdl::kMaxPads;
+            sdl::pad_light(player, lit ? state.pad_ids[devices[player]->slot] : 0u, light.rgb);
+        }
+    }
     // Held only for a mouse that points here: a phone's finger is no mouse (Android's pointer capture is a mouse's).
     sdl::set_mouse_look(result.mouse_look && state.mouse_pointer && !given.given);
     in::PlayerInput snapshot = result.input;
@@ -660,22 +765,26 @@ in::PlayerInput native_game_input(std::uint64_t frame, std::int32_t star_pointer
     }
     s_pointer_shown = snapshot.pointer_on;
     if (result.rumble.device.has_value() && result.rumble.device->slot < sdl::kMaxPads) {
-        g_rumble_pad = state.pad_ids[result.rumble.device->slot];
         // A percent (rumble.h: 10..100, 0 with vibration off), not a byte: full strength runs the motor at full.
-        g_rumble_percent = result.rumble.strength;
+        g_rumble_pads[0] = {state.pad_ids[result.rumble.device->slot], result.rumble.strength};
     }
     // Player 2 (co-star mode): its own gamepad at its own strength (co_star.h).
     const galaxy::host::CoStarRumble co_star = galaxy::host::co_star_rumble();
-    g_co_star_pad = co_star.on && co_star.device.slot < sdl::kMaxPads ? state.pad_ids[co_star.device.slot] : 0u;
-    g_co_star_percent = co_star.strength;
+    g_rumble_pads[1] = {co_star.on && co_star.device.slot < sdl::kMaxPads ? state.pad_ids[co_star.device.slot] : 0u, co_star.strength};
+    // Players 2 (without co-star mode) to 4 of input.seats.
+    g_co_star_plays = co_star.on;
+    for (std::uint32_t player = co_star.on ? 2u : 1u; player < controls::kSeatPlayers; ++player) {
+        in::DeviceKey device{};
+        std::uint8_t percent = 0;
+        const bool seated = galaxy::host::seat_motor(player, &device, &percent) && device.slot < sdl::kMaxPads;
+        g_rumble_pads[player] = seated ? RumblePad{state.pad_ids[device.slot], percent} : RumblePad{};
+    }
 #if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
-    // The finger points: it moved the pointer last, or nothing else can point (no controller, no Wii Remote, the keys
-    // not pointing), so a touch-only device never shows "move the pointer" before the first finger on the picture or
-    // after a controller leaves. A mouse (or a trackpad) on an iPad points as a mouse does, the guidance with it.
+    // The finger points (input/device_motion.h finger_points), so a touch-only device never shows "move the pointer"
+    // before the first finger on the picture or after a controller leaves. A mouse (or a trackpad) on an iPad points as a mouse does, the guidance with it.
     const bool no_pad = std::none_of(state.pads.begin(), state.pads.end(), [](const in::PadSample& pad) { return pad.connected; });
-    const bool by_finger = !state.mouse_pointer &&
-                           (result.pointer_owner == in::PointerSource::Mouse ||
-                            (no_pad && result.pointer_owner != in::PointerSource::Keys && !galaxy::host::wii_remote_state().connected));
+    const bool by_finger =
+        in::finger_points(state.mouse_pointer, result.pointer_owner, !no_pad, galaxy::host::wii_remote_state().connected);
     const unsigned touch_state = !by_finger ? 1u : context == in::PlayContext::Menu ? 3u : 2u;
     if (g_touch_pointer_state.exchange(touch_state, std::memory_order_relaxed) != touch_state) {
         std::fprintf(stderr, "[input] touch pointer state %u\n", touch_state);
@@ -688,12 +797,19 @@ void native_game_rumble(std::uint8_t strength, std::int32_t star_pointer_mode) n
     // A pause, the HOME menu or the settings hold both motors, as on Windows (host_input.cpp publish_rumble_for_mode).
     const bool held = star_pointer_mode == 0 || star_pointer_mode == 2 || star_pointer_mode == 7 ||
                       galaxy::render::native_settings_overlay_visible();
-    if (g_rumble_pad != 0) {
-        sdl::rumble(g_rumble_pad, sdl::motor_level(held ? std::uint8_t{0} : strength, g_rumble_percent));
+    // Every player's at the same moment: the game's two channels (the second native_game_co_star_rumble's), and what
+    // mods ask for the players of input.seats.
+    for (std::uint32_t player = 0; player < g_rumble_pads.size(); ++player) {
+        const std::uint8_t level = player == 0u                      ? strength
+                                   : player == 1u && g_co_star_plays ? galaxy::host::co_star_rumble().level
+                                                                     : galaxy::luma_input::mod_rumble(player);
+        const sdl::TwoMotors motors = sdl::two_motors(level, galaxy::luma_input::split_rumble(player), held);
+        const RumblePad& to = g_rumble_pads[player];
+        if (player == 0u && to.pad == 0u) {
+            continue;
+        }
+        sdl::rumble(player, to.pad, sdl::motor_level(motors.low, to.percent), sdl::motor_level(motors.high, to.percent));
     }
-    // Player 2's at the same moment: the game's second channel (native_game_co_star_rumble), 0 with nobody playing it.
-    const std::uint8_t second = galaxy::host::co_star_rumble().level;
-    sdl::rumble_second(g_co_star_pad, sdl::motor_level(held ? std::uint8_t{0} : second, g_co_star_percent));
 }
 
 GamePaths locate_game(const std::filesystem::path& input) {

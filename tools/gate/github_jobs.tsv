@@ -12,9 +12,20 @@
 # A change whose scope (tools/gate/scope.tsv) has neither `github` nor `github-first` does not push a candidate and reads none of them.
 # check.yml runs a nightly job only on main and by hand, not on a candidate (gate/**); a self-test (github_after_test.py) compares the classes with the jobs' conditions.
 job	class
+Source check	must
 Mac	must
+Mac (arm64, game)	must
+Mac (arm64, host)	must
+Mac (x86_64, game)	must
+Mac (x86_64, host)	must
+The tracer's shaders for the Mac build	must
+The tracer's shaders for the Linux build	must
 FSR 3 shaders (Windows)	must
+The tracer's shaders for Direct3D 12	nightly
 Linux	must
+Linux (host)	must
+Linux (game)	must
+Linux (game-v2)	must
 Linux unit tests	must
 Linux sanitizers (address,undefined)	must
 Linux sanitizers (thread)	must
@@ -22,6 +33,12 @@ Rust tests (ubuntu-24.04)	must
 Rust tests (windows-2022)	must
 Android (arm64-v8a)	nightly
 Android (x86_64)	nightly
-Windows (three renderers, unit tests)	nightly
-Windows game modules	nightly
+Windows (Nebula)	nightly
+Windows (NebulaVk)	nightly
+Windows (NebulaD11)	nightly
+Windows unit tests (1 of 3)	nightly
+Windows unit tests (2 of 3)	nightly
+Windows unit tests (3 of 3)	nightly
+Windows game modules (avx2)	nightly
+Windows game modules (x86-64-v2)	nightly
 Android start check (x86_64 emulator)	advisory

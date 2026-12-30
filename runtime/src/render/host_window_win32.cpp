@@ -26,6 +26,7 @@
 #include "galaxy/render/render_config.h"
 #include "galaxy/render/renderer_check.h"
 #include "galaxy/render/renderer_common.h"
+#include "galaxy/render/screenshot.h"
 #include "galaxy/render/streamline_bridge.h"
 #include "galaxy/render/texture_pack.h"
 #include "galaxy/render_api.h"
@@ -161,7 +162,8 @@ bool show_existing_instance(std::uint64_t key, unsigned wait_ms, const std::vect
                 std::wstring paths;
                 try {
                     for (const std::filesystem::path& path : imports) {
-                        paths += std::filesystem::absolute(path).wstring();
+                        // A link is no file: it goes as it was given (galaxy/launch_payload.h).
+                        paths += path.wstring().rfind(L"nebula:", 0) == 0 ? path.wstring() : std::filesystem::absolute(path).wstring();
                         paths.push_back(L'\0');
                     }
                 } catch (...) {
@@ -265,14 +267,25 @@ constexpr galaxy::host::HostPointerCursorPollMode kCursorPollMode =
 constexpr std::uint64_t kPointerMessageRecentMs = 120u;
 constexpr std::uint64_t kStaleCenterRejectMs = 5000u;
 
+// None over the picture, where the game draws its own pointer, but the system's hand over a screenshot's card, which a
+// click opens and which covers the game's.
 void maybe_hide_os_cursor() {
+    static std::atomic<bool> s_hand{false};  // what the window was last asked to show
     const HWND hwnd = reinterpret_cast<HWND>(
         host_window::pointer_hwnd.load(std::memory_order_relaxed));
     const bool focused =
         s_pointer_focused.load(std::memory_order_relaxed) ||
         (hwnd != nullptr && GetForegroundWindow() == hwnd);
     if (focused) {
-        SetCursor(nullptr);
+        const galaxy::host::HostPointerCoordinates at = s_pointer_snapshot.snapshot().coordinates;
+        const bool hand = at.inside_client && screenshot::on_card(at.client_x, at.client_y);
+        SetCursor(hand ? LoadCursorA(nullptr, IDC_HAND) : nullptr);
+        // A cursor belongs to its window's thread: a card that came or went under a still mouse, seen by the thread that
+        // reads the controls, is told to it.
+        if (s_hand.exchange(hand, std::memory_order_relaxed) != hand && hwnd != nullptr &&
+            GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
+            (void)PostMessageW(hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        }
     }
 }
 
@@ -757,31 +770,6 @@ bool present_grid(std::int64_t&, std::int64_t&, std::int64_t&, std::int64_t&) no
     return false;  // the presents pace themselves (present_pacer)
 }
 
-// The vblanks' own rate when they are timed (the mode reports whole hertz: 239 or 240 for 239.76).
-double display_refresh_hz(NativeWindow window) noexcept {
-    std::int64_t vblank = 0;
-    std::int64_t period = 0;
-    (void)window;
-    if (vblank_grid_known(vblank, period)) {
-        return std::round(static_cast<double>(galaxy::qpc_frequency()) / static_cast<double>(period) * 100.0) / 100.0;
-    }
-    return display_mode_hz(window);
-}
-
-// The mode's own rate (whole hertz), never the vblanks': a display whose refreshes follow the presents shows their rate.
-double display_mode_hz(NativeWindow window) noexcept {
-    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    DEVMODEW mode{};
-    mode.dmSize = sizeof(mode);
-    if (monitor == nullptr || !GetMonitorInfoW(monitor, &info) ||
-        !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) || mode.dmDisplayFrequency <= 1u) {
-        return 0.0;
-    }
-    return static_cast<double>(mode.dmDisplayFrequency);
-}
-
 // Windows says nothing of whether the display varies: the presents prove it (G2.3.5 point 5).
 RefreshKind system_refresh_kind(NativeWindow, double* shortest_s) noexcept {
     if (shortest_s != nullptr) {
@@ -921,6 +909,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_DISPLAYCHANGE) {
         store_monitor_cache(enumerate_monitors());
         display_changed.store(true, std::memory_order_release);
+        display_mode_changed();
         monitor_changed.store(true, std::memory_order_release);
     }
     if (msg == WM_WINDOWPOSCHANGED || msg == WM_DPICHANGED) {
@@ -1124,7 +1113,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         static galaxy::input::MenuTakenKeys s_menu_keys;
-        const bool taken = native_settings_handle_window_key(wp, was_down, handled_key, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+        const bool modified = (GetKeyState(VK_CONTROL) & 0x8000) != 0 || (GetKeyState(VK_MENU) & 0x8000) != 0 ||
+                              (GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0;
+        const bool taken = native_settings_handle_window_key(wp, was_down, handled_key, (GetKeyState(VK_SHIFT) & 0x8000) != 0, modified);
         const bool menus = s_menu_keys.keeps(static_cast<std::uint32_t>(wp), was_down, taken);
         if (taken) {
             return 0;
@@ -1183,7 +1174,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             s_pointer_focused.load(std::memory_order_relaxed) ||
             GetForegroundWindow() == hwnd;
         if (focused) {
-            SetCursor(nullptr);
+            maybe_hide_os_cursor();
             return TRUE;
         }
     }
@@ -1191,6 +1182,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         galaxy::host::publish_native_pointer_input_origin(false, input_message_injected());
         update_pointer_absolute(hwnd, lp);
         maybe_hide_os_cursor();
+        return 0;
+    }
+    if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP) &&
+        screenshot_card_click(msg != WM_LBUTTONUP, signed_lparam_x(lp), signed_lparam_y(lp))) {
         return 0;
     }
     if ((msg == WM_LBUTTONDOWN && native_settings_capture_mouse(galaxy::input::MouseButton::Left)) ||
@@ -1945,11 +1940,7 @@ UpscalerCaps upscaler_caps() noexcept {
     caps.frame_generation = streamline::frame_generation_supported();
     caps.frame_generation_dynamic = streamline::frame_generation_dynamic();
     caps.frame_generation_max = streamline::frame_generation_max();
-    caps.frames_presented = streamline::frames_presented();
     caps.fsr_frame_generation = fsr_frame_generation_compiled();
-    if (get_render_config().frame_generation == 2u) {
-        caps.frames_presented = frame_generation_running() && frame_generation_allowed() ? 2u : 1u;
-    }
 #endif
     return caps;
 }

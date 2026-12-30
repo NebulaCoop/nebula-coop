@@ -205,6 +205,12 @@ inline constexpr unsigned kSceneConversionConstantCount = 7u;
 // Depth clear as a draw (Vulkan drivers whose vkCmdClearAttachments races with draws): writes clear_value.x.
 [[nodiscard]] std::string_view clear_depth_pixel_shader_source() noexcept;
 // `limit_x` x `limit_y`: the source's pixels that hold the picture (0: all of them).
+// A test's run (GALAXY_TEST_WIDE_SCENE under the harness) keeps the scene in the wide targets HDR output uses, on a
+// display with no HDR: D3D12 and Vulkan, read once.
+[[nodiscard]] bool test_wide_scene() noexcept;
+// A test run's extension asks for them (NebulaHostExtension.wide_scene); set before the renderer starts.
+void set_test_wide_scene(bool wide) noexcept;
+
 [[nodiscard]] SceneConversionShaderConstants make_scene_conversion_constants(std::uint8_t channels, float src_x, float src_y,
                                                                              float step_x, float step_y, float limit_x = 0.0f,
                                                                              float limit_y = 0.0f) noexcept;
@@ -237,7 +243,7 @@ private:
 
 // Every renderer's variable-refresh answer (render/variable_refresh.h), kept on the render thread (the pacer's: its precise
 // waits give point 2's margin). `update` at a frame boundary where `ask` (point 5's events, a display change) or a change of
-// the mode asks again; it takes the system's answer, publishes the result (g_variable_refresh) and logs a change.
+// the mode asks again; it takes the system's answer, publishes the mode's rate and the result (g_display_mode_hz, g_variable_refresh) and logs a change.
 class RefreshAnswer {
 public:
     // `can_vary`: a present can be shown at once (a flip-model chain that may tear; every Vulkan and Metal surface);
@@ -311,6 +317,7 @@ public:
         unsigned height = 0u;
         unsigned pitch = 0u;  // bytes from one row to the next in the readback
         Form form = Form::Rgba8;
+        bool screenshot = false;  // the player's (render/screenshot.h): no path, handed over whole
     };
 
     // A kept readback that `fits` accepts, taken from the spares; an empty one when none fits (the renderer makes one).

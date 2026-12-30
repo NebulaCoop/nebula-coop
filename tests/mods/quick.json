@@ -36,6 +36,7 @@
   "loader5/1126-mod-function-signature",
   "make/1407-make",
   "materials/3302-material-stripes",
+  "mii/3901-content-model-place",
   "models/3201-model-hand",
   "models-cook/3212-model-level-refused",
   "modlog/3125-cap",
@@ -58,6 +59,7 @@
   "stage/3891-stage-args",
   "startcheck/3145-no-mod",
   "startval/3130-start-good",
+  "state/3960-state-planet",
   "system/2221-facts",
   "texts/7001-made-text-scratch",
   "time/2203-rate-500",
@@ -66,6 +68,10 @@
   "varargs/1901-va-call",
   "world/2492-native-declined",
   "lumalink/script/k1-hook",
-  "lumalink/kit/kit-boot-menus"
+  "lumalink/kit/kit-boot-menus",
+  "services/8002-odd-names",
+  "together/7901-everything",
+  "viewport/7100-viewport-split",
+    "xr/7110-xr-stereo"
  ]
 }

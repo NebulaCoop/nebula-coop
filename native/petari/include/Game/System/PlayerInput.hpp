@@ -21,6 +21,8 @@ public:
     // A neutral controller for the rest of the frame: no buttons, stick or swing (the pointer stays). A menu over the
     // running game reads the controller first, then holds it from the game.
     void holdForMenu();
+    // A controller a mod fills (player.set_input): its buttons, stick and swings only; no device, speaker or motor.
+    void updateVirtual();
     // The rumble in use: the game's, or the menu's while a menu holds the pad (GameSystemFunction).
     InputRumble* getRumbleInstance() const;
     s32 getBattery() const;

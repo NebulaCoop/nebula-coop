@@ -97,6 +97,12 @@ struct XInputMotors {
     std::uint16_t right = 0;  // high-frequency (light) motor
 };
 [[nodiscard]] XInputMotors xinput_motor_speeds(std::uint8_t level, std::uint8_t strength) noexcept;
+// input 1.6 rumble_ex: each motor at its own 0..kLevelSteps, at `strength` percent; both 0 is xinput_motor_speeds(level).
+[[nodiscard]] XInputMotors split_motor_speeds(std::uint8_t level, std::uint8_t low, std::uint8_t high,
+                                              std::uint8_t strength) noexcept;
+// Both Switch actuators with the low band at `low` and the high band at `high`, at the frequencies given (0: 160, 320 Hz).
+[[nodiscard]] std::array<std::uint8_t, 8> switch_pro_split_rumble(std::uint8_t low, std::uint8_t high, float low_hz,
+                                                                  float high_hz, std::uint8_t strength) noexcept;
 
 // The physical motor runs only while the motor level is above zero, the game has published
 // its state within kStallUs (a stalled game never leaves a motor running), the game window
@@ -113,25 +119,27 @@ struct GateInputs {
 };
 [[nodiscard]] bool motor_should_run(const GateInputs& inputs) noexcept;
 
-// What the window's thread sends the two players' motors, of a host that sends a level by a controller's number (SDL,
-// Apple): the game's thread publishes each player's, and the same gate lets it through.
+// What the window's thread sends the players' motors, of a host that sends a level by a controller's number (SDL, Apple):
+// the game's thread publishes each player's (the co-star's second, input.seats' after it), and the same gate lets it
+// through.
 class MotorLevels {
 public:
-    static constexpr std::size_t kPlayers = 2u;
+    static constexpr std::size_t kPlayers = 4u;
     struct Level {
-        std::uint32_t pad = 0u;    // the controller's number, 0 for none
-        std::uint32_t level = 0u;  // 0 to 65535
+        std::uint32_t pad = 0u;   // the controller's number, 0 for none
+        std::uint32_t low = 0u;   // the slow heavy motor, 0 to 65535
+        std::uint32_t high = 0u;  // the fast light one
         friend bool operator==(const Level&, const Level&) = default;
     };
 
     // True when it differs from the last one: the window's thread is woken for it.
-    bool publish(std::size_t player, std::uint32_t pad, float strength, std::uint64_t now_us) noexcept;
+    bool publish(std::size_t player, std::uint32_t pad, float low, float high, std::uint64_t now_us) noexcept;
     // `in_front`: the game is in sight and has the focus.
     [[nodiscard]] Level now(std::size_t player, bool in_front, std::uint64_t now_us) const noexcept;
 
 private:
     struct Player {
-        std::atomic<std::uint64_t> value{0u};  // the pad above the level
+        std::atomic<std::uint64_t> value{0u};  // the pad above the two levels
         std::atomic<std::uint64_t> published_us{0u};
     };
     std::array<Player, kPlayers> players_{};

@@ -5,6 +5,7 @@
 #include "Game/Mii/MiiParts.hpp"
 #include "Game/Render/FrameList.hpp"
 #include "Game/Render/GameTexture.hpp"
+#include "Game/Render/RenderTexture.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Util/DrawUtil.hpp"
 #include <ModelFileNumbers.h>
@@ -22,28 +23,6 @@ namespace {
 }  // namespace
 
 namespace {
-    // The layout's units: a 64-unit face, its parts' sizes and offsets in those units.
-    const f32 cScaleX = 0.88961464f;
-    const f32 cScaleY = 0.9276675f;
-    const f32 cStepY = 1.16f * cScaleY;
-
-    f32 unit(f32 x) {
-        return x / 64.0f;
-    }
-
-    f32 dimension(u32 scale) {
-        return 1.0f + 0.4f * static_cast< f32 >(scale);
-    }
-
-    f32 angle(u32 rotate) {
-        return (360.0f / 32.0f) * static_cast< f32 >(rotate % 32);
-    }
-
-    // Each eye and eyebrow type's own tilt, added to the Mii's.
-    const u8 cEyeTilt[50] = {29, 28, 28, 28, 29, 28, 28, 28, 29, 28, 28, 28, 28, 29, 29, 28, 28, 28, 29, 29, 28, 29, 28, 29, 29,
-                             28, 29, 28, 28, 29, 28, 28, 28, 29, 29, 29, 28, 28, 29, 29, 29, 28, 28, 29, 29, 29, 29, 29, 28, 28};
-    const u8 cEyebrowTilt[24] = {26, 26, 27, 25, 26, 25, 26, 25, 28, 25, 26, 24, 27, 27, 26, 26, 25, 25, 26, 26, 27, 26, 25, 27};
-
     const NebulaColor8 cMoleColor = {18, 15, 15, 255};
     const NebulaColor8 cEyeColors[6] = {{0, 0, 0, 255},     {124, 128, 128, 255}, {112, 80, 64, 255},
                                         {112, 110, 64, 255}, {88, 104, 184, 255},  {72, 128, 104, 255}};
@@ -55,12 +34,9 @@ namespace {
     // The texture shader's forms: a solid colour, a mouth (lips and edge), an eye (white and iris).
     enum { TextureFormSolid = 0, TextureFormMouth = 1, TextureFormEye = 2 };
 
-    // Where a quad hangs from its point: its middle, its right edge, its left edge.
-    enum Origin { OriginCenter, OriginRight, OriginLeft };
+    using namespace Mii::FaceMath;
 
-    struct Quad {
-        f32 x, y, width, height, angle;
-        Origin origin;
+    struct Quad : Box {
         const GameTexture* pTexture;
     };
 
@@ -68,89 +44,15 @@ namespace {
         Quad mustacheR, mustacheL, mouth, eyebrowR, eyebrowL, eyeR, eyeL, mole;
     };
 
-    u32 clampedTilt(s32 value, s32 most) {
-        return static_cast< u32 >(value < 0 ? 0 : value > most ? most : value);
-    }
-
-    // The Mii as the expression shows it: other eyes or mouth, its tilts moved.
-    Mii::Character expressed(const Mii::Character& rMii, Mii::Expression expression) {
-        Mii::Character m = rMii;
-        const auto eyes = [&m, &rMii](u8 type) {
-            m.eye_type = type;
-            m.eye_rotate = static_cast< u8 >(clampedTilt(cEyeTilt[rMii.eye_type] - cEyeTilt[type] + m.eye_rotate, 7));
-        };
-        switch (expression) {
-        case Mii::ExpressionSmile:
-            eyes(48);
-            break;
-        case Mii::ExpressionAnger:
-            m.eyebrow_rotate = static_cast< u8 >(clampedTilt(m.eyebrow_rotate + 2, 11));
-            m.eye_rotate = static_cast< u8 >(clampedTilt(m.eye_rotate + 2, 7));
-            m.mouth_type = 10;
-            break;
-        case Mii::ExpressionSorrow:
-            m.eyebrow_rotate = static_cast< u8 >(clampedTilt(m.eyebrow_rotate - 2, 11));
-            m.eye_rotate = static_cast< u8 >(clampedTilt(m.eye_rotate - 2, 7));
-            m.mouth_type = 12;
-            break;
-        case Mii::ExpressionSurprise:
-            m.eyebrow_y = static_cast< u8 >(m.eyebrow_y - 2);
-            eyes(49);
-            break;
-        case Mii::ExpressionBlink:
-            eyes(26);
-            break;
-        case Mii::ExpressionOpenMouth:
-            m.mouth_type = 24;
-            break;
-        default:
-            break;
-        }
-        return m;
-    }
-
     FaceLayout layout(const Mii::Character& m, const Mii::Parts& rParts, u32 size) {
-        const f32 eyeX = cScaleX * m.eye_x;
-        const f32 eyeY = 18.451525f + cStepY * m.eye_y;
-        const f32 eyeW = unit(342) * dimension(m.eye_scale);
-        const f32 eyeH = unit(288) * dimension(m.eye_scale);
-        const f32 eyeA = angle(m.eye_rotate + cEyeTilt[m.eye_type]);
-
-        const f32 eyebrowX = cScaleX * m.eyebrow_x;
-        const f32 eyebrowY = 16.549807f + cStepY * m.eyebrow_y;
-        const f32 eyebrowW = unit(324) * dimension(m.eyebrow_scale);
-        const f32 eyebrowH = unit(288) * dimension(m.eyebrow_scale);
-        const f32 eyebrowA = angle(m.eyebrow_rotate + cEyebrowTilt[m.eyebrow_type]);
-
-        const f32 mouthY = 29.25885f + cStepY * m.mouth_y;
-        const f32 mouthW = unit(396) * dimension(m.mouth_scale);
-        const f32 mouthH = unit(288) * dimension(m.mouth_scale);
-
-        const f32 mustacheY = 31.763554f + cStepY * m.beard_y;
-        const f32 mustacheW = unit(288) * dimension(m.beard_scale);
-        const f32 mustacheH = unit(576) * dimension(m.beard_scale);
-
-        const f32 moleX = 17.766165f + 2.0f * cScaleX * m.mole_x;
-        const f32 moleY = 17.95986f + cStepY * m.mole_y;
-        const f32 moleSize = dimension(m.mole_scale);
-
-        const f32 r = unit(static_cast< f32 >(size));
-        const GameTexture* pEye = rParts.texture(Mii::TextureEye, m.eye_type);
-        const GameTexture* pEyebrow = rParts.texture(Mii::TextureEyebrow, m.eyebrow_type);
-        const GameTexture* pMouth = rParts.texture(Mii::TextureMouth, m.mouth_type);
-        const GameTexture* pMustache = rParts.texture(Mii::TextureMustache, m.mustache);
-        const GameTexture* pMole = rParts.texture(Mii::TextureMole, m.mole_type);
-
-        FaceLayout f;
-        f.eyeR = {r * (32.0f - eyeX), r * eyeY, r * eyeW, r * eyeH, eyeA, OriginRight, pEye};
-        f.eyeL = {r * (32.0f + eyeX), r * eyeY, r * eyeW, r * eyeH, 360.0f - eyeA, OriginLeft, pEye};
-        f.eyebrowR = {r * (32.0f - eyebrowX), r * eyebrowY, r * eyebrowW, r * eyebrowH, eyebrowA, OriginRight, pEyebrow};
-        f.eyebrowL = {r * (32.0f + eyebrowX), r * eyebrowY, r * eyebrowW, r * eyebrowH, 360.0f - eyebrowA, OriginLeft, pEyebrow};
-        f.mouth = {r * 32.0f, r * mouthY, r * mouthW, r * mouthH, 0.0f, OriginCenter, pMouth};
-        f.mustacheR = {r * 32.0f, r * mustacheY, r * mustacheW, r * mustacheH, 0.0f, OriginRight, pMustache};
-        f.mustacheL = {r * 32.0f, r * mustacheY, r * mustacheW, r * mustacheH, 0.0f, OriginLeft, pMustache};
-        f.mole = {r * moleX, r * moleY, r * moleSize, r * moleSize, 0.0f, OriginCenter, pMole};
-        return f;
+        const Boxes b = boxes(m, size);
+        const GameTexture* const pEye = rParts.texture(Mii::TextureEye, m.eye_type);
+        const GameTexture* const pEyebrow = rParts.texture(Mii::TextureEyebrow, m.eyebrow_type);
+        const GameTexture* const pMouth = rParts.texture(Mii::TextureMouth, m.mouth_type);
+        const GameTexture* const pMustache = rParts.texture(Mii::TextureMustache, m.mustache);
+        const GameTexture* const pMole = rParts.texture(Mii::TextureMole, m.mole_type);
+        return {{b.mustacheR, pMustache}, {b.mustacheL, pMustache}, {b.mouth, pMouth}, {b.eyebrowR, pEyebrow},
+                {b.eyebrowL, pEyebrow}, {b.eyeR, pEye}, {b.eyeL, pEye}, {b.mole, pMole}};
     }
 
     struct Ink {
@@ -231,7 +133,7 @@ namespace {
         Frame::useView(layoutView);
     }
 
-    const u32 cFormLevel = 3;  // mii_texture.hlsl params.x
+    const u32 cFormLevel = 3, cFormPart = 4;  // mii_texture.hlsl params.x
 
     // The face drawn into `pFace` as its levels into the open target (mii_levels.hlsli).
     void drawLevels(const GameTexture* pFace, u32 side) {
@@ -254,37 +156,118 @@ namespace {
     }
 }  // namespace
 
+    namespace {
+        // The face pictures alive (game thread), for the check that none is left behind.
+        GameTexture* sMade[2048];
+        u32 sAlive = 0;
+
+        void made(GameTexture* pTexture) {
+            if (sAlive < sizeof(sMade) / sizeof(sMade[0])) {
+                sMade[sAlive++] = pTexture;
+            }
+        }
+    }
+
 namespace Mii {
-    GameTexture* makeFaceTexture(const Character& rMii, Expression expression, u32 size) {
-        const Parts* pParts = parts();
+    GameTexture* makeFaceTexture(const Character& rMii, u32 face, u32 size, const Parts* pParts) {
+        if (pParts == nullptr) {
+            pParts = parts();
+        }
         if (pParts == nullptr) {
             return nullptr;
         }
-        const Character m = expressed(rMii, expression);
-        const FaceLayout face = layout(m, *pParts, size);
+        const u32 side = FaceLevels::side(size);
+        GameTexture* const pLevels = GameTexture::createPixelTarget(FaceLevels::width(side), FaceLevels::height(side));
+        made(pLevels);
+        pLevels->setSampling(NEBULA_WRAP_CLAMP, NEBULA_WRAP_CLAMP, NEBULA_FILTER_LINEAR, NEBULA_FILTER_LINEAR);
+        redrawFaceTexture(*pLevels, rMii, face, size, pParts);
+        return pLevels;
+    }
+
+    void redrawFaceTexture(const GameTexture& rTexture, const Character& rMii, u32 face, u32 size, const Parts* pParts) {
+        const Character m = faceOf(rMii, face, FaceChange());
+        const FaceLayout places = layout(m, *pParts, size);
         const u32 side = FaceLevels::side(size);
         const u32 before = Frame::viewId();
 
         // The face at its full size, which its levels are then made of: this frame's alone.
         GameTexture* const pDrawn = GameTexture::createPixelTarget(side, side);
+        made(pDrawn);
         pDrawn->setSampling(NEBULA_WRAP_CLAMP, NEBULA_WRAP_CLAMP, NEBULA_FILTER_NEAREST, NEBULA_FILTER_NEAREST);
         beginLayout(pDrawn->image(), side, side, static_cast< f32 >(size), static_cast< f32 >(size));
         // The parts' colours over each other, then their alpha again on an alpha channel set to none.
-        drawFace(m, face, PassStates::use(NEBULA_FACTOR_INV_DST_ALPHA, NEBULA_FACTOR_DST_ALPHA, 0, NEBULA_COMPARE_LEQUAL, 0, NEBULA_CULL_BACK, 1, 1));
+        drawFace(m, places, PassStates::use(NEBULA_FACTOR_INV_DST_ALPHA, NEBULA_FACTOR_DST_ALPHA, 0, NEBULA_COMPARE_LEQUAL, 0, NEBULA_CULL_BACK, 1, 1));
         clearAlpha(size);
-        drawFace(m, face, PassStates::use(NEBULA_FACTOR_INV_DST_ALPHA, NEBULA_FACTOR_ONE, 0, NEBULA_COMPARE_LEQUAL, 0, NEBULA_CULL_BACK, 0, 1));
+        drawFace(m, places, PassStates::use(NEBULA_FACTOR_INV_DST_ALPHA, NEBULA_FACTOR_ONE, 0, NEBULA_COMPARE_LEQUAL, 0, NEBULA_CULL_BACK, 0, 1));
         Frame::targetEnd(pDrawn->image());
 
         const u32 width = FaceLevels::width(side), height = FaceLevels::height(side);
-        GameTexture* const pLevels = GameTexture::createPixelTarget(width, height);
-        pLevels->setSampling(NEBULA_WRAP_CLAMP, NEBULA_WRAP_CLAMP, NEBULA_FILTER_LINEAR, NEBULA_FILTER_LINEAR);
-        beginLayout(pLevels->image(), width, height, static_cast< f32 >(width), static_cast< f32 >(height));
+        beginLayout(rTexture.image(), width, height, static_cast< f32 >(width), static_cast< f32 >(height));
         drawLevels(pDrawn, side);
-        Frame::targetEnd(pLevels->image());
-        delete pDrawn;
+        Frame::targetEnd(rTexture.image());
+        freeFaceTexture(pDrawn);
 
         Frame::useViewId(before);
-        return pLevels;
+    }
+
+    GameTexture* makePartPicture(const GameTexture& rTexture, u32 form, const NebulaColor8& rColor) {
+        // Two texels for one of the texture's, which is read between its texels: the picture's edges stay round.
+        GameTexture* const pPicture = GameTexture::createPixelTarget(rTexture.getWidth() * 4u, rTexture.getHeight() * 4u);
+        made(pPicture);
+        // How a ray goes on past it: over and over, or its edge, as the texture goes on.
+        const SiteTexture& rSite = rTexture.site();
+        pPicture->setSampling(rSite.mWrapS == NEBULA_WRAP_CLAMP ? NEBULA_WRAP_CLAMP : NEBULA_WRAP_REPEAT,
+                              rSite.mWrapT == NEBULA_WRAP_CLAMP ? NEBULA_WRAP_CLAMP : NEBULA_WRAP_REPEAT, NEBULA_FILTER_LINEAR, NEBULA_FILTER_LINEAR);
+        redrawPartPicture(*pPicture, rTexture, form, rColor);
+        return pPicture;
+    }
+
+    void redrawPartPicture(const GameTexture& rPicture, const GameTexture& rTexture, u32 form, const NebulaColor8& rColor) {
+        const u32 before = Frame::viewId();
+        beginLayout(rPicture.image(), rTexture.getWidth() * 4u, rTexture.getHeight() * 4u, 1.0f, 1.0f);
+        SiteMaterial material;
+        material.init(NEBULA_SHADER_MII_TEXTURE, SiteMaterial::BLEND_OPAQUE, NEBULA_COMPARE_ALWAYS, false, NEBULA_CULL_NONE);
+        material.takeState(PassStates::use(NEBULA_FACTOR_ONE, NEBULA_FACTOR_ZERO, 0, NEBULA_COMPARE_ALWAYS, 0, NEBULA_CULL_NONE, 1, 1));
+        material.setColor(0, rColor.r, rColor.g, rColor.b, rColor.a);
+        material.constants[8] = static_cast< f32 >(cFormPart);
+        material.constants[9] = static_cast< f32 >(form);
+        material.setTexture(0, &rTexture);
+        Mtx place;
+        ScreenQuads::place(place, nullptr, 0.0f, 0.0f, 1.0f, 1.0f);
+        TypedDraw site = TypedDraw::eyeSpace(material, cIdentityMtx);
+        ScreenQuads::drawPCT(site, 0xFFFFFFFFu, false, place);
+        Frame::targetEnd(rPicture.image());
+        Frame::useViewId(before);
+    }
+
+    u32 faceTexturesAlive() {
+        return sAlive;
+    }
+
+    void faceTexturesReleased(const void* pStart, const void* pEnd) {
+        u32 kept = 0;
+        for (u32 i = 0; i < sAlive; i++) {
+            const void* const pAt = sMade[i];
+            if (pAt < pStart || pAt >= pEnd) {
+                sMade[kept++] = sMade[i];
+            }
+        }
+        sAlive = kept;
+    }
+
+    void freeFaceTexture(GameTexture* pTexture) {
+        if (pTexture == nullptr) {
+            return;
+        }
+        const uintptr_t start = reinterpret_cast< uintptr_t >(pTexture->image());
+        RenderTexture::forget(start, start + RenderTexture::linearSize(NEBULA_TEXTURE_LINEAR_L8, 4, 4, 1));
+        delete pTexture;
+        for (u32 i = 0; i < sAlive; i++) {
+            if (sMade[i] == pTexture) {
+                sMade[i] = sMade[--sAlive];
+                break;
+            }
+        }
     }
 
     void initIconLight() {
@@ -299,12 +282,16 @@ namespace Mii {
         Frame::setLightRecord(&::sIconLight, light, true);
     }
 
-    void makeIcon(const void* pKey, const Character& rMii, u32 width, u32 height, const NebulaColor8* pBackground) {
+    void makeIcon(const void* pKey, const Character& rMii, u32 width, u32 height, const NebulaColor8* pBackground,
+                  const Parts* pParts, u32 face, bool ownHair) {
         const u32 faceSize = width > 128 || height > 128 ? 256 : width > 64 || height > 64 ? 128 : 64;
         Head head;
-        if (!head.build(rMii, expressionBit(ExpressionNormal), faceSize)) {
+        if (!head.build(rMii, face < ExpressionCount ? expressionBit(static_cast< Expression >(face)) : 0u, faceSize, pParts)) {
             return;
         }
+        // A face past the seven is a texture of its own, kept until this frame's draws are recorded.
+        GameTexture* const pOwnFace = face < ExpressionCount ? nullptr : makeFaceTexture(rMii, face, faceSize, pParts);
+        head.setFaceTexture(pOwnFace);
 
         NebulaColor8 back = pBackground != nullptr ? *pBackground : favoriteColor(rMii.favorite_color);
         back.a = 0;
@@ -328,6 +315,7 @@ namespace Mii {
         head.setMatrix(view);
 
         Style style = {};
+        style.ownHair = ownHair;
         style.chain = ChainLight;
         style.lightMask = MODEL_FILE_LIGHT0;
         style.diffuse = MODEL_FILE_DIFFUSE_CLAMP;
@@ -344,5 +332,6 @@ namespace Mii {
 
         Frame::targetEnd(pKey);
         Frame::useViewId(before);
+        freeFaceTexture(pOwnFace);
     }
 }  // namespace Mii

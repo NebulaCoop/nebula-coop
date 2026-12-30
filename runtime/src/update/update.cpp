@@ -4,6 +4,7 @@
 // update_transport_*.cpp and update_install_*.cpp.
 #include "update_internal.h"
 #include "galaxy/path_text.h"
+#include "galaxy/ui/launcher_model.h"
 #include "galaxy/ui/settings_journal.h"
 
 #include "galaxy/atomic_file.h"
@@ -25,6 +26,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <utility>
 #include <variant>
 
 #if !defined(_WIN32)
@@ -43,7 +45,7 @@ constexpr std::size_t kMaxListingBytes = 8u << 20;   // a listing is a few hundr
 constexpr std::size_t kMaxManifestBytes = 4096u;
 constexpr std::size_t kMaxSignatureBytes = 65536u;
 constexpr std::uint64_t kMaxPackageBytes = 2ull << 30;  // a release without a size in the listing
-constexpr std::size_t kNotesLimit = 1500u;
+constexpr std::size_t kNotesLimit = ui::kNotesUnits;
 // As Nebula Setup reads it (installer/native/setup_engine.cpp, updater::FindNewer).
 constexpr const char* kReleasesUrl = "https://api.github.com/repos/NebulaCoop/nebula-coop/releases?per_page=30";
 
@@ -369,7 +371,42 @@ std::optional<Release> select_newer(std::string_view listing_json, std::string_v
     return best;
 }
 
-std::string plain_notes(std::string_view markdown, std::size_t limit) {
+namespace {
+
+// The comment `<!-- name -->` in `text` from `from` on, spaces around the name or not: its place and its end, or npos.
+std::pair<std::size_t, std::size_t> find_comment(std::string_view text, std::string_view name, std::size_t from) {
+    for (std::size_t at = from; (at = text.find("<!--", at)) != std::string_view::npos; at += 4u) {
+        const std::size_t begin = text.find_first_not_of(" \t", at + 4u);
+        if (begin == std::string_view::npos || !text.substr(begin).starts_with(name)) continue;
+        const std::size_t end = text.find_first_not_of(" \t", begin + name.size());
+        if (end != std::string_view::npos && text.substr(end).starts_with("-->")) return {at, end + 3u};
+    }
+    return {std::string_view::npos, std::string_view::npos};
+}
+
+// What of a release's body the notice shows: what stands between `<!-- nebula-summary -->` and `<!-- /nebula-summary -->`
+// (its first such block; GitHub's page shows neither mark, tools/release_check.ps1 refuses notes without them), or,
+// without both marks, all of it. Comments are left out, as GitHub leaves them out.
+std::string noted_part(std::string_view body) {
+    if (const auto open = find_comment(body, "nebula-summary", 0u); open.first != std::string_view::npos) {
+        const auto close = find_comment(body, "/nebula-summary", open.second);
+        if (close.first != std::string_view::npos) body = body.substr(open.second, close.first - open.second);
+    }
+    std::string out;
+    for (std::size_t at = 0; at < body.size();) {
+        const std::size_t open = body.find("<!--", at);
+        const std::size_t close = open == std::string_view::npos ? open : body.find("-->", open + 4u);
+        out += body.substr(at, close == std::string_view::npos ? std::string_view::npos : open - at);
+        if (close == std::string_view::npos) break;
+        at = close + 3u;
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string plain_notes(std::string_view body, std::size_t limit) {
+    const std::string markdown = noted_part(body);
     // As the Windows prompt shows them (ReleaseNotes.Plain): quotes and headings as their text, list items with a
     // dash, links as their text (and address when it differs), no emphasis or code marks, rules and repeated blank
     // lines dropped.
@@ -449,16 +486,7 @@ std::string plain_notes(std::string_view markdown, std::size_t limit) {
         }
     }
     while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
-    if (out.size() <= limit) return out;
-    std::size_t cut = out.rfind('\n', limit);
-    if (cut == std::string::npos || cut <= limit / 2u) {
-        cut = limit;
-        while (cut > 0u && (static_cast<unsigned char>(out[cut]) & 0xC0u) == 0x80u) --cut;  // not inside a character
-    }
-    out.resize(cut);
-    while (!out.empty() && (out.back() == '\n' || out.back() == ' ')) out.pop_back();
-    out += "\n\xE2\x80\xA6";  // …
-    return out;
+    return ui::notice_notes(out, limit, std::string::npos);
 }
 
 // ---- The service ----
@@ -646,28 +674,28 @@ std::string kept_text(const Kept& kept) {
     return out;
 }
 
-void write_kept(const std::filesystem::path& path, const Kept& kept) {
-    if (path.empty()) return;
+bool write_kept(const std::filesystem::path& path, const Kept& kept) {
+    if (path.empty()) return false;
     std::error_code ignored;
     std::filesystem::create_directories(path.parent_path(), ignored);
     // Never between an Apply's text of this file and its place (settings_journal.h).
     const std::lock_guard<std::mutex> writing(settings::files_mutex());
-    (void)io::write_file_atomically(path, kept_text(kept));
+    return io::write_file_atomically(path, kept_text(kept));
 }
 
 // The kept answer as it is now to update-check.json, outside `mutex`. Writers queue on file_mutex and each takes the
 // state when its turn comes, so the file ends as the latest state whatever order the writers ran in.
-void persist_kept(Service& s) {
+bool persist_kept(Service& s) {
     std::lock_guard file_lock(s.file_mutex);
     Kept snapshot;
     std::filesystem::path path;
     {
         std::lock_guard lock(s.mutex);
-        if (!s.kept) return;
+        if (!s.kept) return false;
         snapshot = *s.kept;
         path = cache_path(s);
     }
-    write_kept(path, snapshot);
+    return write_kept(path, snapshot);
 }
 
 bool offered(const std::optional<Release>& release, std::string_view installed, std::string_view skipped) {
@@ -756,7 +784,9 @@ void begin(std::string_view installed_version) {
     start_check(s);
 }
 
-std::optional<Release> offer(int budget_ms) {
+namespace {
+// offer() and found(): a skipped version only with `skipped_too`.
+std::optional<Release> answer(int budget_ms, bool skipped_too) {
     Service& s = service();
     std::shared_ptr<Check> check;
     std::string installed;
@@ -772,29 +802,34 @@ std::optional<Release> offer(int budget_ms) {
                                 [&] { return check->done || check->unreachable; });
         if (check->done && !check->failed) {
             std::lock_guard service_lock(s.mutex);
-            const std::string skipped = s.kept ? s.kept->skipped : std::string();
+            const std::string skipped = s.kept && !skipped_too ? s.kept->skipped : std::string();
             return offered(check->release, installed, skipped) ? check->release : std::nullopt;
         }
     }
     std::lock_guard service_lock(s.mutex);
     if (!s.kept) return std::nullopt;
-    return offered(s.kept->release, installed, s.kept->skipped) ? s.kept->release : std::nullopt;
+    return offered(s.kept->release, installed, skipped_too ? std::string() : s.kept->skipped) ? s.kept->release : std::nullopt;
 }
+}  // namespace
+
+std::optional<Release> offer(int budget_ms) { return answer(budget_ms, false); }
 
 std::optional<Release> poll() { return offer(0); }
 
-void skip(std::string_view version) {
+std::optional<Release> found() { return answer(0, true); }
+
+bool skip(std::string_view version) {
     Service& s = service();
     load_kept(s);
     std::unique_lock lock(s.mutex);
-    if (!s.kept) return;  // held: nothing is known to add the skip to, and nothing is written
+    if (!s.kept) return false;  // held: nothing is known to add the skip to, and nothing is written
     Kept kept = *s.kept;
     if (!kept.readable) kept.checked = 0;  // no answer yet: the next start checks
-    if (!kept.skipped.empty() && compare_versions(kept.skipped, version) >= 0) return;
+    if (!kept.skipped.empty() && compare_versions(kept.skipped, version) >= 0) return true;
     kept.skipped = std::string(version);
     s.kept = std::move(kept);
     lock.unlock();
-    persist_kept(s);
+    return persist_kept(s);
 }
 
 bool check_enabled() {
@@ -874,7 +909,7 @@ CheckState check_state() {
         check = s.check;
         readable = s.kept && s.kept->readable;
     }
-    if (poll()) return CheckState::Available;
+    if (found()) return CheckState::Available;
     if (check) {
         std::lock_guard check_lock(check->mutex);
         if (!check->done) return CheckState::Checking;
@@ -1273,7 +1308,12 @@ void keep_player_data(const std::filesystem::path& data, std::string_view versio
             return;
         }
         const std::vector<fs::path> older = kept_copies(folder);
-        fs::rename(partial, target);
+        std::error_code moved;
+        galaxy::io::move_path(partial, target, moved);
+        if (moved) {
+            give_up(moved.message());
+            return;
+        }
         (void)flush_path(folder);
         std::fprintf(stderr, "[update] the saves, settings and small mod files of %s are copied to %s (%zu larger files were left out)\n", name.c_str(),
                      galaxy::path_text(target).c_str(), skipped);

@@ -11,6 +11,9 @@ python -X utf8 -I tools/gate/tests/fsr3_build_test.py
   (environment or variable, the variable first) and says so once otherwise; nebula_fidelityfx_android leaves FSR 3 out with its reason
   where the build runs on another system than Windows with no shader headers given (planted SDK folder, no download), and where
   NEBULA_FSR3 is OFF, and stops there in a package build.
+- cmake/fidelityfx_vulkan_fixes.cmake, by cmake alone over a planted copy of the lines it changes: the copy of AMD's Vulkan swap chain
+  names no event, and what lays the 2D layer over a generated picture goes with its own device; the SDK given stays as it was; with
+  any one of AMD's lines different, gone or there twice the configure stops and names the file.
 - platform/linux/build_linux.sh: a package build without -s stops with the reason before it builds anything; so does a -s folder that
   is not FidelityFX's.
 - The workflows: the Linux job of release.yml and of check.yml needs the ffx-shaders job, takes its artifact, gives the build script
@@ -186,6 +189,52 @@ with tempfile.TemporaryDirectory(prefix="fsr3-build-") as folder:
         code, said = configure(linux, *args, "-DNEBULA_FFX_VK_SHADERS=" + wrong.as_posix())
         check(code != 0 and "luma-history fix" in said, "shader headers without nebula-luma16.txt are refused: %s" % said[-300:])
 
+        # ---- AMD's Vulkan swap chain, mended in the private copy. The lines are FidelityFX SDK 1.1.4's.
+        folder = "src/backends/vk/FrameInterpolationSwapchain/FrameInterpolationSwapchainVK"
+        lines = {folder + ".cpp": [
+            '    presentInfo.presentEvent       = CreateEvent(NULL, FALSE, FALSE, TEXT("PresentEvent"));\n',
+            '    presentInfo.interpolationEvent = CreateEvent(NULL, FALSE, TRUE, TEXT("InterpolationEvent"));\n',
+            '    presentInfo.pacerEvent         = CreateEvent(NULL, FALSE, FALSE, TEXT("PacerEvent"));\n'],
+            folder + "_UiComposition.cpp": [
+            "void releaseUiBlitGpuResources(const VkAllocationCallbacks* pAllocator)\n{\n",
+            "        vkFreeDescriptorSets(s_uiCompositionDevice, s_uiCompositionDescriptorPool, 1, &s_uiCompositionDescriptorSets[i]);\n",
+            "        s_uiCompositionFramebuffers[i] = VK_NULL_HANDLE;\n    }\n",
+            "            releaseUiBlitGpuResources(pAllocator);\n"]}
+        callback = "include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h"
+
+        def mend(name, changed=None, by=None):
+            """The planted SDK with line `changed` turned into `by`: cmake's exit code, what it said and its private copy."""
+            amd, copy = tmp / (name + "-amd"), tmp / (name + "-copy")
+            for file, texts in {**lines, callback: ["layout (FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba8)\n"]}.items():
+                (amd / file).parent.mkdir(parents=True, exist_ok=True)
+                (amd / file).write_bytes("".join(by if t == changed else t for t in texts).encode())
+            script = tmp / (name + ".cmake")
+            script.write_text('cmake_minimum_required(VERSION 3.24)\ninclude("%s/cmake/fidelityfx_vulkan_fixes.cmake")\n'
+                              'nebula_fidelityfx_vulkan_sdk("%s" "%s" made)\nmessage(STATUS "REACHED ${made}")\n'
+                              % (TREE.as_posix(), amd.as_posix(), copy.as_posix()), encoding="utf-8")
+            done = subprocess.run([cmake, "-P", str(script)], capture_output=True, text=True)
+            return done.returncode, " ".join((done.stdout + done.stderr).split()), amd, copy
+
+        code, said, amd, copy = mend("mended")
+        check(code == 0 and "REACHED" in said, "AMD's own text is mended: %s" % said[-300:])
+        if code == 0:
+            events, layer = ((copy / file).read_text(encoding="utf-8") for file in lines)
+            check(events.count("CreateEvent(") == 3 and events.count(", nullptr);") == 3 and "TEXT(" not in events,
+                  "the swap chain's three events have no names, which another process could ask for: %s" % events)
+            check(re.search(r"pAllocator\)\n\{\n    if \(s_uiCompositionDevice == VK_NULL_HANDLE\)\n        return;\n", layer) is not None
+                  and "vkFreeDescriptorSets" not in layer and re.search(r"\n    s_uiCompositionDevice = VK_NULL_HANDLE;\n", layer) is not None
+                  and "releaseUiBlitGpuResources(pAllocator);\n            s_uiCompositionDevice = device;\n" in layer,
+                  "what lays the 2D layer over a generated picture goes once, with its own device, and the next one is written down: %s" % layer)
+            check(all((amd / file).read_bytes().decode() == "".join(texts) for file, texts in lines.items()), "the SDK given stays as it was")
+        number = 0
+        for file, texts in lines.items():
+            for text in texts:
+                for what, by in (("different", text.replace(")", " )").replace(" = VK", " =  VK")), ("gone", ""), ("there twice", text + text)):
+                    number += 1
+                    code, said, _, _ = mend("other%d" % number, text, by)
+                    check(code != 0 and "REACHED" not in said and file in said and "not the one of 1.1.4" in said,
+                          "a line of AMD's %s stops the configure (%s): %s" % (what, text.strip()[:60], said[-200:]))
+
     # ---- the Linux build script
     shell = bash()
     check(shell is not None, "bash is found")
@@ -222,16 +271,18 @@ for name in ("release.yml", "check.yml"):
     maker = job_text(text, "ffx-shaders")
     check("runs-on: windows-2022" in maker and "./.github/actions/ffx-vk-shaders" in maker and "name: ffx-vk-shaders" in maker
           and "actions/upload-artifact" in maker, "%s: the ffx-shaders job is a Windows job that makes the headers and uploads them" % name)
-    linux = job_text(text, "linux")
-    head = linux.split("steps:")[0]
+    # The program's part builds with the headers; the job that joins the parts checks it.
+    linux = job_text(text, "linux-part") + job_text(text, "linux")
+    head = job_text(text, "linux-part").split("steps:")[0]
     check("ffx-shaders" in head.split("runs-on")[0] and "NEBULA_REQUIRE_FSR3: 'ON'" in head, "%s: the Linux job needs the shader job and sets NEBULA_REQUIRE_FSR3" % name)
     check("actions/download-artifact" in linux and "name: ffx-vk-shaders" in linux and '-s "$RUNNER_TEMP/ffx-vk-shaders"' in linux,
           "%s: the Linux job takes the artifact and gives the build script -s" % name)
     check("tools/check_fsr3_package.py" in linux and "tools/check_fsr3_start_log.py" in linux and "upscaler=fsr3" in linux,
           "%s: the Linux job checks the program holds FSR 3 and starts it with FSR 3 chosen" % name)
-    mac = job_text(text, "macos") or job_text(text, "mac")
-    check("NEBULA_REQUIRE_FSR3" not in mac, "%s: the Mac job does not ask for FSR 3" % name)
-    android = job_text(text, "android")
+    mac = job_text(text, "macos-part") + job_text(text, "macos")
+    check("build_macos.sh" in mac and "NEBULA_REQUIRE_FSR3" not in mac, "%s: the Mac job does not ask for FSR 3" % name)
+    # The release compiles each processor's libraries in a job of its own, which asks for FSR 3; the finished app is checked.
+    android = job_text(text, "android-part") + job_text(text, "android")
     check("NEBULA_REQUIRE_FSR3: 'ON'" in android and "tools/check_fsr3_package.py" in android, "%s: the Android job asks for FSR 3 and checks the app" % name)
 check_android = job_text((TREE / ".github" / "workflows" / "check.yml").read_text(encoding="utf-8").replace("\r\n", "\n"), "android")
 # On Linux (N-1045) FidelityFX's shader compiler does not run: the job takes the Windows job's headers.
@@ -239,6 +290,10 @@ check("runs-on: ubuntu-24.04" in check_android and "needs: ffx-shaders" in check
       and "name: ffx-vk-shaders" in check_android and check_android.count("-FfxShaders (Join-Path $temp 'ffx-vk-shaders')") == 2,
       "check.yml: the Linux Android job takes the ffx-shaders job's headers into both of its builds")
 release = (TREE / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+part = job_text(release, "android-part")
+check("NEBULA_REQUIRE_FSR3: 'ON'" in part and "ffx-shaders" in part.split("runs-on")[0] and "name: ffx-vk-shaders" in part
+      and "-FfxShaders (Join-Path $temp 'ffx-vk-shaders')" in part and "tools/check_fsr3_package.py" in job_text(release, "android"),
+      "release.yml: both processors' libraries are built with the ffx-shaders job's headers, asking for FSR 3, and the app is checked")
 check("NEBULA_REQUIRE_FSR3: 'ON'" in job_text(release, "windows-hosts"), "release.yml: the Windows programs are built asking for FSR 3")
 check("tools/check_fsr3_package.py" in job_text(release, "windows-setup"), "release.yml: the programs the Setup packs are checked for FSR 3")
 check("NEBULA_REQUIRE_FSR3: 'ON'" in job_text((TREE / ".github" / "workflows" / "check.yml").read_text(encoding="utf-8").replace("\r\n", "\n"), "windows"),

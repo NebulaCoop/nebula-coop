@@ -224,6 +224,12 @@ namespace ModelSys {
     // draw.view (draw.md 14): while not null, a camera (eye from world) the scene's poses draw under in
     // place of their own, in blocks never kept: the scene seen from another camera. Mirror and shadow poses keep theirs.
     extern const f32 (*mViewOverride)[4];
+    // The role of the blocks under mViewOverride: NEBULA_CAMERA_OTHER (draw.view), NEBULA_CAMERA_SCENE (svc.viewport, the
+    // scene itself from another camera).
+    extern u32 mViewOverrideRole;
+    // While a view of svc.viewport or svc.xr is drawn, under a camera or a shape that need not be the step's: gives the
+    // effect matrix a CoordCamera names of that view's camera (MaterialDraw::ownSources). Else null.
+    extern void (*mViewEffect)(u8 camera, Mtx44 out);
 
     // G3.4 (P-040, P-146): the scene's calcAnim pass. Between the two, a model's pose that nothing outside it reads waits
     // (Model::waitPose); endPoses makes the waiting ones on the workers, each with its own walk state, before anything
@@ -388,6 +394,8 @@ public:
     u32 mFlags;
     ModelCalcCallBack mCalcCallBack;
     uintptr_t mUserArea;
+    // A mod's own pose over the model's (anim 1.2): called in calc before mCalcCallBack; null with no mod.
+    ModelCalcCallBack mModCallBack;
     Vec mBaseScale;
     Mtx mBaseTransformMtx;
     Mtx mViewAtCalc;

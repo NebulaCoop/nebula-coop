@@ -110,7 +110,7 @@ MOUSE_BUTTONS = {"LEFT", "RIGHT", "MIDDLE"}
 BUTTONS = {"A", "B", "Z", "C", "PLUS", "MINUS", "ONE", "TWO", "HOME", "UP", "DOWN", "LEFT", "RIGHT"}
 # "home": a controller's HOME button as the host's menus take it (it closes the HOME menu; {"hold": ["HOME"]} is the
 # game's Wii remote, which opens it from the game but never reaches the host's menu).
-KEYS = {"up", "down", "left", "right", "enter", "esc", "tab", "space", "backspace", "home"}
+KEYS = {"up", "down", "left", "right", "enter", "esc", "tab", "space", "backspace", "home", "f2"}
 # Each of Nebula's 14 languages by its own name (runtime_settings.h kTextLanguages), never one the system's region picks.
 LANGUAGES = {
     "UsEnglish": "english_us", "EuEnglish": "english_uk", "UsFrench": "french_canada", "EuFrench": "french_france",
@@ -161,7 +161,7 @@ MENU_LIMIT_MOST_MS = 10000
 # Where a menu step can wait for the menu to be (menu_steps.cpp kWindows, kScreens, kPages).
 MENU_SCREENS = {"leave", "joy_con", "arrange", "keep_display", "restart", "download", "mod_question", "benchmark", "calibration",
                 "capture", "text", "mod_offer", "mod_install", "import_result", "mod_crash", "mod_common", "consent", "mod_log",
-                "mod_page", "importing", "save_ask", "save_writing"} | set(SETTINGS_PAGES)
+                "mod_page", "importing", "save_ask", "save_writing", "mod_stack"} | set(SETTINGS_PAGES)
 # Nebula's own words (localization/NebulaText.tsv), where a test names a row or a button by its id.
 TEXT_TABLE = pathlib.Path(__file__).resolve().parents[2] / "localization" / "NebulaText.tsv"
 # Revision 6: a mod's own fact is mod.<id>.<key>; the id is luma.md's (3 to 64 of a-z 0-9 - .,
@@ -461,7 +461,10 @@ GPU = None
 TEST_HOOKS = ("GALAXY_TEST_VRAM_BUDGET_MB", "GALAXY_TEST_DISC_DELAY_US", "GALAXY_TEST_READ_DELAY_STEPS", "GALAXY_TEST_SAVE_DELAY_US",
               "GALAXY_TEST_MODS_SCREEN", "GALAXY_TEST_MODS_CHANGED", "GALAXY_TEST_REMAKE_TARGETS",
               "GALAXY_TEST_REBUILD_DELAY_MS", "GALAXY_TEST_CPU_LOAD", "GALAXY_TEST_WORKERS", "GALAXY_TEST_RUN_ALL",
-              "GALAXY_TEST_EXTRA_SERVICES", "GALAXY_TEST_UNREADABLE")
+              "GALAXY_TEST_EXTRA_SERVICES", "GALAXY_TEST_UNREADABLE", "GALAXY_TEST_STATE_BUDGET_MB",
+              # The stand-in OpenXR runtime (xr_runtime, and its knob in xr_fake_runtime.cpp) and the wide scene targets
+              # of HDR output on a display without it (wide_scene).
+              "GALAXY_TEST_XR_RUNTIME", "GALAXY_TEST_XR_FAKE", "GALAXY_TEST_WIDE_SCENE")
 
 
 def setting_names():
@@ -506,7 +509,7 @@ def read_test(folder, types=None):
                        "renderers", "limit_seconds", "bare", "save", "stage", "player", "steps", "expect",
                        "faults", "hide_game_files", "safe_start", "device", "ends", "starts", "fresh", "keeps_cache", "window",
                        "time", "visible", "settings", "diagnostics", "disc", "memory", "census", "callers", "saves", "clock", "rate", "paths",
-                       "systems", "near", "sanitizers_find", "dev"})
+                       "systems", "near", "sanitizers_find", "dev", "invite"})
     for key in ("harness", "name", "about", "steps", "expect"):
         if key not in t:
             raise HarnessError("the test has no %s" % key)
@@ -794,7 +797,9 @@ def read_test(folder, types=None):
             "starts": starts, "fresh": fresh, "keeps_cache": keeps_cache, "not_here": not_here, "disc": disc, "memory": memory, "census": census, "callers": callers, "rate": rate, "systems": systems,
             "paths": paths, "near": near,
             # "dev": the start is one of Official Dev Mode's, with a session as LumaLink writes it (dev_session_arguments).
-            "dev": boolean(t, "dev", "") if "dev" in t else False}
+            "dev": boolean(t, "dev", "") if "dev" in t else False,
+            # "invite": the start has --invite with this text (system.take_launch_payload reads it).
+            "invite": text(t, "invite", "") if "invite" in t else None}
 
 
 def dev_session_arguments(run_folder, env):
@@ -2463,6 +2468,8 @@ def run_one(test, renderer, args, run_folder, previous):
                "--crash-dumps", str(run_folder), "--extension", str(run_folder / "bin" / HOST["extension"])] + imports
     if test.get("dev"):
         command += dev_session_arguments(run_folder, env)
+    if test.get("invite") is not None:
+        command += ["--invite", test["invite"]]
     # No game of a test run takes the player's keyboard focus, hidden or visible (docs/using-nebula/command-line-arguments.md).
     command += ["--no-focus", "1"]
     diagnostics = run_diagnostics(test, args)
@@ -2627,7 +2634,8 @@ HEARTBEAT = re.compile(r"^\[\s*\d+\.\d{3}\] host: (?:frame \d+,|jaudio )")
 
 class HeldStart:
     """How long a run has stood before frame 0 under an open menu with nothing new: no line of its log but the heartbeat
-    and no fact. None while that is not so."""
+    and no fact. None while that is not so. Counted from heartbeat to heartbeat: a game with none is not held by its menu, it
+    waits inside the graphics driver (a start of eight seconds under load on 12-27 was taken for a held one)."""
 
     def __init__(self, run_folder, clock=time.monotonic):
         self.log = run_folder / "run.log"
@@ -2642,6 +2650,7 @@ class HeldStart:
         self.open = False
         self.begun = False
         self.since = None
+        self.beat = None
 
     def excuse(self, seconds):
         if self.since is not None:
@@ -2657,7 +2666,7 @@ class HeldStart:
         self.offset += len(more)
         lines = (self.rest + more).split(b"\n")
         self.rest = lines.pop()
-        news = False
+        news = beat = False
         for raw in lines:
             line = raw.decode("utf-8", "replace").rstrip("\r")
             if START_LINE in line:
@@ -2668,18 +2677,22 @@ class HeldStart:
                 self.open = False
             elif "harness: frame 0 " in line:
                 self.begun = True
-            news = news or (bool(line) and not HEARTBEAT.match(line))
+            if HEARTBEAT.match(line):
+                beat = True
+            elif line:
+                news, beat = True, False
         try:
             size = self.facts.stat().st_size
         except OSError:
             size = 0
         news = news or size != self.size
         self.size = size
-        if self.begun or not self.open:
+        if self.begun or not self.open or news:
             self.since = None
-        elif news or self.since is None:
-            self.since = self.clock()
-        return None if self.since is None else self.clock() - self.since
+        if beat and self.open and not self.begun:
+            self.beat = self.clock()
+            self.since = self.beat if self.since is None else self.since
+        return None if self.since is None else self.beat - self.since
 
 
 def stalls_in(log_lines, after=STALL_SECONDS, stood=()):
@@ -3359,6 +3372,9 @@ RESET_LINE = "[render] the graphics card was reset"
 # A lost card in the renderers' and the drivers' own words: the line above is the recovery's, and it may never come.
 CARD_LOST = re.compile(r"DEVICE REMOVED|DEVICE LOST|VK_ERROR_DEVICE_LOST|DXGI_ERROR_DEVICE_(?:REMOVED|HUNG|RESET)|device was removed", re.I)
 NO_LOSS_REPORT = "no [loss] report at the exit"
+# The game's own line (native/petari/src/Game/Sound/SoundLoss.cpp), once a kind: a call, a loop or a track of a sound's
+# program found no room, and its notes were left out.
+NOTES_LOST = "audio: no room for"
 
 
 def ref_renderer(renderer, platform):
@@ -3666,11 +3682,13 @@ def evaluate(test, renderer, run_folder, ran):
         add("the constants watch saw every read right", False, watched[:3])
     if test["ends"] == "end" and end:
         # Nothing the game asked for was lost (galaxy/loss_report.h): the [loss] counts the host logs at its exit (a draw
-        # with no material or pipeline, a texture drawn blank, a sound read past its memory) are all 0.
+        # with no material or pipeline, a texture drawn blank, a sound read past its memory) are all 0, and the game left
+        # no notes out of a sound.
         report = [line for line in log_lines if line.startswith("[loss] ") and not line.startswith("[loss] first")]
         counts = re.findall(r"([\w-]+)=(\d+)", report[-1]) if report else []
-        add(LOSS_CHECK, bool(report) and bool(counts) and all(v == "0" for _, v in counts),
-            report[-1] if report else NO_LOSS_REPORT)
+        notes = [line for line in log_lines if NOTES_LOST in line]
+        add(LOSS_CHECK, bool(report) and bool(counts) and all(v == "0" for _, v in counts) and not notes,
+            notes[:3] if notes else report[-1] if report else NO_LOSS_REPORT)
         resets = [line for line in log_lines if RESET_LINE in line]
         asked = sum(1 for s in test["steps"] if s["action"] == "lose_device")
         lost = [] if asked else [line for line in log_lines if CARD_LOST.search(line) and line not in resets]
@@ -3913,11 +3931,18 @@ def finish_pictures(run_folder):
     are the same bytes in any order of work."""
     def one(ppm):
         w, h, rgb = read_ppm(ppm)
+        # A phone draws for its panel, which can lie on its side: the picture as the player holds it is the run's own upright copy.
+        upright = ppm.with_name(ppm.name + ".display.ppm")
+        if w < h and upright.exists() and (turned := read_ppm(upright))[:2] == (h, w):
+            w, h, rgb = turned
         write_png(ppm.with_suffix(".png"), w, h, rgb)
-        ppm.unlink()
         return ppm.stem
+    taken = sorted((run_folder / "pictures").glob("*.ppm"))
     with concurrent.futures.ThreadPoolExecutor(min(16, os.cpu_count() or 4)) as pool:
-        return list(pool.map(one, sorted((run_folder / "pictures").glob("*.ppm"))))
+        names = list(pool.map(one, taken))
+    for ppm in taken:
+        ppm.unlink()
+    return names
 
 
 # "near": one renderer's pictures judged to within a bound of a stored picture, not bit for bit by the gate

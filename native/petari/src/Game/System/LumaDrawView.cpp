@@ -5,6 +5,7 @@
 #include "Game/Player/MarioActor.hpp"
 #include "Game/Util/SceneUtil.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
+#include <nebula_game_api.h>
 #include <nebula_module.h>
 
 #include "Game/Camera/CameraContext.hpp"
@@ -16,6 +17,7 @@
 #include "Game/Scene/SceneFunction.hpp"
 #include "Game/System/LumaCore.hpp"
 #include "Game/System/LumaDraw.hpp"
+#include "Game/System/LumaMii.hpp"
 #include "Game/System/LumaMainCameraCuts.hpp"
 #include "Game/System/LumaModLog.hpp"
 #include "Game/Util/ActorMovementUtil.hpp"
@@ -217,9 +219,16 @@ namespace luma {
                 bool actorEye(const LiveActor* pActor, u32 rig, const Vec3f& rOffset, const char* pJoint, Vec3f* pEye,
                               Vec3f* pAt, Vec3f* pUp) {
                     Vec3f side, front;
-                    MR::calcSideVec(&side, pActor);
-                    MR::calcUpVec(pUp, pActor);
-                    MR::calcFrontVec(&front, pActor);
+                    // An actor with no model has no matrix of its own: the way it is turned.
+                    Mtx turned;
+                    MtxPtr pBase = pActor->getBaseMtx();
+                    if (pBase == nullptr) {
+                        MR::makeMtxRotate(turned, pActor->mRotation);
+                        pBase = turned;
+                    }
+                    side.set(pBase[0][0], pBase[1][0], pBase[2][0]);
+                    pUp->set(pBase[0][1], pBase[1][1], pBase[2][1]);
+                    front.set(pBase[0][2], pBase[1][2], pBase[2][2]);
                     const Vec3f& rPlace = pActor->mPosition;
                     if (rig == LUMA_DRAW_VIEW_RIG_JOINT) {
                         if (!hasJoint(pActor, pJoint)) {
@@ -329,6 +338,7 @@ namespace luma {
                     SceneFunction::executeDrawListOpa();  // the draw-type lists: the player (DrawType_Player), plants, fur
                     SceneFunction::executeDrawBufferListNormalXlu();
                     SceneFunction::executeDrawListXlu();
+                    luma::mii::drawFaded(true);
 
                     ModelSys::mViewOverride = nullptr;
                     MR::setCameraViewMtx(contextView);
@@ -434,6 +444,20 @@ namespace luma {
                         nebula_snprintf(most, sizeof(most), "%u", own >= LUMA_DRAW_VIEWS_MOST ? LUMA_DRAW_VIEWS_MOST : kMost);
                         report(pMod, pWhere, 104u, most, nullptr);
                         return LUMA_E_LIMIT;
+                    }
+                    // Past what 1.3 allowed, the card is asked first: a view took 27 bytes a pixel of it when measured (four of
+                    // 2048 x 2048: 427 MB), asked as 28.
+                    if (w > 1024u || h > 1024u || own >= 2u) {
+                        const NebulaHostServices* const pHost = nebula_host();
+                        const bool asks = pHost->size >= offsetof(NebulaHostServices, video_free_bytes) + sizeof(pHost->video_free_bytes) &&
+                                          pHost->video_free_bytes != nullptr;
+                        const u64 need = static_cast< u64 >(w) * h * 28u;
+                        if (asks && pHost->video_free_bytes(pHost->user) < need) {
+                            char text[24];
+                            nebula_snprintf(text, sizeof(text), "%llu bytes", static_cast< unsigned long long >(need));
+                            report(pMod, pWhere, 104u, text, nullptr);
+                            return LUMA_E_LIMIT;  // as with no texture room
+                        }
                     }
                     LumaHandle texture = 0;
                     GameTexture* const pTarget = GameTexture::createPixelTarget(w, h);
@@ -1136,6 +1160,33 @@ namespace luma {
                         sViews[i].follow = nullptr;
                     }
                 }
+            }
+
+            const char* rigFaultOf(const LumaDrawViewCamera* pCamera, bool* pDead) {
+                return rigFault(pCamera, pDead);
+            }
+
+            bool rigEye(const LumaDrawViewCamera& rCamera, LumaDrawViewEye* pOut) {
+                Vec3f eye, at, up;
+                if (rCamera.rig == LUMA_DRAW_VIEW_RIG_FIXED) {
+                    eye.set(rCamera.eye[0], rCamera.eye[1], rCamera.eye[2]);
+                    at.set(rCamera.at[0], rCamera.at[1], rCamera.at[2]);
+                    up.set(rCamera.up[0], rCamera.up[1], rCamera.up[2]);
+                } else {
+                    const LiveActor* const pActor = static_cast< const LiveActor* >(rCamera.actor);
+                    if (pActor == nullptr || MR::isDead(pActor) ||
+                        !actorEye(pActor, static_cast< u32 >(rCamera.rig),
+                                  Vec3f(rCamera.offset[0], rCamera.offset[1], rCamera.offset[2]), rCamera.joint, &eye, &at, &up)) {
+                        return false;
+                    }
+                }
+                *pOut = {{eye.x, eye.y, eye.z}, {at.x, at.y, at.z}, {up.x, up.y, up.z}, rCamera.fov_y};
+                return true;
+            }
+
+            bool lookView(Mtx out, const LumaDrawViewEye& rEye) {
+                return lookAt(out, Vec3f(rEye.eye[0], rEye.eye[1], rEye.eye[2]), Vec3f(rEye.at[0], rEye.at[1], rEye.at[2]),
+                              Vec3f(rEye.up[0], rEye.up[1], rEye.up[2]));
             }
 
             const LumaServiceProvider* provider() {

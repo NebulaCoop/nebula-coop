@@ -9,6 +9,7 @@
 #include "Game/System/NebulaText.hpp"
 #include "Game/System/NebulaLuigiText.hpp"
 #include "Game/System/NebulaControlText.hpp"
+#include "Game/System/NebulaTextReplace.hpp"
 #include <cstring>
 #include "Game/System/AssetFolder.hpp"
 #include "Game/System/Arenas.hpp"
@@ -35,7 +36,7 @@ bool MessageData::getMessageDirect(TalkMessageInfo* pMessageInfo, const char* pM
         if (talkIndex < 0 || !getMessage(pMessageInfo, static_cast< u32 >(talkIndex))) {
             *pMessageInfo = TalkMessageInfo();
         }
-        pMessageInfo->mText = NebulaControlText::keepRemote(*this, findMessageIndex(pMessage), words);
+        pMessageInfo->mText = NebulaControlText::keepRemote(*this, findMessageIndex(pMessage), NebulaTextReplace::shown(words));
         return true;
     }
 
@@ -66,7 +67,7 @@ bool MessageData::getMessage(TalkMessageInfo* pMessageInfo, u32 index) const {
     }
 
     const MessageRecord& rRecord = mFile.getRecord(index);
-    pMessageInfo->mText = mFile.getText(index);
+    pMessageInfo->mText = NebulaTextReplace::shown(mFile.getText(index));
     pMessageInfo->mCameraSetID = rRecord.mCameraSetID;
     pMessageInfo->mSoundId = rRecord.mSoundId;
     pMessageInfo->mCameraType = rRecord.mCameraType;
@@ -128,6 +129,7 @@ void MessageHolder::reloadIfAsked() {
 }
 
 void MessageHolder::initSceneData() {
+    NebulaTextReplace::beginScene();
     mSceneMessageData = mGameMessageData;
 }
 
