@@ -154,6 +154,9 @@ int main(int argc, char** argv) {
                 HeapLock(GetProcessHeap());
                 Sleep(5);
                 HeapUnlock(GetProcessHeap());
+                // NebulaCoop: a moment between, or the dump's own allocations (LoadLibrary, the file, the snapshot) may never
+                // get the lock: a critical section isn't fair, and on a two-core runner this thread took it back every time.
+                Sleep(1);
             }
         }).detach();
         Sleep(50);
