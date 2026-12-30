@@ -661,6 +661,38 @@ void Swap(const wstring& fresh, const wstring& destination, const wstring& aside
 
 }  // namespace
 
+// Whether Windows has a VP9 video decoder (Media Foundation's, from the Store's VP9 Video Extensions or a graphics
+// driver), which the game needs to play the Switch release's HD cutscenes (.webm) as they are; without one it plays the
+// disc's. Asked of mfplat.dll without linking it: a PC without Media Foundation (Windows N without its pack) has none.
+static bool HasVp9Decoder() {
+    struct TypeInfo {
+        GUID major, sub;
+    };
+    using EnumEx = HRESULT(WINAPI*)(GUID, UINT32, const TypeInfo*, const TypeInfo*, IUnknown***, UINT32*);
+    HMODULE mfplat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mfplat) return false;
+    bool found = false;
+    if (const auto enumerate = reinterpret_cast<EnumEx>(reinterpret_cast<void*>(GetProcAddress(mfplat, "MFTEnumEx")))) {
+        // MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video and MFVideoFormat_VP90 ('VP90').
+        const GUID decoders = {0xd6c02d4b, 0x6833, 0x45b4, {0x97, 0x1a, 0x05, 0xa4, 0xb0, 0x4b, 0xab, 0x91}};
+        const TypeInfo vp9 = {{0x73646976, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}},
+                              {0x30395056, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}};
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        IUnknown** activates = nullptr;
+        UINT32 count = 0;
+        // MFT_ENUM_FLAG_ALL with MFT_ENUM_FLAG_UNTRUSTED_STOREMFT: the Store's codecs too.
+        if (SUCCEEDED(enumerate(decoders, 0x3F | 0x400, &vp9, nullptr, &activates, &count)) && activates) {
+            found = count > 0;
+            for (UINT32 i = 0; i < count; ++i)
+                if (activates[i]) activates[i]->Release();
+            CoTaskMemFree(activates);
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+    FreeLibrary(mfplat);
+    return found;
+}
+
 struct InstallEngine::Impl {
     InstallRequest request;
     Progress& progress;
@@ -888,14 +920,15 @@ struct InstallEngine::Impl {
         if (code != 0) Fail(ErrorKind::InvalidOperation, Of(L"Could not pack the game (error {0}). See the Setup log.", {Num(code)}));
     }
 
-    // The Switch release's HD pictures, as a texture-only mod the game loads (crates/nebula-import/src/switch_match.rs).
+    // The Switch release's HD pictures and cutscenes, as a mod the game loads (crates/nebula-import/src/switch_match.rs).
     // The install is already in place: a failure is told in Notice and the install stands.
     void MakeSwitchTextures() {
         if (!request.SwitchTextures) return;
-        Stage(0.97, 0.03, Of(L"Making the Switch HD texture pack"));
-        const wstring pack = PathCombine(paths::DataRoot(), L"mods", L"switch-hd-textures");
+        Stage(0.97, 0.03, Of(L"Importing the Switch HD textures and cutscenes"));
+        const wstring pack = PathCombine(paths::DataRoot(), L"mods", L"switch-hd");
         std::vector<wstring> lines;
         auto onLine = ImportLines();
+        std::vector<wstring> notices;
         try {
             CreateDirs(DirName(pack));
             int code = RunTool({L"switch-textures", *request.SwitchTextures, L"--output", pack},
@@ -904,17 +937,28 @@ struct InstallEngine::Impl {
                                    onLine(line);
                                });
             if (code == 0) {
-                Log(L"The Switch HD texture pack is in " + pack);
-                return;
+                Log(L"The Switch HD textures and cutscenes are in " + pack);
+                // The summary's last line says how many cutscenes were copied.
+                Json summary;
+                try {
+                    summary = ParseJson(lines.empty() ? wstring(L"{}") : lines.back());
+                } catch (const std::exception&) {
+                }
+                if (JLong(&summary, L"movies") > 0 && !HasVp9Decoder())
+                    notices.push_back(Of(L"The Switch HD cutscenes need Microsoft's VP9 Video Extensions from the Microsoft Store. Until they are installed, the game plays the original cutscenes."));
+            } else {
+                // The importer's last line says why (a packed file chosen, no pictures in the folder).
+                wstring why;
+                for (auto it = lines.rbegin(); it != lines.rend() && why.empty(); ++it)
+                    if (!StartsWith(*it, L"PROGRESS ") && !StartsWith(*it, L"STEP ")) why = *it;
+                notices.push_back(Of(L"Nebula is installed, but the Switch HD content could not be imported: {0}",
+                                     {why.empty() ? L"nebula-import exit code " + Num(code) : why}));
             }
-            // The importer's last line says why (a packed file chosen, no pictures in the folder).
-            wstring why;
-            for (auto it = lines.rbegin(); it != lines.rend() && why.empty(); ++it)
-                if (!StartsWith(*it, L"PROGRESS ") && !StartsWith(*it, L"STEP ")) why = *it;
-            owner.Notice = Of(L"Nebula is installed, but the Switch HD textures could not be made: {0}", {why.empty() ? L"nebula-import exit code " + Num(code) : why});
         } catch (const std::exception& error) {
-            owner.Notice = Of(L"Nebula is installed, but the Switch HD textures could not be made: {0}", {ErrorText(error)});
+            notices.push_back(Of(L"Nebula is installed, but the Switch HD content could not be imported: {0}", {ErrorText(error)}));
         }
+        if (notices.empty()) return;
+        owner.Notice = Join(notices, L"\r\n\r\n");
         Log(*owner.Notice);
     }
 

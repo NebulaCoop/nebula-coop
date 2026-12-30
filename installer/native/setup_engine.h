@@ -44,7 +44,7 @@ struct InstallRequest {
     // licence notice. Without this, an install that has one keeps it, and no other gets it.
     bool Denoiser = false;
     // The romfs folder the player extracted from their own copy of the Nintendo Switch release (never an NSP, XCI or NCA):
-    // its HD pictures are made into a texture pack in the mods folder (nebula-import switch-textures) once the
+    // its HD pictures and cutscenes are made into a mod in the mods folder (nebula-import switch-textures) once the
     // install is in place. A failure there does not undo the install: it is said in Notice.
     std::optional<wstring> SwitchTextures;
 };
@@ -87,7 +87,8 @@ public:
 
     wstring LogPath;
     std::optional<wstring> InstalledVersionDir;
-    // Something the player should be told once Run has finished without failing (the Switch HD textures not made).
+    // Something the player should be told once Run has finished without failing (the Switch HD content not imported,
+    // or no VP9 decoder for its cutscenes).
     std::optional<wstring> Notice;
 
     static std::vector<wstring> CheckRequirements(const wstring& installRoot, bool packs);

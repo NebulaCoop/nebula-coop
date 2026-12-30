@@ -345,9 +345,9 @@ void SetupForm::BuildChoosePage() {
         y += 26;
     }
 
-    // Optional: the HD pictures of the Nintendo Switch release, from a romfs folder the player extracted from their own
-    // copy (Setup never opens an NSP, XCI or NCA), made into a texture pack in the mods folder.
-    Add(choose_, Label(form, Of(L"Switch HD textures (optional):"), 20, y + 4, 310, 22));
+    // Optional: the HD pictures and cutscenes of the Nintendo Switch release, from a romfs folder the player extracted
+    // from their own copy (Setup never opens an NSP, XCI or NCA), made into a mod in the mods folder.
+    Add(choose_, Label(form, Of(L"Switch HD content (optional):"), 20, y + 4, 310, 22));
     switchTextures_ = Add(choose_, Edit(form, L"", 334, y, 280, 26));
     Add(choose_, Button(form, Of(L"Folder…"), 620, y - 1, 116, 28, [this] {
         auto folder = FolderDialog(this, Of(L"Choose the romfs folder you extracted from your Super Mario Galaxy for Nintendo Switch"));
@@ -489,7 +489,7 @@ void SetupForm::StartWork(InstallMode mode) {
     }
     if (switchTextures && !DirExists(*switchTextures)) {
         Warn(FileExists(*switchTextures) ? Of(L"Choose the romfs folder you extracted from the Switch game. Setup does not open NSP, XCI or NCA files.")
-                                         : Of(L"The Switch HD textures folder was not found: {0}", {*switchTextures}));
+                                         : Of(L"The Switch HD content folder was not found: {0}", {*switchTextures}));
         return;
     }
     // The drive is checked where the folder will be: its parent when the folder does not exist yet.

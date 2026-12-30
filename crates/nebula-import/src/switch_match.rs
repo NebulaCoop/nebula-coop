@@ -402,9 +402,11 @@ pub fn write_pack(folder: &Path, wii: &[WiiTexture], hd: &SwitchTextures, given:
         if !empty && !folder.join(RECORD).is_file() {
             bail!("{} holds files this did not make: choose an empty folder", folder.display());
         }
-        let textures = folder.join("textures");
-        if textures.exists() {
-            fs::remove_dir_all(&textures).with_context(|| textures.display().to_string())?;
+        for made in ["textures", "movies"] {
+            let made = folder.join(made);
+            if made.exists() {
+                fs::remove_dir_all(&made).with_context(|| made.display().to_string())?;
+            }
         }
     }
     let textures = folder.join("textures");
@@ -434,6 +436,45 @@ pub fn write_pack(folder: &Path, wii: &[WiiTexture], hd: &SwitchTextures, given:
     }
     fs::write(folder.join(RECORD), record)?;
     Ok(made)
+}
+
+/// Where the release keeps its HD cutscenes, under the romfs data folder: one VP9 .webm each, named as the disc's movie
+/// it replaces (PrologueA.webm for MovieData/PrologueA.thp).
+pub const MOVIES: [&str; 3] = ["video_replace", "MarioGalaxy", "MovieData"];
+
+/// Copies the release's HD cutscenes into <folder>/movies, where the game takes a mod's replacement movies by their
+/// names (runtime/src/render/movie_playback.cpp). Windows plays them as they are (with its VP9 decoder); the other
+/// systems play only .nmov. Call after write_pack, which made the folder; `progress(done, total)` counts bytes. A
+/// release without the cutscenes gives 0.
+pub fn copy_movies(data: &Path, folder: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<usize> {
+    let from = MOVIES.iter().fold(data.to_path_buf(), |path, part| path.join(part));
+    let Ok(entries) = fs::read_dir(&from) else { return Ok(0) };
+    let mut files: Vec<(std::path::PathBuf, u64)> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("webm")))
+        .filter_map(|p| {
+            let len = fs::metadata(&p).ok()?.len();
+            Some((p, len))
+        })
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let movies = folder.join("movies");
+    fs::create_dir_all(&movies).with_context(|| movies.display().to_string())?;
+    let total: u64 = files.iter().map(|(_, len)| len).sum();
+    let mut done = 0;
+    progress(0, total);
+    for (path, len) in &files {
+        let name = path.file_name().expect("a file read from a folder has a name");
+        fs::copy(path, movies.join(name)).with_context(|| path.display().to_string())?;
+        done += len;
+        progress(done, total);
+    }
+    Ok(files.len())
 }
 
 fn escape(text: &str) -> String {
@@ -637,6 +678,30 @@ mod tests {
         ];
         let given = decide(&wii, &judged, &HashMap::new());
         assert_eq!(given.iter().map(|g| (g.texture, g.key)).collect::<Vec<_>>(), [(0, 1), (1, 2)]);
+    }
+
+    #[test]
+    fn copies_the_cutscenes_into_the_pack() {
+        let (dir, hd) = folder(&[(11, picture(8, 8, gradient))]);
+        let pack = dir.path().join("mod");
+        write_pack(&pack, &[], &hd, &[]).unwrap();
+        // None in the release: nothing to copy.
+        assert_eq!(copy_movies(&hd.data, &pack, &mut |_, _| {}).unwrap(), 0);
+        assert!(!pack.join("movies").exists());
+        let movies = MOVIES.iter().fold(hd.data.clone(), |path, part| path.join(part));
+        fs::create_dir_all(&movies).unwrap();
+        fs::write(movies.join("PrologueA.webm"), b"prologue").unwrap();
+        fs::write(movies.join("EndingB.WEBM"), b"ending").unwrap();
+        fs::write(movies.join("notes.txt"), b"not a movie").unwrap();
+        let mut seen = Vec::new();
+        assert_eq!(copy_movies(&hd.data, &pack, &mut |done, total| seen.push((done, total))).unwrap(), 2);
+        assert_eq!(fs::read(pack.join("movies").join("PrologueA.webm")).unwrap(), b"prologue");
+        assert!(pack.join("movies").join("EndingB.WEBM").is_file() && !pack.join("movies").join("notes.txt").exists());
+        assert_eq!(seen.last(), Some(&(14, 14)));
+        // Written again: the pack's movies are made afresh.
+        fs::write(pack.join("movies").join("Old.webm"), b"old").unwrap();
+        write_pack(&pack, &[], &hd, &[]).unwrap();
+        assert!(!pack.join("movies").exists());
     }
 
     #[test]

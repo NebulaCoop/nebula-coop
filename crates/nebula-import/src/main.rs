@@ -15,7 +15,8 @@
 //!       A replacement movie for the movies folder, played on every system in place of the game's movie <name>.
 //!   nebula-import switch-textures <extracted romfs folder> [--output <mod folder>] [--review <folder>] [--list <file>]
 //!       Alone: one JSON line (SwitchTextures::to_json), the HD pictures the Switch release's romfs folder holds. With
-//!       --output: the texture pack of them (switch_match.rs) written as a texture-only mod, with `STEP` and `PROGRESS`
+//!       --output: the texture pack of them (switch_match.rs) written as a texture-only mod, with the release's HD
+//!       cutscenes in its movies/ folder, with `STEP` and `PROGRESS`
 //!       lines, then one JSON line of what it made; --review writes the page of textures to check by hand, --list adds a
 //!       hand-checked list to the one kept with the importer. Never opens an NSP, XCI or NCA.
 //!   nebula-import luma-target <luma folder> <Nebula version> [--no-dev-mode]
@@ -66,7 +67,7 @@ fn switch_textures(input: &Path, options: &[OsString]) -> Result<ExitCode> {
         let text = std::fs::read_to_string(list).map_err(|e| anyhow::anyhow!("{}: {e}", list.display()))?;
         wanted.extend(switch_match::parse_list(&text).map_err(|e| anyhow::anyhow!("{}: {e}", list.display()))?);
     }
-    println!("STEP 1/5 Reading the Wii textures");
+    println!("STEP 1/6 Reading the Wii textures");
     let mut reported = 0;
     let wii = switch_wii::wii_textures(&switch_wii::romfs_of(&found.data), &mut |done, total| {
         print_progress(&mut reported, done as u64, total as u64)
@@ -81,15 +82,18 @@ fn switch_textures(input: &Path, options: &[OsString]) -> Result<ExitCode> {
                 n if n.starts_with("Comparing") => 3,
                 _ => 4,
             };
-            println!("STEP {number}/5 {name}");
+            println!("STEP {number}/6 {name}");
             *at = (name.to_string(), 0);
         }
         print_progress(&mut at.1, done as u64, total as u64);
     };
     let judged = switch_match::Matcher::judge(&switch_match::PictureMatcher, &wii, &found, &progress)?;
     let given = switch_match::decide(&wii, &judged, &wanted);
-    println!("STEP 5/5 Writing the texture pack");
+    println!("STEP 5/6 Writing the texture pack");
     let made = switch_match::write_pack(output, &wii, &found, &given)?;
+    println!("STEP 6/6 Copying the HD cutscenes");
+    let mut reported = 0;
+    let movies = switch_match::copy_movies(&found.data, output, &mut |done, total| print_progress(&mut reported, done, total))?;
     let reviewed = match review {
         Some(review) => switch_match::write_review(review, &wii, &found, &judged, &given)?,
         None => 0,
@@ -98,7 +102,7 @@ fn switch_textures(input: &Path, options: &[OsString]) -> Result<ExitCode> {
     let indexed = wii.iter().filter(|t| t.palette.is_some()).count();
     let indexed_given = given.iter().filter(|g| wii[g.texture].palette.is_some()).count();
     println!(
-        "{{\"wii_textures\":{},\"indexed\":{indexed},\"indexed_given\":{indexed_given},\"pictures\":{},\"textures\":{},\"matched\":{},\"listed\":{listed},\"files\":{},\"to_review\":{reviewed}}}",
+        "{{\"wii_textures\":{},\"indexed\":{indexed},\"indexed_given\":{indexed_given},\"pictures\":{},\"textures\":{},\"matched\":{},\"listed\":{listed},\"files\":{},\"to_review\":{reviewed},\"movies\":{movies}}}",
         wii.len(),
         found.pictures.len(),
         made.textures,
