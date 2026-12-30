@@ -535,9 +535,18 @@ void set_placement_facts(const std::filesystem::path& file);
 // plan_signature adds the files' sizes and times, so a changed mod (or other facts) is cooked again.
 [[nodiscard]] std::string plan_text(const ModPlan& plan, const std::string& game_id);
 [[nodiscard]] std::string plan_signature(const ModPlan& plan, const std::string& game_id);
-// Whether `mods` (the settings' current choices) differ from what this session started with (a restart applies them):
-// after a room's mods, also whenever one of those wasn't the player's own.
+// Says whether a mod's running code watches its options (watch_options), so a changed option reaches it while the game
+// runs. Called with no lock of this file held. Null: no mod's code watches.
+void set_options_watched(bool (*watched)(std::string_view mod_id));
+// True when `mods` (the current choices) differ from what this run started with; a restart applies them. An option of a
+// .luma counts when a layer is chosen by it, or when the mod's code runs and does not watch its options. NebulaCoop: after a
+// room's mods, also whenever one of those wasn't the player's own.
 [[nodiscard]] bool mods_differ_from_session(std::span<const ModInfo> mods);
+// Whether going from `before` to `after` changes anything that takes a restart (which mods are on, their order, a choice
+// that waits for a start): what an Apply asks a restart for.
+[[nodiscard]] bool mods_restart_differs(std::span<const ModInfo> before, std::span<const ModInfo> after);
+// Whether two reads of one mod offer the same things to set: its version and its options with their choices.
+[[nodiscard]] bool same_mod_settings_shape(const ModInfo& a, const ModInfo& b);
 
 // The layers with `"code": true` the mods' content is cooked with, by mod id, as their code chose them
 // (mods/.cooked/code-layers: one line a mod, its id then each name, tab-separated). The scan and the plan use a code

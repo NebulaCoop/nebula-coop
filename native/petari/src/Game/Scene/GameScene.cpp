@@ -1,3 +1,4 @@
+#include "Game/System/LumaDisplay.hpp"
 #include "Game/System/LumaContentModel.hpp"
 #include "Game/System/LumaMii.hpp"
 #include "Game/Scene/GameScene.hpp"
@@ -108,6 +109,7 @@
 #include "Game/Player/NebulaPalette.hpp"
 #include "Game/System/NebulaCoopDemos.hpp"
 #include "Game/System/NebulaCoopWorld.hpp"
+#include "Game/System/NebulaRetroAchievements.hpp"
 #include "Game/Util/MessageUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
@@ -483,6 +485,7 @@ void GameScene::start() {
     AudWrap::getSceneMgr()->startScene();
     sBoardRequested = false;
     reportPresence();
+    NebulaRetroAchievements::sceneStart();
     NebulaAchievements::evaluate();
 
     if (!MR::hasRetryGalaxySequence()) {
@@ -861,6 +864,10 @@ void GameScene::draw3D() const {
     drawScene();
 }
 
+bool GameScene::drawsWorld() const {
+    return mDraw3D && !isPlayMovie();
+}
+
 void GameScene::drawView() const {
     drawMirror();
     drawScene();
@@ -869,7 +876,12 @@ void GameScene::drawView() const {
 void GameScene::drawScene() const {
     f32 sceneCamera[4][4];
     MotionSignal::sceneCamera(sceneCamera);
-    NebulaHost::gameStage(MR::getCurrentStageName());
+    if (luma::display::current() < 0) {
+        NebulaHost::gameStage(MR::getCurrentStageName());
+    }
+    // svc.display draws this again for a display's camera. That picture is the raster's: the ray-tracing record, the
+    // host's stage and its lights are the main screen's and stay as its own draw left them.
+    const bool display = luma::display::current() >= 0;
     Frame::sceneBegin(sceneCamera);
     Vec3f surface;
     Vec3f surfaceUp;
@@ -877,8 +889,10 @@ void GameScene::drawScene() const {
     if (WaterAreaFunction::findSurfaceBy(MR::getCamPos(), 200.0f, &surface, &surfaceUp, &inWater)) {
         Frame::sceneByWater(&surface.x, &surfaceUp.x, inWater);  // ray tracing's view from inside the water (its medium, Snell's window)
     }
-    GameLightSignal::frame();    // the ray-tracing record opens (the game's own lamps, the sun, the landing cue's input)
-    luma::draw::light::frame();  // the mods' lights (draw.light); one load while no mod has one
+    if (!display) {
+        GameLightSignal::frame();    // the ray-tracing record opens (the game's own lamps, the sun, the landing cue's input)
+        luma::draw::light::frame();  // the mods' lights (draw.light); one load while no mod has one
+    }
     CategoryList::execute(MR::DrawType_AstroDomeSkyClear);
     MR::loadViewMtx();
     MR::loadProjectionMtx();
@@ -924,7 +938,9 @@ void GameScene::drawScene() const {
     // How much of the flare's bright object the whole scene leaves seen, while its depth stands.
     MR::drawLensFlareSight();
     Frame::sceneEnd();
-    GameLightSignal::publish();  // the record is whole
+    if (!display) {
+        GameLightSignal::publish();  // the record is whole
+    }
     luma::draw::post::stage(LUMA_DRAW_POST_WORLD);  // the mods' post programs over the scene (one load with none)
     MR::clearZBuffer();
 }

@@ -94,6 +94,8 @@ public:
     // The operations change an image some draw may show (an update, one made again smaller or whole):
     // a list drawn with them is no repeat of the one before (render_core.cpp list_still_run). Null: none.
     [[nodiscard]] static bool updates_images(const Ops* ops) noexcept;
+    // The operations free an id: its image goes when the operations after these are applied (held_frees_). Null: none.
+    [[nodiscard]] static bool frees_images(const Ops* ops) noexcept;
 
     bool initialize(gpu::Device* device, DeviceGate& gate);
     void shutdown();
@@ -214,6 +216,8 @@ public:
     // The movie: `frame`'s planes as textures NEBULA_TEXTURE_MOVIE_Y, _U and _V until the next call; null: none.
     void set_movie_override(const MovieFrameMark& mark, const MovieFrame* frame);
     [[nodiscard]] bool movie_override_active() const noexcept { return movie_active_; }
+    // The shown movie's MovieFrame::chroma_siting; 0 with none. Its draw reads it in view_flags (movie.hlsl).
+    [[nodiscard]] std::uint8_t movie_chroma_siting() const noexcept { return movie_active_ ? movie_siting_ : 0u; }
 
 private:
     using ChunkRef = std::shared_ptr<TextureBackend::UploadChunk>;
@@ -422,6 +426,7 @@ private:
     unsigned movie_ring_at_ = 0u;
     bool movie_active_ = false;
     std::int32_t movie_frame_ = -1;
+    std::uint8_t movie_siting_ = 0;
     const void* movie_staging_seen_ = nullptr;
     std::array<std::uint32_t, 3> movie_ids_{};
     std::array<TextureHandle, 3> movie_handles_{};

@@ -11,6 +11,7 @@
 #include "galaxy/dolphin_pack.h"
 #include "galaxy/texture_categories.h"
 #include "galaxy/mod_consent.h"
+#include "../../crates/nebula-import/include/nebula_switch.h"
 #include "galaxy/mod_import.h"
 #include "galaxy/luma.h"
 #include "galaxy/test_files.h"
@@ -132,6 +133,73 @@ bool xml() {
     return ok;
 }
 
+// The Switch version's folder, with a converter in the place of the importer's (its own tests: switch_assets.rs).
+std::string g_switch_picture = "HD";
+std::uint64_t g_switch_needs = 1u;
+
+std::int32_t find_switch(const char* path) {
+    return fs::exists(galaxy::text_path(path) / "data" / "texture_replace" / "MarioGalaxy.hix") ? 1 : 0;
+}
+
+std::int32_t convert_switch(const char*, const char* folder, std::int32_t with_movies, std::uint64_t room,
+                            std::int32_t (*progress)(void*, std::uint64_t, std::uint64_t), void* context, NebulaSwitchReport* report,
+                            char* why, std::uint32_t why_size) {
+    const auto refuse = [&](const char* words) {
+        std::snprintf(why, why_size, "%s", words);
+        return 0;
+    };
+    if (g_switch_needs > room) return refuse("NO ROOM");
+    write(galaxy::text_path(folder) / "textures" / "tex1_8x8_0123456789abcdef_1.png", g_switch_picture);
+    if (progress(context, 1u, 2u) == 0) return refuse("CANCELLED");
+    if (with_movies != 0) write(galaxy::text_path(folder) / "movies" / "PrologueA.webm", "video");
+    report->movies = 1u;
+    report->movies_written = with_movies != 0 ? 1u : 0u;
+    report->pictures = 3u;
+    report->matched = 1u;
+    report->files = 1u + report->movies_written;
+    return report->size == sizeof(NebulaSwitchReport) ? 1 : refuse("the report is another release's");
+}
+
+bool switch_folder(const fs::path& root) {
+    using galaxy::mods::import_mod;
+    bool ok = true;
+    const fs::path mods = root / "mods";
+    const fs::path romfs = root / "romfs";
+    write(romfs / "data" / "texture_replace" / "MarioGalaxy.hix", "HIDX");
+#if defined(_WIN32)
+    constexpr std::uint32_t kMovies = 1u;
+#else
+    constexpr std::uint32_t kMovies = 0u;
+#endif
+    galaxy::mods::g_switch_converter = [] { return galaxy::mods::SwitchConverter{&find_switch, &convert_switch}; };
+    std::atomic<bool> stop{true};
+    ok &= expect(import_mod(romfs, mods, {}, &stop).message == "CANCELLED", "a stopped Switch import");
+    g_switch_needs = ~std::uint64_t{0};
+    ok &= expect(import_mod(romfs, mods).message == "THERE IS NOT ENOUGH FREE SPACE FOR THIS MOD", "a Switch import with no room");
+    g_switch_needs = 1u;
+    const fs::path placed = mods / galaxy::mods::kSwitchModId;
+    ok &= expect(!fs::exists(placed), "neither places anything");
+    const galaxy::mods::ImportResult first = import_mod(romfs, mods);
+    ok &= expect(first.ok && first.id == galaxy::mods::kSwitchModId && first.title == "Switch HD" && first.switch_pictures == 3u &&
+                     first.switch_matched == 1u && first.switch_movies == 1u && first.switch_movies_in == kMovies &&
+                     first.dolphin_textures == 1u,
+                 "the Switch version's folder becomes one mod");
+    ok &= expect(!fs::exists(placed / "data"), "only what the converter wrote");
+    ok &= expect(fs::exists(placed / "movies" / "PrologueA.webm") == (kMovies == 1u), "its cutscenes where they play");
+    ok &= expect(fs::exists(placed / ".dolphin" / "textures" / "tex1_8x8_0123456789abcdef_1.png"), "its pictures under the game's names");
+    const galaxy::mods::ImportResult again = import_mod(romfs, mods);
+    ok &= expect(again.ok && again.already, "the same folder again: nothing added");
+    g_switch_picture = "new";
+    const galaxy::mods::ImportResult update = import_mod(romfs, mods);
+    ok &= expect(update.ok && update.replaced && update.id == galaxy::mods::kSwitchModId, "a newer conversion replaces it");
+    galaxy::mods::g_switch_converter = [] { return galaxy::mods::SwitchConverter{}; };
+    const galaxy::mods::ImportResult plain = import_mod(romfs, mods);
+    ok &= expect(plain.id != galaxy::mods::kSwitchModId && plain.switch_pictures == 0u, "without the importer's library: a folder as any other");
+    galaxy::mods::g_switch_converter = nullptr;
+    for (const std::string& id : {std::string(galaxy::mods::kSwitchModId), plain.id}) (void)galaxy::mods::remove_mod(mods, id, nullptr);
+    return ok;
+}
+
 // Importing: zip and 7z made with libarchive's writer, a top folder lifted, a path that would leave refused, an
 // update in place, a file that is no archive.
 bool importing() {
@@ -227,6 +295,7 @@ bool importing() {
     const galaxy::mods::ImportResult more = galaxy::mods::import_mod(root / "Pack copy", root / "mods");
     ok &= expect(more.ok && !more.already && more.id == "Pack copy", "a pack with one more file: its own mod");
     ok &= expect(galaxy::mods::remove_mod(root / "mods", "Pack copy", nullptr), "the second pack removed");
+    ok &= switch_folder(root);
     const galaxy::mods::ImportResult fake = galaxy::mods::import_mod(root / "fake.zip", root / "mods");
     ok &= expect(!fake.ok && !fake.message.empty(), "a file that is no archive is refused with a reason");
     // A .luma is a package by its name (MODQA-005): one holding no luma.json, or one that is no zip, is refused and nothing
@@ -264,6 +333,160 @@ bool importing() {
     }
     ok &= expect(galaxy::mods::remove_mod(root / "mods", "Pack", &message) && !fs::exists(root / "mods" / "Pack"),
                  "a mod removed");
+    fs::remove_all(root, ec);
+    return ok;
+}
+
+// A RAR (its fourth format) with its files stored, for the readers' sake: libarchive writes none.
+std::string rar_of(const std::vector<std::pair<std::string, std::string>>& entries) {
+    const auto crc32 = [](std::string_view bytes) {
+        std::uint32_t crc = 0xFFFFFFFFu;
+        for (const char c : bytes) {
+            crc ^= static_cast<unsigned char>(c);
+            for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1u) ^ ((crc & 1u) != 0u ? 0xEDB88320u : 0u);
+        }
+        return ~crc;
+    };
+    const auto number = [](std::uint32_t value, int bytes) {
+        std::string out;
+        for (int i = 0; i < bytes; ++i) out += static_cast<char>((value >> (8 * i)) & 0xFFu);
+        return out;
+    };
+    const auto block = [&](char type, std::uint32_t flags, const std::string& rest) {
+        const std::string head = std::string(1u, type) + number(flags, 2) + number(static_cast<std::uint32_t>(7u + rest.size()), 2) + rest;
+        return number(crc32(head) & 0xFFFFu, 2) + head;
+    };
+    std::string out = std::string("Rar!\x1A\x07\x00", 7u) + block('\x73', 0u, std::string(6u, '\0'));
+    for (const auto& [name, data] : entries) {
+        const std::uint32_t size = static_cast<std::uint32_t>(data.size());
+        out += block('\x74', 0x8000u,
+                     number(size, 4) + number(size, 4) + '\x02' + number(crc32(data), 4) + number(0x5A210000u, 4) + '\x14' + '\x30' +
+                         number(static_cast<std::uint32_t>(name.size()), 2) + number(0x20u, 4) + name) +
+               data;
+    }
+    return out + block('\x7B', 0x4000u, {});
+}
+
+// The archives mods are shared in: a .luma or an unpacked mod, with the notes, pictures and folders sites and people put
+// around it. One mod is imported as if it had been given alone; two, or files that are neither its own nor notes, are refused.
+bool archive_shapes() {
+    bool ok = true;
+    using Entries = std::vector<std::pair<std::string, std::string>>;
+    const fs::path root = galaxy::test_temp_path("nebula_mods_archive_shapes");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    const auto make = [&](const fs::path& file, int format, const Entries& entries) {
+        if (file.extension() == ".rar") {
+            write(file, rar_of(entries));
+            return;
+        }
+        archive* w = archive_write_new();
+        archive_write_set_format(w, format);
+        archive_write_open_filename(w, file.string().c_str());
+        for (const auto& [name, data] : entries) {
+            archive_entry* e = archive_entry_new();
+            archive_entry_set_pathname(e, name.c_str());
+            archive_entry_set_size(e, static_cast<la_int64_t>(data.size()));
+            archive_entry_set_filetype(e, AE_IFREG);
+            archive_entry_set_perm(e, 0644);
+            archive_write_header(w, e);
+            archive_write_data(w, data.data(), data.size());
+            archive_entry_free(e);
+        }
+        archive_write_close(w);
+        archive_write_free(w);
+    };
+    const std::string manifest = R"({"format":"1.0","id":"free-cam","name":"Free Cam","version":"1.0.0","game":{"id":"RMG"},"layers":[{"name":"layer"}]})";
+    const std::string data = R"({"lines":{"Talk_A":"Hi"}})";
+    const std::string data_at = "layers/layer/merge/MessageData/messages.json";
+    make(root / "made.zip", ARCHIVE_FORMAT_ZIP, {{"luma.json", manifest}, {data_at, data}});
+    std::ifstream made(root / "made.zip", std::ios::binary);
+    const std::string luma{std::istreambuf_iterator<char>(made), std::istreambuf_iterator<char>()};
+    made.close();
+
+    struct Case {
+        const char* what;
+        Entries entries;
+        const char* refused = nullptr;  // the message's beginning; null: Free Cam is imported
+    };
+    const std::vector<Case> cases = {
+        {"a .luma at the root", {{"nebula-free-cam.luma", luma}}},
+        {"a .luma in a folder", {{"NebulaFreeCam/nebula-free-cam.luma", luma}}},
+        {"a .luma two folders deep", {{"Download/NebulaFreeCam/nebula-free-cam.LUMA", luma}}},
+        {"a .luma with notes and pictures beside it",
+         {{"README.txt", "hi"}, {"LICENSE", "MIT"}, {"CHANGELOG.md", "# 1.0.0"}, {"preview.png", "png"}, {"shot.jpg", "jpg"}, {"nebula-free-cam.luma", luma}}},
+        {"a .luma in a folder with its notes there", {{"NebulaFreeCam/README.txt", "hi"}, {"NebulaFreeCam/LICENSE", "MIT"}, {"NebulaFreeCam/a.luma", luma}}},
+        {"a .luma in a folder, its notes outside, its pictures in a folder of their own",
+         {{"README.txt", "hi"}, {"Screenshots/1.png", "png"}, {"Mod/a.luma", luma}, {"__MACOSX/._a.luma", "x"}, {".DS_Store", "x"}}},
+        {"an unpacked mod at the root", {{"luma.json", manifest}, {data_at, data}}},
+        {"an unpacked mod in a folder", {{"FreeCam/luma.json", manifest}, {"FreeCam/" + data_at, data}}},
+        {"an unpacked mod in a folder, notes and pictures outside",
+         {{"README.txt", "hi"}, {"LICENSE", "MIT"}, {"Images/a.jpg", "jpg"}, {"FreeCam/luma.json", manifest}, {"FreeCam/" + data_at, data}}},
+        {"a program beside a .luma", {{"a.luma", luma}, {"setup.exe", "MZ"}}, "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: setup.exe"},
+        {"a script beside a .luma", {{"Mod/a.luma", luma}, {"Mod/install.bat", "echo"}}, "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: install.bat"},
+        {"a script in a folder of its own", {{"a.luma", luma}, {"tools/x.ps1", "x"}}, "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: x.ps1"},
+        {"a library beside a .luma", {{"a.luma", luma}, {"version.dll", "MZ"}}, "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: version.dll"},
+        {"a file of no known kind beside a .luma", {{"a.luma", luma}, {"data.bin", "x"}}, "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: data.bin"},
+        {"a program named as a picture", {{"a.luma", luma}, {"preview.png.exe", "MZ"}}, "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: preview.png.exe"},
+        {"a program beside an unpacked mod", {{"FreeCam/luma.json", manifest}, {"FreeCam/" + data_at, data}, {"run.cmd", "x"}},
+         "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: run.cmd"},
+        {"a program in an unpacked mod", {{"luma.json", manifest}, {data_at, data}, {"setup.exe", "MZ"}},
+         "THIS ARCHIVE HOLDS FILES THAT DO NOT BELONG TO A MOD: setup.exe"},
+        {"two .luma files", {{"a.luma", luma}, {"b.luma", luma}}, "THIS ARCHIVE HOLDS MORE THAN ONE MOD: "},
+        {"two .luma files in folders", {{"A/a.luma", luma}, {"B/b.luma", luma}}, "THIS ARCHIVE HOLDS MORE THAN ONE MOD: "},
+        {"a .luma and an unpacked mod", {{"a.luma", luma}, {"B/luma.json", manifest}, {"B/" + data_at, data}}, "THIS ARCHIVE HOLDS MORE THAN ONE MOD: "},
+        {"two unpacked mods", {{"A/luma.json", manifest}, {"B/luma.json", manifest}}, "THIS ARCHIVE HOLDS MORE THAN ONE MOD: "},
+        {"a modpack", {{"pack.lumas", luma}}, "THIS ARCHIVE HOLDS A MODPACK"},
+        {"a program alone", {{"setup.exe", "MZ"}}, "THIS ARCHIVE HOLDS NO MOD"},
+        {"a program and its readme", {{"readme.txt", "run me"}, {"Mod/setup.exe", "MZ"}, {"Mod/x.dll", "MZ"}}, "THIS ARCHIVE HOLDS NO MOD"},
+        {"notes alone", {{"readme.txt", "hi"}, {"LICENSE", "MIT"}}, "THIS ARCHIVE HOLDS NO MOD"},
+        {"a .luma and a path that leaves", {{"a.luma", luma}, {"../evil.txt", "evil"}}, "NOT IMPORTED: "},
+    };
+    const std::pair<const char*, int> kinds[] = {{".zip", ARCHIVE_FORMAT_ZIP}, {".7z", ARCHIVE_FORMAT_7ZIP}, {".rar", 0}};
+    for (const auto& [extension, format] : kinds) {
+        for (const Case& one : cases) {
+            const std::string what = std::string(one.what) + " (" + extension + "): ";
+            fs::remove_all(root / "mods", ec);
+            galaxy::mods::set_mods_folder(root / "mods", root / "mods.ini", "RMGE01");
+            const fs::path file = root / (std::string("cool_mod_1a2b3") + extension);
+            make(file, format, one.entries);
+            const galaxy::mods::ImportResult result = galaxy::mods::import_mod(file, root / "mods");
+            std::vector<std::string> left;
+            for (const auto& entry : fs::directory_iterator(root / "mods", ec)) left.push_back(entry.path().filename().string());
+            if (one.refused != nullptr) {
+                ok &= expect(!result.ok && result.refused && result.id.empty() && result.message.starts_with(one.refused), (what + "refused, saying why: " + result.message).c_str());
+                ok &= expect(left.empty(), (what + "nothing is left in the mods folder").c_str());
+                continue;
+            }
+            ok &= expect(result.ok && result.id == "free-cam" && result.title == "Free Cam", (what + "imported as the mod it is: " + result.message).c_str());
+            ok &= expect(left == std::vector<std::string>{"free-cam"} && fs::exists(root / "mods" / "free-cam" / "luma.json") &&
+                             fs::exists(root / "mods" / "free-cam" / fs::path(data_at)),
+                         (what + "its files in place, and nothing else").c_str());
+            for (const char* beside : {"README.txt", "LICENSE", "preview.png", "Images", "Screenshots", "FreeCam"}) {
+                ok &= expect(!fs::exists(root / "mods" / "free-cam" / beside), (what + "what lay beside it stays out: " + beside).c_str());
+            }
+        }
+    }
+    // The .luma's own check still decides, and it is asked about the .luma and not the archive.
+    std::string checked;
+    const galaxy::mods::ImportCheck says = [&](const fs::path& file, const std::string&, galaxy::mods::ImportResult& r) {
+        checked = file.filename().string();
+        r.checked = true;
+        r.refused = true;
+        return false;
+    };
+    fs::remove_all(root / "mods", ec);
+    make(root / "checked.zip", ARCHIVE_FORMAT_ZIP, {{"README.txt", "hi"}, {"Mod/inner.luma", luma}});
+    const galaxy::mods::ImportResult refused = galaxy::mods::import_mod(root / "checked.zip", root / "mods", {}, nullptr, says);
+    ok &= expect(!refused.ok && refused.refused && checked == "inner.luma" && fs::is_empty(root / "mods", ec), "a .luma in an archive is checked as any .luma");
+    // A loose mod keeps its files; a program among them is left out and named.
+    make(root / "Loose.zip", ARCHIVE_FORMAT_ZIP,
+         {{"Loose/riivolution/cool.xml", "<wiidisc version=\"1\"><id game=\"RMG\"/></wiidisc>"}, {"Loose/Cool/a.arc", "A"}, {"Loose/patcher.exe", "MZ"}, {"LICENSE", "MIT"}});
+    const galaxy::mods::ImportResult loose = galaxy::mods::import_mod(root / "Loose.zip", root / "mods");
+    ok &= expect(loose.ok && loose.kinds == "RIIVOLUTION" && loose.programs == 1u && loose.program_names == std::vector<std::string>{"patcher.exe"} &&
+                     fs::exists(root / "mods" / "Loose" / "Cool" / "a.arc") && !fs::exists(root / "mods" / "Loose" / "patcher.exe"),
+                 "a loose mod's program is left out");
     fs::remove_all(root, ec);
     return ok;
 }
@@ -386,6 +609,10 @@ bool patches_by_key_in_the_plan() {
     write(root / "mods" / "low" / "layers" / "one" / "patches" / "ObjectData" / "Notes.txt", "not a patch");
     write(root / "mods" / "low" / "layers" / "two" / "patches" / "ObjectData" / "Things.bcsv.json", R"({"patch":1,"key":["name"]})");
     write(root / "mods" / "low" / "layers" / "two" / "patches" / "Effect" / "Particles.json", R"({"patch":1,"key":["name"]})");
+    // A video named for a game movie is played from the mod's folder; another file there is the game's to read.
+    write(root / "mods" / "low" / "layers" / "two" / "files" / "MovieData" / "PrologueA.nmov", "video");
+    write(root / "mods" / "low" / "layers" / "two" / "files" / "MovieData" / "PrologueB.webm", "video");
+    write(root / "mods" / "low" / "layers" / "two" / "files" / "MovieData" / "EndingA.thp", "movie");
 #if !defined(_WIN32)
     // A name with a tab would be other fields of the cooker's line (Windows has no such names).
     write(root / "mods" / "low" / "layers" / "two" / "patches" / "ObjectData" / "Tab\tName.bcsv.json", R"({"patch":1,"key":["name"]})");
@@ -410,6 +637,9 @@ bool patches_by_key_in_the_plan() {
                             "StageData/AstroGalaxy/jmp/Placement/Common/ObjInfo"},
                  "the patches, bottom of the list first, then layer and file order");
     ok &= expect(plan.used == std::vector<std::string>{"low", "top"}, "the mod order, bottom of the list first");
+    ok &= expect(plan.files.size() == 1u && plan.files[0].disc == "/MovieData/EndingA.thp",
+                 "a package's videos stay out of the cook, which would hold them twice");
+    ok &= expect(galaxy::mods::movie_folders(mods).size() == 1u, "and are played from its folder");
     ok &= expect(std::any_of(plan.notes.begin(), plan.notes.end(),
                              [](const std::string& n) { return n.find("layers/one/patches/ObjectData/Notes.txt") != std::string::npos; }),
                  "a file that is not a patch is named");
@@ -1064,6 +1294,22 @@ bool import_is_what_was_checked() {
     const fs::path pack = galaxy::mods::packs_folder(mods) / "a-pack";
     ok &= expect(!r.ok && r.message == "CANNOT WRITE: big.bin. IS THE DISK FULL?" && !fs::exists(pack), "and in a pack's member");
     galaxy::mods::detail::g_import_file_closed = nullptr;
+    // A drive that cannot say one file's size (file_size() then gives the largest number there is), and what is never copied: neither
+    // is counted against the room.
+    write(root / "Folder" / "a" / "Thumbs.db", "x");
+    write(root / "Folder" / "__MACOSX" / "a" / "big.bin", "x");
+    fs::create_symlink(root / "Folder" / "a" / "big.bin", root / "Folder" / "a" / "link.bin", ec);  // where the system lets a program make one
+    galaxy::mods::detail::g_import_file_size = [](const fs::path& file, std::error_code& error) -> std::uintmax_t {
+        if (file.filename() == "big.bin" && file.parent_path().parent_path().filename() == "Folder") {
+            error = std::make_error_code(std::errc::io_error);
+            return static_cast<std::uintmax_t>(-1);
+        }
+        return static_cast<std::uintmax_t>(1) << 60;
+    };
+    r = galaxy::mods::import_mod(root / "Folder", mods);
+    ok &= expect(r.ok && r.files == 1u, ("a size that cannot be read is no full disk: " + r.message).c_str());
+    galaxy::mods::detail::g_import_file_size = nullptr;
+    ok &= expect(galaxy::mods::remove_mod(mods, r.id, nullptr) && !fs::exists(mods / r.id), "the folder's mod removed");
     r = galaxy::mods::import_pack(root / "Pack.lumas", mods, passes);
     ok &= expect(r.ok && fs::file_size(pack / "members" / "whole" / "layers" / "layer" / "files" / "big.bin", ec) == 70000u, "whole, the pack is placed");
     fs::remove_all(pack, ec);
@@ -2239,6 +2485,82 @@ bool live_mods_need_no_restart() {
     return ok;
 }
 
+std::set<std::string, std::less<>> s_watchers;  // the mods live_options_need_no_restart says watch their options
+
+// An option a running mod watches applies at once, so it asks for no restart, unless a layer is chosen by it. One the
+// mod's code may have read only at its start does, and so does the choice of a mod's saves.
+bool live_options_need_no_restart() {
+    bool ok = true;
+    const fs::path root = galaxy::test_temp_path("nebula_mods_live_options");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    const auto option = [](const char* key) {
+        return std::string(R"({"key":")") + key + R"(","name":"n","kind":"toggle","default":"off"})";
+    };
+    const std::string platform(galaxy::luma::plugin_target());
+    write(root / "mods" / "cam" / "luma.json",
+          R"({"format":"1.0","id":"cam","name":"Cam","version":"1.0.0","game":{"id":"RMG"},)"
+          R"("pre_standard":{"save":{"mode":"own","player_can_change":true}},"options":[)" + option("blur") + "," + option("layered") + "," + option("nested") + "," + option("without") +
+              R"(,{"key":"speed","name":"n","kind":"number","min":1,"max":9,"default":1},{"key":"say","name":"n","kind":"text"}],)"
+              R"("layers":[{"name":"layer","when":{"option":{"layered":true}}}],"code":{"platforms":[")" + platform + R"("]}})");
+    write(root / "mods" / "cam" / fs::path(galaxy::luma::code_entry(platform)), "code");
+    write(root / "mods" / "cam" / "layer" / "files" / "a.txt", "a");
+    write(root / "mods.ini", "[cam]\nenabled=1\norder=1\n");
+    galaxy::mods::set_mods_folder(root / "mods", root / "mods.ini", "RMGE01");
+    std::vector<galaxy::mods::ModInfo> mods = galaxy::mods::scan_mods();
+    if (!expect(mods.size() == 1u && mods[0].luma && mods[0].luma->layers.size() == 1u && mods[0].options.size() == 7u, "the mod, its layer, its six options and its saves")) return false;
+    mods[0].code_allowed = true;
+    // The parts of a `when` only older mods have, as the manifest's reader leaves them.
+    auto manifest = std::make_shared<galaxy::luma::Manifest>(*mods[0].luma);
+    galaxy::luma::When any;
+    galaxy::luma::When deep;
+    deep.options["nested"] = {"on"};
+    any.any_of.push_back(deep);
+    galaxy::luma::When none_of;
+    none_of.options["without"] = {"on"};
+    manifest->layers[0].when.any_of.push_back(any);
+    manifest->layers[0].when.not_any.push_back(none_of);
+    mods[0].luma = manifest;
+    const galaxy::assets::AssetStore none;
+    (void)galaxy::mods::plan_mod_changes(none, "RMGE01", "UsEnglish", mods);
+
+    const auto asks = [&mods](const char* key, bool typed = false) {
+        std::vector<galaxy::mods::ModInfo> now = mods;
+        for (galaxy::mods::ModOption& one : now[0].options) {
+            if (one.key != key) continue;
+            if (typed) one.text = "7";
+            else one.selected = one.selected == 1u ? 2u : 1u;
+            return galaxy::mods::mods_differ_from_session(now);
+        }
+        return expect(false, key);
+    };
+    galaxy::mods::set_options_watched([](std::string_view id) { return s_watchers.contains(id); });
+    s_watchers = {"cam"};
+    ok &= expect(!galaxy::mods::mods_differ_from_session(mods), "nothing changed: no restart");
+    ok &= expect(!asks("blur") && !asks("speed", true) && !asks("say", true), "a watched option no layer names needs no restart");
+    ok &= expect(asks("layered"), "an option a layer's `when` names needs one");
+    ok &= expect(asks("nested"), "and one named inside any_of");
+    ok &= expect(asks("without"), "and one named inside not");
+    ok &= expect(asks("nebula-saves"), "the choice of the mod's saves needs one, watched or not");
+    const std::shared_ptr<const galaxy::luma::Manifest> as_it_was = mods[0].luma;
+    auto choosing = std::make_shared<galaxy::luma::Manifest>(*mods[0].luma);
+    choosing->layers[0].when.code = true;
+    mods[0].luma = choosing;
+    ok &= expect(asks("blur"), "a mod whose code chooses its layers at the start needs one for every option");
+    mods[0].luma = as_it_was;
+    s_watchers.clear();
+    ok &= expect(asks("blur") && asks("speed", true) && asks("say", true), "without watch_options an option needs one");
+    galaxy::mods::set_options_watched(nullptr);
+    ok &= expect(asks("blur"), "and so it does when nothing says who watches");
+    mods[0].code_allowed = false;
+    ok &= expect(galaxy::mods::mods_differ_from_session({}), "the mod turned off needs one");
+    (void)galaxy::mods::plan_mod_changes(none, "RMGE01", "UsEnglish", mods);
+    ok &= expect(!asks("blur"), "an option of a mod whose code may not run, and no layer names, changes nothing");
+    (void)galaxy::mods::plan_mod_changes(none, "RMGE01", "UsEnglish", {});
+    fs::remove_all(root, ec);
+    return ok;
+}
+
 // M-105: the mods only a conversion makes playable where unconverted mods do not play: Riivolution, files, loose files
 // without a .luma; a .luma, textures and movies are not.
 bool unconverted_mods_known() {
@@ -3322,9 +3644,9 @@ int main(int argc, char** argv) {
     const bool no_thread = texture_index_with_no_thread();
     test_texture_categories();
     // Every test runs, whichever fail.
-    const bool results[] = {pack_file_names(), pack_layouts(), texture_names(), xml(), importing(), no_program_is_started(argv[0]), code_patch_notes(), setting_overlaps(), patches_by_key_in_the_plan(), layer_only_mods(), layer_assets(), libraries_load_when_needed(), libraries_act_with_their_users_permissions(""), libraries_act_with_their_users_permissions("some-pack+"), a_mod_in_a_pack_is_the_mod(), files_of_one_name_are_apart(), builtin_mods(), galaxy_saves(),
+    const bool results[] = {pack_file_names(), pack_layouts(), texture_names(), xml(), importing(), archive_shapes(), no_program_is_started(argv[0]), code_patch_notes(), setting_overlaps(), patches_by_key_in_the_plan(), layer_only_mods(), layer_assets(), libraries_load_when_needed(), libraries_act_with_their_users_permissions(""), libraries_act_with_their_users_permissions("some-pack+"), a_mod_in_a_pack_is_the_mod(), files_of_one_name_are_apart(), builtin_mods(), galaxy_saves(),
                             luma_rules(), luma_import(), folders_moved_by_hand(), import_is_what_was_checked(), text_options(), crash_record_text(),
-                            crash_record_files(), module_choice(), module_names(), hostile_archives(argv[1]), reload_rules_hold(), settle_mods_in_one_walk(), unconverted_mods_known(), live_mods_need_no_restart(), load_sentences(),
+                            crash_record_files(), module_choice(), module_names(), hostile_archives(argv[1]), reload_rules_hold(), settle_mods_in_one_walk(), unconverted_mods_known(), live_mods_need_no_restart(), live_options_need_no_restart(), load_sentences(),
                             stack_fingerprints(), dev_mode_mandatory(), pack_import(), mod_profiles_test(),
                             profile_with_a_shipped_library(), held_files_keep_the_choices(),
                             given_choices_stand_in(), proposed_stack()};

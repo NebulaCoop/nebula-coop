@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 keepvaibin
 // SPDX-License-Identifier: GPL-3.0-only
 // The shared Vulkan device, its submissions and deferred destruction (vk_context.h).
+#include "galaxy/thread_wait.h"
 #include "galaxy/render/vk/vk_context.h"
 #include "../core/restore_threads.h"
 #include "galaxy/path_text.h"
@@ -680,6 +681,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
         failure_ = message;
         if (window_surface != VK_NULL_HANDLE) {
             if (device_ != VK_NULL_HANDLE) {
+                const galaxy::NamedWait waiting("vkDeviceWaitIdle");
                 vkDeviceWaitIdle(device_);
             }
             vkDestroySurfaceKHR(instance_, window_surface, nullptr);
@@ -899,6 +901,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     pipeline_statistics_ = available.pipelineStatisticsQuery == VK_TRUE;
     // A secondary command buffer run while the frame's statistics query is open (RendererVk's held scene pass).
     enabled.inheritedQueries = available.inheritedQueries;
+    enabled.robustBufferAccess = quirks_.robust_buffers ? available.robustBufferAccess : VK_FALSE;
     inherited_queries_ = available.inheritedQueries == VK_TRUE;
 
     const float priority = 1.0f;
@@ -1322,9 +1325,9 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     }
     // Graphics pipeline libraries (core/pipelines_vk.cpp): the four parts of a pipeline made once and linked quickly at a draw's
     // first use. Taken only where the driver says linking is fast (graphicsPipelineLibraryFastLinking): else a library is a
-    // detour, and the monolithic pipeline stays.
+    // detour, and the monolithic pipeline stays. A driver known to crash with them is not asked (no_pipeline_libraries).
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT pipeline_library{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
-    if (has_device_extension(physical_, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+    if (!quirks_.no_pipeline_libraries && has_device_extension(physical_, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
         has_device_extension(physical_, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         features.pNext = &pipeline_library;
@@ -1365,6 +1368,24 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
             device_extensions.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
         }
         sync2.pNext = nullptr;
+    }
+    // Image reads past a level or its edge give 0 (device_quirks_vk.h robust_images): core in the 1.3 features chain, else
+    // VK_EXT_image_robustness.
+    VkPhysicalDeviceImageRobustnessFeaturesEXT image_robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES_EXT};
+    if (quirks_.robust_images && sync2_core) {
+        VkPhysicalDeviceVulkan13Features have13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        features.pNext = &have13;
+        vkGetPhysicalDeviceFeatures2(physical_, &features);
+        features13.robustImageAccess = have13.robustImageAccess;
+    } else if (quirks_.robust_images && has_device_extension(physical_, VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        features.pNext = &image_robustness;
+        vkGetPhysicalDeviceFeatures2(physical_, &features);
+        image_robustness.pNext = nullptr;
+        if (image_robustness.robustImageAccess == VK_TRUE) {
+            device_extensions.push_back(VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME);
+        }
     }
     // FSR 3 (temporal_upscaler_vk.cpp): half floats, 16-bit storage and its compute shaders' subgroup sizes, and a depth
     // aspect read while the stencil aspect stays an attachment (its barriers name the depth alone).
@@ -1516,6 +1537,10 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
     if (rt_enable && rt_caps_.micromaps) {
         micromaps_on.pNext = const_cast<void*>(device_info.pNext);
         device_info.pNext = &micromaps_on;
+    }
+    if (image_robustness.robustImageAccess == VK_TRUE) {
+        image_robustness.pNext = const_cast<void*>(device_info.pNext);
+        device_info.pNext = &image_robustness;
     }
     if (sync2_extension) {
         sync2.pNext = const_cast<void*>(device_info.pNext);
@@ -1846,7 +1871,7 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
                  rt_caps_.bindless ? 1 : 0, rt_caps_.empty_slots ? 1 : 0, rt_caps_.micromaps ? 1 : 0, rt_caps_.triangle_ids ? 1 : 0,
                  rt_caps_.shaders ? 1 : 0);
     // The memory BufferPlace chooses from: each heap's size (L: device-local), each type's heap and flags (L device
-    // local, V host visible, C coherent, $ cached).
+    // local, V host visible, C coherent, $ cached, Z lazily allocated, P protected).
     {
         VkPhysicalDeviceMemoryProperties memory{};
         vkGetPhysicalDeviceMemoryProperties(physical_, &memory);
@@ -1874,7 +1899,9 @@ bool Context::initialize(const std::string& chosen_gpu, bool validation,
                     ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u ? "L" : "") +
                     ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0u ? "V" : "") +
                     ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u ? "C" : "") +
-                    ((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u ? "$" : "");
+                    ((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u ? "$" : "") +
+                    ((flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0u ? "Z" : "") +
+                    ((flags & VK_MEMORY_PROPERTY_PROTECTED_BIT) != 0u ? "P" : "");
         }
         std::fprintf(stderr, "[vulkan] memory:%s; video memory the CPU maps: %s\n", text.c_str(),
                      device_mapped_memory_ ? "yes" : "no");
@@ -1890,6 +1917,7 @@ void Context::shutdown(bool lost) noexcept {
     rt_caps_ = RtCaps{};
     set_rt_caps(rt_caps_);
     if (device_ != VK_NULL_HANDLE) {
+        const galaxy::NamedWait waiting("vkDeviceWaitIdle");
         vkDeviceWaitIdle(device_);
         release_shared_pipeline_cache();
     }
@@ -2119,9 +2147,11 @@ std::uint64_t Context::submit(std::span<const VkCommandBuffer> commands, VkSemap
         // The device is alive all the same: what was submitted before ends here, as a lost device's has. Left running, the
         // recovery freed the tracer's objects under it (rt_stop, before any drain): a submission still waiting for the async
         // compute's semaphore then waited for ever, and vkDeviceWaitIdle with it (RTX 4070, Linux; DUO1/F-027).
+        const galaxy::NamedWait waiting("vkDeviceWaitIdle");
         (void)vkDeviceWaitIdle(device_);
     } else {
         const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Submit);
+        const galaxy::NamedWait waiting("vkQueueSubmit");
         result = vkQueueSubmit(queue_, 1, &submit, fence);
     }
     note_driver_cpu(DriverCall::Submit, thread_cpu_ns() - cpu_start);
@@ -2154,6 +2184,7 @@ std::uint64_t Context::submit_transfer(VkCommandBuffer commands) {
     submit.signalSemaphoreCount = 1u;
     submit.pSignalSemaphores = &transfer_timeline_;
     const std::int64_t cpu_start = thread_cpu_ns();
+    const galaxy::NamedWait waiting("vkQueueSubmit (transfer)");
     const VkResult result = vkQueueSubmit(transfer_queue_, 1, &submit, VK_NULL_HANDLE);
     note_driver_cpu(DriverCall::Submit, thread_cpu_ns() - cpu_start);
     check(result, "vkQueueSubmit (transfer)");
@@ -2185,6 +2216,7 @@ bool Context::wait_transfer(std::uint64_t value, std::uint64_t timeout_ns) {
     info.pSemaphores = &transfer_timeline_;
     info.pValues = &value;
     const std::int64_t cpu_start = thread_cpu_ns();
+    const galaxy::NamedWait waiting("vkWaitSemaphores");
     const VkResult result = timeline_wait_(device_, &info, timeout_ns);
     note_driver_cpu(DriverCall::Wait, thread_cpu_ns() - cpu_start);
     if (result == VK_ERROR_DEVICE_LOST) {
@@ -2243,6 +2275,7 @@ bool Context::wait(std::uint64_t value, std::uint64_t timeout_ns) {
         info.pSemaphores = &timeline_;
         info.pValues = &value;
         const std::int64_t cpu_start = thread_cpu_ns();
+        const galaxy::NamedWait waiting("vkWaitSemaphores");
         const VkResult result = timeline_wait_(device_, &info, timeout_ns);
         note_driver_cpu(DriverCall::Wait, thread_cpu_ns() - cpu_start);
         if (result != VK_SUCCESS) {
@@ -2272,6 +2305,7 @@ bool Context::wait(std::uint64_t value, std::uint64_t timeout_ns) {
         ++waiters_;
     }
     const std::int64_t cpu_start = thread_cpu_ns();
+    const galaxy::NamedWait waiting("vkWaitForFences");
     const VkResult result = vkWaitForFences(device_, 1, &fence, VK_TRUE, timeout_ns);
     note_driver_cpu(DriverCall::Wait, thread_cpu_ns() - cpu_start);
     {
@@ -2507,10 +2541,14 @@ void Context::collect() {
 
 std::shared_ptr<Texture> Context::create_texture(std::uint32_t width, std::uint32_t height, std::uint32_t levels,
                                                  VkFormat format, VkImageUsageFlags usage, bool render_target,
-                                                 const char* name, VkSampleCountFlagBits samples, bool* no_memory) {
-    if (no_memory != nullptr) {
-        *no_memory = false;
-    }
+                                                 const char* name, VkSampleCountFlagBits samples, VkResult* refusal) {
+    const auto refused = [refusal](VkResult why) {
+        if (refusal != nullptr) {
+            *refusal = why;
+        }
+        return std::shared_ptr<Texture>{};
+    };
+    refused(VK_SUCCESS);
     auto texture = std::make_shared<Texture>();
     VkImageCreateInfo image_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image_info.imageType = VK_IMAGE_TYPE_2D;
@@ -2538,10 +2576,7 @@ std::shared_ptr<Texture> Context::create_texture(std::uint32_t width, std::uint3
         result = vmaCreateImage(allocator_, &image_info, &alloc_info, &texture->image, &texture->allocation, &allocated);
     }
     if (result != VK_SUCCESS) {
-        if (no_memory != nullptr) {
-            *no_memory = result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
-        }
-        return {};
+        return refused(result);
     }
     name_allocation(texture->allocation, name);
     texture->format = format;
@@ -2559,17 +2594,20 @@ std::shared_ptr<Texture> Context::create_texture(std::uint32_t width, std::uint3
     view_info.subresourceRange = {static_cast<VkImageAspectFlags>(depth ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                          : VK_IMAGE_ASPECT_COLOR_BIT),
                                   0, levels, 0, 1};
-    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u &&
-        vkCreateImageView(device_, &view_info, nullptr, &texture->view) != VK_SUCCESS) {
-        return {};
+    if ((usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u) {
+        result = vkCreateImageView(device_, &view_info, nullptr, &texture->view);
+        if (result != VK_SUCCESS) {
+            return refused(result);
+        }
     }
     if (render_target) {
         view_info.subresourceRange.levelCount = 1;
         if (format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
             view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         }
-        if (vkCreateImageView(device_, &view_info, nullptr, &texture->target_view) != VK_SUCCESS) {
-            return {};
+        result = vkCreateImageView(device_, &view_info, nullptr, &texture->target_view);
+        if (result != VK_SUCCESS) {
+            return refused(result);
         }
     }
     if (name != nullptr) {

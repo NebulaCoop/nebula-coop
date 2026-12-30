@@ -19,6 +19,7 @@
 #include <vector>
 
 struct NebulaFrameList;
+struct NebulaOutputPicture;
 
 namespace galaxy::render {
 
@@ -44,6 +45,8 @@ struct HostPointerState {
     std::uint32_t debug_flags = 0;
     std::uint32_t debug_error = 0;
     std::uintptr_t debug_window = 0;
+    float fraction_x = 0.0f;  // a pen's place past the whole pixel (host_pointer_events.h)
+    float fraction_y = 0.0f;
 };
 
 struct HostClientExtent {
@@ -135,6 +138,11 @@ void count_every_draw(bool on) noexcept;
 [[nodiscard]] TextureStore& textures() noexcept;
 // The list the next render_frame hands over.
 void attach_frame_list(NebulaFrameList* list) noexcept;
+// svc.display (galaxy/render/display_outputs.h): `list` is output `output`'s picture, after the step's own; it is released,
+// shown or not. Simulation thread; never waits for the render thread.
+void submit_display(std::uint32_t output, const NebulaOutputPicture& picture, NebulaFrameList* list);
+// Any thread: an output's surface is there or has to go (Manager::set_wake).
+void wake_displays() noexcept;
 // Simulation thread: how the game's bloom goes through the renderer (NEBULA_OPTION_BLOOM: 0 not at all, 1 its scene
 // kept, 2 drawn by it; galaxy/render/game_bloom.h).
 [[nodiscard]] unsigned bloom_route() noexcept;
@@ -304,6 +312,8 @@ struct NativeSettingsViewRow {
     bool changed = false;     // the player changed it and has not applied it
     bool off = false;         // disabled: dimmed
     bool swatch = false;      // its button's word is a colour, shown beside it
+    bool card = false;        // a choice with a picture, laid in a grid of cards
+    bool chosen = false;      // the card of the value the option has
     std::string mii;          // a Mii's ID whose face is shown beside its button; "" none
     std::shared_ptr<const struct NativeSettingsPicture> thumb;  // a card's picture (NativeSettingsPicture)
     unsigned slider_steps = 0u;  // a setting along a range: its steps, and the one it is at
@@ -370,6 +380,8 @@ enum class NativeSettingsStatus : unsigned {
     ModResetAsk,         // reset a mod's settings to their defaults? status_text the mod (yes: Apply, no: Close)
     ModColor,            // a mod's colour picker: status_text the option's name and value, long_text the pick's state
                          // (native/include/nebula_color_wheel.h); keep: Apply, put back: Close
+    RetroPhone,          // sign in to RetroAchievements with a phone: long_text what to do, the picture the QR code
+                         // (back: Close)
 };
 // A picture the menu shows (a mod's icon or one of its pictures): RGBA8 rows, tightly packed, straight alpha.
 struct NativeSettingsPicture {
@@ -442,7 +454,7 @@ void save_mod_option_writes();
 // closes a menu that asks nothing; one that asks is hidden as it stands, nothing answered, until
 // native_settings_reopen_held at the game's first 3D scene opens it again (asked at each scene frame: the first one no
 // host extension holds, galaxy::extensions::holds_menus).
-enum class NativeSettingsInput : unsigned { Open = 1, Close, SelectPage, SelectRow, Change, Apply, Revert, Press, MoveMod, SetValue, CloseUnseen, Pick };
+enum class NativeSettingsInput : unsigned { Open = 1, Close, SelectPage, SelectRow, Change, Apply, Revert, Press, MoveMod, SetValue, CloseUnseen, Pick, Grid };
 void native_settings_input(NativeSettingsInput input, int arg);
 void native_settings_reopen_held();
 

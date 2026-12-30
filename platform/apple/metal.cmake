@@ -89,6 +89,18 @@ add_library(galaxy_render_mtl STATIC ${nebula_apple_mtl_sources} ${nebula_apple_
     "${nebula_root}/runtime/src/render/vk/shader_compile_vk.cpp"
     "${nebula_apple_utility_msl_dir}/utility_msl_data.h")
 target_link_libraries(galaxy_render_mtl PRIVATE nebula_shader_compiler)
+# svc.display's windows and second screens (galaxy/render/display_outputs.h system_backend): AppKit's on a Mac, UIKit's
+# external display scene on an iPhone or iPad.
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(nebula_display_backend "${CMAKE_CURRENT_SOURCE_DIR}/display_backend_mac.mm")
+    target_link_libraries(galaxy_render_mtl PUBLIC "-framework AppKit")
+else()
+    set(nebula_display_backend "${nebula_root}/platform/ios/display_backend_ios.mm")
+    target_link_libraries(galaxy_render_mtl PUBLIC "-framework UIKit")
+endif()
+target_sources(galaxy_render_mtl PRIVATE "${nebula_display_backend}")
+set_source_files_properties("${nebula_display_backend}" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_DISPLAY_BACKEND=1)
 target_compile_features(galaxy_render_mtl PUBLIC cxx_std_20)
 # The ray tracer's Metal back end (mtl/rt_mtl_backend.mm, in the glob above) and the code every API's tracer shares: the
 # capability record, the gate rt_active() and its start rule, the denoiser choice, the scene and its geometry
@@ -257,6 +269,8 @@ target_link_libraries(galaxy_render_mtl PRIVATE nebula_msl)
 # hashes and inflate (save_transfer.cpp), and the game's GameData.bin check (a source property is its folder's, so
 # platform/sdl's does not reach this folder's target); mods' WebP pictures (texture_pack_codecs.cpp).
 target_link_libraries(galaxy_render_mtl PRIVATE nebula_bssl_ssl nebula_zinflate nebula_webpdec)
+target_link_libraries(galaxy_render_mtl PRIVATE nebula_rcheevos)
+set_source_files_properties("${nebula_root}/runtime/src/retro_achievements_net_apple.mm" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 set_property(SOURCE "${nebula_root}/runtime/src/save_transfer.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES
     "${nebula_root}/native/petari/include")
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -403,6 +417,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     target_sources(nebula_native PRIVATE "${nebula_root}/runtime/src/update/update.cpp"
         "${nebula_root}/runtime/src/update/update_crypto.cpp" "${nebula_root}/runtime/src/update/update_probe_posix.cpp"
         "${nebula_root}/runtime/src/connectivity.cpp" "${nebula_root}/runtime/src/vendor_download.cpp"
+        "${nebula_root}/runtime/src/mod_fetch.cpp"
         ${nebula_apple_update_objc})
     set_source_files_properties(${nebula_apple_update_objc} TARGET_DIRECTORY nebula_native PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_compile_definitions(nebula_native PRIVATE NEBULA_UPDATE_CHECK=1)

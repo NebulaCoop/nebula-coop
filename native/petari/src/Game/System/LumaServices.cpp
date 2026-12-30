@@ -20,6 +20,7 @@
 #include "Game/System/LumaDrawPost.hpp"
 #include "Game/System/LumaDrawView.hpp"
 #include "Game/System/LumaViewport.hpp"
+#include "Game/System/LumaDisplay.hpp"
 #include "Game/System/LumaXr.hpp"
 #include "Game/System/LumaEvents.hpp"
 #include "Game/System/LumaLoader.hpp"
@@ -69,16 +70,18 @@ namespace luma {
                 {"mods.install", 1, 1, nullptr, "services-mods"},
                 {"content.fx", 1, 0, nullptr, "effects"},
                 {"content.model", 1, 3, nullptr, "models"},
-                {"mii", 1, 2, nullptr, "services-mii"},
+                {"mii", 1, 3, nullptr, "services-mii"},
                 {"ui", 1, 5, nullptr, "ui"},
                 {"draw.light", 1, 1, nullptr, "draw"},
                 {"draw", 1, 2, nullptr, "draw"},
                 {"movie", 1, 0, nullptr, "movies"},
                 {"draw.inst", 1, 1, nullptr, "draw"},
-                {"draw.view", 1, 4, nullptr, "draw"},
+                {"draw.view", 1, 5, nullptr, "draw"},
                 {"draw.post", 1, 1, nullptr, "draw"},
                 // svc.viewport
                 {"viewport", 1, 1, nullptr, "services-viewport"},
+                // svc.display
+                {"display", 1, 0, nullptr, "services-display"},
                 // svc.xr
                 {"xr", 1, 0, nullptr, "services-xr"},
                 {"draw.native", 1, 1, LUMA_DRAW_NATIVE_PERMISSION, "draw"},
@@ -938,6 +941,7 @@ namespace luma {
             (void)provide(luma::draw::view::provider());
             // svc.viewport
             (void)provide(luma::viewport::provider());
+            (void)provide(luma::display::provider());
             // svc.xr
             (void)provide(luma::xr::provider());
             (void)provide(luma::draw::post::provider());

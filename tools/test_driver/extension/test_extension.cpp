@@ -426,10 +426,13 @@ NEBULA_EXTENSION_EXPORT const NebulaHostExtension* nebula_extension_attach(const
               (env_flag("GALAXY_AUDIO_WAV_DUMP_ONLY") ? NEBULA_EXT_NO_SOUND_DEVICE : 0u) |
               (env("GALAXY_TEST_MODS_SCREEN").has_value() ? NEBULA_EXT_MODS_SCREEN : 0u) |
               (harness::as_pad() ? NEBULA_EXT_CONTROLS_PAD : 0u) |
-              (env("GALAXY_TEST_REMAKE_TARGETS").has_value() ? NEBULA_EXT_REMAKE_TARGETS : 0u);
+              (env("GALAXY_TEST_REMAKE_TARGETS").has_value() ? NEBULA_EXT_REMAKE_TARGETS : 0u) |
+              (harness::takes_between() ? NEBULA_EXT_IN_BETWEEN : 0u);
     e.controls = controls;
     e.frame = frame;
-    e.picture_path = picture_path;
+    // While an extension keeps pictures the game leaves none out, not even one that only waits behind another. A run on
+    // the real clock that keeps none (the pacing runs) plays without that, as a player's game does.
+    e.picture_path = harness::real_time() && !harness::takes_pictures() ? nullptr : picture_path;
     e.sound = g_wav.on() ? sound : nullptr;
     e.mods_changed = mods_changed;
     e.ending = process_ending;

@@ -3,6 +3,7 @@
 // The Vulkan renderer (renderer_vk.h): device, swapchain, frames, present and the overlay. The scene target, draws,
 // and copies are renderer_vk_frame.cpp.
 
+#include "galaxy/thread_wait.h"
 #include "galaxy/render/xr_bridge.h"
 #include "renderer_vk_internal.h"
 #include "galaxy/render/screenshot.h"
@@ -23,6 +24,7 @@
 #include "galaxy/input/input_sample_hook.h"
 #include "galaxy/render/vk/present_refresh.h"
 #include "galaxy/render/vk/swapchain_extent.h"
+#include "galaxy/render/vk/turned_rect_vk.h"
 #if defined(_WIN32)
 #include "galaxy/render/streamline_bridge.h"
 #endif
@@ -70,6 +72,9 @@
 
 namespace galaxy::render {
 
+using vk::quarter_turns;
+using vk::turned_rect;
+
 void RendererVk::lose_device() {
     vk::Context::get().simulate_device_loss();
 }
@@ -82,34 +87,6 @@ bool trace_present_stats_enabled() {
 
 constexpr std::uint32_t kPushConstantBytes = 64u;
 constexpr VkShaderStageFlags kPushStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-
-// The picture's rectangle (in the window as displayed, `width` x `height`) in an image turned by `transform`.
-VkRect2D turned_rect(VkSurfaceTransformFlagBitsKHR transform, int width, int height, int left, int top, int w, int h) {
-    switch (transform) {
-    case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
-        return {{height - top - h, left}, {static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(w)}};
-    case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
-        return {{width - left - w, height - top - h}, {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h)}};
-    case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
-        return {{top, width - left - w}, {static_cast<std::uint32_t>(h), static_cast<std::uint32_t>(w)}};
-    default:
-        return {{left, top}, {static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h)}};
-    }
-}
-
-// Clockwise quarter turns of `transform` (turned_rect's three; any other is drawn upright, as there).
-unsigned quarter_turns(VkSurfaceTransformFlagBitsKHR transform) {
-    switch (transform) {
-    case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:
-        return 1u;
-    case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR:
-        return 2u;
-    case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR:
-        return 3u;
-    default:
-        return 0u;
-    }
-}
 
 }  // namespace
 
@@ -870,6 +847,7 @@ bool RendererVk::create_layouts() {
         vk::check(vkCreateRenderPass(device, &info, nullptr, &depth_alone_pass_), "depth render pass (depth alone)");
     }
     // The effects layer needs its format drawn and blended, and four colour attachments with independent blending.
+    bool shared_targets = false;  // three colour targets with blends of their own (aux 8 to 10)
     {
         VkFormatProperties layer_format{};
         vkGetPhysicalDeviceFormatProperties(context.physical_device(), vk::kLayerFormat, &layer_format);
@@ -881,13 +859,21 @@ bool RendererVk::create_layouts() {
         layer_targets_ok_ = (layer_format.optimalTilingFeatures & kNeeded) == kNeeded &&
                             context.properties().limits.maxColorAttachments >= 4u &&
                             context.properties().limits.maxFragmentOutputAttachments >= 4u && features.independentBlend == VK_TRUE;
+        shared_targets = context.properties().limits.maxColorAttachments >= 3u &&
+                         context.properties().limits.maxFragmentOutputAttachments >= 3u && features.independentBlend == VK_TRUE;
     }
     // A temporal scene's passes: as the single-sample scene pass, with the motion vectors or the reactive mask next to the
     // scene target (RendererD3D12 binds them as render target 1); aux 2 index 2 adds the effects layer's colour and
-    // transmittance as render targets 2 and 3 (attachments 3 and 4).
+    // transmittance as render targets 2 and 3 (attachments 3 and 4). The last index is the shared pass: the motion vectors
+    // and the reactive mask as render targets 1 and 2.
+    constexpr unsigned kSharedPass = vk::RenderLayout::aux_pass_index(kAuxSharedMotion);
     for (const bool wide : {false, true})
-    for (unsigned aux = 0u; aux < (layer_targets_ok_ ? 3u : 2u); ++aux) {
+    for (const unsigned aux : {0u, 1u, 2u, kSharedPass}) {
         const bool layer = aux == 2u;
+        const bool shared = aux == kSharedPass;
+        if ((layer && !layer_targets_ok_) || (shared && !shared_targets)) {
+            continue;
+        }
         VkAttachmentDescription attachments[5]{};
         attachments[0].format = wide ? VK_FORMAT_R16G16B16A16_SFLOAT : vk::kSceneColorFormat;
         attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -904,9 +890,9 @@ bool RendererVk::create_layouts() {
         attachments[1].initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         attachments[2] = attachments[0];
-        attachments[2].format = aux == 0u ? VK_FORMAT_R16G16_SFLOAT : vk::kReactiveFormat;
+        attachments[2].format = aux == 0u || shared ? VK_FORMAT_R16G16_SFLOAT : vk::kReactiveFormat;
         attachments[3] = attachments[0];
-        attachments[3].format = vk::kLayerFormat;
+        attachments[3].format = shared ? vk::kReactiveFormat : vk::kLayerFormat;
         attachments[4] = attachments[3];
         const VkAttachmentReference colors[4] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
                                                  {2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
@@ -915,7 +901,7 @@ bool RendererVk::create_layouts() {
         const VkAttachmentReference depth{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription subpass{};
         subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        subpass.colorAttachmentCount = layer ? 4u : 2u;
+        subpass.colorAttachmentCount = layer ? 4u : shared ? 3u : 2u;
         subpass.pColorAttachments = colors;
         subpass.pDepthStencilAttachment = &depth;
         // As the scene target's passes: the compute passes that read or write these targets change their layouts with
@@ -934,7 +920,7 @@ bool RendererVk::create_layouts() {
         dependencies[1].srcSubpass = 0;
         dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
         VkRenderPassCreateInfo info{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        info.attachmentCount = layer ? 5u : 3u;
+        info.attachmentCount = layer ? 5u : shared ? 4u : 3u;
         info.pAttachments = attachments;
         info.subpassCount = 1;
         info.pSubpasses = &subpass;
@@ -942,8 +928,9 @@ bool RendererVk::create_layouts() {
         info.pDependencies = dependencies;
         vk::check(vkCreateRenderPass(device, &info, nullptr, &draw_layout_.aux_passes[wide ? 1u : 0u][aux]),
                   "temporal scene render pass");
-        // The clearing form clears the scene's targets; the layer's two keep what begin_layer_window cleared them to.
-        for (unsigned i = 0u; i < 3u; ++i) {
+        // The clearing form clears the scene's targets, the shared pass's mask with them; the layer's two keep what
+        // begin_layer_window cleared them to.
+        for (unsigned i = 0u; i < (shared ? 4u : 3u); ++i) {
             attachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         }
         attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -1139,7 +1126,8 @@ bool RendererVk::create_swapchain() {
     // whatever was chosen (set before wants_vsync reads the settings).
     set_present_waits_for_refresh(!supported(VK_PRESENT_MODE_MAILBOX_KHR) && !supported(VK_PRESENT_MODE_IMMEDIATE_KHR));
     const bool vsync = wants_vsync();
-    const VkPresentModeKHR mode = vk::choose_present_mode(modes, vsync);
+    const bool own_queue = wants_own_queue();
+    const VkPresentModeKHR mode = own_queue ? VK_PRESENT_MODE_FIFO_KHR : vk::choose_present_mode(modes, vsync);
 
     // The image count, one rule on every platform from the surface's own limits: MAILBOX and IMMEDIATE take 3 (clamped to the
     // surface's minimum and maximum); FIFO the minimum plus one, and enough for the presents in flight where a present wait
@@ -1289,6 +1277,7 @@ bool RendererVk::create_swapchain() {
         }
     }
     if (!amd) {
+        const galaxy::NamedWait waiting("vkCreateSwapchainKHR");
         const VkResult created = vkCreateSwapchainKHR(device, &info, nullptr, &handle);
         if (created == VK_ERROR_SURFACE_LOST_KHR || created == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
             surface_lost_ = true;
@@ -1312,6 +1301,7 @@ bool RendererVk::create_swapchain() {
     swapchain_.copyable = (info.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
     swapchain_.mode = mode;
     swapchain_.vsync = vsync;
+    swapchain_.own_queue = own_queue;
     swapchain_.relaxed = relaxed;
     swapchain_.ids2 = !amd && timing_stage != 0u;
     swapchain_.timed = false;
@@ -1423,7 +1413,8 @@ bool RendererVk::create_swapchain() {
                        : offer == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? " PRESENT_MODE_FIFO_RELAXED"
                                                                    : " other";
         }
-        const bool waits = (context.present_wait() || swapchain_.ids2) && mode == VK_PRESENT_MODE_FIFO_KHR && !amd;
+        const bool waits =
+            (context.present_wait() || swapchain_.ids2) && mode == VK_PRESENT_MODE_FIFO_KHR && !own_queue && !amd;
         std::fprintf(stderr, "[vk] swap chain: %u images, %s (offered:%s); late frames %s; frame latency by %s\n", count, name,
                      offered.c_str(), relaxed ? "present as FIFO_RELAXED" : "wait for the next refresh",
                      waits ? (swapchain_.ask_time
@@ -1911,7 +1902,7 @@ bool RendererVk::create_utility_pipelines() {
 VkPipeline RendererVk::scene_utility_pipeline(SceneUtility kind) {
     const unsigned samples_log2 = scene_samples_log2();
     // The pass it is drawn in: the open temporal pass (FSR 3, DLSS, XeSS, TAA: the scene target with the motion vectors or
-    // the reactive mask, aux 3 the effects layer's two targets as well), else the plain scene pass. A pipeline made for the
+    // the reactive mask or both, aux 3 the effects layer's two targets as well), else the plain scene pass. A pipeline made for the
     // plain pass drawn in a temporal one is not compatible with it (Vulkan validation, RTQA-046's Vulkan run).
     const unsigned aux = scene_pass_open_ ? scene_pass_aux_ : 0u;
     const unsigned slot = aux != 0u ? 1u + vk::RenderLayout::aux_pass_index(aux) : 0u;
@@ -1993,6 +1984,7 @@ void RendererVk::shutdown() {
         vk::FsrFrameGenerationVk::release_composition();  // an earlier swap chain's too: the last one may be an ordinary one
         // Release every renderer-owned child while its device and allocator still exist.
         // Member destructors run after Context::shutdown and cannot perform this cleanup then.
+        release_displays();  // svc.display's outputs, while the post chain and the texture store stand
         upscaler_report_.cleared();
         temporal_pending_ = {};
         temporal_.reset();
@@ -2228,6 +2220,7 @@ void RendererVk::drain_device() noexcept {
     if (swapchain_fsr_) {
         fsr_generation_.quiet(swapchain_.handle);
     }
+    const galaxy::NamedWait waiting("vkDeviceWaitIdle");
     vkDeviceWaitIdle(vk::Context::get().device());
 }
 
@@ -2266,7 +2259,10 @@ void RendererVk::begin_frame() {
     gpu_drains::note_play_frame(frame_index_);
     host_window::watch_render_config_file();
     if (!streamline_frame_open_) {
-        vk::streamline_vk::open_frame(swapchain_fsr_);
+        {
+            const DisplayWait waits;
+            vk::streamline_vk::open_frame(swapchain_fsr_);
+        }
         streamline_frame_open_ = true;
     }
     follow_window_and_resize();
@@ -2602,12 +2598,18 @@ void RendererVk::report_window() {
 VkResult RendererVk::wait_for_present(std::uint64_t id, std::uint64_t timeout_ns) {
     timeout_ns = std::min<std::uint64_t>(timeout_ns, 100'000'000ull);
     const vk::Context& context = vk::Context::get();
+    // The display's time, as the wait for Direct3D's frame latency object is: counted as the step's own work it made every
+    // step longer than its budget, so the step clock never followed the refreshes (host_main.cpp next_frame_start) and a
+    // picture waited up to a refresh more.
+    const DisplayWait waits;
     if (swapchain_.ids2) {
         VkPresentWait2InfoKHR wait{VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR};
         wait.presentId = id;
         wait.timeout = timeout_ns;
+        const galaxy::NamedWait waiting("vkWaitForPresent2KHR");
         return vkWaitForPresent2KHR(context.device(), swapchain_.handle, &wait);
     }
+    const galaxy::NamedWait waiting("vkWaitForPresentKHR");
     return vkWaitForPresentKHR(context.device(), swapchain_.handle, id, timeout_ns);
 }
 
@@ -2658,6 +2660,18 @@ std::FILE* present_records() {
 
 }  // namespace
 
+bool RendererVk::wants_own_queue() const {
+#if defined(__ANDROID__)
+    const vk::Context& context = vk::Context::get();
+    return !fsr_generation_wanted() && !frame_generation_running() &&
+           queues_own_frames(wants_vsync(), get_render_config().max_fps,
+                             context.display_timing() || (context.present_at_time() && !present_timing_refused_),
+                             display_refresh_hz_);
+#else
+    return false;
+#endif
+}
+
 bool RendererVk::present_timing_open() const noexcept {
     return swapchain_.timed && window_shown_ && !frame_generation_running() && swapchain_.timing_outstanding < 31u;
 }
@@ -2665,7 +2679,7 @@ bool RendererVk::present_timing_open() const noexcept {
 unsigned RendererVk::present_queue() const noexcept {
     const vk::Context& context = vk::Context::get();
     const bool waits = (context.present_wait() || swapchain_.ids2) && swapchain_.mode == VK_PRESENT_MODE_FIFO_KHR &&
-                       !swapchain_fsr_ && !frame_generation_running();
+                       !swapchain_.own_queue && !swapchain_fsr_ && !frame_generation_running();
     return present_timing_open() && !swapchain_.ask_time && waits ? 1u : 0u;
 }
 
@@ -2683,7 +2697,10 @@ std::uint64_t RendererVk::present_id_back(unsigned back) const noexcept {
 // sooner than this, after the last one's call. Judged against the present period or the one the pacer held the presents
 // to (`held`, clock ticks), where longer.
 void RendererVk::judge_presents_in_flight(std::int64_t wait_start, std::int64_t wait_end, std::int64_t held, unsigned back) {
-    if (last_present_call_qpc_ == 0) {
+    // Not in the start or a load: pipelines made then hold the presents as a slow display would, and a depth taken from
+    // them stayed for good, a refresh more on every picture in play.
+    if (last_present_call_qpc_ == 0 || !g_start_over.load(std::memory_order_relaxed) ||
+        g_step_clock_held.load(std::memory_order_relaxed)) {
         return;
     }
     const unsigned depth = presents_in_flight_.depth();
@@ -2745,7 +2762,9 @@ void RendererVk::present_swapchain_image() {
     // was drawn for. The proof hears a present shown by present wait or present timing's reports; with neither it never
     // runs. Nor where its probe rate would hold the game's steps back (probe_keeps_steps).
     refresh_probe_hz_ = refresh_answer_.probe(
-        true, swapchain_.mode == VK_PRESENT_MODE_FIFO_KHR && !swapchain_fsr_ && !frame_generation_running(),
+        true,
+        swapchain_.mode == VK_PRESENT_MODE_FIFO_KHR && !swapchain_.own_queue && !swapchain_fsr_ &&
+            !frame_generation_running(),
         (context.present_wait() || swapchain_.ids2 || swapchain_.timed) &&
             probe_keeps_steps(display_refresh_hz_, static_cast<double>(kGameStepsPerSecond)));
     const float paced_fps = paced_proof_rate(
@@ -2791,8 +2810,9 @@ void RendererVk::present_swapchain_image() {
     // flight, as Direct3D's frame latency object of one (R-009: with no model a picture queued behind another stayed so,
     // every picture of 240 a second a refresh later, 23.2 ms; with the model and a wait for the one before the last,
     // half of the 120 a second's in-between pictures were left out).
+    // Not on the own queue (VSync off, above): the slots bound it, and a wait would hold the render thread as no VSync does.
     const bool ids = (context.present_wait() || swapchain_.ids2) && swapchain_.mode == VK_PRESENT_MODE_FIFO_KHR &&
-                     !swapchain_fsr_ && !frame_generation_running();
+                     !swapchain_.own_queue && !swapchain_fsr_ && !frame_generation_running();
     // The picture's moment (set_present_moment), for this present only.
     const std::int64_t moment = present_moment_;
     present_moment_ = 0;
@@ -2928,7 +2948,9 @@ void RendererVk::present_swapchain_image() {
         // --diagnostics present-plain (G10.12's A/B): no asked time, so the platform takes the picture as plain FIFO (an
         // automatic timestamp: one picture a refresh, shown at the first after it is ready); the id is still recorded.
         present_time.desiredPresentTime =
-            ::galaxy::diagnosing(::galaxy::kDiagnosePresentPlain) ? 0u : static_cast<std::uint64_t>(slot - vsync / 2);
+            ::galaxy::diagnosing(::galaxy::kDiagnosePresentPlain)
+                ? 0u
+                : static_cast<std::uint64_t>(PresentSlots::asked_time(slot, vsync));
         const auto at = present_time.presentID % timing.requested.size();
         timing.requested[at] = slot;
         timing.called[at] = now;
@@ -2994,6 +3016,7 @@ void RendererVk::present_swapchain_image() {
     {
         const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Present);
         const DisplayWait waits;
+        const galaxy::NamedWait waiting("vkQueuePresentKHR");
         result = swapchain_calls_.present(context.queue(), &info);
     }
     // The display model: each timed present, with the refresh it was drawn for (0: none), when it was ready (before any
@@ -3136,8 +3159,10 @@ void RendererVk::present_swapchain_image() {
     if (swapchain_.timed && swapchain_.timing_outstanding != 0u) {
         report_present_times();
     }
-    // Android keeps only the last few frames' timings: read them often (where its display timing is the one in use).
-    if (context.display_timing() && !swapchain_.ask_time &&
+    // Android keeps only the last few frames' timings: read them often (where its display timing is the one in use; not
+    // on a MAILBOX swap chain, whose presents ask no time: read there, the loader's refresh cycle, an LTPO panel's 4.167
+    // ms base tick, became the period the pictures were judged by, with no picture ever matched).
+    if (display_timing_open() &&
         (present_timing_.next_id % 4u == 0u || ::galaxy::diagnosing(::galaxy::kDiagnoseTimingEvery))) {
         report_present_timing();
     }
@@ -3294,6 +3319,11 @@ void RendererVk::report_present_times() {
             swapchain_.refresh_qpc = varies ? 0
                                             : static_cast<std::int64_t>(static_cast<double>(timing.refreshDuration) *
                                                                         static_cast<double>(galaxy::qpc_frequency()) / 1e9);
+#if defined(__ANDROID__)
+            if (std::int64_t vblank = 0, system = 0; swapchain_.refresh_qpc > 0 && vblank_grid(vblank, system)) {
+                swapchain_.refresh_qpc = vk::display_refresh_qpc(swapchain_.refresh_qpc, system);
+            }
+#endif
             // Once for each change: what the driver says of the display (a tester's log names the refresh it paced to).
             std::fprintf(stderr, "[vulkan] present timing: refreshDuration %llu ns, refreshInterval %llu ns: %s\n",
                          static_cast<unsigned long long>(timing.refreshDuration),
@@ -3352,6 +3382,20 @@ void RendererVk::refuse_present_timing() {
     // no longer asked or read, and no picture asks its time by them.
     swapchain_.timed = false;
     swapchain_.ask_time = false;
+    swapchain_.refresh_qpc = 0;
+    swapchain_.refresh_kind = RefreshKind::kUnknown;
+    swapchain_.shortest_s = 0.0;
+    swapchain_.timing_properties_counter = ~std::uint64_t{0};
+    swapchain_.timing_outstanding = 0u;
+    swapchain_.calibration_local = 0u;
+    swapchain_.calibration_qpc = 0;
+    // Display timing starts from nothing on this swap chain; its ids go on rising.
+    const std::uint32_t next_id = present_timing_.next_id;
+    present_timing_ = PresentTiming{};
+    present_timing_.next_id = next_id;
+    untimed_presents_ = 0u;
+    // The display asked again: the answer it gave the refresh question came with the refused reports.
+    g_display_recheck.store(true, std::memory_order_release);
     display_model_.reset();
     galaxy::pacing::reports_refused();  // the moments and period it gave so far were on another clock
     const DisplayReports next = choose_display_reports(false, vk::Context::get().display_timing(), true);
@@ -3380,6 +3424,12 @@ void RendererVk::report_present_timing() {
     if (vkGetPastPresentationTimingGOOGLE(device, swapchain_.handle, &count, past.data()) < VK_SUCCESS) {
         return;
     }
+    // The display's interval: the system's vsync period (read again at a mode change) before the driver's cycle duration,
+    // which is read once a swap chain and may be a base tick (present_refresh.h).
+    std::int64_t vblank = 0, system_period = 0;
+    if (!vblank_grid(vblank, system_period)) {
+        system_period = timing.vsync_ns;
+    }
     const std::int64_t half_vsync = (timing.vsync_ns != 0 ? timing.vsync_ns : kGameStepNs / 2) / 2;
     // The depth's moments (PresentDepth): it moves only while the screen is covered or a scene loads; a refresh-rate change
     // or a stage load leaves the late pictures of the next 2 s out. qpc_now() is CLOCK_MONOTONIC nanoseconds off Windows,
@@ -3407,10 +3457,9 @@ void RendererVk::report_present_timing() {
         }
         timing.reported_id = std::max(timing.reported_id, past[i].presentID);
         if (!swapchain_.timed) {  // present timing's reports, where it is there, are the recorder's
-            // The display clock's refresh (the vsync the presents are placed on, read again at a mode change) before the
-            // driver's cycle duration, which is read once a swap chain and is not the panel's: Android's loader gave 33.33 ms
-            // on a 120 Hz panel (P-335; "driver refresh" in the [present-timing] line).
-            galaxy::pacing::displayed(past[i].presentID, actual, timing.vsync_ns != 0 ? timing.vsync_ns : timing.refresh_ns);
+            // By the system's period, not the loader's cycle duration, which is not the panel's: 33.33 ms on a 120 Hz panel
+            // (P-335), 4.167 ms on a 240 Hz LTPO one ("driver refresh" in the [present-timing] line).
+            galaxy::pacing::displayed(past[i].presentID, actual, system_period > 0 ? system_period : timing.refresh_ns);
         }
         const auto at = past[i].presentID % timing.requested.size();
         const bool identified = timing.requested_id[at] == past[i].presentID;
@@ -3895,7 +3944,8 @@ void RendererVk::follow_window_and_resize() {
     if (get_render_config().frame_generation != 2u) {
         fsr_swapchain_refused_ = false;
     }
-    if (wants_vsync() != swapchain_.vsync || fsr_generation_wanted() != swapchain_fsr_) {
+    if (wants_vsync() != swapchain_.vsync || wants_own_queue() != swapchain_.own_queue ||
+        fsr_generation_wanted() != swapchain_fsr_) {
         swapchain_dirty_ = true;
     }
     bool monitor_moved = false;
@@ -4306,6 +4356,7 @@ bool RendererVk::present(const DisplayTexture* source, bool capture_backbuffer, 
         const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::Acquire);
         const DisplayWait waits;
         galaxy::timeline::record(galaxy::timeline::Event::AcquireBegin);
+        const galaxy::NamedWait waiting("vkAcquireNextImageKHR");
         result = swapchain_calls_.acquire(context.device(), swapchain_.handle, kAcquireTimeoutNs, frame.acquired, VK_NULL_HANDLE,
                                           &image);
         const bool acquired = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;

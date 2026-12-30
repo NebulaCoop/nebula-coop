@@ -1,0 +1,84 @@
+{
+  "harness": 1,
+  "name": "2258-option-live",
+  "about": "an option a running mod watches is changed on the mod's Settings page: Apply tells the mod at once and no restart is asked for",
+  "proves": [
+    "services.mods"
+  ],
+  "mods": [
+    "../mods/opt-live"
+  ],
+  "steps": [
+    {
+      "menu": "mods"
+    },
+    {
+      "select": {
+        "mod": "opt-live"
+      }
+    },
+    {
+      "press": "S.SETTINGS"
+    },
+    {
+      "wait": {
+        "screen": "mod_page"
+      }
+    },
+    {
+      "choose": {
+        "row": "S.REDUCE_MOTION",
+        "value": "S.ON"
+      }
+    },
+    {
+      "press": "SettingsApply"
+    },
+    {
+      "expect": {
+        "fact": "mod.opt-live.told_on",
+        "is": 1
+      }
+    },
+    {
+      "press": "SettingsBack"
+    },
+    {
+      "wait": {
+        "screen": "mods"
+      }
+    },
+    {
+      "press": "SettingsBack"
+    },
+    {
+      "wait": {
+        "closed": true
+      }
+    },
+    {
+      "at": 900,
+      "picture": "no-restart"
+    },
+    {
+      "at": 960,
+      "end": true
+    }
+  ],
+  "expect": [
+    {
+      "fact": "mod.opt-live.watch",
+      "is": 0
+    },
+    {
+      "fact": "mod.opt-live.told_on",
+      "is": 1
+    },
+    {
+      "no_log": "host: restart"
+    },
+    {
+      "no_log": "crash: "
+    }
+  ]
+}

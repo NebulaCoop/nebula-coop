@@ -77,6 +77,7 @@ Unrecognized keys or mistyped values anywhere in `test.json` abort the test imme
 | `clock` | No | `title` (default) or `start`, for tests without `stage`. See [The test clock](#the-test-clock). |
 | `saves` | No | Relative directory of pre-seeded save files matching Nebula's save layout (for example, `RMGE/Nebula.sav`). |
 | `invite` | No | Starts Nebula with `--invite` and this text, as an invitation from another player does. A mod reads it with `system.take_launch_payload`. On computers only. |
+| `link` | No | Starts Nebula with this `nebula:` link, as a web page's link does. |
 | `visible` | No | `true` displays the game window instead of running hidden. Intended for presentation-pacing tests. |
 | `settings` | No | List of `"GALAXY_NAME=value"` overrides validated against `tools/verify/settings_args.py` (for example, `"GALAXY_VSYNC_INTERVAL=1"`). Unknown names fail with `harness-error`. |
 | `diagnostics` | No | List of `--diagnostics` recorder names (such as `present-stats`, `frame-times`, or `timeline`, which writes `timeline.bin` to the run folder). |
@@ -180,6 +181,9 @@ Fact conditions accept every operator in [Fact checks](#fact-checks) except `far
 | `settings` | `{"settings": "mods"}` | Opens Settings directly to `display`, `graphics`, `controls`, `audio`, `general`, `mods`, `system`, or `advanced`. |
 | `row` | `{"row": "RUN BENCHMARK"}` | Selects a Settings row by label (prefer this over counting `down` presses when rows vary by hardware). Fails if the row is absent. |
 | `picture` | `{"picture": "after-spin"}` | Captures the next presented frame to `pictures/NAME.png` (names must be unique per test). |
+| `picture` with `display` | `{"picture": "map", "display": 0}` | Captures the next picture of a second screen or window a mod has opened with [`display`](services/display.md), to `pictures/NAME.png`. `0` is the first one opened. |
+| `display_event` | `{"display_event": {"display": 0, "event": "mouse_down", "at": [0.5, 0.5]}}` | One pointer event of a mod's second screen or window, as the system's own pointer there. `event` is `touch_down`, `touch_move`, `touch_up`, `mouse_move`, `mouse_down`, `mouse_up`, `mouse_wheel`, `pen_hover`, `pen_down`, `pen_move` or `pen_up`; `at` is 0 to 1 across and down. `button`, `buttons`, `finger`, `pressure`, `wheel`, `eraser` and `cancelled` as the event has them. |
+| `between` | `{"between": "wipe-between"}` | Captures the next picture Nebula draws between two steps of the game, to `pictures/NAME.png`. Needs a frame rate over 60 (`"GALAXY_MAX_FPS=120"` in `settings`). |
 | `call` | `{"call": "MR::getPlayerPos", "signature": "Vec3f *()", "args": [], "fact": "pos"}` | Calls a game function and records the return value. See [Calling game functions](#calling-game-functions). |
 | `read` | `{"read": "Mario.mVelocity", "of": "player", "type": "TVec3f", "fact": "speed"}` | Reads a field from `"player"` or `"object:NAME#N"` and records it as `fact`. Supported types: `f32`, `s32`, `u32`, `u16`, `s16`, `u8`, `bool`, `TVec3f`, `Vec3f`, `const char *`. |
 | `stage` | `{"stage": {"name": "HeavensDoorGalaxy", "scenario": 1}}` | Transitions to another stage and writes `stage.ready` once loaded. |
@@ -211,7 +215,7 @@ Menu steps drive Nebula's Settings UI and modal prompts semantically by text ID 
 | `wait` | `{"wait": {"screen": "consent"}}` | Waits for a screen/page, row (`{"row": "S.REMOVED_MODS"}`), active button (`{"button": "S.UNBLOCK"}`), or menu dismissal (`{"closed": true}`). |
 | `expect` | `{"expect": {"fact": "modscreen.gold-throw", "has": "OFF"}}` | Waits until a fact satisfies a check from [Fact checks](#fact-checks) (except `far`). |
 
-Valid `wait.screen` targets are the eight Settings pages plus `leave`, `joy_con`, `arrange`, `keep_display`, `restart`, `download`, `mod_question`, `benchmark`, `calibration`, `capture`, `text`, `mod_offer`, `mod_install`, `import_result`, `mod_crash`, `mod_common`, `consent`, `mod_log`, `mod_page`, `importing`, `save_ask`, `save_writing`, and `mod_stack`.
+Valid `wait.screen` targets are the eight Settings pages plus `leave`, `joy_con`, `arrange`, `keep_display`, `restart`, `download`, `mod_question`, `benchmark`, `calibration`, `capture`, `text`, `mod_offer`, `mod_install`, `import_result`, `mod_crash`, `mod_common`, `consent`, `mod_log`, `mod_page`, `importing`, `save_ask`, `save_writing`, `mod_stack`, `mod_link` and `mod_download`.
 
 Text IDs come from the first column of `localization/NebulaText.tsv`. Built-in settings labels use `S.` followed by uppercase English words with `_` for spaces and `#` for numbers (for example, `S.REMOVED_MODS`; trailing counts like `(2)` are stripped, so `LOG (2)` is `S.LOG`). Footer buttons are `SettingsBack` and `SettingsApply`. Unknown text IDs abort the test before launch.
 

@@ -67,6 +67,10 @@ struct SimDisplay final : ScheduleDisplay {
     bool timed = true;             // the vblanks are timed, pictures show whole from a refresh on
     bool variable = false;         // the refreshes follow the presents: the pacer's clock, at most `cap` hertz
     double cap = 0.0;
+    bool tearing = false;          // VSync off, a tearing swap chain on a display of no known kind
+    // FrameSchedule's question (ScheduleDisplay::shows_when_presented), without `override`: the file builds against 2.0.2,
+    // which has no such question, for its figures.
+    bool shows_when_presented() const { return variable || tearing; }
     std::int64_t vblank0 = 12'345;
     std::int64_t period = kFrequency / 120;
     // The period as the platform reads it: a tick short every second read, from the latest vblank before `now` (DWM's
@@ -2237,6 +2241,119 @@ void test_arbiter_returns_by_trial() {
 // Proofs 1 and 5 (P-318, P-019): pictures that cost the render thread more than their slot, and a device near its heat
 // limit, lower dynamic resolution's share of the slot; k stays (nothing switches to 60 by itself). A calm, cool device
 // lets the share come back by trial. Ten seconds late with nothing left to lower is the missed target the settings say.
+// GitHub #154: the last picture held at a level rate while no new one comes. `gaps`: the time from each picture of the
+// game's own to the next; returns the times between the presents, the game's and the held ones.
+std::vector<double> held_presents(SteadyHold& hold, const std::vector<double>& gaps_ms, bool loading) {
+    const std::int64_t tick = kFrequency / 1000;
+    std::vector<double> out;
+    std::int64_t game = kFrequency;  // the game's next picture
+    std::int64_t last = 0;
+    const auto present = [&](std::int64_t at) {
+        if (last != 0) out.push_back(static_cast<double>(at - last) / static_cast<double>(tick));
+        last = at;
+    };
+    hold.shown(game);
+    present(game);
+    for (const double gap : gaps_ms) {
+        game += static_cast<std::int64_t>(gap * static_cast<double>(tick));
+        for (std::int64_t due = hold.due(loading); due != 0 && due < game; due = hold.due(loading)) {
+            present(due);
+            hold.repeated(loading, due, due);
+        }
+        present(game);
+        hold.shown(game);
+    }
+    return out;
+}
+
+void test_steady_hold() {
+    const double step = 1000.0 / 60.0;
+    const auto most = [](const std::vector<double>& v) { return *std::max_element(v.begin(), v.end()); };
+    const auto least = [](const std::vector<double>& v) { return *std::min_element(v.begin(), v.end()); };
+    {
+        // Healthy play, and a late picture now and then: nothing is added.
+        SteadyHold hold(kFrequency);
+        std::vector<double> gaps;
+        for (int i = 0; i < 600; ++i) gaps.push_back(i % 50 == 49 ? 60.0 : i % 2 == 0 ? step - 1.0 : step + 1.0);
+        const std::vector<double> out = held_presents(hold, gaps, false);
+        check(out.size() == gaps.size(), "play: no picture is presented again, late ones too");
+        SteadyHold loads(kFrequency);
+        gaps.assign(600, step);
+        for (std::size_t i = 0; i < gaps.size(); i += 2) gaps[i] += 3.0, gaps[i + 1] -= 3.0;
+        check(held_presents(loads, gaps, true).size() == gaps.size(), "a load with its pictures on time: none added");
+    }
+    {
+        // A load that stops the pictures for half a second and more, three times.
+        SteadyHold hold(kFrequency);
+        std::vector<double> gaps(60, step);
+        for (const double stall : {500.0, 120.0, 1400.0}) {
+            gaps.push_back(stall);
+            gaps.insert(gaps.end(), 30, step);
+        }
+        const std::vector<double> out = held_presents(hold, gaps, true);
+        check(most(out) <= 2.25 * step + 0.1, "a load: no two presents further apart than two pictures and a quarter");
+        check(out.size() > gaps.size() + 100, "a load: the last picture is presented again through it");
+        check(!hold.holding(), "the game's picture ends the hold");
+        std::size_t level = 0;
+        for (const double gap : out) level += std::abs(gap - step) < 0.1 ? 1u : 0u;
+        check(level * 100 >= out.size() * 95, "a load: the presents keep the pictures' own rate");
+    }
+    {
+        // In play only a stall of a tenth of a second is filled, at the pictures' rate from there.
+        SteadyHold hold(kFrequency);
+        std::vector<double> gaps(60, step);
+        gaps.push_back(400.0);
+        gaps.insert(gaps.end(), 10, step);
+        const std::vector<double> out = held_presents(hold, gaps, false);
+        check(most(out) <= 100.1, "play: a stall is filled after a tenth of a second");
+        check(out.size() > gaps.size() + 10, "play: and stays filled until the next picture");
+    }
+    {
+        // A game that stops in play (paused behind another program) is held five seconds; a load as long as it takes.
+        SteadyHold paused(kFrequency);
+        const std::vector<double> gaps{step, step, 20000.0, step};
+        const std::size_t play = held_presents(paused, gaps, false).size() - gaps.size();
+        check(play >= 290u && play <= 305u, "play: a stopped game is held for five seconds, then left");
+        SteadyHold load(kFrequency);
+        check(held_presents(load, gaps, true).size() - gaps.size() > 1100u, "a load of 20 s is held throughout");
+    }
+    {
+        // Pictures at 30 a second (a movie's) and at 240: the hold takes their rate and adds nothing between them.
+        SteadyHold movie(kFrequency);
+        const std::vector<double> at30(300, 1000.0 / 30.0);
+        check(held_presents(movie, at30, true).size() == at30.size(), "30 pictures a second in a load: none added");
+        SteadyHold fast(kFrequency);
+        fast.set_least(kFrequency / 240);
+        std::vector<double> at240(600, 1000.0 / 240.0);
+        at240.push_back(300.0);
+        const std::vector<double> out = held_presents(fast, at240, true);
+        check(out.size() > at240.size() + 60 && most(out) <= 2.25 * 1000.0 / 240.0 + 0.1 && least(out) > 0.0,
+              "240 pictures a second: held at 240");
+    }
+    {
+        // Pictures bunched after stalls (the steps catching up) do not raise the held rate past the settings'.
+        SteadyHold hold(kFrequency);
+        std::vector<double> gaps;
+        for (int i = 0; i < 40; ++i) gaps.insert(gaps.end(), {200.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5});
+        const std::vector<double> out = held_presents(hold, gaps, true);
+        const std::size_t added = out.size() - gaps.size();
+        check(added <= 40u * static_cast<std::size_t>(200.0 / step), "bunched pictures: held at the settings' rate, no faster");
+        check(added >= 40u * 9u, "bunched pictures: the stalls are still filled");
+    }
+    {
+        // A present that was not made (covered window, the pipelines' gate) moves the next one on: no spinning.
+        SteadyHold hold(kFrequency);
+        hold.shown(kFrequency);
+        const std::int64_t due = hold.due(true);
+        hold.repeated(true, due, kFrequency);
+        check(hold.due(true) >= due + kFrequency / 1000, "a present not made: the next one is a picture later");
+        hold.leave();
+        check(hold.due(true) == 0, "left: nothing is due");
+        hold.shown(kFrequency);
+        check(hold.due(true) == 0, "the same present seen again is not a new picture");
+    }
+}
+
 void test_arbiter_pressure() {
     const std::vector<std::int64_t> steady{kFrequency / 500};
     SimDisplay display = display_at(120.0, true);
@@ -2356,6 +2473,18 @@ void test_own_work() {
     const double whole = ms(static_cast<std::uint64_t>(now - from));
     const double own = ms(work.spent(now));
     check(own >= 2.9 && own <= whole - 29.9, "the wait for the display is no work of the thread's");
+    // The same wait by its moments: the part of it inside a step, for a step begun before, in or after it.
+    const std::int64_t held_ms = galaxy::qpc_frequency() * 30 / 1000;
+    check(t_display_waits.within(from, now) >= held_ms && t_display_waits.within(from, now) <= now - from, "a step holds its waits");
+    check(t_display_waits.within(now, now + held_ms) == 0, "a wait before a step is none of its");
+    DisplayWaits kept;
+    kept.add(100, 200);
+    kept.add(300, 350);
+    kept.add(400, 400);
+    check(kept.within(0, 1000) == 150 && kept.within(150, 320) == 70 && kept.within(200, 300) == 0 && kept.within(120, 130) == 10,
+          "a wait counts for the part of it inside the step");
+    for (std::int64_t i = 0; i < 100; ++i) kept.add(1000 + 10 * i, 1005 + 10 * i);
+    check(kept.within(1000 + 10 * 68, 2000) == 32 * 5 && kept.within(0, 1000) == 0, "the last waits are kept, the oldest written over");
 #ifdef GALAXY_RENDER_SOURCES
     // Every renderer holds its waits for the display in one: the pacer's sleep, the next image and the present.
     const auto text_of = [](const char* name) {
@@ -2379,6 +2508,20 @@ void test_own_work() {
         return found == times && waits == times;
     };
     check(held("renderer_common.cpp", "PacingSleep", 1), "the pacer's sleep is a wait for the display");
+    // Reflex, Anti-Lag 2 and XeLL sleep at one place of each renderer that has them.
+    const auto wrapped = [&](const char* name, const char* call) {
+        const std::string text = text_of(name);
+        const std::size_t at = text.find(call);
+        return at != std::string::npos && text.find(call, at + 1u) == std::string::npos &&
+               text.substr(0u, at).ends_with("const DisplayWait waits;\n            ");
+    };
+    check(wrapped("renderer_d3d12.cpp", "streamline::reflex_sleep();"), "Direct3D 12's low latency sleep is a wait for the display");
+    check(wrapped("vk/renderer_vk.cpp", "vk::streamline_vk::open_frame("), "Vulkan's");
+    // A step's work goes to the frame phase by one door, which takes those waits out, on every renderer.
+    const std::string steps = text_of("render_core.cpp");
+    check(steps.find("g_step_work.record(") == steps.rfind("g_step_work.record(") &&
+              steps.find("done_qpc - t_display_waits.within(step_qpc, done_qpc)") != std::string::npos,
+          "a step's work holds no wait for the display");
     check(held("renderer_d3d12.cpp", "Acquire", 1) && held("renderer_d3d12.cpp", "Present", 1), "Direct3D 12's waits for the display");
     check(held("d3d11/renderer_d3d11.cpp", "Acquire", 1) && held("d3d11/renderer_d3d11.cpp", "Present", 1), "Direct3D 11's");
     check(held("vk/renderer_vk.cpp", "Acquire", 1) && held("vk/renderer_vk.cpp", "Present", 1), "Vulkan's");
@@ -3117,6 +3260,234 @@ void test_fade_stencil() {
     check(eighths && spread, "fade beside the fill's mark: an eighth more each two steps, never none, never whole");
 }
 
+// A render thread as RenderCore's (render_thread_main): a queued list waits while a slot of the playing sequence before
+// t = 1 is due, a replaced sequence's frame is walked unseen (as long as a picture), a picture takes `cost` of the thread
+// and is shown when done, no closer than the panel's shortest interval. No std distributions: the same on every library.
+struct GlideLoad {
+    std::int64_t base = 0;   // a picture's cost in ticks
+    std::int64_t slow = 0;   // one in `every` costs from `slow` to `slow_most`
+    std::int64_t slow_most = 0;
+    unsigned every = 0u;
+};
+
+struct GlideResult {
+    double rate = 0.0;           // pictures a second after the first 5 s
+    double rate_least = 1e9;     // the slowest whole second's
+    double error_rms_ms = 0.0;   // shown animation time against real time: the spread about its mean
+    double error_most_ms = 0.0;
+    std::int64_t wait_most = 0;  // the longest a list waited for the render thread
+    unsigned unseen_run = 0u;    // the most sequences in a row that ended with nothing of them shown
+    std::size_t lists = 0, taken = 0;
+    std::uint64_t decisions = 1469598103934665603ull;  // FNV-1a of every picture's slot, t, kind and period
+};
+
+GlideResult glide_run(SimDisplay& display, const GlideLoad& load, int seconds) {
+    FrameSchedule schedule(display, kFrequency);
+    schedule.configure(interpolated_frames_per_game_frame(display.rate), 0);
+    std::uint32_t seed = 20261229u;
+    const auto random = [&seed](std::uint32_t below) {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 8) % below;
+    };
+    const std::int64_t panel = kFrequency / 240;
+    const std::int64_t begin = kFrequency;
+    const std::int64_t end = begin + seconds * kFrequency;
+    const std::int64_t warm = begin + 5 * kFrequency;
+    std::int64_t now = begin;
+    std::int64_t shown_last = 0;
+    std::int64_t cost = load.base;
+    std::int64_t step_playing = 0, step_waiting = 0;
+    unsigned unseen = 0u;
+    int k = 0;
+    GlideResult r;
+    std::vector<std::pair<std::int64_t, double>> shown;  // shown at, content
+    const auto step_of = [begin](int i) { return begin + static_cast<std::int64_t>(std::llround(i * kStep)); };
+    const auto mix = [&r](std::int64_t v) {
+        r.decisions = (r.decisions ^ static_cast<std::uint64_t>(v)) * 1099511628211ull;
+    };
+    const auto draw_cost = [&] {
+        cost = load.every != 0u && random(load.every) == 0u
+                   ? load.slow + random(static_cast<std::uint32_t>(load.slow_most - load.slow + 1))
+                   : load.base;
+        const double ms = static_cast<double>(cost) * 1000.0 / kFrequency;
+        display.gpu_ms = display.gpu_ms <= 0.0 ? ms : 0.9 * display.gpu_ms + 0.1 * ms;
+        return cost;
+    };
+    const auto record = [&](const SchedulePicture& picture) {
+        const ScheduleSequence& s = schedule.sequence();
+        const double t = picture.kind == SchedulePicture::Kind::Frame ? 1.0 : picture.t;
+        const double content = static_cast<double>(s.step_qpc) + t * kStep;
+        mix(picture.slot);
+        mix(std::llround(picture.t * 1e6));
+        mix(static_cast<int>(picture.kind));
+        mix(schedule.slot_period());
+        const std::int64_t spent = draw_cost();
+        if (picture.kind == SchedulePicture::Kind::Generated) schedule.generated_drawn(static_cast<std::uint64_t>(spent), true);
+        now += spent;
+        // Ready before its slot (a picture started on time): shown when ready, as a variable display and a tearing chain do.
+        shown_last = std::max(now, shown_last + panel);
+        shown.emplace_back(shown_last, content);
+    };
+    const auto supersede = [&] {
+        const bool nothing = schedule.sequence().active && schedule.sequence().next == 0u;
+        if (schedule.supersede()) {
+            unseen = nothing ? unseen + 1u : 0u;
+            r.unseen_run = std::max(r.unseen_run, unseen);
+            now += draw_cost();  // its frame walked unseen
+        }
+    };
+    const auto begin_waiting = [&] {
+        supersede();
+        step_playing = step_waiting;
+        schedule.begin_waiting(now);
+    };
+    while (now < end) {
+        display.now = now;
+        const std::int64_t step = step_of(k);
+        const std::int64_t arrived = step + kFrequency / 1000 + static_cast<std::int64_t>((k * 29 % 16) * (kFrequency / 16'000));
+        const bool queued = arrived <= now;
+        const bool due = schedule.busy() && schedule.slot_due() <= now;
+        const bool picture_first =
+            due && (!queued || !schedule.sequence().active || schedule.sequence().next == 0u || schedule.slot_t() < 1.0 - 1e-3);
+        if (queued && !picture_first) {
+            r.wait_most = std::max(r.wait_most, now - arrived);
+            ++r.taken;
+            if (const SchedulePicture p = schedule.show_unseen(now); p.kind != SchedulePicture::Kind::None) record(p);
+            if (schedule.waiting()) begin_waiting();
+            schedule.note_step(now, 0u);
+            schedule.start(now, arrived, step, false);
+            if (schedule.waiting()) step_waiting = step; else step_playing = step;
+            ++k;
+        } else if (due) {
+            SchedulePicture p = schedule.next(now, false);
+            if (p.kind == SchedulePicture::Kind::Begin) {
+                begin_waiting();
+                p = schedule.next(now, false);
+            }
+            if (p.kind == SchedulePicture::Kind::Generated || p.kind == SchedulePicture::Kind::Frame) {
+                if (p.kind == SchedulePicture::Kind::Frame) unseen = 0u;
+                record(p);
+            }
+        } else {
+            now = schedule.busy() ? std::max(now + 1, std::min(arrived, schedule.slot_due())) : std::max(now + 1, arrived);
+        }
+    }
+    r.lists = static_cast<std::size_t>((end - begin) / static_cast<std::int64_t>(kStep));
+    std::vector<int> per_second(static_cast<std::size_t>(seconds), 0);
+    double sum = 0.0, squares = 0.0;
+    std::size_t n = 0;
+    for (const auto& [at, content] : shown) {
+        if (at < warm || at >= end) continue;
+        ++per_second[static_cast<std::size_t>((at - begin) / kFrequency)];
+        const double offset = (content - static_cast<double>(at)) * 1000.0 / kFrequency;
+        sum += offset;
+        squares += offset * offset;
+        ++n;
+    }
+    const double mean = n != 0u ? sum / static_cast<double>(n) : 0.0;
+    r.error_rms_ms = n != 0u ? std::sqrt(std::max(0.0, squares / static_cast<double>(n) - mean * mean)) : 0.0;
+    for (const auto& [at, content] : shown) {
+        if (at >= warm && at < end) {
+            r.error_most_ms = std::max(r.error_most_ms, std::abs((content - static_cast<double>(at)) * 1000.0 / kFrequency - mean));
+        }
+    }
+    for (int s = 5; s < seconds; ++s) r.rate_least = std::min(r.rate_least, static_cast<double>(per_second[static_cast<std::size_t>(s)]));
+    r.rate = static_cast<double>(n) / static_cast<double>(seconds - 5);
+    return r;
+}
+
+constexpr std::int64_t tenths_ms(int tenths) { return kFrequency / 10'000 * tenths; }
+
+// A 240 Hz variable display (the cap from a margin of 0.1 ms: 234 Hz), and a tearing one with VSync off whose kind the
+// game cannot know (240 Hz slots on the pacer's clock): the frame rate 240, in-between pictures on. A
+// picture that takes longer than a 1/240 s slot lowers the rate by what it takes, never to 180 or 120, and each picture
+// shows the game's time of the moment it is drawn.
+void test_variable_glide() {
+    struct Case {
+        const char* name;
+        GlideLoad load;
+        double cost_ms;  // the mean picture's
+    };
+    const Case cases[] = {
+        {"3.0 ms", {tenths_ms(30), 0, 0, 0u}, 3.0},
+        {"4.0 ms, one in 20 of 5-6 ms", {tenths_ms(40), tenths_ms(50), tenths_ms(60), 20u}, 4.075},
+        {"4.0 ms, one in 5 of 5-6 ms", {tenths_ms(40), tenths_ms(50), tenths_ms(60), 5u}, 4.3},
+        {"4.6 ms", {tenths_ms(46), 0, 0, 0u}, 4.6},
+        {"5.0 ms", {tenths_ms(50), 0, 0, 0u}, 5.0},
+        {"7.0 ms", {tenths_ms(70), 0, 0, 0u}, 7.0},
+    };
+    for (int kind = 0; kind < 2; ++kind) for (const Case& c : cases) {
+        SimDisplay display = display_at(240.0, false);
+        const bool variable = kind == 0;
+        const double cap = variable ? variable_refresh_cap_hz(1.0 / 240.0, 0.0001) : 240.0;
+        display.vsync_on = variable;
+        display.variable = variable;
+        display.tearing = !variable;
+        display.cap = cap;
+        const char* where = variable ? "variable refresh" : "VSync off, tearing";
+        const GlideResult r = glide_run(display, c.load, 30);
+        const double ideal = std::min(cap, 1000.0 / c.cost_ms);
+        std::printf("%s %-28s rate %6.1f (slowest second %5.0f) of %6.1f, animation error rms %.2f ms most %.2f ms, "
+                    "list wait %.1f ms, unseen in a row %u, lists %zu of %zu\n",
+                    variable ? "vrr " : "tear", c.name, r.rate, r.rate_least, ideal, r.error_rms_ms, r.error_most_ms,
+                    static_cast<double>(r.wait_most) * 1000.0 / kFrequency, r.unseen_run, r.taken, r.lists);
+        char what[200];
+        std::snprintf(what, sizeof what, "%s, %s: the rate near %.0f in every second", where, c.name, ideal);
+        check(r.rate >= ideal * 0.95 && r.rate_least >= ideal * 0.93, what);
+        std::snprintf(what, sizeof what, "%s, %s: the game's time shown evenly", where, c.name);
+        check(r.error_rms_ms < 2.5 && r.error_most_ms < 7.0, what);
+        std::snprintf(what, sizeof what, "%s, %s: no step or frame starved", where, c.name);
+        check(r.taken + 2u >= r.lists && r.wait_most < static_cast<std::int64_t>(kStep) && r.unseen_run <= 1u, what);
+    }
+}
+
+// The frame rate Unrestricted on a tearing display: each picture follows the one before, with no rung either.
+void test_unlimited_glide() {
+    SimDisplay display = display_at(240.0, false);
+    display.tearing = true;
+    display.rate = std::numeric_limits<double>::infinity();
+    const GlideResult r = glide_run(display, {tenths_ms(46), 0, 0, 0u}, 30);
+    std::printf("tear Unrestricted, 4.6 ms        rate %6.1f, animation error rms %.2f ms most %.2f ms\n", r.rate,
+                r.error_rms_ms, r.error_most_ms);
+    check(r.rate >= 205.0 && r.rate_least >= 200.0 && r.error_rms_ms < 2.5 && r.unseen_run <= 1u,
+          "VSync off, tearing, Unrestricted, 4.6 ms: what the card makes, not 180");
+}
+
+// Fixed displays (and tearing ones known to be fixed) decide as 2.0.2 did: these are its decisions (every picture's slot, t, kind and slot period) over the
+// same loads, taken from its code. A display with its vblanks timed (VSync on) and a tearing one (VSync off), at 240 and
+// 144 Hz. A single slow picture costs no rung.
+void test_fixed_ladder_kept() {
+    struct Case {
+        double refresh;
+        bool timed;
+        GlideLoad load;
+        std::uint64_t decisions;
+    };
+    const GlideLoad light{tenths_ms(30), 0, 0, 0u};
+    const GlideLoad brief{tenths_ms(34), tenths_ms(50), tenths_ms(60), 20u};
+    const GlideLoad near4{tenths_ms(40), tenths_ms(50), tenths_ms(60), 5u};
+    const GlideLoad heavy{tenths_ms(52), 0, 0, 0u};
+    const Case cases[] = {
+        {240.0, true, light, 12232319371800312419ull},  {240.0, true, brief, 12232319371800312419ull},
+        {240.0, true, near4, 6460484538518181241ull},   {240.0, true, heavy, 6573167112422196856ull},
+        {240.0, false, light, 472755422408859171ull},   {240.0, false, brief, 472755422408859171ull},
+        {240.0, false, near4, 7623827432647013283ull},  {240.0, false, heavy, 2814956898318178015ull},
+        {144.0, true, near4, 5167714860929185776ull},   {144.0, false, heavy, 7423385678801611772ull},
+    };
+    for (const Case& c : cases) {
+        SimDisplay display = display_at(c.refresh, c.timed);
+        const GlideResult r = glide_run(display, c.load, 30);
+        char what[200];
+        std::snprintf(what, sizeof what, "fixed %.0f Hz %s, load %lld: 2.0.2's decisions (%lluull; rate %.1f)", c.refresh,
+                      c.timed ? "on its vblanks" : "tearing", static_cast<long long>(c.load.base),
+                      static_cast<unsigned long long>(r.decisions), r.rate);
+        check(r.decisions == c.decisions, what);
+    }
+    SimDisplay display = display_at(240.0, true);
+    const GlideResult one = glide_run(display, {tenths_ms(30), tenths_ms(100), tenths_ms(100), 2000u}, 30);
+    check(one.rate > 235.0 && one.rate_least > 225.0, "fixed 240 Hz: a rare slow picture costs its slots, not a rung");
+}
+
 }  // namespace
 
 // The still picture under the settings and the HOME Menu (StillSlots): shown again in every slot no other present
@@ -3192,6 +3563,9 @@ int main() {
     test_moment_far_ahead();
     test_resume_after_stall();
     test_variable_jitter();
+    test_variable_glide();
+    test_unlimited_glide();
+    test_fixed_ladder_kept();
     test_waiting();
     test_gpu_governor();
     test_cadence_governor();
@@ -3208,6 +3582,7 @@ int main() {
     test_arbiter_resolution_first();
     test_arbiter_returns_by_trial();
     test_arbiter_pressure();
+    test_steady_hold();
     test_arbiter_pictures_alone();
     test_black_pictures_are_presented();
     test_own_work();

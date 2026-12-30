@@ -310,6 +310,7 @@ rm -rf "$package" "$work/Nebula-macOS.zip"
 mkdir -p "$package"
 # NebulaCoop: NebulaCoop.app in the download, so it goes into Applications beside upstream Nebula.app, never over it.
 ditto --norsrc --noextattr "$app" "$package/NebulaCoop.app"
+cp "$root/recomplauncher.json" "$package/recomplauncher.json"  # RecompLauncher reads it from beside the app
 case " $ordered " in
     *" arm64 "*" x86_64 "* | *" x86_64 "*" arm64 "*) macs="Intel and Apple silicon" ;;
     *" arm64 "*) macs="Apple silicon" ;;

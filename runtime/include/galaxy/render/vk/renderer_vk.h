@@ -16,6 +16,7 @@
 
 #include "galaxy/content_viewport.h"
 #include "galaxy/platform_time.h"
+#include "galaxy/render/display_outputs.h"
 #include "galaxy/render/temporal_hold.h"
 #include "galaxy/render/game_bloom_shape.h"
 #include "galaxy/render/scene_camera_shape.h"
@@ -115,15 +116,16 @@ struct RenderLayout {
     // attachments 3 and 4), over the 8-bit or the wide scene's colour. Aux 3 is null where the device cannot make it.
     // Index 3 (aux 5 and 6): the motion vectors and the visibility buffer's word (attachments 2 and 3); index 4 (aux 7): the
     // clear layer's first interface, its word at attachment 3 over a 32-bit depth of its own (attachment 1). Both null
-    // where the device cannot draw the visibility buffer (vis_passes).
-    static constexpr unsigned kAuxPasses = 5u;
+    // where the device cannot draw the visibility buffer (vis_passes). Index 5 (aux 8 to 10): the motion vectors and the
+    // reactive mask (attachments 2 and 3), null where the device cannot bind three colour targets with blends of their own.
+    static constexpr unsigned kAuxPasses = 6u;
     std::array<std::array<VkRenderPass, kAuxPasses>, 2> aux_passes{};
     // The same, every attachment cleared as the pass begins (the scene's first clear; the layer's two and the visibility
     // word load: cleared on their own): compatible with aux_passes.
     std::array<std::array<VkRenderPass, kAuxPasses>, 2> aux_passes_clear{};
     // The pass index of a draw's aux (program_table.h): 4 draws in 1's pass, 6 in 5's.
     [[nodiscard]] static constexpr unsigned aux_pass_index(unsigned aux) noexcept {
-        return aux == 1u || aux == 4u ? 0u : aux == 2u ? 1u : aux == 3u ? 2u : aux == 5u || aux == 6u ? 3u : 4u;
+        return aux == 1u || aux == 4u ? 0u : aux == 2u ? 1u : aux == 3u ? 2u : aux == 5u || aux == 6u ? 3u : aux_shared(aux) ? 5u : 4u;
     }
     [[nodiscard]] VkRenderPass aux_pass_for(unsigned samples_log2, unsigned aux, bool clear = false) const noexcept {
         const unsigned wide = (samples_log2 & kSceneVariantHdr) != 0u ? 1u : 0u;
@@ -278,6 +280,9 @@ public:
     [[nodiscard]] bool layer_window() const noexcept { return layer_window_; }
     void begin_layer_window();
     [[nodiscard]] std::int64_t last_present_qpc() const noexcept { return swap_present_qpc_; }
+    // The next present is not held a picture from the last one: that one was the last picture shown again
+    // (frame_schedule.h SteadyHold), and a rate held from it would delay the game's pictures for as long as they keep it.
+    void forget_present_pace() noexcept { present_pacer_.reset(); }
     // The 3D scene in a wide target while `wanted` (the enhanced lighting), its camera at the end (scene_camera_vk.h).
     bool begin_wide_scene(bool wanted, const SceneClearValues* initial_clear = nullptr);
     void end_wide_scene();
@@ -285,6 +290,10 @@ public:
     // The upscaler reads the motion but no reactive mask (SGSR 2): every draw of the scene shares the motion pass, the
     // ones without motion leaving it as it is, so the pass is not closed and reopened between them.
     [[nodiscard]] bool motion_pass_only() const;
+    // The temporal scene binds the motion and the reactive mask together (aux 8 to 10): one pass for its solid and blended
+    // draws. Not where the upscaler reads no mask (motion_pass_only: one pass without it), nor while the scene is traced
+    // (its motion pass has the visibility word).
+    [[nodiscard]] bool temporal_targets_shared() const;
     // True where the device renders the layer's format with blending and four colour attachments.
     [[nodiscard]] bool has_layer_targets() const noexcept { return layer_targets_ok_; }
     // The draws' textures, as the Direct3D 12 renderer offers them (renderer_d3d12.h): with descriptor indexing (bindless())
@@ -331,6 +340,13 @@ public:
                             void* submission_context = nullptr, bool generated = false);
     [[nodiscard]] std::uint64_t completed_fence_value() const;
     [[nodiscard]] std::uint64_t submitted_fence_value() const noexcept { return last_submitted_; }
+
+    // svc.display (render_core.h says what each does; display_vk.cpp).
+    [[nodiscard]] bool begin_display(const display::Target& target, const NebulaOutputPicture& picture);
+    void show_display();
+    [[nodiscard]] bool end_display();
+    [[nodiscard]] bool drop_display(std::uint32_t output);
+    [[nodiscard]] double display_gpu_ms(std::uint32_t output) const noexcept;
     // What the render core holds that the breakdown line (log_video_memory) adds to the renderer's own figures; bytes unless noted.
     struct VideoMemoryOutside {
         std::uint64_t staging_bytes = 0u;                       // TextureStore's staging chunks
@@ -457,7 +473,7 @@ public:
     // multisampled colour unstored: its resolve is what the frame reads from there on (P-006).
     void set_scene_color_fresh(bool fresh) noexcept { scene_color_fresh_ = fresh; }
     // Test builds: the motion vectors as colour over the 8-bit scene target (RendererD3D12's); nothing otherwise.
-    void reset_temporal_history() noexcept { temporal_history_valid_ = false; }
+    void reset_temporal_history() noexcept { temporal_history_valid_ = temporal_history_valid_ && display_ != nullptr; }
     void set_present_game_frame(bool) noexcept {}
     // A present rate above 60.
     [[nodiscard]] bool interpolation_mode() const;
@@ -618,7 +634,7 @@ private:
         VkRenderPass pass = VK_NULL_HANDLE;
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
         VkRect2D area{};
-        std::array<VkClearValue, 3> values{};
+        std::array<VkClearValue, 4> values{};
         std::uint32_t value_count = 0u;
         const char* caller = nullptr;
         GpuPass mark = GpuPass::Count;  // the pass its opening timestamp names
@@ -689,6 +705,7 @@ private:
         bool hdr = false;       // the images are HDR10 (a 10-bit format in the ST 2084 colour space)
         bool ten_bit_asked = false;  // wants_ten_bit() when it was made (the surface may not list a 10-bit sRGB format)
         bool ten_bit = false;        // the images are 10-bit SDR (A2B10G10R10 or A2R10G10B10 in the sRGB colour space)
+        bool own_queue = false; // Android, VSync off: made FIFO for the game's own frames (present_slots.h queues_own_frames)
         bool relaxed = false;   // made with {FIFO, FIFO_RELAXED}: a late present may ask for the second (present_swapchain_image)
         bool copyable = false;  // transfer source (test snapshots of the backbuffer)
         // Made for present timing (Context::present_timing and the surface's support): its presents carry present
@@ -822,7 +839,7 @@ private:
     // The draw targets a walker's aux names (set_draw_aux): aux 4 draws in the motion pass, aux 3 in the effects layer's only
     // while its window is open.
     [[nodiscard]] unsigned effective_draw_aux(unsigned aux) const noexcept {
-        return aux == 4u ? 1u : aux == 6u ? 5u : aux == 3u ? (layer_window_ ? 3u : 2u) : aux;
+        return aux == 4u ? 1u : aux == 6u ? 5u : aux == 3u ? (layer_window_ ? 3u : 2u) : aux_bound(aux);
     }
     void end_scene_pass(const char* caller = __builtin_FUNCTION());
     const char* scene_pass_closed_by_ = "frame start";
@@ -975,6 +992,23 @@ private:
     std::uint32_t swap_image_ = UINT32_MAX;  // acquired for this frame's present
     // host_window::surface_use, from acquiring this frame's image until it is presented.
     std::unique_lock<std::timed_mutex> surface_lock_;
+
+    // svc.display (display_vk.cpp). Nothing until the first begin_display.
+    struct DisplayOutput;
+    struct DisplayState;
+    std::shared_ptr<DisplayState> displays_;
+    DisplayOutput* display_ = nullptr;  // the output whose picture is being drawn (begin_display to end_display)
+    [[nodiscard]] bool make_display_chain(DisplayOutput& out, const display::Target& target);
+    [[nodiscard]] bool take_display_chain(DisplayOutput& out);
+    void retire_display_chain(DisplayOutput& out, bool surface);
+    void collect_retired_displays(bool all) noexcept;
+    void swap_display_scene(DisplayOutput& out);
+    [[nodiscard]] bool make_display_scene(DisplayOutput& out, const NebulaOutputPicture& picture);
+    void submit_display();
+    void display_capture(std::string path);  // set_debug_capture_paths while an output is drawn
+    void record_display_capture(DisplayOutput& out, const VkRect2D& area);
+    // Every output's surface, swap chain and targets, with the device idle (shutdown).
+    void release_displays() noexcept;
 
     std::array<Frame, kFramesInFlight> frames_{};
     unsigned frame_slot_ = 0;
@@ -1500,6 +1534,8 @@ private:
     };
     PresentTiming present_timing_;
     void report_present_timing();
+    // Whether the swap chain is FIFO for the game's own frames with VSync off (present_slots.h queues_own_frames).
+    [[nodiscard]] bool wants_own_queue() const;
     // G10.7's queue bounds (--diagnostics queue-two, queue-past): the present of `self` waits (renderer_vk.cpp).
     void bound_present_queue(std::uint32_t self, std::int64_t vsync);
     // Every ten seconds ([vk-gpu]): the GPU's frame time (timestamps), and how often the scene target pass reopened (each

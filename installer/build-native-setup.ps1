@@ -109,7 +109,7 @@ function Assert-CleanTree([string]$Tree, [bool]$Require) {
 function Wide([string]$Text) { return 'L"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"' }
 
 # A resource script: the icon, the manifest (windows programs), a payload or text table, and the file details.
-function Write-Resources([string]$Name, [string]$Description, [string]$OriginalName, [bool]$Manifest, [string[]]$Extra = @(), [int]$FileType = 1) {
+function Write-Resources([string]$Name, [string]$Description, [string]$OriginalName, [bool]$Manifest, [string[]]$Extra = @()) {
     $rcPath = Join-Path $gen "$Name.rc"
     $icon = (Join-Path $installer 'assets\nebula.ico').Replace('\', '\\')
     $manifestLine = if ($Manifest) { "1 24 `"$((Join-Path $native 'app.manifest').Replace('\', '\\'))`"" } else { '' }
@@ -123,7 +123,7 @@ PRODUCTVERSION $($numericVersion.Replace('.', ','))
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
-FILETYPE 0x$($FileType.ToString('x'))L
+FILETYPE 0x1L
 FILESUBTYPE 0x0L
 BEGIN
   BLOCK "StringFileInfo"
@@ -151,12 +151,10 @@ END
     return $res
 }
 
-# nebula-import with the C runtime linked in (Setup runs it on PCs without the Visual C++ runtime) and its file
-# details: the program (Setup's import and cook) and the library (the game cooks mods' files with it).
+# nebula-import with the C runtime linked in (Setup runs it on PCs without the Visual C++ runtime): the program (Setup's
+# import and cook) and the library (the game cooks mods' files with it). Its build.rs gives both their file details.
 $importerFiles = 'nebula-import.exe', 'nebula_import.dll'
 function Build-Importer([string]$To) {
-    $importRes = Write-Resources 'nebula-import' 'Nebula game importer' 'nebula-import.exe' $false
-    $cookRes = Write-Resources 'nebula_import' 'Nebula game importer library' 'nebula_import.dll' $false @() 2
     $cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
     if (-not (Test-Path -LiteralPath $cargo)) { $cargo = 'cargo' }
     Push-Location $repo
@@ -169,9 +167,9 @@ function Build-Importer([string]$To) {
         $flags = @('-Ctarget-feature=+crt-static') + (@(@($cargoHome, 'cargo'), @($rustupHome, 'rustup'), @($repo, 'nebula')) |
             ForEach-Object { "--remap-path-prefix=$($_[0])=$($_[1])" })
         $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
-        & $cargo rustc --profile dist --locked -p nebula-import --bin nebula-import -- "-Clink-arg=$importRes"
+        & $cargo build --profile dist --locked -p nebula-import --bin nebula-import
         if ($LASTEXITCODE -ne 0) { throw "cargo failed with exit code $LASTEXITCODE" }
-        & $cargo rustc --profile dist --locked -p nebula-import --lib -- "-Clink-arg=$cookRes"
+        & $cargo build --profile dist --locked -p nebula-import --lib
         if ($LASTEXITCODE -ne 0) { throw "cargo failed with exit code $LASTEXITCODE" }
     } finally {
         Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
@@ -343,7 +341,8 @@ inline constexpr long long kRoomNeeded = $roomNeeded;
     # The native programs. miniz (third_party/miniz) reads and writes Setup's zip files.
     $miniz = Join-Path $repo 'third_party\miniz'
     $cxx = @('/nologo', '/c', '/std:c++20', '/O2', '/MT', '/DNDEBUG', '/EHsc', '/W4', '/WX', '/permissive-', '/utf-8', '/Zc:__cplusplus', '/GS',
-        '/guard:cf', '/Brepro', '/DUNICODE', '/D_UNICODE', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00', "/I$gen", "/I$native", "/I$miniz")
+        '/guard:cf', '/Brepro', '/DUNICODE', '/D_UNICODE', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00', "/I$gen", "/I$native", "/I$miniz",
+        "/I$(Join-Path $repo 'runtime\include')")
     if ($UiSnapshots) { $cxx += '/DNEBULA_UI_SNAPSHOTS' }
     if ($NoMods) { $cxx += '/DNEBULA_NO_MODS' }
     $linkFlags = @('/nologo', '/SUBSYSTEM:WINDOWS', '/DYNAMICBASE', '/NXCOMPAT', '/HIGHENTROPYVA', '/guard:cf', '/OPT:REF', '/OPT:ICF',

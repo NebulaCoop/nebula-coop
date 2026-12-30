@@ -1,6 +1,8 @@
 // RenderCore: takes the game's records and drives the renderer.
 // render_api.cpp exposes it through the galaxy::render API in render_api.h.
 
+#include "galaxy/thread_wait.h"
+
 #if defined(_WIN32)
 #include "galaxy/windows_api.h"
 #pragma warning(push, 0)
@@ -163,7 +165,7 @@ std::uint32_t g_drawn_game_frame = 0u;
 // The file an extension keeps this present of the game's picture in (host_extension.h), or none. `kind` is a
 // NEBULA_EXT_PICTURE_*: the picture the game made shown for the first time, shown again, or a frame generated between
 // two of the game's, so a capture with interpolation on compares with one with it off by its game frames alone.
-std::string present_snapshot_path_of(std::uint32_t kind) {
+std::string picture_path_of(std::uint32_t kind) {
     if (!galaxy::extensions::keeps_pictures()) {
         return {};
     }
@@ -172,8 +174,8 @@ std::string present_snapshot_path_of(std::uint32_t kind) {
         return {};
     }
     // Its time, for latency measurements against the input's.
-    static constexpr const char* kKinds[] = {"game", "repeat", "generated"};
-    std::cerr << "[snapshot] " << path << " qpc=" << galaxy::qpc_now() << " kind=" << kKinds[kind % 3u] << '\n';
+    static constexpr const char* kKinds[] = {"game", "repeat", "generated", "display"};
+    std::cerr << "[snapshot] " << path << " qpc=" << galaxy::qpc_now() << " kind=" << kKinds[std::min(kind, 3u)] << '\n';
     return path;
 }
 
@@ -193,8 +195,12 @@ struct GameWaitTimer {
 
 }  // anonymous namespace
 
+std::string RenderCore::display_snapshot_path(std::uint32_t output) {
+    return picture_path_of(NEBULA_EXT_PICTURE_DISPLAY + output);
+}
+
 std::string RenderCore::picture_snapshot_path(std::uint32_t kind) const {
-    std::string path = present_snapshot_path_of(kind);
+    std::string path = picture_path_of(kind);
     if (!path.empty() && picture_eye_known_) {
         const std::string line = core::picture_eye_line(picture_eye_view_, picture_eye_fov_y_);
         if (!line.empty()) {
@@ -300,6 +306,7 @@ bool RenderCore::initialize(int w, int h) {
     registries_.initialize(renderer_.device(), device_gate_);
     registries_.set_textures(texture_store_);
     instance_blocks_.initialize(renderer_.device());
+    display_blocks_.initialize(renderer_.device());
     pipelines_.initialize(renderer_.device(), renderer_.pipeline_root(), renderer_.pipeline_backend());
     boot_step("pipelines");
     cap_texture_packs();
@@ -695,6 +702,7 @@ void RenderCore::render_frame(bool present_swap_chain, bool black, bool list_sho
         const std::size_t stalled_depth_limit =
             std::max(queue_depth_limit, kStalledRenderQueueDepth);
         const GameWaitTimer game_wait{game_wait_qpc_};
+        const galaxy::NamedWait waiting("a place in the render queue");
         bool queue_waited = false;  // a timeline event pair around the wait for room (QueueWaitBegin/End)
         for (;;) {
             if (stop_render_thread_ || render_thread_error_ != nullptr) {
@@ -727,6 +735,7 @@ void RenderCore::render_frame(bool present_swap_chain, bool black, bool list_sho
         if (stop_render_thread_) {
             return;
         }
+        chunk.order = ++submit_order_;
         frame_queue_.push_back(std::move(chunk));
     }
     queue_cv_.notify_one();
@@ -831,6 +840,7 @@ void RenderCore::wait_for_render_idle() {
     }
 
     const GameWaitTimer game_wait{game_wait_qpc_};
+    const galaxy::NamedWait waiting("the render thread's end of work");
     std::unique_lock<std::mutex> lock(queue_mutex_);
     queue_space_cv_.wait(lock, [this] {
         return stop_render_thread_ ||
@@ -896,6 +906,23 @@ bool RenderCore::ScheduleView::variable_refresh(double& cap) const {
     const bool variable = g_variable_refresh.load(std::memory_order_relaxed);
     cap = variable ? core_.renderer_.display_refresh_hz() : 0.0;
     return variable;
+}
+
+// A variable display, or a tearing queue (VSync off), where the display shows a present where it lands: the game cannot
+// tell there whether the display is variable (the presents' proof needs VSync), and needs not, unless it proved it fixed
+// before. Not while the proof holds the presents, and not on Android, whose variable refresh still lands each picture on
+// the panel's vsync grid.
+bool RenderCore::ScheduleView::shows_when_presented() const {
+#if defined(__ANDROID__)
+    return false;
+#else
+    if (g_refresh_probe_hz.load(std::memory_order_relaxed) > 1.0) {
+        return false;
+    }
+    return g_variable_refresh.load(std::memory_order_relaxed) ||
+           (!pictures_on_refreshes(core_.renderer_.swap_queue()) &&
+            static_cast<RefreshKind>(g_refresh_kind.load(std::memory_order_relaxed)) != RefreshKind::kFixed);
+#endif
 }
 
 double RenderCore::ScheduleView::generated_gpu_ms() const {
@@ -1044,6 +1071,39 @@ bool RenderCore::overlay_idle_presents() const noexcept {
            (schedule_.unbounded() || (schedule_.still_period() > 0 && schedule_.still_period() * 61 < frequency));
 }
 
+bool RenderCore::may_hold_picture() const {
+    // Frame generation makes pictures between any two presents, the benchmark counts them, and a test's fixed steps have no
+    // real time.
+    return schedule_view_.shows_when_presented() && !galaxy::bench::running() && !frame_generation_running() &&
+           (galaxy::extensions::flags() & NEBULA_EXT_FIXED_STEPS) == 0u;
+}
+
+bool RenderCore::picture_load_under_way() noexcept {
+    // Not told (-1) is the start: the game has run no step yet. The present gate is out of play before the first picture
+    // of a scene (the start's preparation screen, where the pipeline workers hold the game up) and while a load waits
+    // for its pipelines.
+    return g_scene_loading.load(std::memory_order_relaxed) != 0 || g_screen_covered.load(std::memory_order_relaxed) == 1 ||
+           g_load_end_pending.load(std::memory_order_relaxed) == 1 || !core::gPresentGate.in_play();
+}
+
+std::int64_t RenderCore::held_picture_period() const {
+    double rate = schedule_view_.settings().present_rate;
+    double cap = 0.0;
+    (void)schedule_view_.variable_refresh(cap);
+    if (!std::isfinite(rate)) rate = renderer_.display_refresh_hz();
+    if (cap > 1.0) rate = std::min(rate, cap);
+    return rate > 1.0 ? std::llround(static_cast<double>(galaxy::qpc_frequency()) / rate) : 0;
+}
+
+void RenderCore::hold_picture_on_thread() {
+    if (black_shown_) {
+        black_shown_ = false;
+        (void)present_black_picture(false);
+    } else {
+        present_cached_display_on_thread(false, false, last_presented_slot_.load(std::memory_order_relaxed));
+    }
+}
+
 // Render thread: the last part of the wait to a present slot (at most about 2 ms, after the coarse wait), ended on the
 // slot's moment: a timer woken late would present the picture late for the moment it shows. Where the display holds
 // the picture to the time its present asks (FRAME-MODEL 2.16 target 4), the timer's lateness only takes from the
@@ -1106,8 +1166,8 @@ void plant_gpu_ramp() {
 }  // namespace
 
 // The game's 60 on a display that cannot show it evenly (brief AD point 3), once the display's kind is known (the system's
-// answer or the presents' proof, g_refresh_kind): the display is asked for an even rate of its own where it has one
-// (g_even_refresh_hz, g_even_refresh_asked), and on a first start whose display does not take it the frame rate becomes the
+// answer or the presents' proof, g_refresh_kind): where the display has an even rate of its own (g_even_refresh_hz;
+// Android's activity asks for it, DisplayRate.modeFor) it is given a while to take it, and on a first start whose display does not take it the frame rate becomes the
 // display's own (first_start.h EvenRate). That is saved as the first start's height is: the player's setting then, shown on
 // the menu and theirs to change. A rate the player chose before (config.ini) is never changed.
 void RenderCore::choose_even_first_rate() {
@@ -1115,7 +1175,6 @@ void RenderCore::choose_even_first_rate() {
     const double even_hz = g_even_refresh_hz.load(std::memory_order_relaxed);
     if (!galaxy::ordinary_start() || galaxy::bench::running() || (!first && !(even_hz > 1.0))) {
         even_rate_done_ = true;
-        g_even_refresh_asked.store(false, std::memory_order_relaxed);
         return;
     }
     const double hz = renderer_.display_refresh_hz();
@@ -1127,7 +1186,6 @@ void RenderCore::choose_even_first_rate() {
          .even_hz = even_hz, .now_ns = galaxy::qpc_to_ns(galaxy::qpc_now())},
         calibration_.stage != 0u, [](const RenderConfig& chosen) { set_render_config(chosen); },
         [] { (void)save_render_config_to_file(); });
-    g_even_refresh_asked.store(even_rate_.asking(), std::memory_order_relaxed);
     if (even_rate_.asking() && !was_asking) {
         std::fprintf(stderr, "[display] %.2f Hz, a fixed refresh 60 is uneven on: %.2f asked for\n", hz, even_hz);
     } else if (was_asking && !even_rate_.asking()) {
@@ -1498,7 +1556,34 @@ bool RenderCore::list_may_go_undrawn(const FrameChunk& chunk, const NebulaFrameL
     if (!interp_stopping_ && present_rate_leaves_out()) {
         return !galaxy::extensions::keeps_pictures();  // an extension that keeps pictures names them by their steps
     }
-    return late_for_newer(chunk);
+    return late_for_newer(chunk) || backlog_leaves(chunk);
+}
+
+// LockedBacklog: Windows alone, where the frame phase holds the steps (the other hosts' display clocks place theirs with the
+// presentation times). An extension that keeps pictures names them by their steps, so it loses none.
+bool RenderCore::backlog_leaves([[maybe_unused]] const FrameChunk& chunk) {
+#if defined(_WIN32)
+    step_at_place_ = chunk.list_step_qpc != 0 && g_step_paced.load(std::memory_order_relaxed) &&
+                     !g_step_slewing.load(std::memory_order_relaxed) && !g_step_clock_held.load(std::memory_order_relaxed) &&
+                     get_render_config().vsync_interval != 0u && !interp_on_;
+    if (!step_at_place_) {
+        locked_backlog_.unlocked();
+        return false;
+    }
+    return !galaxy::extensions::keeps_pictures() && locked_backlog_.may_leave();
+#else
+    return false;
+#endif
+}
+
+// A step's work: from its moment to `done_qpc`, less the time this thread slept for the display in it (display_wait.h: the
+// low latency's sleep, the next image, the present), its own picture's and the end of the one before's. With VSync those
+// waits take up to a refresh and more: counted as the step's, the frame phase took a short step for one that missed its
+// refresh.
+void RenderCore::record_step_work(std::int64_t step_qpc, std::int64_t done_qpc) noexcept {
+    if (step_qpc == 0) return;
+    // At least a tick: 0 says that the step is not done.
+    g_step_work.record(step_qpc, std::max(step_qpc + 1, done_qpc - t_display_waits.within(step_qpc, done_qpc)));
 }
 
 // LateLists: a newer list that shows waits behind this one, whose step is past due. A run of fixed steps has no due
@@ -1516,7 +1601,7 @@ void RenderCore::defer_list_ops(ListEntry& entry) {
     }
     entry.ops_waiting = false;
     deferred_ops_.push_back({std::move(entry.registry_ops), std::move(entry.texture_ops), entry.data.serial,
-                             entry.data.list->game_frame});
+                             entry.data.list->game_frame, false});
     entry.registry_ops = {};
 }
 
@@ -1574,6 +1659,7 @@ void RenderCore::present_cached_display(
         chunk.black = black;
         chunk.present_asked_qpc = asked;
         chunk.step_moment_qpc = step_moment_for(asked);
+        chunk.order = ++submit_order_;
         frame_queue_.push_back(std::move(chunk));
     }
     queue_cv_.notify_one();
@@ -1583,6 +1669,7 @@ void RenderCore::present_cached_display(
 // frames are drained before a stop so the last presents land.
 void RenderCore::render_thread_main() {
     galaxy::host::name_current_thread(L"Nebula Render");
+    galaxy::t_thread_wait_slot = &galaxy::g_render_thread_wait;
     galaxy::profiled_threads::add_current("render");
     galaxy::signal_stack::enter();  // a fatal signal's report has room on this thread too (P-017)
     galaxy::host::perf_hint_add_current_thread("render");
@@ -1655,6 +1742,10 @@ void RenderCore::drop_device_state() {
             }
         }
         frame_queue_.clear();
+        for (const DisplayChunk& queued : display_queue_) {
+            nebula_frame_list_release(queued.list);
+        }
+        display_queue_.clear();
         render_work_started_ns_.store(0u, std::memory_order_release);
         queue_space_cv_.notify_all();
     }
@@ -1668,6 +1759,7 @@ void RenderCore::drop_device_state() {
     }
     lists_.clear();
     free_lists_.clear();
+    drop_displays();
     deferred_ops_.clear();
     freed_textures_.clear();
     retired_tables_.clear();
@@ -1763,6 +1855,7 @@ bool RenderCore::restart_device() {
         lap(steps.textures);
         registries_.lose_device();
         instance_blocks_.lose_device();
+        display_blocks_.lose_device();
         texture_lists_.clear();
         target_slots_.clear_places();
         display_pictures_.shutdown();
@@ -1791,6 +1884,7 @@ bool RenderCore::restart_device() {
         texture_store_.restart(renderer_.device());
         registries_.restart(renderer_.device());
         instance_blocks_.initialize(renderer_.device());
+        display_blocks_.initialize(renderer_.device());
         pipelines_.initialize(renderer_.device(), renderer_.pipeline_root(), renderer_.pipeline_backend());
         // The raster's visibility forms went with the device: off until the next scene queues them again, and a tracer's
         // start waits for them (rt_ready_told). Left on, the tracer started on its own passes while they were still
@@ -1861,9 +1955,13 @@ void RenderCore::render_loop() {
         // resources stay as they are, so a return costs no rebuild.
         // A window in sight but not in front is shown as one in front, in-between pictures and all (PW4, render_api.h).
         const bool hidden = out_of_sight();
+        // A test's hidden run that photographs the pictures between two steps makes them.
+        const bool between_kept = (galaxy::extensions::flags() & NEBULA_EXT_IN_BETWEEN) != 0u;
         if (hidden) {
             try {
-                end_interp_sequences();
+                if (!between_kept) {
+                    end_interp_sequences();
+                }
                 const std::int64_t now = galaxy::qpc_now();
                 if (renderer_.occluded() && now >= occlusion_probe_due_qpc_) {
                     occlusion_probe_due_qpc_ = now + galaxy::qpc_frequency() / 10;
@@ -1878,10 +1976,11 @@ void RenderCore::render_loop() {
         FrameChunk chunk;
         bool have_chunk = false;
         bool overlay_idle = false;
+        bool hold_due = false;
         {
             std::unique_lock<std::mutex> lock(queue_mutex_);
             // Draining for a stop, out of sight or behind another window: queued frames present without generated frames.
-            interp_stopping_ = stop_render_thread_ || hidden;
+            interp_stopping_ = stop_render_thread_ || (hidden && !between_kept);
             // A native overlay over a game showing no interpolated frames (the HOME Menu's paused game draws no 3D
             // scene): the latest frame again at each display slot, so the overlay keeps the rate play had instead of the
             // game's 60 Hz frame rate.
@@ -1891,6 +1990,74 @@ void RenderCore::render_loop() {
             } else {
                 overlay_slots_.enter(galaxy::qpc_now(), schedule_.still_period(), renderer_.last_present_qpc());
             }
+            const bool loading = picture_load_under_way();
+            std::int64_t hold_at = 0;
+            if (!hidden && !stop_render_thread_ && !overlay_idle && !schedule_.busy() && may_hold_picture()) {
+                const std::int64_t present = renderer_.last_present_qpc();
+                const bool was_holding = steady_hold_.holding();
+                steady_hold_.set_least(held_picture_period());
+                steady_hold_.shown(present);
+                if (was_holding && !steady_hold_.holding()) {
+                    if (const unsigned held = std::exchange(held_pictures_, 0u); held != 0u && ++hold_lines_ <= 64u) {
+                        std::fprintf(stderr, "[present] the last picture was held for %u presents while no new one came\n", held);
+                    }
+                }
+                hold_at = steady_hold_.due(loading);
+            } else {
+                steady_hold_.leave();
+                held_pictures_ = 0u;
+            }
+            if ((displays_wait() || displays_releasing_ || display::outputs().any()) && !stop_render_thread_) {
+                // svc.display: a picture in the time until the main screen's next one (display_budget.h).
+                const std::int64_t now = galaxy::qpc_now();
+                static const double ticks_ms = static_cast<double>(galaxy::qpc_frequency()) / 1000.0;
+                double left_ms = -1.0;
+                double slot_ms = 1000.0 / kGameStepRate;
+                if (interp_on_ && schedule_.unbounded() && frame_queue_.empty()) {
+                    slot_ms = DisplayBudget::kUnlimited;
+                } else if (const std::int64_t slot = interp_on_ ? schedule_.slot_period() : 0; slot > 0) {
+                    slot_ms = static_cast<double>(slot) / ticks_ms;
+                }
+                const auto until = [&](std::int64_t qpc) {
+                    const double ms = std::max(0.0, static_cast<double>(qpc - now) / ticks_ms);
+                    left_ms = left_ms < 0.0 ? ms : std::min(left_ms, ms);
+                };
+                if (!frame_queue_.empty()) {
+                    left_ms = 0.0;
+                } else {
+                    if (schedule_.busy()) {
+                        left_ms = std::max(0.0, static_cast<double>(schedule_.remaining_us(now)) / 1000.0);
+                    }
+                    if (overlay_idle) {
+                        until(overlay_slots_.due());
+                    }
+                    if (hold_at != 0) {
+                        until(hold_at);
+                    }
+                    // The game's next list, a step after its last.
+                    if (const std::int64_t next = main_list_qpc_ + game_step_ticks(); next > now) {
+                        until(next);
+                    }
+                }
+                const std::uint64_t before = frame_queue_.empty() ? ~std::uint64_t{0} : frame_queue_.front().order;
+                while (!display_queue_.empty() && display_queue_.front().order < before) {
+                    display_arriving_.push_back(std::move(display_queue_.front()));
+                    display_queue_.pop_front();
+                }
+                lock.unlock();
+                bool drew = false;
+                try {
+                    drew = displays_turn(left_ms, slot_ms);
+                } catch (...) {
+                    std::lock_guard<std::mutex> relock(queue_mutex_);
+                    fail_queued_utilities(std::current_exception());
+                    break;
+                }
+                if (drew) {
+                    continue;
+                }
+                lock.lock();
+            }
             if (schedule_.busy() && frame_queue_.empty() && !stop_render_thread_) {
                 // Coarse and interruptible to about 1.5 ms before the slot
                 // (the condition variable wakes on the 1 ms scheduler tick),
@@ -1899,7 +2066,7 @@ void RenderCore::render_loop() {
                 const std::int64_t remaining_us = schedule_.remaining_us(galaxy::qpc_now());
                 if (remaining_us > 2000) {
                     queue_cv_.wait_for(lock, std::chrono::microseconds(remaining_us - 1500), [this] {
-                        return stop_render_thread_ || !frame_queue_.empty() || pictures_finish_asked_.load(std::memory_order_relaxed);
+                        return stop_render_thread_ || !frame_queue_.empty() || displays_wait() || pictures_finish_asked_.load(std::memory_order_relaxed);
                     });
                 } else if (remaining_us > 0) {
                     const std::int64_t due = schedule_.slot_due();
@@ -1913,7 +2080,7 @@ void RenderCore::render_loop() {
                 const std::int64_t remaining_us = (overlay_slots_.due() - galaxy::qpc_now()) * 1'000'000 / frequency;
                 if (remaining_us > 2000) {
                     queue_cv_.wait_for(lock, std::chrono::microseconds(remaining_us - 1500), [this] {
-                        return stop_render_thread_ || !frame_queue_.empty() || pictures_finish_asked_.load(std::memory_order_relaxed);
+                        return stop_render_thread_ || !frame_queue_.empty() || displays_wait() || pictures_finish_asked_.load(std::memory_order_relaxed);
                     });
                 } else if (remaining_us > 0) {
                     const std::int64_t due = overlay_slots_.due();
@@ -1922,12 +2089,29 @@ void RenderCore::render_loop() {
                     interp_wait_until(due, false);
                     lock.lock();
                 }
+            } else if (hold_at != 0 && frame_queue_.empty() && !stop_render_thread_) {
+                const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::GameWait);
+                static const std::int64_t frequency = galaxy::qpc_frequency();
+                const std::int64_t from = galaxy::qpc_now();
+                const std::int64_t remaining_us = (hold_at - from) * 1'000'000 / frequency;
+                if (remaining_us > 2000) {
+                    queue_cv_.wait_for(lock, std::chrono::microseconds(remaining_us - 1500), [this] {
+                        return stop_render_thread_ || !frame_queue_.empty() || displays_wait() || pictures_finish_asked_.load(std::memory_order_relaxed);
+                    });
+                } else if (remaining_us > 0) {
+                    lock.unlock();
+                    interp_wait_until(hold_at, false);
+                    lock.lock();
+                }
+                game_waited_ticks_ += static_cast<std::uint64_t>(std::max<std::int64_t>(0, galaxy::qpc_now() - from));
+                // Still nothing from the game, and its time has come.
+                hold_due = frame_queue_.empty() && !stop_render_thread_ && galaxy::qpc_now() >= hold_at;
             } else {
                 const galaxy::bench::RenderSpan span(galaxy::bench::RenderPart::GameWait);
                 const std::int64_t from = galaxy::qpc_now();
                 // A service waiting for a new card can't reach this thread any other way (DeviceGate).
-                queue_cv_.wait_for(lock, std::chrono::milliseconds(hidden ? 100 : 250), [this] {
-                    return stop_render_thread_ || !frame_queue_.empty() || pictures_finish_asked_.load(std::memory_order_relaxed);
+                queue_cv_.wait_for(lock, std::chrono::milliseconds(displays_releasing_ ? 4 : hidden ? 100 : 250), [this] {
+                    return stop_render_thread_ || !frame_queue_.empty() || displays_wait() || pictures_finish_asked_.load(std::memory_order_relaxed);
                 });
                 game_waited_ticks_ += static_cast<std::uint64_t>(std::max<std::int64_t>(0, galaxy::qpc_now() - from));
             }
@@ -1999,12 +2183,15 @@ void RenderCore::render_loop() {
         }
 
         // A present of the latest picture again is work too (a chunk's began as it was taken).
-        if (!have_chunk && overlay_idle) {
+        if (!have_chunk && (overlay_idle || hold_due)) {
             render_work_begins();
         }
         try {
             if (have_chunk) {
                 queue_space_cv_.notify_all();
+                if (steady_hold_.holding()) {
+                    renderer_.forget_present_pace();
+                }
                 if (chunk.list != nullptr) {
                     // Its pictures are fitted with the shape it was built for (a present of the newest keeps that one's).
                     ::galaxy::g_drawn_aspect_word.store(chunk.aspect_word, std::memory_order_release);
@@ -2041,6 +2228,12 @@ void RenderCore::render_loop() {
                         overlay_slots_.presented(renderer_.last_present_qpc());
                     }
                 }
+            } else if (hold_due) {
+                const bool loading = picture_load_under_way();
+                const std::int64_t now = galaxy::qpc_now();
+                hold_picture_on_thread();
+                steady_hold_.repeated(loading, now, renderer_.last_present_qpc());
+                ++held_pictures_;
             }
         } catch (...) {
             std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -2176,6 +2369,39 @@ void RenderCore::present_cached_display_on_thread(
     renderer_.debug_log_backbuffer_readback();
 }
 
+core::ListData RenderCore::emptied_list_data(core::ListData&& given) {
+    core::ListData kept = std::move(given);
+    core::ListData data{};
+    // The tables keep their memory from list to list.
+    data.block_before = std::move(kept.block_before);
+    data.block_rows = std::move(kept.block_rows);
+    data.item_before = std::move(kept.item_before);
+    data.joint_motion = std::move(kept.joint_motion);
+    data.motions = std::move(kept.motions);
+    // The rest keep their memory too, emptied: each is what a new list's empty table is but for its capacity.
+    const auto emptied = [](auto& to, auto& from) {
+        to = std::move(from);
+        to.clear();
+    };
+    emptied(data.camera_before, kept.camera_before);
+    emptied(data.camera_motion, kept.camera_motion);
+    emptied(data.motion_first, kept.motion_first);
+    emptied(data.constants_before, kept.constants_before);
+    emptied(data.view_before, kept.view_before);
+    emptied(data.light_set_before, kept.light_set_before);
+    emptied(data.eye_motions, kept.eye_motions);
+    emptied(data.plan_runs, kept.plan_runs);
+    data.plan_dropped = 0u;
+    emptied(data.scene_depth, kept.scene_depth);
+    emptied(data.block_camera, kept.block_camera);
+    emptied(data.light_camera, kept.light_camera);
+    emptied(data.block_world_wanted, kept.block_world_wanted);
+    emptied(data.view_projections, kept.view_projections);
+    emptied(data.gpu_block, kept.gpu_block);
+    emptied(data.compose_inputs, kept.compose_inputs);
+    return data;
+}
+
 RenderCore::ListEntry& RenderCore::list_arrived(FrameChunk& chunk) {
     in_hand_list_ = nullptr;
     set_frame_generation_allowed(chunk.generates);
@@ -2183,38 +2409,14 @@ RenderCore::ListEntry& RenderCore::list_arrived(FrameChunk& chunk) {
     if (!free_lists_.empty()) {
         entry = std::move(free_lists_.back());
         free_lists_.pop_back();
-        core::ListData kept = std::move(entry->data);
-        entry->data = core::ListData{};
-        // The tables keep their memory from list to list.
-        entry->data.block_before = std::move(kept.block_before);
-        entry->data.block_rows = std::move(kept.block_rows);
-        entry->data.item_before = std::move(kept.item_before);
-        entry->data.joint_motion = std::move(kept.joint_motion);
-        entry->data.motions = std::move(kept.motions);
-        // The rest keep their memory too, emptied: each is what a new list's empty table is but for its capacity.
-        const auto emptied = [](auto& to, auto& from) {
-            to = std::move(from);
-            to.clear();
-        };
-        emptied(entry->data.camera_before, kept.camera_before);
-        emptied(entry->data.camera_motion, kept.camera_motion);
-        emptied(entry->data.motion_first, kept.motion_first);
-        emptied(entry->data.constants_before, kept.constants_before);
-        emptied(entry->data.view_before, kept.view_before);
-        emptied(entry->data.light_set_before, kept.light_set_before);
-        emptied(entry->data.eye_motions, kept.eye_motions);
-        emptied(entry->data.plan_runs, kept.plan_runs);
-        entry->data.plan_dropped = 0u;
-        emptied(entry->data.scene_depth, kept.scene_depth);
-        emptied(entry->data.block_camera, kept.block_camera);
-        emptied(entry->data.light_camera, kept.light_camera);
-        emptied(entry->data.block_world_wanted, kept.block_world_wanted);
-        emptied(entry->data.view_projections, kept.view_projections);
-        emptied(entry->data.gpu_block, kept.gpu_block);
-        emptied(entry->data.compose_inputs, kept.compose_inputs);
+        entry->data = emptied_list_data(std::move(entry->data));
     } else {
         entry = std::make_unique<ListEntry>();
     }
+    display_budget_.main_step(1000.0 / kGameStepRate,
+                              interp_on_ && !schedule_.unbounded() ? renderer_.generated_gpu_ema_ms() * (schedule_.configured() + 1u)
+                                                                   : renderer_.interpolation_gpu_cost_ms());
+    main_list_qpc_ = galaxy::qpc_now();
     entry->data.list = chunk.list;
     entry->data.serial = ++list_serial_;
     entry->undrawn = false;
@@ -2263,8 +2465,13 @@ RenderCore::ListEntry& RenderCore::list_arrived(FrameChunk& chunk) {
     }
     for (const std::uint32_t instance : forgotten_instances_) {
         instance_blocks_.forget(instance);
+        display_blocks_.forget(instance);
     }
-    material_instances_.keep_from(lists_.front()->data.serial);
+    std::uint32_t oldest = lists_.front()->data.serial;
+    for (const DisplayState& state : displays_) {
+        oldest = state.lists.empty() ? oldest : std::min(oldest, state.lists.front()->data.serial);
+    }
+    material_instances_.keep_from(oldest);
     return *lists_.back();
 }
 
@@ -2382,6 +2589,8 @@ void RenderCore::apply_list_ops(core::RegistryOps& registry, std::shared_ptr<Tex
     galaxy::timeline::record(galaxy::timeline::Event::ListOpsBegin, serial, 0u);
     g_drawn_game_frame = list_game_frame;
     advance_idle_clock(serial);
+    displays_before_ops(serial, !registry.freed_models.empty() || !registry.freed_meshes.empty() ||
+                                    TextureStore::frees_images(textures.get()));
     rt_meshes(registry);  // the tracer's structures for the meshes this list brings or frees
     registries_.apply(registry, renderer_.submitted_fence_value());
     if (const std::string bad = walked != nullptr ? registries_.bad_id(*walked->data.list) : std::string{}; !bad.empty()) [[unlikely]] {
@@ -2487,6 +2696,52 @@ void RenderCore::apply_list_ops(core::RegistryOps& registry, std::shared_ptr<Tex
     galaxy::timeline::record(galaxy::timeline::Event::ListOpsEnd, serial, 0u);
 }
 
+void RenderCore::block_models_of(const NebulaFrameList& list, const core::RegistryOps& own, std::uint32_t serial) {
+    frame_deferred_registries_.clear();
+    for (const DeferredOps& d : deferred_ops_) {
+        if (d.serial < serial) {
+            frame_deferred_registries_.push_back(&d.registry);
+        }
+    }
+    core::IncomingModels& incoming = frame_incoming_models_;
+    incoming.gather(own, frame_deferred_registries_.data(), frame_deferred_registries_.size());
+    std::vector<const core::GpuModel*>& models = frame_block_models_;
+    models.assign(list.block_count, nullptr);
+    for (std::uint32_t b = 0; b < list.block_count; ++b) {
+        if (const std::uint32_t id = list.blocks[b].model; id != 0u) {
+            const core::GpuModel* const model = incoming.incoming(id);
+            models[b] = model != nullptr ? model : registries_.model_if_held(id);
+        }
+    }
+}
+
+RenderCore::RingBytes RenderCore::ring_bytes_of(const NebulaFrameList& list, const std::vector<const core::GpuModel*>& models) {
+    RingBytes bytes;
+    bytes.matrix = std::size_t{list.item_count} * 16u + 32u;
+    for (std::uint32_t b = 0; b < list.block_count; ++b) {
+        const std::size_t matrices = models[b] != nullptr ? models[b]->draw_matrices.size() : list.blocks[b].joint_count;
+        bytes.matrix += matrices * core::kRowsPerMatrix * 16u * 2u;
+    }
+    bytes.matrix += std::size_t{core::light_set_rows(0u)} * 16u;
+    for (std::uint32_t s = 0; s < list.light_set_count; ++s) {
+        bytes.matrix += std::size_t{core::light_set_rows(list.light_sets[s].count)} * 16u;
+    }
+    bytes.matrix += std::size_t{list.instance_row_count} * 16u;
+    // Past its rows and instance table a walk puts in the ring: the instance table's alignment, the compose pass's cameras and
+    // their inverses, the page its next write starts on, and the pass's inputs where the ring's kept region has no room for
+    // them (the walk copies them into its frame, keep_compose_inputs; the caller's to add). The ring has no chunks (the pass
+    // writes into it): a frame these do not fit makes it again before the frame, not on a worker (UploadRing::must_grow_now).
+    bytes.matrix += 256u + std::size_t{list.camera_count} * 6u * 16u + compose::kPageBytes + 16u;
+    bytes.vertex = list.ring_vertex_bytes;
+    bytes.index = std::size_t{list.ring_index_count} * sizeof(std::uint32_t);
+    bytes.constant = std::size_t{list.view_count} * (sizeof(core::ViewRows) + 255u);
+    for (std::uint32_t c = 0; c < list.constants_count; ++c) {
+        const auto& constants = list.constants[c];
+        bytes.constant += (std::size_t{constants.vertex_rows} + constants.pixel_rows) * 16u + 512u;
+    }
+    return bytes;
+}
+
 void RenderCore::begin_walk_frame(ListEntry& entry) {
     const RenderConfig render = get_render_config();
     enhanced_lighting_ = render.enhanced_lighting;
@@ -2508,57 +2763,30 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
     // The complete native list is available before begin_frame can resize a
     // ring. Include all eye/world rows, even rows a particular program omits.
     const NebulaFrameList& list = *entry.data.list;
-    std::size_t matrix_bytes = std::size_t{list.item_count} * 16u + 32u;
     // The models as they will be when this list walks: its own registrations and those of the lists left undrawn before it,
     // whose operations the walk applies first (core::IncomingModels), over the registry's.
-    frame_deferred_registries_.clear();
-    for (const DeferredOps& d : deferred_ops_) {
-        frame_deferred_registries_.push_back(&d.registry);
-    }
-    core::IncomingModels& incoming = frame_incoming_models_;
-    incoming.gather(entry.registry_ops, frame_deferred_registries_.data(), frame_deferred_registries_.size());
-    std::vector<const core::GpuModel*>& block_models = frame_block_models_;
-    block_models.assign(list.block_count, nullptr);
-    for (std::uint32_t b = 0; b < list.block_count; ++b) {
-        const auto& block = list.blocks[b];
-        std::size_t matrices = block.joint_count;
-        if (block.model != 0u) {
-            const core::GpuModel* model = incoming.incoming(block.model);
-            block_models[b] = model != nullptr ? model : registries_.model_if_held(block.model);
-            if (block_models[b] != nullptr) {
-                matrices = block_models[b]->draw_matrices.size();
-            }
-        }
-        matrix_bytes += matrices * core::kRowsPerMatrix * 16u * 2u;
-    }
-    matrix_bytes += std::size_t{core::light_set_rows(0u)} * 16u;
-    for (std::uint32_t s = 0; s < list.light_set_count; ++s) {
-        matrix_bytes += std::size_t{core::light_set_rows(list.light_sets[s].count)} * 16u;
-    }
-    matrix_bytes += std::size_t{list.instance_row_count} * 16u;
-    // Past its rows and instance table a walk puts in the ring: the instance table's alignment, the compose pass's cameras and
-    // their inverses, the page its next write starts on, and the pass's inputs where the ring's kept region has no room for
-    // them (the walk copies them into its frame, keep_compose_inputs). The ring has no chunks (the pass writes into it): a
-    // frame these do not fit makes it again before the frame, not on a worker (UploadRing::must_grow_now).
-    matrix_bytes += 256u + std::size_t{list.camera_count} * 6u * 16u + compose::kPageBytes + 16u;
+    block_models_of(list, entry.registry_ops, entry.data.serial);
+    RingBytes bytes = ring_bytes_of(list, frame_block_models_);
     // Inputs kept already count too: the walk packs them again when their motions are first ready or the placed views change
     // (plan_compose), and keeps that packing anew.
     {
         const UploadRing& rows_ring = renderer_.matrix_ring();
-        const std::size_t inputs = core::compose_inputs_bound(list, block_models);
+        const std::size_t inputs = core::compose_inputs_bound(list, frame_block_models_);
         if (inputs != 0u && !rows_ring.kept_fits(inputs, 16u)) {
-            matrix_bytes += inputs;
+            bytes.matrix += inputs;
         }
     }
-    std::size_t constant_bytes = std::size_t{list.view_count} * (sizeof(core::ViewRows) + 255u);
-    for (std::uint32_t c = 0; c < list.constants_count; ++c) {
-        const auto& constants = list.constants[c];
-        constant_bytes += (std::size_t{constants.vertex_rows} + constants.pixel_rows) * 16u + 512u;
+    // The displays' pictures are drawn in this frame's slot, after it (core/display_walk.cpp).
+    for (const DisplayState& state : displays_) {
+        bytes.matrix += state.ring.matrix;
+        bytes.vertex += state.ring.vertex;
+        bytes.index += state.ring.index;
+        bytes.constant += state.ring.constant;
     }
-    renderer_.matrix_ring().require_frame_bytes(matrix_bytes);
-    renderer_.vertex_ring().require_frame_bytes(list.ring_vertex_bytes);
-    renderer_.index_ring().require_frame_bytes(std::size_t{list.ring_index_count} * sizeof(std::uint32_t));
-    renderer_.constant_ring().require_frame_bytes(constant_bytes);
+    renderer_.matrix_ring().require_frame_bytes(bytes.matrix);
+    renderer_.vertex_ring().require_frame_bytes(bytes.vertex);
+    renderer_.index_ring().require_frame_bytes(bytes.index);
+    renderer_.constant_ring().require_frame_bytes(bytes.constant);
     // A ring gives memory back only on a frame without the 3D scene (a load's, a fade's): making it again there shows nothing.
     const bool shrink_moment = (list.flags & NEBULA_FRAME_HAS_SCENE) == 0u;
     for (UploadRing* ring : {&renderer_.matrix_ring(), &renderer_.vertex_ring(), &renderer_.index_ring(), &renderer_.constant_ring()}) {
@@ -2647,11 +2875,9 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
     }
     // What the services queued before this list: its ids exist when it walks, and the lists before it have walked. The
     // lists left undrawn behind a newer one gave theirs to deferred_ops_ (defer_list_ops): first, in their order.
-    for (DeferredOps& d : deferred_ops_) {
-        apply_list_ops(d.registry, d.textures, d.serial, d.game_frame, nullptr);
-    }
-    deferred_ops_.clear();
+    // A display's wait there too, for the next list: they may free what this one still names.
     if (entry.ops_waiting) {
+        apply_deferred_ops(entry.data.serial);
         entry.ops_waiting = false;
         apply_list_ops(entry.registry_ops, entry.texture_ops, entry.data.serial, entry.data.list->game_frame, &entry);
     }
@@ -2687,15 +2913,16 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
         // Native interpolation replays geometry and does not write temporal reconstruction targets.
         const bool motion = renderer_.temporal_mode();
         const bool one_pass = motion && renderer_.motion_pass_only();
+        const bool shared = motion && renderer_.temporal_targets_shared();
         const bool layer = motion && renderer_.has_layer_targets();
         const unsigned samples = renderer_.scene_samples_log2();
         if (pipelines_settle_list_ != 0u) {
-            pipelines_settle_.drew(std::exchange(pipelines_settle_list_, 0u), pipelines_.misses());
+            pipelines_settle_.drew(std::exchange(pipelines_settle_list_, 0u), pipelines_.misses() - display_misses_);
         }
         follow_vis_forms();
         const std::uint32_t settings =
             samples | (wide ? 4u : 0u) | (motion ? 8u : 0u) | (pixel_lit_ ? 16u : 0u) | (one_pass ? 32u : 0u) |
-            (float_scene ? 64u : 0u);
+            (float_scene ? 64u : 0u) | (shared ? 128u : 0u);
         if (settings != pipelines_settings_) {
             if (pipelines_queued_.load(std::memory_order_relaxed) != 0u) {
                 // Every registered pipeline queued again for the new settings (samples, wide, motion, lit, one pass, HDR).
@@ -2724,7 +2951,7 @@ void RenderCore::begin_walk_frame(ListEntry& entry) {
                 }
                 entries.push_back({id, std::make_shared<const core::PipelineEntry>(pipeline)});
             }
-            pipelines_.prepare(entries, variants, motion, layer, one_pass, pipelines_queued_.load(std::memory_order_relaxed) == 0u);
+            pipelines_.prepare(entries, variants, motion, layer, one_pass, shared, pipelines_queued_.load(std::memory_order_relaxed) == 0u);
             pipelines_queued_.store(count, std::memory_order_relaxed);
             pipelines_noted_ = std::max(pipelines_noted_, count);
         }
@@ -2893,9 +3120,18 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
         // With in-between pictures the step's work ends at its list's hand-over, where its sequence starts (I-004): the
         // render thread's take can come a refresh later, after its wait for the display, and that wait is not the
         // step's. Without them the step's own picture is presented from the take, so its refresh is missed by the take.
-        g_step_work.record(chunk.list_step_qpc, schedule_.configured() != 0u && chunk.list_asked_qpc != 0
-                                                    ? chunk.list_asked_qpc
-                                                    : galaxy::qpc_now());
+        record_step_work(chunk.list_step_qpc, schedule_.configured() != 0u && chunk.list_asked_qpc != 0 ? chunk.list_asked_qpc
+                                                                                                       : galaxy::qpc_now());
+        constexpr std::uint32_t kFixedBetween = NEBULA_EXT_FIXED_STEPS | NEBULA_EXT_IN_BETWEEN;
+        if ((galaxy::extensions::flags() & kFixedBetween) == kFixedBetween) {
+            // A test's fixed steps have no real time to be between: each shows the picture half way to it, then its own.
+            render_generated_frame(0.5f);
+            interp_presenting_real_ = true;
+            render_generated_frame(1.0f);
+            interp_presenting_real_ = false;
+            (void)schedule_.supersede();
+            return;
+        }
         advance_interp_sequence(false);
         return;
     }
@@ -2925,7 +3161,7 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
         defer_list_ops(entry);
         // Nothing to present either (a frame's end presents only a picture made in it): the step's work ends here.
         note_list_undrawn();
-        g_step_work.record(chunk.list_step_qpc, galaxy::qpc_now());
+        record_step_work(chunk.list_step_qpc, galaxy::qpc_now());
         release_lists_before(entry);
         return;
     }
@@ -3028,9 +3264,14 @@ void RenderCore::render_frame_on_thread(FrameChunk& chunk) {
     // The step's list walked and handed to the display: its work ends here for the host's frame phase. A renderer whose
     // present waits for the display's image (Metal: the display link gives a drawable a refresh) ends it where the picture
     // was handed over: that wait is the display's, and counted as the step's it made every step longer than its period,
-    // so the frame phase took none of them and its budget stayed at its first guess.
-    g_step_work.record(chunk.list_step_qpc,
-                       present_waits_for_image(renderer_) && handed_qpc != 0 ? handed_qpc : galaxy::qpc_now());
+    // so the frame phase took none of them and its budget stayed at its first guess. The other renderers' waits are taken
+    // out by their moments (record_step_work).
+    const std::int64_t done_qpc = galaxy::qpc_now();
+    record_step_work(chunk.list_step_qpc, present_waits_for_image(renderer_) && handed_qpc != 0 ? handed_qpc : done_qpc);
+    if (handed_qpc != 0 && step_at_place_) {
+        // Up to its hand-over: the wait after its own present is every step's, for the refresh that takes it.
+        locked_backlog_.presented(t_display_waits.within(chunk.list_step_qpc, handed_qpc), game_step_ticks());
+    }
     // Nonblocking: a later frame writes a finished present snapshot.
     renderer_.debug_log_backbuffer_readback();
     ++frame_index_;

@@ -48,6 +48,36 @@ private:
     std::uint64_t next_ = 0;  // render thread only
 };
 inline StepWork g_step_work;
+// The step clock's reading of it, once a step. A step is done when its present has returned, and with VSync that is after the
+// refresh which takes the picture before: later than the next step's start where the steps start just before one. Asked for
+// once, such a step's work was never known, and a frame phase whose first budget was too long stayed off the refreshes for
+// good. So a step not done yet is asked for again at the next kLate - 1 steps.
+class StepWorkReader {
+public:
+    static constexpr std::size_t kLate = 4u;
+    // `step_qpc`: the newest step's moment to ask for. Returns the longest work of the steps newly known, 0 for none.
+    [[nodiscard]] std::int64_t next(const StepWork& log, std::int64_t step_qpc) noexcept {
+        waiting_[at_++ % kLate] = step_qpc;
+        std::int64_t longest = 0;
+        for (std::int64_t& step : waiting_) {
+            const std::int64_t work = log.work(step);
+            if (work == 0) continue;
+            step = 0;
+            longest = work > longest ? work : longest;
+        }
+        return longest;
+    }
+
+private:
+    std::array<std::int64_t, kLate> waiting_{};
+    std::size_t at_ = 0u;
+};
+// The game's steps are locked to the refreshes of a display with a fixed one and their work fits (host_main.cpp, each step): the step
+// clock holds each frame's start, so no vendor's low latency sleeps beside it (galaxy/math/latency_policy.h latency_sleeps), and a
+// picture left waiting in the display's queue would stay there for good (render_queue.h LockedBacklog).
+inline std::atomic<bool> g_step_paced{false};
+// Its steps are still on their way to their place before a refresh (FramePhase::slewing).
+inline std::atomic<bool> g_step_slewing{false};
 // In-between pictures on (RenderCore, per list): the game's step keeps exactly 60 (galaxy/step_lock.h).
 inline std::atomic<bool> g_in_between_on{false};
 // A closed wipe covers the screen (the game's NEBULA_CONTEXT_SCREEN_COVERED, each step): 1 covered, 0 in play, -1 not
@@ -67,6 +97,9 @@ inline std::atomic<int> g_load_end_pending{0};
 // catch_up_limit): a closed wipe covers the screen, a scene loads, or a load's end is not yet shown. Set by the host's
 // frame wait each step, read by the display clocks (platform/sdl, platform/apple display_clock).
 inline std::atomic<bool> g_step_clock_held{false};
+// The game has shown its first 3-D scene (the host's svc_submit_frame). Until then the start prepares pipelines and reads
+// files: its late pictures say nothing of the display or of the work in play.
+inline std::atomic<bool> g_start_over{false};
 // The display lead's and the presentation times' depth's moment to move (brief AD: only where no motion is on screen to
 // follow): 1 while a closed wipe covers the screen or a scene loads, 0 in play, -1 neither told (a test, a game that never
 // tells). The `[display-lead]` line carries it (covered=0/1).
@@ -90,10 +123,9 @@ inline std::atomic<double> g_display_mode_hz{0.0};
 // the first start's even frame rate reads it (render_config.h even_first_frame_rate).
 inline std::atomic<std::uint8_t> g_refresh_kind{0};
 // The slowest rate of the display's own, at its resolution, that shows a whole number of refreshes a game step (0: it has
-// none, or the system does not say), and whether the game asks for it: where 60 is seen to be uneven (first_start.h
-// EvenRate). Android's activity says the first and reads the second (GameActivity.applyDisplayRate).
+// none, or the system does not say): a first start whose display does not take it though 60 is uneven turns to the
+// display's own rate (first_start.h EvenRate). Android's activity says it (GameActivity.reportPanelRate).
 inline std::atomic<float> g_even_refresh_hz{0.0f};
-inline std::atomic<bool> g_even_refresh_asked{false};
 // Android's game mode (GameManager.getGameMode: 0 unsupported, 1 standard, 2 performance, 3 battery, 4 custom; -1 not
 // known or not Android), from the activity at start and on each change (G10.9); the picture arbiter maps it to a ceiling.
 inline std::atomic<int> g_game_mode{-1};
