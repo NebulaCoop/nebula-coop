@@ -66,7 +66,11 @@ jobs:
           cd "$HOME/ps4-kit"
           # No SMB/NFS shares in the test (their libraries aren't in this sysroot).
           sed -i 's|-DKIT_TEST_VERSION="$VERSION"|-DKIT_TEST_VERSION="$VERSION" -DPS4_KIT_NETFS=OFF|' samples/kit-test/build.sh
-          bash samples/kit-test/build.sh || { tail -80 "$HOME/ps4kit-build/logs/"kit-test-*.log; exit 1; }
+          # getaddrinfo is wrapped (ps4_net.cpp) but, as for openat, no C library member defining it was loaded, so it
+          # stayed an import and create-fself refused it ("missing module for symbol (getaddrinfo)"): load it.
+          sed -i 's|foreach (fn openat fstatat unlinkat|foreach (fn getaddrinfo openat fstatat unlinkat|' ps4-kit.cmake
+          grep -n 'foreach (fn getaddrinfo' ps4-kit.cmake
+          bash samples/kit-test/build.sh || { tail -n 40 "$HOME/ps4kit-build/logs/kit-test-build.log"; exit 1; }
           mkdir -p "$GITHUB_WORKSPACE/out"
           cp "$HOME/ps4-kit/out/"*.pkg "$GITHUB_WORKSPACE/out/"
           cp "$HOME/ps4kit-build/oelf/"* "$GITHUB_WORKSPACE/out/" 2>/dev/null || true
