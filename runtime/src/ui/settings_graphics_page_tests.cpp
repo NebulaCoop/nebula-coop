@@ -943,7 +943,8 @@ std::vector<std::string> rows_cannot_set_back(const Host& host, RenderConfig con
     }
     return {};
 }
-// NORMAL and PERFORMANCE set nothing a player cannot see and set back, and NORMAL gives a device its defaults again.
+// PERFORMANCE sets nothing a player cannot see and set back. NebulaCoop: the row is AUTO + PERFORMANCE (upstream 2.0.2 has
+// NORMAL where AUTO is; auto_rows tests AUTO), so only upstream's PERFORMANCE checks are kept.
 void preset_rows() {
     Host host;
     host.can = nvidia_pc();
@@ -953,14 +954,11 @@ void preset_rows() {
         auto rows = graphics_page(config, host);
         row(rows, "PRESET").press(config, button);
     };
-    check(row_buttons(host, RenderConfig{}) == std::vector<std::string>{"NORMAL", "PERFORMANCE"}, "the two presets");
+    check(row_buttons(host, RenderConfig{}) == std::vector<std::string>{"AUTO", "PERFORMANCE"}, "the two presets");
 
     RenderConfig usual{};
     usual.internal_height = 1080u;  // dedicated memory, a 4K output: the first start's
     derive_engine_fields(usual, 0u);
-    RenderConfig normal = usual;
-    press(normal, 0u);
-    check(normal == usual, "NORMAL leaves a device's defaults as they are");
 
     RenderConfig rich = usual;
     rich.chosen.look = Look::RayTraced;
@@ -997,33 +995,22 @@ void preset_rows() {
     rich.aa_mode = 0u;
 
     for (const RenderConfig& before : {usual, raster, rich}) {
-        for (const unsigned button : {0u, 1u}) {
-            RenderConfig after = before;
-            press(after, button);
-            for (const std::string& key : rows_cannot_set_back(host, after, before)) {
-                check(false, std::string(button == 0u ? "NORMAL" : "PERFORMANCE") + " changes " + key +
-                                 ", which no row sets back from " + saved_of(after)[key] + " to " + saved_of(before)[key]);
-            }
+        RenderConfig after = before;
+        press(after, 1u);
+        for (const std::string& key : rows_cannot_set_back(host, after, before)) {
+            check(false, "PERFORMANCE changes " + key + ", which no row sets back from " + saved_of(after)[key] + " to " +
+                             saved_of(before)[key]);
         }
     }
     RenderConfig round = usual;
     press(round, 1u);
     check(round != usual, "PERFORMANCE changes the defaults");
-    press(round, 0u);
-    check(round == usual, "PERFORMANCE then NORMAL: the device's defaults again");
-    RenderConfig kept = rich, direct = rich;
+    RenderConfig kept = rich;
     press(kept, 1u);
-    press(kept, 0u);
-    press(direct, 0u);
-    check(kept == direct && kept.texture_packs == rich.texture_packs && kept.texture_dump == rich.texture_dump &&
+    check(kept.texture_packs == rich.texture_packs && kept.texture_dump == rich.texture_dump &&
               kept.display_mode == rich.display_mode && kept.window_width == rich.window_width &&
               kept.chosen.present_mode == rich.chosen.present_mode,
           "a preset leaves the other choices alone");
-    host.device = {true, 1080u, 144.0, RefreshKind::kFixed};
-    RenderConfig phone = rich;
-    press(phone, 0u);
-    check(phone.internal_height == 480u && phone.max_fps == 0.0f,
-          "NORMAL takes this device's start height and even frame rate");
 }
 
 void far_scenery_rows() {
