@@ -44,6 +44,9 @@ jobs:
         run: |
           git clone -q https://github.com/iHaiDeeZ/ps4-kit.git "$HOME/ps4-kit-src"
           git -C "$HOME/ps4-kit-src" checkout -q "$KIT_REF"
+          # The scripts call each other directly; the repository doesn't keep their executable bits.
+          find "$HOME/ps4-kit-src" -name '*.sh' -exec chmod +x {} +
+          find "$HOME/ps4-kit-src/toolchain/bin" "$HOME/ps4-kit-src/scripts" -type f -exec chmod +x {} + 2>/dev/null || true
           git -C "$HOME/ps4-kit-src" log -1 --format='ps4-kit %H %cd'
 
       - name: Sysroot (libc++ 21, libc overlay, zlib)
