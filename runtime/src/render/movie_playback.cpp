@@ -26,6 +26,10 @@
 #include <thread>
 #include <utility>
 
+#if defined(NEBULA_VP9)
+#include <vpx/vp8dx.h>
+#include <vpx/vpx_decoder.h>
+#endif
 #if defined(NEBULA_AV1)
 #include <dav1d/dav1d.h>
 #endif
@@ -840,7 +844,8 @@ CookedMovieIndex index_cooked_movie(const std::uint8_t* data, std::uint64_t size
         return index;
     }
     // A codec this build has no decoder for: no frames (the caller names it).
-    if (codec > 1u || (codec == 1u && (!movie_av1_supported() || colour > 2u))) {
+    if (codec > 2u || (codec == 1u && (!movie_av1_supported() || colour > 2u)) ||
+        (codec == 2u && (!movie_vp9_supported() || colour != 0u))) {
         return index;
     }
     // Every entry inside the file and naming a frame inside it (the table's own bounds are checked first, so a count the
@@ -893,6 +898,24 @@ bool movie_av1_starts_at(const std::uint8_t* unit, std::size_t size) noexcept {
 
 bool movie_av1_supported() noexcept {
 #if defined(NEBULA_AV1)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool movie_vp9_starts_at(const std::uint8_t* frame, std::size_t size) noexcept {
+    // The first byte: frame_marker (2 bits, 2), profile_low_bit, profile_high_bit, then for profiles 0 to 2
+    // show_existing_frame and frame_type (0: key); profile 3 has a reserved zero before them. A superframe's first frame
+    // comes first, so its header is at 0 as well.
+    if (frame == nullptr || size == 0u || (frame[0] >> 6u) != 2u) return false;
+    const unsigned profile = ((frame[0] >> 5u) & 1u) | (((frame[0] >> 4u) & 1u) << 1u);
+    const unsigned flags = profile == 3u ? (frame[0] >> 1u) & 3u : (frame[0] >> 2u) & 3u;  // show_existing, frame_type
+    return flags == 0u;
+}
+
+bool movie_vp9_supported() noexcept {
+#if defined(NEBULA_VP9)
     return true;
 #else
     return false;
@@ -989,6 +1012,59 @@ public:
 
 private:
     Dav1dContext* context_ = nullptr;
+    std::int32_t next_ = 0;
+};
+#endif
+
+#if defined(NEBULA_VP9)
+// A cooked movie's VP9 frames (NMOV codec 2) through libvpx, in order: each frame's video is one frame or superframe that
+// shows one picture. Frame 0 is a key frame: going back, or round a loop, starts again there (a new decoder, as libvpx
+// has no flush that forgets its references).
+class Vp9Frames {
+public:
+    Vp9Frames() { start(); }
+    ~Vp9Frames() { end(); }
+    Vp9Frames(const Vp9Frames&) = delete;
+    Vp9Frames& operator=(const Vp9Frames&) = delete;
+
+    [[nodiscard]] bool open() const noexcept { return open_; }
+    [[nodiscard]] std::int32_t next() const noexcept { return next_; }
+    // From frame `at`, a key frame's (movie_vp9_starts_at) or the first.
+    void restart(std::int32_t at = 0) noexcept {
+        end();
+        start();
+        next_ = at;
+    }
+
+    // Frame next()'s video in; its picture out (libvpx's until the next call) on 0. A negative value on an error, 1 when
+    // the frame showed nothing.
+    int decode(const std::uint8_t* data, std::size_t size, const vpx_image_t*& picture) {
+        ++next_;
+        picture = nullptr;
+        if (size == 0u) return 1;
+        if (!open_ || size > 0xFFFFFFFFu) return -1;
+        if (vpx_codec_decode(&context_, data, static_cast<unsigned int>(size), nullptr, 0) != VPX_CODEC_OK) return -1;
+        vpx_codec_iter_t iter = nullptr;
+        // The last picture the frame shows (a superframe shows one: its hidden frames give none).
+        for (const vpx_image_t* image = nullptr; (image = vpx_codec_get_frame(&context_, &iter)) != nullptr;) picture = image;
+        return picture != nullptr ? 0 : 1;
+    }
+
+private:
+    void start() noexcept {
+        vpx_codec_dec_cfg_t config{};
+        config.threads = 2;  // the movie's own thread and one more, as the AV1 decoder has
+        open_ = vpx_codec_dec_init(&context_, vpx_codec_vp9_dx(), &config, 0) == VPX_CODEC_OK;
+        // Rows decoded side by side, so the second thread helps a stream with few tile columns too.
+        if (open_) (void)vpx_codec_control(&context_, VP9D_SET_ROW_MT, 1);
+    }
+    void end() noexcept {
+        if (open_) vpx_codec_destroy(&context_);
+        open_ = false;
+    }
+
+    vpx_codec_ctx_t context_{};
+    bool open_ = false;
     std::int32_t next_ = 0;
 };
 #endif
@@ -1136,6 +1212,18 @@ private:
         // A JPEG frame decodes here and is copied over whole: its last pass (smooth_blocks) reads the planes back, and upload
         // memory is write-combined on most devices, where 640x368 took 18 ms to read and the movie fell behind for good.
         std::vector<std::uint8_t> planes;
+#if defined(NEBULA_VP9)
+        std::unique_ptr<Vp9Frames> vp9;
+        if (index_.codec == CookedMovieCodec::Vp9) {
+            vp9 = std::make_unique<Vp9Frames>();
+            if (!vp9->open()) {
+                std::cerr << "[movie] " << name_ << ": the VP9 decoder could not start\n";
+                std::lock_guard<std::mutex> lock(mutex_);
+                broken_ = true;
+                return;
+            }
+        }
+#endif
 #if defined(NEBULA_AV1)
         std::unique_ptr<Av1Frames> av1;
         if (index_.codec == CookedMovieCodec::Av1) {
@@ -1178,6 +1266,12 @@ private:
             std::uint8_t* const base = chunk->cpu_base;
             std::int32_t result = 0;
             std::uint8_t chroma_siting = 0;  // a THP frame's: in the middle
+#if defined(NEBULA_VP9)
+            if (vp9 != nullptr) {
+                result = decode_vp9(*vp9, frame, generation, base, offsets, pitches, chroma_siting);
+                if (result == kStopped) return;
+            } else
+#endif
 #if defined(NEBULA_AV1)
             if (av1 != nullptr) {
                 result = decode_av1(*av1, frame, generation, base, offsets, pitches, chroma_siting);
@@ -1307,6 +1401,55 @@ private:
             if (generation != generation_) {
                 return kPassed;
             }
+        }
+    }
+#endif
+
+#if defined(NEBULA_VP9)
+    // The last frame from `frame` back to `least` that a decoder can start at; `least` when there is none.
+    [[nodiscard]] std::int32_t vp9_start(std::int32_t frame, std::int32_t least) const noexcept {
+        for (; frame > least; --frame) {
+            const NebulaMovieFrame entry = index_.frame(static_cast<std::uint32_t>(frame));
+            if (movie_vp9_starts_at(data_ + entry.at, entry.video)) break;
+        }
+        return frame;
+    }
+
+    // Frame `frame` of a VP9 movie into the planes, as decode_av1 does for AV1: from the last key frame before it when that
+    // is ahead of the decoder's place or the frame is behind it. 0, kStopped, kPassed, or the error (a picture of another
+    // size or form than the header's: -2).
+    std::int32_t decode_vp9(Vp9Frames& vp9, std::int32_t frame, std::uint64_t generation, std::uint8_t* base,
+                            const std::array<std::uint64_t, 3>& offsets, const std::array<std::uint32_t, 3>& pitches,
+                            std::uint8_t& chroma_siting) {
+        if (frame != vp9.next()) {
+            const std::int32_t least = frame < vp9.next() ? 0 : vp9.next();
+            if (const std::int32_t start = vp9_start(frame, least); start != vp9.next()) vp9.restart(start);
+        }
+        for (;;) {
+            const std::int32_t at = vp9.next();
+            const vpx_image_t* picture = nullptr;
+            const NebulaMovieFrame entry = index_.frame(static_cast<std::uint32_t>(at));
+            const int result = vp9.decode(data_ + entry.at, entry.video, picture);
+            if (result < 0) {
+                vp9.restart();  // the next frame asked for starts clean
+                return result;
+            }
+            if (at == frame) {
+                if (result != 0) return 1;  // the frame showed nothing
+                if (picture->d_w != index_.width || picture->d_h != index_.height || picture->fmt != VPX_IMG_FMT_I420) return -2;
+                // The stream's own colour: BT.709 or BT.601 (and the rest read as BT.601), studio or full range.
+                const MovieYuvTransform transform =
+                    movie_yuv_transform(picture->cs == VPX_CS_BT_709, picture->range == VPX_CR_FULL_RANGE);
+                chroma_siting = kMovieChromaLeft;  // VP9's 4:2:0 sits left of the pair, as MPEG-2's does
+                convert_i420_to_movie_planes(picture->planes[0], picture->stride[0], picture->planes[1], picture->planes[2],
+                                             picture->stride[1], index_.width, index_.height, transform, base, offsets,
+                                             pitches);
+                return 0;
+            }
+            // Catching up: a stop or a jump ends it.
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) return kStopped;
+            if (generation != generation_) return kPassed;
         }
     }
 #endif
@@ -1624,6 +1767,9 @@ const MovieFrame* MoviePlayback::frame(const MovieFrameMark& mark, double presen
                       << (mark.size >= 0x2Cu && std::memcmp(mark.data, "NMOV", 4) == 0 && mark.data[0x24] == 1u &&
                                   !movie_av1_supported()
                               ? ": an AV1 movie, and this build has no AV1 decoder\n"
+                          : mark.size >= 0x2Cu && std::memcmp(mark.data, "NMOV", 4) == 0 && mark.data[0x24] == 2u &&
+                                  !movie_vp9_supported()
+                              ? ": a VP9 movie, and this build has no VP9 decoder\n"
                               : ": not a cooked movie\n");
         } else {
             cooked_ = std::make_unique<CookedDecoder>(name, std::move(index), mark.data, std::vector<std::uint8_t>{}, false,

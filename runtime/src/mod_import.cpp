@@ -770,12 +770,13 @@ bool copy_folder(const fs::path& source, Writer& writer, ImportResult& result) {
     return true;
 }
 
-// Nebula's own video player reads the Switch version's cutscenes (VP9) through Windows' decoders; on the other systems a
-// movie is a .nmov (movie_playback.h), which LumaLink makes from them.
+// Nebula's own video player reads the Switch version's cutscenes (VP9 .webm) through Windows' decoders (1: copied as they
+// are); on the other systems a movie is a .nmov (movie_playback.h), which the converter cooks from them without
+// transcoding (2: VP9 frames, decoded with libvpx).
 #if defined(_WIN32)
-constexpr bool kPlaysSwitchMovies = true;
+constexpr std::int32_t kSwitchMovies = 1;
 #else
-constexpr bool kPlaysSwitchMovies = false;
+constexpr std::int32_t kSwitchMovies = 2;
 #endif
 
 // The Switch version's files as a mod's textures/ and movies/ in the staging folder.
@@ -790,7 +791,7 @@ bool convert_switch(const SwitchConverter& converter, const fs::path& source, Wr
         to.report();
         return to.cancelled() ? 0 : 1;
     };
-    const bool made = converter.convert(utf8(source).c_str(), utf8(writer.staging).c_str(), kPlaysSwitchMovies ? 1 : 0,
+    const bool made = converter.convert(utf8(source).c_str(), utf8(writer.staging).c_str(), kSwitchMovies,
                                         import_room(writer.staging), tell, &writer, &report, why, sizeof(why)) != 0;
     if (!made) {
         const std::string_view said = why;

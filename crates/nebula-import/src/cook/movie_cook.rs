@@ -153,13 +153,39 @@ struct Track {
     height: u32,
 }
 
+/// A WebM file's video track as it is: its codec, its blocks (each one frame, borrowed from the file), whether each is a
+/// key frame by the container, its rate, its codec data and size, and the codecs of its sound tracks.
+struct WebmVideo<'a> {
+    codec: String,
+    frames: Vec<&'a [u8]>,
+    keys: Vec<bool>,
+    rate: f64,
+    private: Vec<u8>,
+    size: Option<(u32, u32)>,
+    audio: Vec<String>,
+}
+
 fn read_webm(b: &[u8], file: &str) -> Result<(Video, Vec<String>)> {
+    let video = webm_video(b, file)?;
+    if video.codec != "V_AV1" {
+        return Err(codec(file, &video.codec));
+    }
+    if video.keys.first() == Some(&false) {
+        return Err(refuse("Cook.Movie.FirstKey", &[("uri", file.to_string())]));
+    }
+    // av1C: 4 bytes, then the configuration OBUs (the sequence header).
+    let sequence = video.private.get(4..).filter(|s| !s.is_empty()).map(<[u8]>::to_vec);
+    let frames = video.frames.iter().map(|d| d.to_vec()).collect();
+    Ok((Video { frames, rate: video.rate, sequence, size: video.size }, video.audio))
+}
+
+fn webm_video<'a>(b: &'a [u8], file: &str) -> Result<WebmVideo<'a>> {
     let mut r = Ebml { b, p: 0 };
     let mut tracks: Vec<Track> = Vec::new();
     let mut scale = 1_000_000u64;
     let mut cluster_time = 0u64;
     // Blocks before the tracks are known: (track, time, key, data).
-    let mut blocks: Vec<(u64, u64, bool, &[u8])> = Vec::new();
+    let mut blocks: Vec<(u64, u64, bool, &'a [u8])> = Vec::new();
     let mut in_entry = false;
     while r.p < b.len() {
         let id = r.id().ok_or_else(|| bad(file, format!("a damaged element at byte {}", r.p)))?;
@@ -208,16 +234,10 @@ fn read_webm(b: &[u8], file: &str) -> Result<(Video, Vec<String>)> {
         }
     }
     let video = tracks.iter().find(|t| t.kind == 1).ok_or_else(|| bad(file, "no video track"))?;
-    if video.codec != "V_AV1" {
-        return Err(codec(file, &video.codec));
-    }
-    let mut notes = Vec::new();
-    for t in tracks.iter().filter(|t| t.kind == 2) {
-        notes.push(t.codec.clone());
-    }
+    let audio = tracks.iter().filter(|t| t.kind == 2).map(|t| t.codec.clone()).collect();
     let mine: Vec<&(u64, u64, bool, &[u8])> = blocks.iter().filter(|(n, _, _, _)| *n == video.number).collect();
     if mine.iter().any(|(_, _, _, d)| d.is_empty()) {
-        return Err(bad(file, "laced video blocks (AV1 in WebM is one frame a block)"));
+        return Err(bad(file, "laced video blocks (video in WebM is one frame a block)"));
     }
     let rate = if video.duration > 0 {
         1.0e9 / video.duration as f64
@@ -227,15 +247,16 @@ fn read_webm(b: &[u8], file: &str) -> Result<(Video, Vec<String>)> {
     } else {
         0.0
     };
-    if let Some((_, _, key, _)) = mine.first() {
-        if !key {
-            return Err(refuse("Cook.Movie.FirstKey", &[("uri", file.to_string())]));
-        }
-    }
-    // av1C: 4 bytes, then the configuration OBUs (the sequence header).
-    let sequence = video.private.get(4..).filter(|s| !s.is_empty()).map(<[u8]>::to_vec);
     let size = (video.width > 0 && video.height > 0).then_some((video.width, video.height));
-    Ok((Video { frames: mine.iter().map(|(_, _, _, d)| d.to_vec()).collect(), rate, sequence, size }, notes))
+    Ok(WebmVideo {
+        codec: video.codec.clone(),
+        frames: mine.iter().map(|(_, _, _, d)| *d).collect(),
+        keys: mine.iter().map(|(_, _, k, _)| *k).collect(),
+        rate,
+        private: video.private.clone(),
+        size,
+        audio,
+    })
 }
 
 fn codec(file: &str, found: &str) -> anyhow::Error {
@@ -726,6 +747,104 @@ pub fn cook_file(video: &str, video_bytes: Vec<u8>, audio: Option<(&str, Vec<u8>
     Ok((nmov, facts))
 }
 
+// ---- VP9 (the Switch version's cutscenes)
+
+/// A VP9 key frame's header as far as its size (VP9's bitstream spec, 6.2): its profile, 8 bits and 4:2:0 for profile 0,
+/// and its size. None when the frame is not a key frame or is cut short.
+fn vp9_key_header(frame: &[u8]) -> Option<(u32, (u32, u32))> {
+    let mut bits = Bits { b: frame, p: 0 };
+    if bits.f(2)? != 2 {
+        return None;
+    }
+    let profile = (bits.f(1)? | bits.f(1)? << 1) as u32;
+    if profile == 3 {
+        bits.f(1)?; // reserved
+    }
+    if bits.f(1)? != 0 || bits.f(1)? != 0 {
+        return None; // show_existing_frame, or not a key frame
+    }
+    bits.f(2)?; // show_frame, error_resilient_mode
+    if bits.f(24)? != 0x49_83_42 {
+        return None;
+    }
+    if profile >= 2 {
+        bits.f(1)?; // ten or twelve bits
+    }
+    if bits.f(3)? != 7 {
+        bits.f(1)?; // colour range
+        if profile == 1 || profile == 3 {
+            bits.f(3)?; // subsampling and a reserved bit
+        }
+    } else if profile == 1 || profile == 3 {
+        bits.f(1)?;
+    }
+    let width = bits.f(16)? as u32 + 1;
+    let height = bits.f(16)? as u32 + 1;
+    Some((profile, (width, height)))
+}
+
+/// A VP9 frame's profile (its first byte's), whatever kind of frame it is.
+fn vp9_profile(frame: &[u8]) -> Option<u32> {
+    let first = *frame.first()?;
+    (first >> 6 == 2).then_some(u32::from((first >> 5) & 1) | u32::from((first >> 4) & 1) << 1)
+}
+
+/// A VP9 WebM (the Switch version's cutscenes, `video_replace/.../MovieData/<name>.webm`) as a `.nmov` with codec 2: each
+/// block's frame (or superframe) as it is, nothing transcoded, no sound (the disc's sound and lines play with it), its
+/// colour the stream's own (colour word 0). The movie goes to `put` as the NMOV writer puts it; `progress` hears the frames
+/// written of all, and stops the cook with false. Profile 0 (8 bits, 4:2:0) only: what the run time's decoder takes.
+pub fn cook_vp9_webm(file: &str, bytes: &[u8], put: &mut super::thp::Put, progress: &mut dyn FnMut(usize, usize) -> bool) -> Result<MovieFacts> {
+    if !bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Err(bad(file, "not a WebM file"));
+    }
+    let video = webm_video(bytes, file)?;
+    if video.codec != "V_VP9" {
+        return Err(codec(file, &video.codec));
+    }
+    let first = video.frames.first().ok_or_else(|| refuse("Cook.Sound.Empty", &[("uri", file.to_string())]))?;
+    let (profile, (width, height)) = vp9_key_header(first).ok_or_else(|| refuse("Cook.Movie.FirstKey", &[("uri", file.to_string())]))?;
+    if let Some(i) = video.frames.iter().position(|f| vp9_profile(f) != Some(0)) {
+        let found = format!("VP9 profile {}", if i == 0 { profile.to_string() } else { vp9_profile(video.frames[i]).map_or("?".into(), |p| p.to_string()) });
+        return Err(refuse("Cook.Movie.Form", &[("uri", file.to_string()), ("found", found)]));
+    }
+    if width.max(height) > MOST_SIDE || u64::from(width) * u64::from(height) > MOST_PIXELS {
+        return Err(refuse("Cook.Movie.Size", &[("uri", file.to_string()), ("width", width.to_string()), ("height", height.to_string())]));
+    }
+    if let Some((w, h)) = video.size {
+        if (w, h) != (width, height) {
+            return Err(bad(file, format!("the container says {w} x {h}, the VP9 key frame {width} x {height}")));
+        }
+    }
+    if !(video.rate > 0.0) || video.rate > MOST_RATE + 0.01 {
+        return Err(refuse("Cook.Movie.Rate", &[("uri", file.to_string()), ("value", format!("{:.3}", video.rate)), ("max", format!("{MOST_RATE:.0}"))]));
+    }
+    let seconds = video.frames.len() as f64 / video.rate;
+    if seconds > MOST_SECONDS {
+        return Err(refuse("Cook.Movie.TooLong", &[("seconds", format!("{seconds:.1}")), ("max", format!("{MOST_SECONDS:.0}"))]));
+    }
+    let count = video.frames.len();
+    let mut out = super::thp::Writer::new(count, put);
+    for (i, frame) in video.frames.iter().enumerate() {
+        out.frame(frame, 0, 0, |_| Ok(()))?;
+        if !progress(i + 1, count) {
+            anyhow::bail!("CANCELLED");
+        }
+    }
+    // It plays once and may be skipped, as the disc's own cutscenes.
+    out.finish(&super::thp::Header {
+        frame_rate: video.rate as f32,
+        width,
+        height,
+        tracks: 0,
+        aspect: width as f32 / height as f32,
+        codec: 2,
+        colour: 0,
+        flags: 2,
+        audio_rate: 0,
+    })?;
+    Ok(MovieFacts { frames: count as u32, width, height, rate: video.rate as f32, seconds: seconds as f32, ..Default::default() })
+}
+
 /// Whether a path is a movie's source (`.movie.json`).
 pub fn is_movie_source(lower: &str) -> bool {
     lower.ends_with(".movie.json")
@@ -739,4 +858,4 @@ pub fn is_asset_source(path: &str) -> bool {
 
 #[cfg(test)]
 #[path = "movie_cook_tests.rs"]
-mod tests;
+pub(crate) mod tests;

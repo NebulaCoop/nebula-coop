@@ -35,6 +35,10 @@ include("${nebula_root}/cmake/archive_deps.cmake")
 include("${nebula_root}/third_party/boringssl.cmake")
 include("${nebula_root}/third_party/zlib_inflate.cmake")
 
+# libvpx's VP9 decoder (cmake/libvpx.cmake, after dav1d's NASM) for the cooked movie player's VP9 test.
+include("${nebula_root}/cmake/dav1d.cmake")
+include("${nebula_root}/cmake/libvpx.cmake")
+
 include("${nebula_root}/cmake/unit_tests.cmake")
 
 # NebulaCoop's built-in mods (cmake/nebula_builtin_mods.cmake) for mods.cpp, which the mods tests compile.
