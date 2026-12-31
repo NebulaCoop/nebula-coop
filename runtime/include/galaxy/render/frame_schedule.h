@@ -32,6 +32,11 @@
 // picture before it waits in the queue, a start before the slot waits for the moment from which a present reaches the
 // slot (slot_due), so no picture is shown early. Its lead is at most the queue's depth above its least
 // (present_slots.h), the most the queue lets a picture wait for its refresh.
+//
+// Gliding (glides()). Where a picture is shown when presented (a variable display, a tearing swap chain) and the slots are
+// not vblanks, no picture has a refresh to be even against. The slots then keep only the cap: a picture that starts late
+// is drawn for the moment it starts, and no rung of generated pictures is taken for the card's time, so the rate is what
+// the card makes. On vblanks nothing of this applies: whole slots a step, as before.
 
 #include "galaxy/game_step.h"
 #include "galaxy/render/present_slots.h"
@@ -167,6 +172,68 @@ private:
     std::int64_t present_ = 0;  // the last present as the slot before was done
 };
 
+// The last picture held at a level rate while no new one comes (GitHub #154). A variable refresh display refreshes as the
+// presents come: a start or a scene change that stops them lets the panel fall to the bottom of its range and back, which
+// its brightness shows as a flicker. Where the display shows a present where it lands (ScheduleDisplay::
+// shows_when_presented), the last picture is presented again at the rate the pictures before it had: while a scene loads
+// from a picture and a quarter past its time, in play only after a stall of a tenth of a second, so a picture that is merely late
+// is not preceded by a repeat. Out of a load the hold ends after five seconds: a game paused behind another program is
+// not drawn again for ever.
+class SteadyHold {
+public:
+    // `frequency`: the clock's ticks a second.
+    explicit SteadyHold(std::int64_t frequency) noexcept : frequency_(frequency), interval_(frequency / 60), least_(frequency / 60) {}
+    // The shortest time between two of the pictures the settings ask for. The held rate is never above it: pictures
+    // that come bunched after a stall say nothing of the rate.
+    void set_least(std::int64_t period) noexcept { least_ = std::max(period, frequency_ / 1000); }
+    // The renderer's last present (0: none). One not seen before is a picture of the game's own.
+    void shown(std::int64_t present) noexcept {
+        if (present == 0 || present == seen_) return;
+        // A gap past a 24th of a second is a stall, not the pictures' rate.
+        if (const std::int64_t gap = present - before_; before_ != 0 && gap > 0 && gap <= frequency_ / 24) {
+            interval_ += (gap - interval_) / 8;
+        }
+        seen_ = before_ = last_ = present;
+        holding_ = false;
+    }
+    // When the last picture is due again; 0: there is none.
+    [[nodiscard]] std::int64_t due(bool loading) const noexcept {
+        if (last_ == 0) return 0;
+        if (holding_) return !loading && last_ - from_ >= 5 * frequency_ ? 0 : last_ + interval();
+        // Past twice the time, so pictures at half the settings' rate (a movie's 30) are not filled between.
+        const std::int64_t first = 2 * interval() + interval() / 4;
+        return last_ + (loading ? first : std::max(first, frequency_ / 10));
+    }
+    // The picture due at due() was presented again, or could not be, at `now`; `present`: the renderer's last present
+    // after it. The next one keeps the grid unless it is a whole interval behind.
+    void repeated(bool loading, std::int64_t now, std::int64_t present) noexcept {
+        const std::int64_t at = due(loading);
+        last_ = holding_ && now - at < interval() ? at : now;
+        if (!holding_) from_ = last_;
+        holding_ = true;
+        seen_ = present;
+        before_ = 0;
+    }
+    // No hold is possible now (a sequence plays, the window is out of sight, a fixed display): the next picture starts again.
+    void leave() noexcept {
+        last_ = before_ = 0;
+        holding_ = false;
+    }
+    [[nodiscard]] bool holding() const noexcept { return holding_; }
+    // The time held between presents: the mean between the last pictures, or set_least's where that is longer.
+    [[nodiscard]] std::int64_t interval() const noexcept { return std::max({interval_, least_, frequency_ / 1000}); }
+
+private:
+    std::int64_t frequency_;
+    std::int64_t interval_;
+    std::int64_t least_;
+    std::int64_t seen_ = 0;    // the renderer's last present taken
+    std::int64_t before_ = 0;  // the game picture before, for the interval (0 after a hold)
+    std::int64_t last_ = 0;    // the present the next one is measured from
+    std::int64_t from_ = 0;    // the first of the presents held
+    bool holding_ = false;
+};
+
 struct ScheduleSettings {
     double present_rate = 0.0;
     bool vsync = false;
@@ -187,6 +254,14 @@ public:
     [[nodiscard]] virtual bool variable_refresh(double& cap) const {
         cap = 0.0;
         return false;
+    }
+    // A picture is shown when it is presented, at any interval: a variable display, or a tearing swap chain (VSync off) on
+    // a display not known to be fixed. RenderCore leaves out Android's variable refresh, which lands pictures on the
+    // panel's vsync grid, and the presents' proof, which holds them to its own rate. The schedule then glides where its
+    // slots are not vblanks: see FrameSchedule::glides.
+    [[nodiscard]] virtual bool shows_when_presented() const {
+        double cap = 0.0;
+        return variable_refresh(cap);
     }
     // A generated picture's GPU time in milliseconds as the renderer estimates it (a scene's walk); 0 when unknown.
     [[nodiscard]] virtual double generated_gpu_ms() const = 0;
@@ -409,6 +484,11 @@ public:
     // The pictures have missed their slots for a sustained time with the resolution at its floor: the settings say so.
     [[nodiscard]] bool target_missed() const noexcept { return arbiter_.missed; }
     [[nodiscard]] double game_fps() const noexcept { return cadence_fps_; }
+    // Pictures shown when presented (ScheduleDisplay::shows_when_presented): the slots are only the soonest one may come. One
+    // that starts later is drawn for the moment it starts, and the arbiter's GPU fit takes no rung of generated pictures
+    // (it stops them only where not even one a step fits). The rate is then what the card makes, at any value under the
+    // cap, instead of 60 times a whole number.
+    [[nodiscard]] bool glides() const noexcept { return glides_; }
     [[nodiscard]] std::int64_t delay_qpc() const noexcept { return delay_qpc_; }
     [[nodiscard]] std::uint64_t serial() const noexcept { return serial_; }
     // The counts since the last take; the step delay's maximum and the counts start over.
@@ -517,6 +597,9 @@ private:
     static constexpr unsigned kBehindSequences = 8u;
     unsigned behind_ = 0u;
     bool unbounded_ = false;
+    bool glides_ = false;  // glides(), as the sequence began
+    // The most t a gliding sequence's frame is still shown at, after pictures of it: half a step past its own moment.
+    static constexpr double kGlideFrameLate = 1.5;
 
     // The display model's lead (display_lead), its rule, and the references' part that follows it.
     std::int64_t display_lead_ = 0;

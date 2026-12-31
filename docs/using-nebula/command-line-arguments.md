@@ -72,7 +72,7 @@ If Nebula crashes while mods are enabled, the next launch enters safe start auto
 
 | Argument | Value |
 |---|---|
-| `--import FILE-OR-FOLDER` | Imports a mod (`.luma`) or modpack (`.lumas`) identically to dragging it onto the game window and displays validator findings. Invalid packages are rejected. Repeat the flag to import multiple files. Used by **Open with** and `.luma` file associations. If Nebula is already running with the same settings folder, the running instance handles the import and comes to the foreground. A `nebula:` link passes only one mod's name: a letter or digit, then letters, digits, `-`, `_` and `.`, 64 characters at most; a link with anything else in it opens nothing. |
+| `--import FILE-OR-FOLDER` | Imports a mod (`.luma`) or modpack (`.lumas`) identically to dragging it onto the game window and displays validator findings. Invalid packages are rejected. Repeat the flag to import multiple files. Used by **Open with** and `.luma` file associations. If Nebula is already running with the same settings folder, the running instance handles the import and comes to the foreground. A `nebula:` link passes only one mod's name: a letter or digit, then letters, digits, `-`, `_` and `.`, 64 characters at most. A link can also name a mod to download: `nebula:https://gamebanana.com/mmdl/FILE` (GameBanana's 1-Click Install, with or without `,TYPE,ITEM` after it) or a `.luma` in a release of one of Nebula's own GitHub repositories. Nebula shows the site and file, and downloads nothing until you choose **Install**. It then checks the file like any other import. A link with anything else in it opens nothing. |
 | `--invite TEXT` | An invitation for a mod, kept until a mod asks for it (`system.take_launch_payload`), up to 4096 bytes. If Nebula is already running with the same settings folder, the text goes to the running game. Nebula never opens or runs the text. A `nebula:` link is kept the same way. Nebula does not register the `nebula:` link type with the system. |
 | `--import-mod FOLDER-OR-ARCHIVE` | Imports one or more mods into the `mods` directory inside `--settings` after validating each package, printing JSON results containing `checked`, `refused`, and `findings` (`code`, `error`, `file`, and `text`). Rejects packages with validator errors. |
 | `--remove-mod MOD-ID` | Removes an imported mod matching the `id` in its `luma.json`. |
@@ -95,6 +95,8 @@ LumaLink passes these flags automatically when you run `lumalink run`; you do no
 | Argument | Value |
 |---|---|
 | `--achievement-hook TARGET` | Streams each earned achievement as a JSON line to `jsonl:FILE`, `pipe:NAME`, or `socket:PORT` (`127.0.0.1` only). See [Achievements hook](../achievements-hook.md). |
+| `--prepare --game FILE-OR-FOLDER` | Linux AppImage and Mac app only, as the first argument: prepares the game from your disc image without a window, then ends. RecompLauncher's setup screen uses it. See [RecompLauncher](recomplauncher.md#preparing-the-game). |
+| `--rl-session SESSION` | Internal, Android only: RecompLauncher's session, handed from the app to the game. Elsewhere the launcher sets `RL_SESSION`. See [RecompLauncher](recomplauncher.md). |
 
 ## Diagnostics
 

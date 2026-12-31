@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Nebula VERSION 2.0.2 LANGUAGES C CXX)
+project(Nebula VERSION 2.1.0 LANGUAGES C CXX)
 # What the host computes for the game (a stick's position above all) is the same bits on every CPU: no multiply and
 # add is fused into one rounding. Clang fuses them by default on CPUs with a fused multiply-add (arm64, and x86-64 at
 # AVX2): a tablet's stick then differed from a computer's by one ulp, and its replay from the computer's (N-1064). The
@@ -131,6 +131,9 @@ endif()
 # is a library of its own with both (galaxy_picture_codecs).
 function(galaxy_host_options target)
     if(MSVC)
+        # A source file's name in the program (__FILE__) starts at the repository: no build machine's folders in what players get.
+        file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}/" source_folder)
+        target_compile_options(${target} PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/d1trimfile:${source_folder}>")
         target_compile_options(${target} PRIVATE /GS /guard:cf /GR- /Oi $<$<CXX_COMPILER_ID:MSVC>:/favor:INTEL64>)
     endif()
 endfunction()
@@ -250,6 +253,7 @@ add_library(galaxy_native_host STATIC
     runtime/src/texture_categories.cpp
     runtime/src/dolphin_pack.cpp
     runtime/src/mod_import.cpp
+    runtime/src/mod_fetch.cpp
     runtime/src/vendor_download.cpp
     runtime/src/connectivity.cpp
     runtime/src/diag_report.cpp
@@ -272,6 +276,7 @@ target_link_libraries(galaxy_native_host
         galaxy_asset_store
         galaxy_runtime_settings
         galaxy_net
+        galaxy_retro
         galaxy_native_input
         galaxy_audio_mixer
         galaxy_atomic_file
@@ -488,11 +493,13 @@ runtime/src/render/host_window_win32.cpp
     runtime/src/ui/settings_display_page.cpp
     runtime/src/ui/settings_access_page.cpp
     runtime/src/ui/settings_general_page.cpp
+    runtime/src/ui/settings_retro_page.cpp
     runtime/src/ui/settings_graphics_page.cpp
     runtime/src/ui/settings_save_model.cpp
     runtime/src/ui/settings_transaction.cpp
     runtime/src/render/vblank_clock_win32.cpp
     runtime/src/render/renderer_d3d12.cpp
+    runtime/src/render/renderer_d3d12_display.cpp
     runtime/src/render/renderer_common.cpp
     runtime/src/render/screenshot.cpp
     runtime/src/render/gpu_upload_ring.cpp
@@ -517,6 +524,8 @@ runtime/src/render/host_window_win32.cpp
     runtime/src/render/mod_shader_build.cpp
     runtime/src/render/mod_shader_compile_d3d12.cpp
     runtime/src/render/mod_post.cpp
+    runtime/src/render/display_outputs.cpp
+    runtime/src/render/display_backend_win32.cpp
     runtime/src/render/xr/xr_bridge.cpp
     runtime/src/render/mod_post_d3d12.cpp
     runtime/src/render/post_process.cpp
@@ -548,6 +557,7 @@ runtime/src/render/host_window_win32.cpp
     runtime/src/render/affine.cpp
     runtime/src/render/core/compose_plan.cpp
     runtime/src/render/core/draw_walker.cpp
+    runtime/src/render/core/display_walk.cpp
     runtime/src/render/core/pairing.cpp
     runtime/src/render/core/pipelines.cpp
     runtime/src/render/core/program_table.cpp
@@ -558,6 +568,7 @@ runtime/src/render/host_window_win32.cpp
     runtime/src/pacing.cpp
     runtime/src/pacing_recorder.cpp
 )
+target_compile_definitions(galaxy_render PRIVATE NEBULA_DISPLAY_BACKEND=1)
 target_include_directories(galaxy_render PUBLIC runtime/src)
 target_include_directories(galaxy_render PRIVATE "${galaxy_utility_shader_dir}" runtime/src/render)
 # AMD FSR 3 (cmake/fidelityfx.cmake).
@@ -770,7 +781,7 @@ if(MSVC)
 endif()
 galaxy_test(galaxy_setup_helpers_tests SOURCES installer/native/setup_helpers_tests.cpp installer/native/common.cpp
     installer/native/archive.cpp LIBS nebula_setup_test_miniz bcrypt shell32 ole32 advapi32 winhttp)
-target_include_directories(galaxy_setup_helpers_tests PRIVATE installer/native "${setup_test_gen}")
+target_include_directories(galaxy_setup_helpers_tests PRIVATE installer/native runtime/include "${setup_test_gen}")
 target_compile_definitions(galaxy_setup_helpers_tests PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 target_compile_options(galaxy_setup_helpers_tests PRIVATE /utf-8 /Zc:__cplusplus)
 # Setup's engine, installing, updating, restoring and uninstalling on throwaway folders (D-02, D-03): three programs, each with a package of
@@ -846,7 +857,7 @@ inline constexpr long long kRoomNeeded = @setup_room@;
             target_compile_options(${setup_program} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4> $<$<COMPILE_LANGUAGE:CXX>:/permissive-> /EHsc)
             add_dependencies(galaxy_setup_engine_tests ${setup_program})
         endif()
-        target_include_directories(${setup_program} PRIVATE "${setup_gen}" installer/native)
+        target_include_directories(${setup_program} PRIVATE "${setup_gen}" installer/native runtime/include)
         target_compile_definitions(${setup_program} PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
         target_compile_options(${setup_program} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>)
     endforeach()
@@ -1044,6 +1055,7 @@ runtime/src/render/host_window_win32.cpp
     runtime/src/ui/settings_display_page.cpp
     runtime/src/ui/settings_access_page.cpp
     runtime/src/ui/settings_general_page.cpp
+    runtime/src/ui/settings_retro_page.cpp
     runtime/src/ui/settings_graphics_page.cpp
     runtime/src/ui/settings_save_model.cpp
     runtime/src/ui/settings_transaction.cpp
@@ -1070,6 +1082,7 @@ runtime/src/render/host_window_win32.cpp
         runtime/src/render/affine.cpp
         runtime/src/render/core/compose_plan.cpp
         runtime/src/render/core/draw_walker.cpp
+        runtime/src/render/core/display_walk.cpp
         runtime/src/render/core/pairing.cpp
         runtime/src/render/core/pipelines.cpp
         runtime/src/render/core/program_table.cpp
@@ -1100,11 +1113,13 @@ runtime/src/render/host_window_win32.cpp
         runtime/src/render/mod_shader_build.cpp
         runtime/src/render/vk/mod_shader_compile_vk.cpp
         runtime/src/render/mod_post.cpp
+        runtime/src/render/display_outputs.cpp
         runtime/src/render/xr/xr_bridge.cpp
         runtime/src/render/vk/mod_post_vk.cpp
         runtime/src/render/vk/mod_shader_present_vk.cpp
         runtime/src/render/vk/shader_compile_vk.cpp
         runtime/src/render/vk/compile_journal.cpp
+        runtime/src/render/vk/display_vk.cpp
         runtime/src/render/vk/renderer_vk.cpp
         runtime/src/render/present_slots.cpp
         runtime/src/render/vk/renderer_vk_frame.cpp
@@ -1150,6 +1165,10 @@ runtime/src/render/host_window_win32.cpp
     endif()
     if(WIN32)
         target_link_libraries(galaxy_render_vk PRIVATE mfplat mfreadwrite mfuuid d3d11 dwmapi)
+        # svc.display's windows (display_outputs.cpp has the empty backend where there are none).
+        target_sources(galaxy_render_vk PRIVATE runtime/src/render/display_backend_win32.cpp
+            runtime/src/render/vk/display_window_win32.cpp)
+        target_compile_definitions(galaxy_render_vk PRIVATE NEBULA_DISPLAY_BACKEND=1)
     endif()
 
     add_executable(NebulaVk native/host/host_main.cpp runtime/src/frame_phase.cpp)
@@ -1208,6 +1227,7 @@ if(NEBULA_D3D11)
         runtime/src/ui/settings_display_page.cpp
         runtime/src/ui/settings_access_page.cpp
         runtime/src/ui/settings_general_page.cpp
+        runtime/src/ui/settings_retro_page.cpp
         runtime/src/ui/settings_graphics_page.cpp
         runtime/src/ui/settings_save_model.cpp
         runtime/src/ui/settings_transaction.cpp
@@ -1236,6 +1256,7 @@ if(NEBULA_D3D11)
         runtime/src/render/affine.cpp
         runtime/src/render/core/compose_plan.cpp
         runtime/src/render/core/draw_walker.cpp
+        runtime/src/render/core/display_walk.cpp
         runtime/src/render/core/pairing.cpp
         runtime/src/render/core/pipelines.cpp
         runtime/src/render/core/program_table.cpp
@@ -1258,6 +1279,8 @@ if(NEBULA_D3D11)
         runtime/src/render/mod_shaders.cpp
         runtime/src/render/mod_shader_build.cpp
         runtime/src/render/mod_post.cpp
+        runtime/src/render/display_outputs.cpp
+        runtime/src/render/display_backend_win32.cpp
         runtime/src/render/xr/xr_bridge.cpp
         ${galaxy_render_d3d11_backend}
         "${galaxy_utility_sm50_dir}/utility_shaders_dxbc.h"
@@ -1272,6 +1295,7 @@ if(NEBULA_D3D11)
     target_include_directories(galaxy_render_d3d11 SYSTEM PRIVATE third_party/xess/include "${GALAXY_STREAMLINE_SDK}/include")
     target_compile_features(galaxy_render_d3d11 PUBLIC cxx_std_20)
     target_compile_definitions(galaxy_render_d3d11 PUBLIC NEBULA_GPU_D3D11=1)
+    target_compile_definitions(galaxy_render_d3d11 PRIVATE NEBULA_DISPLAY_BACKEND=1)
     target_link_libraries(galaxy_render_d3d11 PRIVATE nebula_vulkan_headers)
     target_include_directories(galaxy_render_d3d11 SYSTEM PRIVATE third_party/openxr/include)
     target_link_libraries(galaxy_render_d3d11 PRIVATE galaxy_picture_codecs)
@@ -1316,6 +1340,14 @@ if(NEBULA_D3D11)
     # The constants watch (P-332): a wrong binding prints its line, the right ones nothing.
     galaxy_test(galaxy_d3d11_constants_watch_tests SOURCES runtime/src/render/d3d11_constants_watch_tests.cpp
         LIBS galaxy_render_d3d11 d3dcompiler)
+endif()
+
+# RetroAchievements' sign-in on a phone: its page in node, its QR codes read back, and the HTTPS client of Linux and Android against
+# servers with wrong certificates, all on this computer.
+if(WIN32 AND Python3_EXECUTABLE AND TARGET galaxy_retro_achievements_tests)
+    add_test(NAME galaxy_retro_phone_tests
+        COMMAND "${Python3_EXECUTABLE}" -X utf8 -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/retro_phone_test.py"
+                "$<TARGET_FILE:galaxy_retro_achievements_tests>")
 endif()
 
 # Windows 7 SP1 x64: the import checker's own checks (planted Windows 8/10 imports are refused), and every host program

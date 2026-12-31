@@ -20,6 +20,11 @@ namespace luma {
         // GameSystem::update, before NebulaMenuFocus::update: a mod's shown screen with a menu is on top (as frame()
         // reads it), so it takes this frame's pad and the game's menus under it take none.
         bool takesControls();
+        // Star Select (ScenarioSelectScene), where no stage runs the screens opened over it: each step (`up`: its layout
+        // lives; false ends the screens' handles; `shown`: the player sees it), their animation, each layer's drawing.
+        void starSelectMovement(bool up, bool shown);
+        void starSelectCalcAnim();
+        void starSelectDraw(LumaUiLayer layer);
         // svc.state (LumaState.cpp): the newest handle so far; before a restore end what is newer; after it match the game to the table.
         u64 stateMark();
         void stateRewinding(u64 mark);
@@ -92,6 +97,17 @@ namespace luma {
             void hold(s32 i, bool held);
         }
 
+        // svc.display: the mod's screen given to the display of output display - 1, or back to the main screen (0). False:
+        // no screen of pMod's.
+        bool giveToDisplay(const LumaMod* pMod, LumaHandle screen, u32 display);
+        // That display's end: its screens back on the main screen, hidden.
+        void displayGone(u32 output);
+        // The screens given to the display being drawn.
+        void drawDisplayScreens(u32 output);
+        // The HUD pass that follows draws the mods' screens alone (the game's HUD is on a display).
+        void onlyScreens(bool on);
+        // Whether pActor draws in the picture now being drawn (LayoutActor::draw). One load while no mod has a screen.
+        bool drawsNow(const LayoutActor* pActor);
         // Whether a mod hides the HUD layout pActor (ui.set_vanilla_hud_visible): one load while none does.
         bool hudHidden(const LayoutActor* pActor);
         // Whether the mods hide every part of the game's HUD, as for a picture with nothing over it.

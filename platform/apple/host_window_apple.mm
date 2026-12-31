@@ -15,6 +15,7 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "galaxy/render/display_outputs.h"
 #include "galaxy/achievements.h"
 #include "galaxy/benchmark.h"
 #include "galaxy/bounded_call.h"
@@ -22,6 +23,7 @@
 #include "galaxy/controller_hid.h"
 #include "galaxy/game_paths.h"
 #include "galaxy/input/host_input.h"
+#include "galaxy/input/impulses.h"
 #include "galaxy/input/key_positions.h"
 #include "galaxy/input/window_keys.h"
 #include "galaxy/input_bindings.h"
@@ -349,6 +351,11 @@ void mouse_at(NSEvent* event) {
     g_input.mouse_pointer = true;
     g_input.mouse_inside = inside;
     galaxy::render::host_window::mod_mouse_at(g_input.finger_x, g_input.finger_y, inside);
+    // A tablet's pen moves the mouse here (macOS), so this is its path too.
+    if (inside) {
+        galaxy::input::add_pointer_move(g_input.finger_x, g_input.finger_y, static_cast<int>(view.bounds.size.height * scale),
+                                        static_cast<std::uint64_t>(event.timestamp * 1e6));
+    }
 }
 
 // The system's pointer is hidden while it is over the game's picture and the game has the keyboard: the game draws
@@ -434,6 +441,7 @@ void feed_pad_motion(std::size_t index, const float (&gyro)[3], const float (&ac
     settings.shake_sensitivity = tuning.shake_sensitivity;
     settings.gyro_pointer = tuning.gyro_pointer;
     settings.gyro_sensitivity = tuning.gyro_sensitivity;
+    std::copy_n(g_input.pads[index].axes.begin(), 4, settings.sticks.begin());
     const sw::SwitchMotion::Output out = g_motion[index].feed(imu, dt, now_us, settings);
     PadMotion& motion = g_input.motion[index];
     motion.imu_live = true;
@@ -1144,6 +1152,9 @@ void files_opened(NSArray<NSURL*>* urls) {
     for (NSURL* url in urls) {
         if (url.isFileURL && url.fileSystemRepresentation != nullptr) {
             files.emplace_back(url.fileSystemRepresentation);
+        } else if ([url.scheme.lowercaseString isEqualToString:@"nebula"] && url.absoluteString.UTF8String != nullptr) {
+            // A nebula: link (Info.plist's scheme): no file, it goes as it was given (native_settings.cpp reads it).
+            files.emplace_back(url.absoluteString.UTF8String);
         }
     }
     if (files.empty()) {
@@ -1453,11 +1464,14 @@ bool text_wanted() {
                    std::memory_order_release);
 }
 - (void)windowDidBecomeKey:(NSNotification*)notification {
+    bool focused = false;
     {
         const std::lock_guard<std::mutex> lock(galaxy::sdl::g_input_mutex);
-        galaxy::sdl::g_input.window_focused = true;
+        focused = std::exchange(galaxy::sdl::g_input.window_focused, true);
     }
-    galaxy::render::g_display_recheck.store(true, std::memory_order_release);  // G2.3.5 point 5 (b)
+    if (!focused) {  // not back from a mod's display (svc.display), which left the game its focus
+        galaxy::render::g_display_recheck.store(true, std::memory_order_release);  // G2.3.5 point 5 (b)
+    }
     if (std::exchange(galaxy::sdl::g_full_screen_owed, false)) {
         galaxy::sdl::g_applied_mode = ~0u;  // the next pump puts the display mode in again
     }
@@ -1465,6 +1479,20 @@ bool text_wanted() {
     [self lumaDisplayChanged];
 }
 - (void)windowDidResignKey:(NSNotification*)notification {
+    // svc.display: the keys stay the game's while the focus goes to one of its own display windows. Which window has the
+    // focus is known once the move is over.
+    if (galaxy::display::outputs().any()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSWindow* const key = NSApp.keyWindow;
+            if (key == nil || (key != galaxy::sdl::g_window && ![key isKindOfClass:NSClassFromString(@"NebulaOutputWindow")])) {
+                [self focusLost];
+            }
+        });
+        return;
+    }
+    [self focusLost];
+}
+- (void)focusLost {
     {
         const std::lock_guard<std::mutex> lock(galaxy::sdl::g_input_mutex);
         galaxy::sdl::g_input.window_focused = false;
@@ -1837,9 +1865,16 @@ void pump_events(int timeout_ms) noexcept {
     @autoreleasepool {
         NSDate* const until = [NSDate dateWithTimeIntervalSinceNow:static_cast<double>(std::max(timeout_ms, 0)) / 1000.0];
         NSEvent* event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+        // svc.display's windows (display_backend_mac.mm), looked for only while a mod has an output.
+        const Class output_window =
+            galaxy::display::outputs().any() ? NSClassFromString(@"NebulaOutputWindow") : nil;
         while (event != nil) {
             bool taken = false;
-            switch (event.type) {
+            // A display window's pointer is its own, never the game window's; its keys are the game's as any.
+            const bool displays_pointer = event.window != nil && [event.window isKindOfClass:output_window] &&
+                                          event.type != NSEventTypeKeyDown && event.type != NSEventTypeKeyUp &&
+                                          event.type != NSEventTypeFlagsChanged;
+            switch (displays_pointer ? NSEventTypeApplicationDefined : event.type) {
             case NSEventTypeKeyDown:
             case NSEventTypeKeyUp:
             case NSEventTypeFlagsChanged:
@@ -1961,6 +1996,8 @@ void pump_events(int timeout_ms) noexcept {
     take_bound_mouse(menu_mouse);
     if (menu_wheel != 0 && !galaxy::render::native_settings_wheel(menu_wheel)) {
         galaxy::render::host_window::pointer_wheel.fetch_add(menu_wheel, std::memory_order_relaxed);
+        // A notch the settings menu did not take is a binding's too (input/impulses.h).
+        galaxy::input::g_binding_wheel.fetch_add(menu_wheel, std::memory_order_relaxed);
         galaxy::render::host_window::mod_wheel.fetch_add(menu_wheel, std::memory_order_relaxed);
         galaxy::render::host_window::mod_mouse_seen.store(true, std::memory_order_relaxed);
     }

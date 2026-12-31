@@ -13,6 +13,7 @@
 #import <objc/runtime.h>
 
 #include "galaxy/asset_store.h"
+#include "galaxy/disc_hash_file.h"
 #include "galaxy/host_text.h"
 
 #include <algorithm>
@@ -196,14 +197,17 @@ std::string build_game_data(const std::string& input, const std::string& output)
         failure = g_cancel.load(std::memory_order_relaxed) ? std::string(galaxy::host_text("Stopped.")) : std::string(refused);
         nebula_import_free(refused);
         fs::remove(partial, error);
+        galaxy::remove_disc_hash(partial);
         return failure;
     }
     fs::rename(partial, place, error);
     if (error) {
         return std::string(galaxy::host_text("The game's data could not be saved."));
     }
+    galaxy::move_disc_hash(partial, place);
     if (!galaxy::ios::game_data_opens(output)) {
         fs::remove(place, error);
+        galaxy::remove_disc_hash(place);
         return std::string(galaxy::host_text("The game's data could not be read back from this device. Try again."));
     }
     return {};
@@ -514,7 +518,9 @@ bool ensure_game_data(int argc, char** argv) {
         // SDL calls the game's main once the scene is connected (SDLUIKitSceneDelegate): it is there, or comes soon.
         for (int tries = 0; scene == nil && tries < 200; ++tries) {
             for (UIScene* candidate in UIApplication.sharedApplication.connectedScenes) {
-                if ([candidate isKindOfClass:UIWindowScene.class]) {
+                // The device's own screen: an external display's scene is a mod's picture alone (svc.display).
+                if ([candidate isKindOfClass:UIWindowScene.class] &&
+                    [candidate.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
                     scene = (UIWindowScene*)candidate;
                 }
             }

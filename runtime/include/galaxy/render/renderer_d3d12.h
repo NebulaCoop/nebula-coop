@@ -15,6 +15,7 @@
 // PipelineCache completion queue before any command-list recording starts.
 
 #include "galaxy/platform_time.h"
+#include "galaxy/render/display_outputs.h"
 #include "galaxy/windows_api.h"
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -375,6 +376,13 @@ public:
         bool generated = false);
     [[nodiscard]] std::uint64_t completed_fence_value() const;
     [[nodiscard]] std::uint64_t submitted_fence_value() const noexcept { return next_fence_value_; }
+
+    // svc.display (render_core.h says what each does; renderer_d3d12_display.cpp).
+    [[nodiscard]] bool begin_display(const display::Target& target, const NebulaOutputPicture& picture);
+    void show_display();
+    [[nodiscard]] bool end_display();
+    [[nodiscard]] bool drop_display(std::uint32_t output);
+    [[nodiscard]] double display_gpu_ms(std::uint32_t output) const noexcept;
     // GPU time by pass (render_api.h GpuPassTime): any thread. Off: no query is recorded or read.
     void set_gpu_timing(bool on) noexcept { gpu_timing_wanted_.store(on, std::memory_order_relaxed); }
     [[nodiscard]] bool gpu_timing_on() const noexcept { return gpu_timing_wanted_.load(std::memory_order_relaxed); }
@@ -530,6 +538,8 @@ public:
     [[nodiscard]] bool temporal_mode() const;
     // Every upscaler here reads the reactive mask, so the scene's draws keep their own aux targets.
     [[nodiscard]] bool motion_pass_only() const noexcept { return false; }
+    // RendererVk's: the motion and the reactive mask bound in one pass.
+    [[nodiscard]] bool temporal_targets_shared() const noexcept { return false; }
     // The effects layer's targets (begin_layer_window).
     [[nodiscard]] bool has_layer_targets() const noexcept { return true; }
     // At the start of the game's 3D scene: whether the temporal path runs for
@@ -568,6 +578,9 @@ public:
 
     // When the swap chain last took a present (QPC; 0 none).
     [[nodiscard]] std::int64_t last_present_qpc() const noexcept { return swap_present_qpc_; }
+    // The next present is not held a picture from the last one: that one was the last picture shown again
+    // (frame_schedule.h SteadyHold), and a rate held from it would delay the game's pictures for as long as they keep it.
+    void forget_present_pace() noexcept { present_pacer_.reset(); }
     [[nodiscard]] std::uint64_t frame_index() const noexcept { return frame_index_; }
 
 // The next present is a game frame shown without frames between while interpolating (a movie, no scene):
@@ -1398,6 +1411,15 @@ private:
     };
     using Captures = PictureCaptures<CaptureReadback>;
     Captures captures_;
+    // svc.display: each output's swap chain and targets, made at its first picture; the output being drawn into.
+    struct DisplayOutput;
+    struct DisplayOutputs;
+    std::shared_ptr<DisplayOutputs> displays_;
+    bool display_in_ = false;  // between begin_display and end_display: the targets in place are a display's
+    [[nodiscard]] bool display_swap_chain(DisplayOutput& display, const display::Target& target);
+    void display_swap_targets(DisplayOutput& display) noexcept;  // the display's targets in, or out again
+    void release_display(DisplayOutput& display);                  // the card is done with its last picture
+    void record_plain_blit(ID3D12Resource* source, D3D12_CPU_DESCRIPTOR_HANDLE target, const D3D12_VIEWPORT& viewport);
     // A readback buffer for a capture of `bytes`: a spare one, or a new one.
     [[nodiscard]] CaptureReadback capture_readback(UINT64 bytes, const wchar_t* name);
 

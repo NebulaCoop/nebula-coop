@@ -42,6 +42,9 @@ enum class SettingsScreen : unsigned {
     SaveAsk,          // a save import read or asked about
     SaveWriting,      // a save import being written (the game starts again after it)
     ModStack,         // a mod proposes a mod list: apply it and restart?
+    ModLink,          // a one-click link: download this mod?
+    ModFetch,         // its download, which can be stopped
+    ModSettings,      // a mod's Settings page: its options as a draft, with Apply and Back
     Count,
 };
 
@@ -70,6 +73,8 @@ enum class SettingsKeyRoute : unsigned {
     Cancel,  // a question's safe no: Not now, No, a save import's Cancel
     Close,   // F1: the menu closes (asking first when changes wait)
     Open,    // F1: the menu opens
+    Apply,   // a mod's Settings page: its draft applied (Enter, Y)
+    Undo,    // a mod's Settings page: its draft dropped; with none, back to the lists (Backspace, X)
     Count,
 };
 
@@ -87,9 +92,10 @@ enum class SettingsKeyRoute : unsigned {
     if (screen == Screen::None) {
         return key == SettingsKey::F1 ? SettingsKeyRoute::Close : SettingsKeyRoute::Page;
     }
-    const bool looks = screen == Screen::ModPage || screen == Screen::ModLog;  // shows something; left with Back
+    const bool looks = screen == Screen::ModPage || screen == Screen::ModSettings || screen == Screen::ModLog;  // left with Back
     const bool asks = screen == Screen::ModOffer || screen == Screen::ModInstall || screen == Screen::ModCrash ||
-                      screen == Screen::ModCommon || screen == Screen::ModConsent || screen == Screen::ModStack;
+                      screen == Screen::ModCommon || screen == Screen::ModConsent || screen == Screen::ModStack ||
+                      screen == Screen::ModLink || screen == Screen::ModFetch;
     const bool busy = screen == Screen::ModImporting || screen == Screen::SaveWriting;
     switch (key) {
     case SettingsKey::F1:
@@ -101,12 +107,14 @@ enum class SettingsKeyRoute : unsigned {
                : asks || screen == Screen::SaveAsk       ? SettingsKeyRoute::Cancel
                                                          : SettingsKeyRoute::Ignore;
     case SettingsKey::Backspace:
+        if (screen == Screen::ModSettings) return SettingsKeyRoute::Undo;
         return screen == Screen::ModImportResult ? SettingsKeyRoute::Done
                : looks                           ? SettingsKeyRoute::Back
                : asks                            ? SettingsKeyRoute::Cancel
                                                  : SettingsKeyRoute::Ignore;
     case SettingsKey::Enter:
         if (busy) return SettingsKeyRoute::Ignore;
+        if (screen == Screen::ModSettings) return SettingsKeyRoute::Apply;  // its footer's Apply shows the key
         // Enter and Y do only what a keycap shows: an import's result's Done, whatever row has the focus (MODQA-066).
         // Elsewhere no keycap shows them, so they do nothing: a question's answer is pressed with Space or A, as its
         // footer's Press says (MODQA-070: Y answered the likely-fault question's Turn it off).
@@ -170,6 +178,9 @@ struct SettingsScreenLook {
     case SettingsScreen::SaveAsk: set("GENERAL", "IMPORT SAVES", nullptr, false, SettingsFooter::Back, "CANCEL"); break;
     case SettingsScreen::SaveWriting: set("GENERAL", "IMPORT SAVES", nullptr, false, SettingsFooter::None, ""); break;
     case SettingsScreen::ModStack: set("MODS", nullptr, nullptr, true, SettingsFooter::Back, "NOT NOW"); break;
+    case SettingsScreen::ModLink: set("MODS", "INSTALL", nullptr, false, SettingsFooter::Back, "NOT NOW"); break;
+    case SettingsScreen::ModFetch: set("MODS", "INSTALL", nullptr, false, SettingsFooter::Back, "CANCEL"); break;
+    case SettingsScreen::ModSettings: set("MODS", nullptr, nullptr, true, SettingsFooter::Page, ""); break;
     case SettingsScreen::None:
     case SettingsScreen::Count: break;
     }

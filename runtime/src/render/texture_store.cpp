@@ -1,5 +1,6 @@
 // Textures by id: levels staged on the calling thread, created and uploaded on the render thread.
 
+#include "galaxy/thread_wait.h"
 #include "galaxy/windows_api.h"
 #include "galaxy/windows_power.h"
 
@@ -354,6 +355,10 @@ bool TextureStore::updates_images(const Ops* ops) noexcept {
     });
 }
 
+bool TextureStore::frees_images(const Ops* ops) noexcept {
+    return ops != nullptr && std::any_of(ops->list.begin(), ops->list.end(), [](const Op& op) { return op.kind == Op::Kind::Free; });
+}
+
 bool TextureStore::initialize(gpu::Device* device, DeviceGate& gate) {
     gate_ = &gate;
     next_srv_index_ = 0u;
@@ -595,6 +600,7 @@ void TextureStore::finish(const Staged& staged) {
         pending->state.notify_all();
         return;
     }
+    const galaxy::NamedWait waiting("a texture's staged levels");
     while ((state = pending->state.load(std::memory_order_acquire)) != kPendingWritten) {
         pending->state.wait(state, std::memory_order_acquire);
     }
@@ -1822,6 +1828,7 @@ void TextureStore::set_movie_override(const MovieFrameMark& mark, const MovieFra
         }
         movie_staging_[frame_slot_].push_back(frame->staging);
         movie_frame_ = frame->frame;
+        movie_siting_ = frame->chroma_siting;
         movie_staging_seen_ = frame->staging.get();
     }
     movie_ids_ = ids;

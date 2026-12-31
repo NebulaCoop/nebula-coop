@@ -609,7 +609,7 @@ void RendererVk::begin_scene_pass_with(unsigned aux, const SceneClearValues* cle
     }
     begin.framebuffer = aux != 0u ? motion_framebuffer(aux) : scene_framebuffer();
     scene_pass_aux_ = aux;
-    VkClearValue values[3]{};  // an aux target clears to zero
+    VkClearValue values[4]{};  // an aux target clears to zero
     // Loading a pass, tone mapping and AO compositing do not modify depth.
     // Native depth-writing draws and explicit clears invalidate the resolved image.
     live_->depth_dirty |= clear != nullptr && live_->samples > 1u;
@@ -619,7 +619,7 @@ void RendererVk::begin_scene_pass_with(unsigned aux, const SceneClearValues* cle
     if (clear != nullptr) {
         std::memcpy(values[0].color.float32, clear->color.data(), sizeof(float) * 4u);
         values[1].depthStencil = {clear->reversed_depth, 0u};  // reversed-Z, as clear_scene's
-        begin.clearValueCount = aux != 0u ? 3u : 2u;
+        begin.clearValueCount = aux_shared(aux) ? 4u : aux != 0u ? 3u : 2u;
         begin.pClearValues = values;
     }
     if (spoil_samples) {  // store-check: magenta, which no frame of the game has as its whole colour
@@ -958,6 +958,9 @@ VkDescriptorSet RendererVk::allocate_frame_set(VkDescriptorSetLayout layout) {
 }
 
 FrameMap RendererVk::output_frame_for_window() const {
+    if (display_ != nullptr) {
+        return content_output_;  // the output's fitted size (make_display_scene)
+    }
     const auto aspect = galaxy::drawn_display_aspect();
     const galaxy::ContentViewport content = galaxy::fit_content_viewport(
         static_cast<int>(host_window::backbuffer_width), static_cast<int>(host_window::backbuffer_height),
@@ -1232,7 +1235,8 @@ unsigned temporal_upscaler_here(unsigned upscaler) {
 }  // namespace
 
 bool RendererVk::temporal_mode() const {
-    return temporal_upscaler_here(get_render_config().upscaler) != 0u;
+    // An output's picture (svc.display) has no temporal upscaler.
+    return display_ == nullptr && temporal_upscaler_here(get_render_config().upscaler) != 0u;
 }
 
 // The settings ask for DLSS Ray Reconstruction when DLSS upscales and the denoiser is DLSS or Auto (Auto: it, where it
@@ -1276,6 +1280,11 @@ bool RendererVk::rt_denoiser_ahead() const {
 
 bool RendererVk::motion_pass_only() const {
     return get_render_config().upscaler == 5u;
+}
+
+bool RendererVk::temporal_targets_shared() const {
+    return draw_layout_.aux_passes[0][vk::RenderLayout::aux_pass_index(kAuxSharedMotion)] != VK_NULL_HANDLE &&
+           !motion_pass_only() && !rt::rt_will_trace() && !rt::rt_active();
 }
 
 void RendererVk::prepare_temporal_upscaler() {
@@ -1405,6 +1414,9 @@ bool RendererVk::scene_temporal_begin(float& jitter_x, float& jitter_y) {
     jitter_y = 0.0f;
     scene_temporal_ = false;
     scene_motion_ = false;
+    if (display_ != nullptr) {
+        return false;  // the main screen's history stays
+    }
     const unsigned rw = live_map_->width;
     const unsigned ow = temporal_output_w_;
     // The context is replaced only by begin_frame (prepare_temporal_upscaler).
@@ -1582,18 +1594,20 @@ VkFramebuffer RendererVk::motion_framebuffer(unsigned aux) {
     if (framebuffer == VK_NULL_HANDLE) {
         // Aux 3: the reactive mask, then the effects layer's colour and transmittance (attachments 2, 3 and 4). Aux 5 and
         // 6: the motion, then the visibility word (attachment 3); aux 7: the first interface's depth in the scene depth's
-        // place and its word at attachment 3.
+        // place and its word at attachment 3. Aux 8 to 10: the motion, then the reactive mask (attachment 3).
         const bool vis = aux_vis(aux) || aux == kAuxFirstInterface;
         const bool water = aux == kAuxFirstInterface;
+        const bool shared = aux_shared(aux);
         const VkImageView views[5] = {color, water ? motion_.water_depth->target_view : depth,
-                                      aux == 1u || vis ? motion_.motion->target_view : motion_.reactive->target_view,
+                                      aux == 1u || vis || shared ? motion_.motion->target_view : motion_.reactive->target_view,
                                       aux == 3u ? motion_.layer_color->target_view
+                                      : shared  ? motion_.reactive->target_view
                                       : vis     ? (water ? motion_.water_vis->target_view : motion_.vis->target_view)
                                                 : VK_NULL_HANDLE,
                                       aux == 3u ? motion_.layer_trans->target_view : VK_NULL_HANDLE};
         VkFramebufferCreateInfo info{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         info.renderPass = draw_layout_.aux_pass_for(scene_variant(), aux);
-        info.attachmentCount = aux == 3u ? 5u : vis ? 4u : 3u;
+        info.attachmentCount = aux == 3u ? 5u : vis || shared ? 4u : 3u;
         info.pAttachments = views;
         info.width = live_->color->width;
         info.height = live_->color->height;
@@ -1604,6 +1618,9 @@ VkFramebuffer RendererVk::motion_framebuffer(unsigned aux) {
 }
 
 bool RendererVk::begin_motion_scene() {
+    if (display_ != nullptr) {
+        return false;  // no temporal pass and no tracer: nothing of the main screen's motion targets is touched
+    }
     const bool cleared = std::exchange(motion_cleared_, false);
     reactive_scene_ = false;
     layer_window_ = false;
@@ -1834,11 +1851,12 @@ bool RendererVk::begin_cleared_motion_scene(std::uint32_t clear_rgba) {
         !ensure_motion_targets()) {
         return false;
     }
-    if (!motion_pass_only()) {
+    const bool shared = temporal_targets_shared();  // its pass clears the reactive mask too
+    if (!motion_pass_only() && !shared) {
         clear_motion_targets(false);  // the reactive mask, while no pass is open
     }
     const SceneClearValues clear = make_scene_clear_values(clear_rgba);
-    begin_scene_pass_with(1u, &clear, false, "begin_cleared_motion_scene");
+    begin_scene_pass_with(shared ? kAuxSharedMotion : 1u, &clear, false, "begin_cleared_motion_scene");
     motion_cleared_ = true;
     return true;
 }
@@ -2200,7 +2218,7 @@ bool RendererVk::begin_output_scene(bool resolve_msaa_only) {
     const RenderConfig cfg = get_render_config();
     // The 2D layer's size (hud_extent) in the output's place; a screenshot and Nebula's menus keep the output's own.
     const auto layer = [&](const FrameMap& full_size) {
-        if (!shot_output_.empty() || sharp_2d_requested()) return full_size;
+        if (!shot_output_.empty() || sharp_2d_requested() || display_ != nullptr) return full_size;
         const Extent made = hud_extent(cfg, {full_size.width, full_size.height},
                                        upscale_output_.empty() ? Extent{full_size.width, full_size.height}
                                                                : Extent{upscale_output_.width, upscale_output_.height});
@@ -2275,7 +2293,7 @@ bool RendererVk::begin_output_scene(bool resolve_msaa_only) {
     const bool rectangle = *live_map_ != *live_extent_;
     const SceneExtents sizes{{target.width, target.height}, {live_map_->width, live_map_->height}};
     const bool full = temporal || rectangle || render_hud_at_output(cfg, {output.width, output.height}, sizes) || sharp_2d_requested() ||
-                      (!shot_output_.empty() && output != *live_map_);  // a screenshot's size (RendererD3D12)
+                      ((!shot_output_.empty() || display_ != nullptr) && output != *live_map_);  // a screenshot's or an output's size
     if (!full || (!temporal && !rectangle && output == *live_map_)) {
         return false;
     }
@@ -2490,10 +2508,7 @@ void RendererVk::record_scene_aa() {
     const GpuPassScope pass{*this, GpuPass::SceneAa};
 
     // The picture the display copy takes, against its size on screen, decides AUTO.
-    const auto aspect = galaxy::drawn_display_aspect();
-    const galaxy::ContentViewport content = galaxy::fit_content_viewport(
-        static_cast<int>(host_window::backbuffer_width), static_cast<int>(host_window::backbuffer_height),
-        aspect ? aspect->content_aspect : galaxy::kDesignContentAspect);
+    const FrameMap content = output_frame_for_window();
     end_scene_pass();
     const unsigned width = live_->color->width;
     const unsigned height = live_->color->height;
@@ -2506,8 +2521,7 @@ void RendererVk::record_scene_aa() {
     }
     const AaRun ran = post_.prepare_scene_aa(
         commands_, *live_->color, width, height, live_map_->width, live_map_->height,
-        static_cast<unsigned>(std::max(content.width, 1)), static_cast<unsigned>(std::max(content.height, 1)),
-        allocate, trade);
+        std::max(content.width, 1u), std::max(content.height, 1u), allocate, trade);
     begin_scene_pass_with(0u, nullptr, post_.scene_traded(), "record_scene_aa");
     post_.finish_scene_aa(commands_, ran, width, height, allocate,
                           draw_layout_.pass_for(scene_samples_log2(), false), scene_samples_log2());
@@ -2980,7 +2994,8 @@ void RendererVk::game_bloom(std::uint32_t kind, const bloom::Values& v) {
     in.frame_height = std::min(live_map_->height, live_->color->height);
     in.extent_width = std::min(live_extent_->width, live_->color->width);
     in.extent_height = std::min(live_extent_->height, live_->color->height);
-    in.lowest_sixteenths = *live_extent_ == scene_extent_ ? dynamic_resolution_.lowest_sixteenths() : 16u;
+    in.lowest_sixteenths =
+        display_ == nullptr && *live_extent_ == scene_extent_ ? dynamic_resolution_.lowest_sixteenths() : 16u;
     const auto allocate = [this](VkDescriptorSetLayout layout) { return allocate_frame_set(layout); };
     end_scene_pass();
     if (kind == NEBULA_PASS_BLOOM_HOLD) {
@@ -3333,7 +3348,7 @@ gpu::TextureRef RendererVk::take_frame_picture(gpu::TextureRef fresh) {
 
 void RendererVk::set_draw_aux(unsigned aux) {
     // Aux 3 needs the layer's window open (the walker asks for it only then); otherwise it is a reactive draw. Aux 4 draws in
-    // the motion pass.
+    // the motion pass, 9 and 10 in 8's.
     const unsigned wanted = effective_draw_aux(aux);
     if (scene_pass_open_ && scene_pass_aux_ == wanted) {
         return;
@@ -3862,7 +3877,7 @@ unsigned RendererVk::dynamic_resolution_floor() const {
 void RendererVk::begin_scene_rectangle() {
     // The main scene target only, at the size the rectangle is taken from (a target pass, the output scene and the wide
     // scene are each their own size).
-    if (output_scene_active_ || target_pass_active_ || wide_live_ || layer2d_live_ || *live_extent_ != scene_extent_) {
+    if (display_ != nullptr || output_scene_active_ || target_pass_active_ || wide_live_ || layer2d_live_ || *live_extent_ != scene_extent_) {
         return;
     }
     if (rectangle_frame_ != frame_index_) {
@@ -4292,6 +4307,10 @@ void RendererVk::finish_pictures() {
 }
 
 void RendererVk::set_debug_capture_paths(std::string backbuffer_ppm_path) {
+    if (display_ != nullptr) {
+        display_capture(std::move(backbuffer_ppm_path));
+        return;
+    }
     backbuffer_capture_path_ = std::move(backbuffer_ppm_path);
 }
 

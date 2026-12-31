@@ -18,6 +18,8 @@
 #include "galaxy/input/event_slices.h"
 #include "galaxy/input/device_motion.h"
 #include "galaxy/input/host_input.h"
+#include "galaxy/input/impulses.h"
+#include "galaxy/input/pen.h"
 #include "galaxy/input/key_positions.h"
 #include "galaxy/input/window_keys.h"
 #include "galaxy/input/mouse_look_hold.h"
@@ -34,6 +36,9 @@
 #include "galaxy/ui/launcher.h"
 #include <deque>
 #include "pad_hardware_sdl.h"
+#if defined(NEBULA_DISPLAY_SDL)
+#include "display_backend_sdl.h"
+#endif
 #include "sdl_host.h"
 
 #include "galaxy/render/desktop_display.h"
@@ -122,6 +127,7 @@ void ios_touch_arranging_done() noexcept;
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if !defined(__ANDROID__) && !defined(_WIN32)
@@ -246,7 +252,8 @@ std::atomic<bool> g_device_accelerometer{false};
 // pointer, 4 none: the settings are open.
 std::atomic<int> g_device_motion_wanted{0};
 // The phone's choices as the last pump read them (Java's thread feeds the samples).
-std::atomic<bool> g_phone_pointer{false}, g_phone_invert{false}, g_phone_shake{true};
+std::atomic<bool> g_phone_pointer{false}, g_phone_shake{true};
+std::atomic<bool> g_phone_invert_x{false}, g_phone_invert_y{false};
 std::atomic<float> g_phone_gyro_sensitivity{1.0f};
 std::atomic<unsigned> g_phone_shake_sensitivity{3u};
 std::uint64_t g_device_samples = 0u;               // fed to the borrower since it took them
@@ -487,7 +494,8 @@ std::atomic<bool> g_display_arr{false};
 // game's own frames (diagnostics values, G10.5m): vote-default votes DEFAULT in place of FIXED_SOURCE, vote-always
 // switches ALWAYS in place of ONLY_IF_SEAMLESS.
 // ANativeWindow_setFrameRate (API 30) and its change-strategy form (API 31), looked up by name: below Android 11 the
-// surface casts no vote, and the activity's display mode is the request (GameActivity.applyDisplayRate).
+// surface casts no vote, and the activity's display mode is the request (GameActivity.applyDisplayRate). That mode is
+// asked on every version, so for the game's own frames on a 60/120 Hz panel it holds the 60 Hz one beside this vote.
 struct FrameRateVote {
     int32_t (*rate)(ANativeWindow*, float, int8_t) = nullptr;
     int32_t (*strategy)(ANativeWindow*, float, int8_t, int8_t) = nullptr;
@@ -544,7 +552,6 @@ void vote_frame_rate(ANativeWindow* native, float max_fps) {
 
 // The setting last given to the display (-1: none yet).
 float g_display_rate_applied = -1.0f;
-bool g_even_refresh_applied = false;  // and whether an even rate was asked for with it (render/first_start.h EvenRate)
 
 // --diagnostics vote-late (G10.8's planted fault, G10.5m): the vote is made after the first windows, the old time: no vote
 // with the surface, and the first pump's vote waits kVoteLateSeconds from the first time one was asked.
@@ -566,8 +573,7 @@ std::int64_t g_vote_late_until = 0;
 // (GameActivity.displayRateChanged). Once a pump; while the surface is away the change waits for it.
 void sync_display_rate() {
     const float max_fps = galaxy::render::get_render_config().max_fps;
-    const bool even = galaxy::render::g_even_refresh_asked.load(std::memory_order_relaxed);
-    if ((max_fps == g_display_rate_applied && even == g_even_refresh_applied) || g_window == nullptr || vote_held_late() ||
+    if (max_fps == g_display_rate_applied || g_window == nullptr || vote_held_late() ||
         galaxy::render::host_window::surface_withdrawn.load(std::memory_order_acquire)) {
         return;
     }
@@ -577,7 +583,6 @@ void sync_display_rate() {
         return;
     }
     g_display_rate_applied = max_fps;
-    g_even_refresh_applied = even;
     vote_frame_rate(native, max_fps);
     call_activity("displayRateChanged");
     std::fprintf(stderr, "[display] frame rate setting %.0f (0: the display's own); panel's fastest %.0f Hz\n",
@@ -825,6 +830,8 @@ void feed_pad_motion(std::size_t index, const float (&gyro)[3], const std::array
                                                          settings.shake_sensitivity);
     }
 #endif
+    settings.sticks = {axis(g_gamepads[index], SDL_GAMEPAD_AXIS_LEFTX), axis(g_gamepads[index], SDL_GAMEPAD_AXIS_LEFTY),
+                       axis(g_gamepads[index], SDL_GAMEPAD_AXIS_RIGHTX), axis(g_gamepads[index], SDL_GAMEPAD_AXIS_RIGHTY)};
     const sw::SwitchMotion::Output out = g_motion[index].feed(imu, dt, now_us, settings);
     PadMotion& motion = g_input.motion[index];
     motion.imu_live = true;
@@ -1081,7 +1088,8 @@ void reset_pad_motion(std::size_t index) {
 // sensors all change during play. True: the activity has to be told (deviceMotionChanged). g_input_mutex held.
 bool choose_motion_borrower(const galaxy::RuntimeSettings& settings, bool wii_remote, bool settings_open) {
     g_phone_pointer.store(settings.phone_gyro_pointer, std::memory_order_relaxed);
-    g_phone_invert.store(settings.phone_invert_pointer_y, std::memory_order_relaxed);
+    g_phone_invert_x.store(settings.phone_invert_pointer_x, std::memory_order_relaxed);
+    g_phone_invert_y.store(settings.phone_invert_pointer_y, std::memory_order_relaxed);
     g_phone_shake.store(settings.phone_shake, std::memory_order_relaxed);
     g_phone_gyro_sensitivity.store(settings.phone_gyro_sensitivity, std::memory_order_relaxed);
     g_phone_shake_sensitivity.store(settings.phone_shake_sensitivity, std::memory_order_relaxed);
@@ -1944,6 +1952,11 @@ bool start() noexcept {
     SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+#if defined(NEBULA_SDL_DESKTOP)
+    // The pen's own events are read; SDL's mouse and touch copies of them would press twice.
+    SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_PEN_TOUCH_EVENTS, "0");
+#endif
 #if defined(__ANDROID__)
     // A Switch or PlayStation controller on a cable is read from its own reports by SDL's drivers (HIDAPI), motion
     // included, as on a PC; Android asks once whether Nebula may use the USB device. SDL leaves HIDAPI off on Android
@@ -2274,6 +2287,12 @@ void pump_events(int timeout_ms) noexcept {
     std::unique_lock<std::mutex> lock(g_input_mutex);
     for (const SDL_Event& event : events) {
         luma_display = luma_display || galaxy::luma_system::sdl_display_event(event.type);
+#if defined(NEBULA_DISPLAY_SDL)
+        // svc.display's windows: what is theirs goes to them alone, never into the game window's input.
+        if (galaxy::sdl::display_event(event, g_window)) {
+            continue;
+        }
+#endif
         switch (event.type) {
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -2336,10 +2355,12 @@ void pump_events(int timeout_ms) noexcept {
         case SDL_EVENT_KEYMAP_CHANGED:
             read_key_characters();
             break;
-        // Focus gained or lost (point 5 (b)).
+        // Focus gained or lost (point 5 (b)). Between the game's window and a mod's display (svc.display) the game keeps it:
+        // nothing is asked again, for the question holds the presents at its own rate while it runs.
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
-            g_input.window_focused = true;
-            galaxy::render::g_display_recheck.store(true, std::memory_order_release);
+            if (!std::exchange(g_input.window_focused, true)) {
+                galaxy::render::g_display_recheck.store(true, std::memory_order_release);
+            }
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             galaxy::render::g_display_recheck.store(true, std::memory_order_release);
@@ -2396,9 +2417,73 @@ void pump_events(int timeout_ms) noexcept {
             g_input.mouse_inside = true;
             if (event.motion.which != SDL_TOUCH_MOUSEID) {
                 galaxy::render::host_window::mod_mouse_at(g_input.finger_x, g_input.finger_y, true);
+                // By the event's own time: a pump reads many moves at once.
+                galaxy::input::add_pointer_move(g_input.finger_x, g_input.finger_y, g_input.window_height, event.motion.timestamp / 1000u);
             }
             break;
         }
+#if defined(NEBULA_SDL_DESKTOP)
+        // On Android and iOS a pen stays a finger on the on-screen controls, as SDL gives it.
+        case SDL_EVENT_PEN_PROXIMITY_OUT:
+        case SDL_EVENT_PEN_MOTION:
+        case SDL_EVENT_PEN_DOWN:
+        case SDL_EVENT_PEN_UP:
+        case SDL_EVENT_PEN_BUTTON_DOWN:
+        case SDL_EVENT_PEN_BUTTON_UP: {
+            // A tablet's pen is the pointer: tip the left button, barrel the right (input/pen.h). SDL makes no mouse or
+            // touch events of it (the hints at start).
+            static galaxy::input::PenTracker s_pen;
+            if (g_mouse_look_held) break;
+            galaxy::input::PenChanges changes;
+            if (event.type == SDL_EVENT_PEN_PROXIMITY_OUT) {
+                changes = s_pen.leave();
+            } else {
+                SDL_PenInputFlags flags = 0;
+                float x = 0.0f, y = 0.0f;
+                if (event.type == SDL_EVENT_PEN_MOTION) {
+                    flags = event.pmotion.pen_state;
+                    x = event.pmotion.x;
+                    y = event.pmotion.y;
+                } else if (event.type == SDL_EVENT_PEN_DOWN || event.type == SDL_EVENT_PEN_UP) {
+                    flags = event.ptouch.pen_state;
+                    x = event.ptouch.x;
+                    y = event.ptouch.y;
+                } else {
+                    flags = event.pbutton.pen_state;
+                    x = event.pbutton.x;
+                    y = event.pbutton.y;
+                }
+                const float density = g_window != nullptr ? SDL_GetWindowPixelDensity(g_window) : 1.0f;
+                g_input.finger_x = x * (density > 0.0f ? density : 1.0f);
+                g_input.finger_y = y * (density > 0.0f ? density : 1.0f);
+                g_input.finger_ms = galaxy::steady_ms();
+                g_input.mouse_pointer = true;
+                g_input.mouse_inside = true;
+                galaxy::render::host_window::mod_mouse_at(g_input.finger_x, g_input.finger_y, true);
+                galaxy::input::add_pointer_move(g_input.finger_x, g_input.finger_y, g_input.window_height,
+                                                event.common.timestamp / 1000u);
+                const bool tip = event.type == SDL_EVENT_PEN_DOWN ||
+                                 (event.type != SDL_EVENT_PEN_UP && (flags & SDL_PEN_INPUT_DOWN) != 0u);
+                changes = s_pen.report(tip, (flags & SDL_PEN_INPUT_BUTTON_1) != 0u);
+            }
+            for (const galaxy::input::PenButtonChange change : changes) {
+                const unsigned bit = static_cast<unsigned>(change.button);
+                if (bit == 0u && galaxy::render::screenshot_card_click(change.down, static_cast<int>(g_input.finger_x),
+                                                                       static_cast<int>(g_input.finger_y))) {
+                    continue;
+                }
+                g_input.keys.mouse = static_cast<std::uint8_t>(
+                    change.down ? (g_input.keys.mouse | (1u << bit)) : (g_input.keys.mouse & ~(1u << bit)));
+                galaxy::render::host_window::mod_mouse_button(bit, change.down);
+                if (change.down) {
+                    menu_mouse |= 1u << bit;
+                    g_keys_pressed.mouse = static_cast<std::uint8_t>(g_keys_pressed.mouse | (1u << bit));
+                    g_last_input.store(kLastKeyboard, std::memory_order_relaxed);
+                }
+            }
+            break;
+        }
+#endif
         case SDL_EVENT_MOUSE_WHEEL: {
             // In 120ths of a notch, positive scrolling back up the page (Windows' WHEEL_DELTA), as the game takes it. The
             // turn as the system gives it: with natural scrolling on (SDL_MOUSEWHEEL_FLIPPED) the list moves the way every
@@ -2627,6 +2712,8 @@ void pump_events(int timeout_ms) noexcept {
     take_bound_mouse(menu_mouse);
     if (menu_wheel != 0 && !galaxy::render::native_settings_wheel(menu_wheel)) {
         galaxy::render::host_window::pointer_wheel.fetch_add(menu_wheel, std::memory_order_relaxed);
+        // A notch the settings menu did not take is a binding's too (input/impulses.h).
+        galaxy::input::g_binding_wheel.fetch_add(menu_wheel, std::memory_order_relaxed);
         galaxy::render::host_window::mod_wheel.fetch_add(menu_wheel, std::memory_order_relaxed);
         galaxy::render::host_window::mod_mouse_seen.store(true, std::memory_order_relaxed);
     }
@@ -2804,8 +2891,9 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nebula_galaxy_GameActivity_nativePhon
     galaxy::sdl::PadMotion& motion = galaxy::sdl::g_input.device_motion;
     motion.imu_live = true;
     motion.has_gyro = galaxy::sdl::g_device_gyroscope.load(std::memory_order_relaxed);
-    const float up = galaxy::sdl::g_phone_invert.load(std::memory_order_relaxed) ? -out.pointer_y : out.pointer_y;
-    motion.gyro_x = std::clamp(motion.gyro_x + out.pointer_x, -4.0f, 4.0f);
+    const float right = galaxy::sdl::g_phone_invert_x.load(std::memory_order_relaxed) ? -out.pointer_x : out.pointer_x;
+    const float up = galaxy::sdl::g_phone_invert_y.load(std::memory_order_relaxed) ? -out.pointer_y : out.pointer_y;
+    motion.gyro_x = std::clamp(motion.gyro_x + right, -4.0f, 4.0f);
     motion.gyro_y = std::clamp(motion.gyro_y + up, -4.0f, 4.0f);
     motion.gravity = s_motion.gravity();
     motion.gravity_valid = s_motion.gravity_ready();
@@ -3008,11 +3096,6 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nebula_galaxy_GameActivity_nativeCuto
         std::fprintf(stderr, "[window] a cutout: %u %u to %u %u\n", side(0u), side(1u), side(2u), side(3u));
     }
     galaxy::luma_system::set_cutouts(cutouts);
-}
-
-// Whether the game asks the display for that even rate (render/first_start.h EvenRate).
-extern "C" JNIEXPORT jboolean JNICALL Java_dev_nebula_galaxy_GameActivity_nativeEvenRefreshAsked(JNIEnv*, jclass) {
-    return galaxy::render::g_even_refresh_asked.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
 }
 
 // The touch controls as the activity drew them (TouchControlsView, G10.12), whenever they change: a sheet of premultiplied

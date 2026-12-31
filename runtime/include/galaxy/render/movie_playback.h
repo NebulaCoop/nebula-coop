@@ -61,7 +61,14 @@ struct MovieFrame {
     std::array<std::uint64_t, 3> offsets{};
     std::array<std::uint32_t, 3> pitches{};
     bool hdr10 = false;  // two bytes a texel: ten-bit codes over 1023 in 16, BT.2020 studio range, PQ (else as JPEG's)
+    // Where the chroma samples sit against the 2x2 luma texels they colour (kMovieChromaLeft, kMovieChromaTop; 0: in
+    // their middle, as JPEG's and as a picture's blocks averaged here).
+    std::uint8_t chroma_siting = 0;
 };
+
+// A video's chroma sample on the left luma column of its two (MPEG-2, H.264, VP9, AV1), and on the top row as well.
+inline constexpr std::uint8_t kMovieChromaLeft = 1u;
+inline constexpr std::uint8_t kMovieChromaTop = 2u;
 
 // Full-range BT.601 planes of a BGRA picture (tightly packed rows of `stride` bytes), a byte per texel at
 // `offsets`/`pitches` (Y full size, U and V at half each way, rounding up).
@@ -135,6 +142,9 @@ struct CookedMovieIndex {
         return entry;
     }
 };
+// Whether an AV1 frame's unit is a key frame that shows: with its sequence header, and no frame after it needs one before it,
+// so a decoder can start there.
+[[nodiscard]] bool movie_av1_starts_at(const std::uint8_t* unit, std::size_t size) noexcept;
 // Whether this build decodes AV1 movies (built with dav1d).
 [[nodiscard]] bool movie_av1_supported() noexcept;
 [[nodiscard]] CookedMovieIndex index_cooked_movie(const std::uint8_t* data, std::uint64_t size);
@@ -203,7 +213,8 @@ private:
     void retire(std::unique_ptr<D> decoder) noexcept;
     // The opening's replacement from the movie thread's index, once it is read (render thread).
     void resolve(const std::string& name, double frame_rate);
-    // The opening's .nmov, once the movie thread has read it: it plays in place of the disc's (render thread).
+    // The opening's .nmov, once the movie thread has read it: it plays in place of the disc's from its first picture on
+    // (render thread).
     void take_loose(const std::string& name);
 
     std::vector<std::filesystem::path> folders_;
@@ -213,9 +224,10 @@ private:
     std::uint64_t opening_ = 0;       // each opening and close: a read for another is dropped
     bool resolving_ = false;          // the opening waits for the folders' index
     bool loose_pending_ = false;      // the opening's .nmov is being read (the disc's own plays meanwhile)
-    bool loose_active_ = false;       // cooked_ plays the opening's .nmov
+    bool loose_shown_ = false;        // loose_ has given a picture: the disc's own is no longer decoded
     std::unique_ptr<Decoder> decoder_;
-    std::unique_ptr<CookedDecoder> cooked_;
+    std::unique_ptr<CookedDecoder> cooked_;  // the disc's own
+    std::unique_ptr<CookedDecoder> loose_;   // the opening's .nmov
     const std::uint8_t* cooked_data_ = nullptr;
     float loose_rate_ = 0.0f;
     std::string current_name_;

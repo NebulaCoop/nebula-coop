@@ -117,7 +117,6 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     static native void nativeDeviceMotion(int type, long timeNs, float x, float y, float z);
     static native void nativePanelRate(float hz, float evenHz);
     static native void nativeCutouts(int[] sides);
-    static native boolean nativeEvenRefreshAsked();
     static native float nativeStepRate();
     static native void nativeDisplayVaries(int sdk, boolean hasArrSupport);
     static native void nativePlatformOffers(int gameMode, boolean powerKnown, boolean sustainedSupported);
@@ -144,6 +143,7 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     private File saveCopyFile;
 
     private TouchControlsView controls;
+    private Displays displays;  // svc.display's second screens
     private boolean menuOpen;
     private boolean realWiimote;  // a real Wii Remote (WiimoteUsb) is in the player's hand
     private boolean controlsWanted = true;   // the player's choice in the HOME Menu
@@ -211,6 +211,12 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             args.add(facts.getPath());
         }
         addDriver(args);
+        // Started through RecompLauncher: its session (recomp_achievements.h); absent otherwise.
+        final String launcher = getIntent().getStringExtra(GameLaunch.RL_SESSION);
+        if (launcher != null) {
+            args.add("--rl-session");
+            args.add(launcher);
+        }
         return args.toArray(new String[0]);
     }
 
@@ -234,18 +240,16 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     }
 
     // The display mode for a frame-rate setting (max_fps; 0: the display's own; infinite: unlimited, the fastest
-    // mode). Interpolated rates take the mode that
-    // shows them (DisplayRate.modeFor): without the request most variable-rate panels hold the game at 60 Hz. The
-    // game's own frames (FrameRates.own: up to the step rate) leave the mode to the system, unless the game has seen it
-    // stay at a rate that shows them unevenly (nativeEvenRefreshAsked): then the slowest even mode is asked for.
+    // mode), by FrameRates.modeRate. Interpolated rates take the mode that shows them: without the request most
+    // variable-rate panels hold the game at 60 Hz. The game's own frames (up to the step rate) take the slowest even
+    // mode, so the panel does not go between its rates in play. The window keeps the request through the background
+    // and a new surface; a change of the display itself asks again (displayListener).
     private void applyDisplayRate(float maxFps) {
         final Display display = windowDisplay();
         if (display == null) {
             return;
         }
-        final boolean own = FrameRates.own(maxFps, nativeStepRate());
-        final Display.Mode mode = !own ? DisplayRate.modeFor(display, maxFps)
-            : nativeEvenRefreshAsked() ? DisplayRate.evenMode(display, nativeStepRate()) : null;
+        final Display.Mode mode = DisplayRate.modeFor(display, maxFps, nativeStepRate());
         final int wanted = mode != null ? mode.getModeId() : 0;
         final WindowManager.LayoutParams attributes = getWindow().getAttributes();
         if (attributes.preferredDisplayModeId == wanted) {
@@ -372,9 +376,24 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             final Display display = windowDisplay();
             if (display != null && display.getDisplayId() == displayId) {
                 reportPanelRate();
+                // Another screen (a foldable) or resolution has its own mode ids; the same one asks nothing new.
+                applyDisplayRate(nativeWantedFrameRate());
             }
         }
     };
+
+    // Called by libmain.so (display_backend_android.cpp, on SDL's thread): svc.display opens and closes a second screen.
+    public void displayOpen(int output, long serial, long screen) {
+        if (displays != null) {
+            displays.open(output, serial, screen);
+        }
+    }
+
+    public void displayClose(int output, long serial) {
+        if (displays != null) {
+            displays.close(output, serial);
+        }
+    }
 
     // Called by libmain.so when the frame-rate setting changes (on SDL's thread).
     public void displayRateChanged() {
@@ -426,6 +445,8 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         nativeTouchSlop(ViewConfiguration.get(this).getScaledTouchSlop());
         getSystemService(DisplayManager.class).registerDisplayListener(displayListener, null);
         applyDisplayRate(savedFrameRate());
+        displays = new Displays(this);
+        displays.start();
 
         final SharedPreferences prefs = GameFiles.controls(this);
         controls = new TouchControlsView(this, new TouchControlsView.Listener() {
@@ -556,6 +577,9 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
         super.onStart();
         if (!mBrokenLibraries) {
             nativeSetVisible(true);
+            if (displays != null) {
+                displays.started(true);
+            }
             soundFocus.start();
             started = true;
             reportDeviceSensors();
@@ -679,6 +703,10 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
             syncPhoneMotion();
             padSensors.stop();
             nativeSetVisible(false);
+            // The second screens' pictures go with the game's; they come back in onStart.
+            if (displays != null) {
+                displays.started(false);
+            }
             soundFocus.stop();
             reportGameState(false);
         }
@@ -698,6 +726,9 @@ public class GameActivity extends SDLActivity implements SensorEventListener {
     protected void onDestroy() {
         if (!mBrokenLibraries) {
             getSystemService(DisplayManager.class).unregisterDisplayListener(displayListener);
+            if (displays != null) {
+                displays.release();
+            }
             getSystemService(InputManager.class).unregisterInputDeviceListener(inputDeviceListener);
         }
         super.onDestroy();

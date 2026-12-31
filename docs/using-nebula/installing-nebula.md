@@ -1,7 +1,7 @@
 ---
 title: Installing Nebula
 shortTitle: Install Nebula
-intro: Install Nebula 2.0.1 on Windows, Linux, macOS, or Android using your Super Mario Galaxy disc image.
+intro: Install Nebula 2.1.0 on Windows, Linux, macOS, or Android using your Super Mario Galaxy disc image.
 contentType: how-tos
 ---
 
@@ -171,6 +171,8 @@ By downloading the denoiser, you accept the [NVIDIA RTX SDKs License](https://gi
 ## Updating Nebula
 
 Nebula checks GitHub for updates automatically on startup. To check manually, open **Settings** > **SYSTEM** > **UPDATES** > **Check for updates**. To disable automatic checks, set **Check at start** to **OFF** and select **Apply**.
+
+When a newer version is available, a notice at the title screen lists its changes. Where Nebula can update itself, **Update** installs the new version. **Later** closes the notice until you start Nebula again, and **Skip this version** stops it from appearing until an even newer version is released. You can still install a skipped version from the **UPDATES** page.
 
 All updates are cryptographically signed, and Nebula verifies the signature before installing.
 

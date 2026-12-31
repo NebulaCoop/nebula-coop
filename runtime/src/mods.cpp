@@ -467,6 +467,15 @@ std::string language_of(std::string_view disc_path) {
     return {};
 }
 
+// A video the movie player opens for one of the game's movies (movie_playback.cpp find), not the game's own .thp.
+bool plays_as_movie(const std::string& path) {
+    const std::string name = lower(path);
+    for (const char* ending : {".nmov", ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv"}) {
+        if (name.ends_with(ending)) return true;
+    }
+    return false;
+}
+
 // Notes beside a mod's files: never placed on the disc.
 bool mod_note(const fs::path& file) {
     const std::string extension = lower(galaxy::path_text(file.extension()));
@@ -728,6 +737,13 @@ bool has_code_layer(const luma::Manifest& manifest) {
     return std::any_of(manifest.layers.begin(), manifest.layers.end(), [](const luma::Layer& layer) { return layer.when.code; });
 }
 
+// Whether the mod's code may run on this system. A dev mod's code runs unasked (code_plan), so its layers are used too.
+bool code_runs_here(const ModInfo& mod) {
+    return (mod.code_allowed || dev_mod(mod.id)) && mod.luma && std::any_of(mod.luma->plugins.begin(), mod.luma->plugins.end(), [](const luma::Plugin& plugin) {
+               return plugin.binaries.count(std::string(luma::plugin_target())) != 0u;
+           });
+}
+
 luma::Situation situation_of(const ModInfo& mod, const std::string& game_id, const std::string& language) {
     luma::Situation situation;
     // Only a mod with a code layer reads the record: the others cost nothing.
@@ -740,10 +756,7 @@ luma::Situation situation_of(const ModInfo& mod, const std::string& game_id, con
     situation.version = game_id.size() >= 4u ? game_id.substr(3, 1) : std::string("E");
     situation.language = language;
     situation.platform = std::string(luma::plugin_target());
-    // A dev mod's code runs unasked (code_plan), so its layers are used too.
-    situation.code = (mod.code_allowed || dev_mod(mod.id)) && mod.luma && std::any_of(mod.luma->plugins.begin(), mod.luma->plugins.end(), [](const luma::Plugin& plugin) {
-                         return plugin.binaries.count(std::string(luma::plugin_target())) != 0u;
-                     });
+    situation.code = code_runs_here(mod);
     for (const ModOption& option : mod.options) {
         if (option.kind == "number" || option.kind == "color" || option.kind == "mii") {
             situation.options[option.key] = option.text;  // number_text's, as a layer's `when` writes a number
@@ -940,8 +953,43 @@ Session& session() {
     return s;
 }
 
+std::atomic<bool (*)(std::string_view)> g_options_watched{nullptr};
+
+// Whether a layer's `when` asks for this option's value, in any of its parts.
+bool when_names_option(const luma::When& when, const std::string& key) {
+    const auto names = [&key](const luma::When& one) { return when_names_option(one, key); };
+    return when.options.contains(key) || std::any_of(when.not_any.begin(), when.not_any.end(), names) ||
+           std::any_of(when.any_of.begin(), when.any_of.end(), names);
+}
+
+// The mods whose code may run here and does not watch its options: it may have read one only at its start.
+std::set<std::string, std::less<>> option_readers(std::span<const ModInfo> mods) {
+    bool (*const watched)(std::string_view) = g_options_watched.load(std::memory_order_acquire);
+    std::set<std::string, std::less<>> readers;
+    for (const ModInfo& m : mods) {
+        if (!m.enabled || !m.luma || m.luma->options.empty() || !code_runs_here(m)) continue;
+        if (watched == nullptr || !watched(m.id)) readers.insert(m.id);
+    }
+    return readers;
+}
+
+// Whether a changed option waits for a restart. The options of a .luma's own list apply at once, unless they choose a
+// layer or the mod's code reads them unwatched; the others (Riivolution's, and the choice of the saves) always wait.
+bool option_waits(const ModInfo& mod, const ModOption& option, const std::set<std::string, std::less<>>& readers) {
+    // A color, mii or button option chooses no layer: the mod reads it, and it applies at once.
+    if (option.kind == "color" || option.kind == "mii" || option.kind == "button") return false;
+    if (!mod.luma || std::none_of(mod.luma->options.begin(), mod.luma->options.end(),
+                                  [&option](const luma::Option& entry) { return entry.id == option.key; })) {
+        return true;
+    }
+    // A mod with a code layer chooses it from its options once, at its start (code_layers).
+    return readers.contains(mod.id) || has_code_layer(*mod.luma) || std::any_of(mod.luma->layers.begin(), mod.luma->layers.end(), [&option](const luma::Layer& layer) {
+               return when_names_option(layer.when, option.key);
+           });
+}
+
 // What a restart would change: the enabled mods, their order, their choices and whether their code may run.
-std::string mods_signature(std::span<const ModInfo> mods) {
+std::string mods_signature(std::span<const ModInfo> mods, const std::set<std::string, std::less<>>& readers) {
     std::vector<const ModInfo*> sorted;
     for (const ModInfo& m : mods) sorted.push_back(&m);
     std::stable_sort(sorted.begin(), sorted.end(), [](const ModInfo* a, const ModInfo* b) { return a->order < b->order; });
@@ -950,9 +998,8 @@ std::string mods_signature(std::span<const ModInfo> mods) {
         if (!m->enabled || !changes_game_files(*m)) continue;
         out += m->id + (m->own_text ? "" : " text=game") + (m->code_allowed ? " code" : "") + '\n';
         for (const ModOption& o : m->options) {
-            // A color, mii or button option chooses no layer: the mod reads it, and it applies at once.
-            if (o.kind == "color" || o.kind == "mii" || o.kind == "button") continue;
-            out += o.key + '=' + (o.kind == "number" ? o.text : std::to_string(o.selected)) + '\n';
+            if (!option_waits(*m, o, readers)) continue;
+            out += o.key + '=' + (o.kind == "number" || o.kind == "text" ? o.text : std::to_string(o.selected)) + '\n';
         }
     }
     return out;
@@ -3880,6 +3927,9 @@ ModPlan plan_mod_changes(const galaxy::assets::AssetStore& store, const std::str
         for (const Placed& p : placed) {
             // The game's own tables, but for the one that says where each galaxy is and what opens it.
             if (lower(p.disc).starts_with("/nebuladata/") && lower(p.disc) != "/nebuladata/galaxyinfotable.bcsv") continue;
+            // A package's video at a movie's path is played from the mod's folder (movie_folders), never cooked: the
+            // overlay would hold a second copy of it.
+            if (mod.package && lower(p.disc).starts_with("/moviedata/") && plays_as_movie(p.disc)) continue;
             // A save's shape follows the galaxy list: a mod that adds a galaxy never plays on normal saves.
             if (!own_saves && (plan.save_folder.empty() || saves_for_galaxy) && lower(p.disc).starts_with("/stagedata/") && lower(p.disc).ends_with("scenario.arc") && !store.find(galaxy::assets::store_path(p.disc))) {
                 plan.save_folder = saves_of(mod.luma ? mod.luma->save_tag : mod.id);
@@ -4075,10 +4125,29 @@ std::uint64_t mods_disk_generation() noexcept {
     return g_mods_disk_generation.load(std::memory_order_acquire);
 }
 
+void set_options_watched(bool (*watched)(std::string_view mod_id)) {
+    g_options_watched.store(watched, std::memory_order_release);
+}
+
+bool mods_restart_differs(std::span<const ModInfo> before, std::span<const ModInfo> after) {
+    const std::set<std::string, std::less<>> readers = option_readers(after);
+    return mods_signature(before, readers) != mods_signature(after, readers);
+}
+
+bool same_mod_settings_shape(const ModInfo& a, const ModInfo& b) {
+    if ((a.luma != nullptr) != (b.luma != nullptr) || (a.luma != nullptr && a.luma->version != b.luma->version)) return false;
+    return std::equal(a.options.begin(), a.options.end(), b.options.begin(), b.options.end(),
+                      [](const ModOption& x, const ModOption& y) {
+                          return x.key == y.key && x.kind == y.kind && x.choices == y.choices && x.choice_ids == y.choice_ids;
+                      });
+}
+
 bool mods_differ_from_session(std::span<const ModInfo> mods) {
+    // Asked before the session's lock: the options' own lock is held while the session's mods are read.
+    const std::set<std::string, std::less<>> readers = option_readers(mods);
     Session& s = session();
     const std::lock_guard<std::mutex> lock(s.mutex);
-    if (mods_signature(mods) != mods_signature(s.mods.started_with)) return true;
+    if (mods_signature(mods, readers) != mods_signature(s.mods.started_with, readers)) return true;
     if (!s.mods.room) return false;
     // A room's mod of the same name may be another copy (a download): the player's own is played only after a restart.
     return std::any_of(s.mods.started_with.begin(), s.mods.started_with.end(), [&mods](const ModInfo& started) {

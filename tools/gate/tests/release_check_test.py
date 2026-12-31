@@ -278,6 +278,19 @@ def page_hashes(folder):
     tar_gz(folder / "Nebula-Linux-x64.tar.gz", dict(CLEAN, **{"Nebula-2.0.0-linux-x64/files/nebula": sums + b"\0" + TRACER.encode()}))
 
 
+def code_like_a_line(folder):
+    """Bytes of an Android app's code, one of them a line's end before what reads as an address of a one-letter name (12-30)."""
+    # release-check: allow (made up here: the bytes of code)
+    code = b"\x03\x06\xb6\x83\"\x08\x94\np@k.vxz\x00i\n"
+    tar_gz(folder / "Nebula-Linux-x64.tar.gz", dict(CLEAN, **{"Nebula-2.0.0-linux-x64/files/nebula": code + b"\0" + TRACER.encode()}))
+
+
+def planted_line_start(folder):
+    """The same one-letter name at the start of a line of text: a finding."""
+    # release-check: allow (made up here)
+    tar_gz(folder / "Nebula-Linux-x64.tar.gz", dict(CLEAN, **{"Nebula-2.0.0-linux-x64/files/nebula": b"written to\nq@kd.vx\0" + TRACER.encode()}))
+
+
 def mac_program(tail, page=None, name=b"dev.nebula.galaxy"):
     """A Mac program of two pages with its code signature: a header page and `tail`, whose sum stands in the signature (or `page`'s, a lie)."""
     code = 4096 + len(tail)
@@ -336,6 +349,29 @@ def clean_setup(folder):
 
 def planted_setup(folder):
     setup_exe(folder / "Nebula-Setup.exe", payload(True))
+
+
+def changed_setup(old, new):
+    """The clean Setup with `old` in its own bytes made `new` (of the same length)."""
+    def build(folder):
+        clean_setup(folder)
+        path = folder / "Nebula-Setup.exe"
+        image = path.read_bytes()
+        assert old in image and len(old) == len(new)
+        path.write_bytes(image.replace(old, new))
+    return build
+
+
+def built_here(folder):
+    """The clean Setup with a source file's whole path at the end of its header page, as an assertion's text holds one."""
+    clean_setup(folder)
+    path = folder / "Nebula-Setup.exe"
+    image = bytearray(path.read_bytes())
+    planted = b"\0E:\\work\\nebula\\setup.cpp\0"
+    at = 1024 - len(planted)
+    assert not any(image[at:1024])
+    image[at:1024] = planted
+    path.write_bytes(bytes(image))
 
 
 PROGRAM = b"\x7fELF" + b"\0" * 64 + TRACER.encode() + b"\0"
@@ -444,12 +480,23 @@ case("an entry that is not its page's sum is read", false_sums, False, ["Nebula-
 case("an address in a Mac program's page is found", address_in_page, False, ["Nebula-macOS/one: e-mail address", "MacOS/Nebula: e-mail address"])
 case("an address in a Mac program's signature is found", address_in_signature, False, ["Nebula-macOS/one: e-mail address", "MacOS/Nebula: e-mail address"])
 case("a one-letter address after readable text is found", planted_after_text, False, ["files/nebula: e-mail address"])
+case("an app's code that reads as a line with an address is none", code_like_a_line, True)
+case("a one-letter address at the start of a line is found", planted_line_start, False, ["files/nebula: e-mail address"])
 check(MAIL.encode() not in payload(True) and MAIL.encode() in payload(False),
       "the planted payload shows its address only unpacked; the clean one only in its compressed bytes")
 case("a Setup in the folder: its payload's compressed bytes are not read as text", clean_setup, True)
 case("a Setup in the folder: an e-mail in a payload entry is found", planted_setup, False, ["Nebula-Setup.exe > app/README.md"])
 case("a Setup in the folder and named by -Installer: checked once", planted_setup, False, ["installer Nebula-Setup.exe > app/README.md"],
      installers=["Nebula-Setup.exe"], once="app/README.md: e-mail address")
+
+case("a program of ours with no original file name", changed_setup("OriginalFilename".encode("utf-16-le"), "OriginalFilenamX".encode("utf-16-le")), False,
+     ["Nebula-Setup.exe: its file details lack OriginalFilename"])
+case("a program of ours with no company", changed_setup("CompanyName".encode("utf-16-le"), "CompanyNamX".encode("utf-16-le")), False,
+     ["Nebula-Setup.exe: its file details lack CompanyName"])
+case("a program of ours that asks for more rights than the user's", changed_setup(b"asInvoker", b"asInvokeX"), False,
+     ["Nebula-Setup.exe: no manifest that runs it as the user who started it"])
+case("a program of ours that names the folder it was built in", built_here, False,
+     ["Nebula-Setup.exe: 1 paths of the machine that built it, the first E:"])
 
 # The names no release may hold, the tracer in the programs, and a machine without the private terms. The payload's
 # stand-in programs carry no version information, so a Setup that is refused is judged by the words of its refusal.

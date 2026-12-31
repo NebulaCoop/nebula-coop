@@ -38,6 +38,8 @@
 #include "Game/System/NebulaClock.hpp"
 #include "Game/Util/PlayerInputUtil.hpp"
 #include "Game/Util/StarPointerUtil.hpp"
+#include "Game/System/LumaDisplay.hpp"
+#include "Game/Screen/LayoutManager.hpp"
 #include "Game/Ui/Font.hpp"
 #include "Game/Ui/Pane.hpp"
 #include "Game/Ui/TextBox.hpp"
@@ -81,11 +83,15 @@ namespace luma {
             // A layout actor the service made: the game's LayoutActor, connected to the layer it was made for.
             class ScreenActor : public LayoutActor {
             public:
-                ScreenActor(const char* pLayout, u32 layer, bool modLayout) : LayoutActor("LumaCore screen", true) {
-                    if (layer == LUMA_UI_PAUSE) {
-                        MR::connectToSceneLayoutOnPause(this);
-                    } else {
-                        MR::connectToSceneLayout(this);
+                // `starSelect`: connected to no scene list. The lists are the stage's, which does not run behind Star
+                // Select, so Star Select moves and draws the screen itself (starSelectMovement and the two beside it).
+                ScreenActor(const char* pLayout, u32 layer, bool modLayout, bool starSelect) : LayoutActor("LumaCore screen", true) {
+                    if (!starSelect) {
+                        if (layer == LUMA_UI_PAUSE) {
+                            MR::connectToSceneLayoutOnPause(this);
+                        } else {
+                            MR::connectToSceneLayout(this);
+                        }
                     }
                     // One animation layer on the root (ui.play). A mod's own layout keeps its text boxes as its cook made
                     // them (screens.md: `text`, and `length` where set_text cuts); the game's are set up as the game
@@ -106,6 +112,7 @@ namespace luma {
                 u32 layer;
                 bool busy;            // an open handle uses it
                 bool own;             // the mod's own layout (its text boxes keep the length its cook gave)
+                bool starSelect;      // made for Star Select, which moves and draws it: gone when that screen ends
             };
 
             // A screen's menu (ui 1.2): its rows' panes, which are on, the look each had, the focus, the row taken at the
@@ -136,6 +143,7 @@ namespace luma {
                 // animation play loops.
                 u8 shown;
                 char loopName[64];
+                u32 display;  // svc.display attach_ui: 1 + the output it shows on alone; 0: the main screen
             };
 
             // A LUMA_UI_EVENT_ANIMATION_END on its way: its own copy of what it says (its screen may end or be used
@@ -193,6 +201,14 @@ namespace luma {
             LumaHandle sNextHandle = 0;
             Made* sMade = nullptr;  // in the scene's arena: as many as it holds
             luma::GrowTable<End> sEnds;
+            // Star Select shows its screens (starSelectMovement). While it leaves they are still open, but not drawn and
+            // take no input.
+            bool sStarSelectShown = false;
+
+            // A Star Select screen while Star Select does not show it.
+            bool isUnseen(const Made& rMade) {
+                return rMade.starSelect && !sStarSelectShown;
+            }
 
             // ---- Calls ----
 
@@ -280,17 +296,39 @@ namespace luma {
                 return pCopy;
             }
 
-            // A scene that runs: its objects' arena and lists are there, it is past its start, and the game's fonts are
-            // the system archive's. Before GameSystem::initAfterSystemArchiveLoaded the message font is the one built into
-            // the program (ErrorMessageArchive's MessageFont26, without digits), and making the file fonts deletes it: a
-            // layout made then keeps that font and its next draw goes through freed memory.
-            bool sceneRunning() {
+            // Where a screen opened now is shown. A stage that runs: its objects' arena and lists are there and it is
+            // past its start. Star Select: the player sees it, and the call does not come from inside the load of the
+            // stage behind it (a screen the stage's own objects open there would end with Star Select). Both need the
+            // game's fonts to be the system archive's: before GameSystem::initAfterSystemArchiveLoaded the message font is
+            // the one built into the program (ErrorMessageArchive's MessageFont26, without digits), and making the file
+            // fonts deletes it: a layout made then keeps that font and its next draw goes through freed memory.
+            enum Place : u8 { cNowhere, cStage, cStarSelect };
+            Place placeNow() {
                 const GameSystem* const pSystem = SingletonHolder< GameSystem >::get();
                 const GameSystemSceneController* const pController = pSystem->mSceneController;
                 const GameSystemFontHolder* const pFonts = pSystem->mFontHolder;
-                return Arenas::scene() != nullptr && pController != nullptr && pController->isExistSceneObjHolder() &&
-                       pController->isNerveNormal() && pFonts != nullptr && pFonts->mMessageFont != nullptr &&
-                       pFonts->mEmbeddedMessageFont == nullptr;
+                if (Arenas::scene() == nullptr || pController == nullptr || pFonts == nullptr || pFonts->mMessageFont == nullptr ||
+                    pFonts->mEmbeddedMessageFont != nullptr) {
+                    return cNowhere;
+                }
+                if (pController->isExistSceneObjHolder() && pController->isNerveNormal()) {
+                    return cStage;
+                }
+                return pController->isStarSelectOnScreen() ? cStarSelect : cNowhere;
+            }
+
+            // drawsNow's passes (SceneExecutor, drawDisplayScreens).
+            bool sOnlyScreens = false;  // the main screen's HUD pass with the game's HUD on a display: mods' screens alone
+            bool sGiven = false;        // the screens given to a display are being drawn
+
+            const Screen* screenWith(const LayoutActor* pActor) {
+                for (u32 i = 0; i < sHigh; i++) {
+                    const Screen& rScreen = sScreens.at(i);
+                    if (rScreen.handle != 0 && rScreen.made != nullptr && rScreen.made->actor == pActor) {
+                        return &rScreen;
+                    }
+                }
+                return nullptr;
             }
 
             Screen* screenOf(const LumaMod* pMod, LumaHandle handle) {
@@ -346,8 +384,9 @@ namespace luma {
                 luma::modlog::jsonString(mod, sizeof(mod), sKernel->mod_id(rScreen.mod));
                 luma::modlog::jsonString(layout, sizeof(layout), rScreen.made->layout);
                 char json[640];
-                nebula_snprintf(json, sizeof(json), "{\"mod\":%s,\"layout\":%s,\"layer\":\"%s\",\"reused\":%s}", mod, layout,
-                                rScreen.made->layer == LUMA_UI_PAUSE ? "pause" : "hud", rScreen.reused ? "true" : "false");
+                nebula_snprintf(json, sizeof(json), "{\"mod\":%s,\"layout\":%s,\"layer\":\"%s\",\"reused\":%s%s}", mod, layout,
+                                rScreen.made->layer == LUMA_UI_PAUSE ? "pause" : "hud", rScreen.reused ? "true" : "false",
+                                rScreen.made->starSelect ? ",\"star_select\":true" : "");
                 char key[48];
                 nebula_snprintf(key, sizeof(key), "ui.open.%llu", static_cast< unsigned long long >(rScreen.handle));
                 luma::modlog::fact(key, json);
@@ -968,7 +1007,8 @@ namespace luma {
                     report(pMod, pWhere, 101u, pWrong, nullptr);
                     return LUMA_E_ARGUMENT;
                 }
-                if (!sceneRunning()) {
+                const Place place = placeNow();
+                if (place == cNowhere) {
                     report(pMod, pWhere, cNoSceneCode, nullptr, nullptr);
                     return LUMA_E_BUSY;
                 }
@@ -1002,7 +1042,8 @@ namespace luma {
                 // A dead one of this mod's for this layout and layer, else a new one in the scene's arena.
                 Made* pMade = nullptr;
                 for (Made* p = sMade; p != nullptr; p = p->next) {
-                    if (!p->busy && p->mod == pMod && p->layer == placed && strcmp(p->layout, pLayout) == 0) {
+                    if (!p->busy && p->mod == pMod && p->layer == placed && p->starSelect == (place == cStarSelect) &&
+                        strcmp(p->layout, pLayout) == 0) {
                         pMade = p;
                         break;
                     }
@@ -1019,10 +1060,13 @@ namespace luma {
                     pMade->layer = placed;
                     // No game file at the path: a mod's own layout (one replacing the game's is the game's).
                     pMade->own = GameAssets::findGame(path.c_str()) < 0;
-                    pMade->actor = new ScreenActor(pMade->layout, placed, pMade->own);
+                    pMade->starSelect = place == cStarSelect;
+                    pMade->actor = new ScreenActor(pMade->layout, placed, pMade->own, pMade->starSelect);
                     // Made after the scene's connecting, its connects are requests that run at the next movement
                     // run's start, which a stopped scene (the pause) never reaches: they run now, on either layer.
-                    MR::connectNow(pMade->actor);
+                    if (!pMade->starSelect) {
+                        MR::connectNow(pMade->actor);
+                    }
                     pMade->next = sMade;
                     sMade = pMade;
                 }
@@ -2072,11 +2116,11 @@ namespace luma {
                 Screen* pTop = nullptr;
                 for (u32 i = 0; i < sHigh; i++) {
                     Screen& rScreen = sScreens.at(i);
-                    if (rScreen.handle == 0 || rScreen.menu.count == 0u || rScreen.made == nullptr) {
+                    if (rScreen.handle == 0 || rScreen.menu.count == 0u || rScreen.made == nullptr || rScreen.display != 0u) {
                         continue;
                     }
                     const LayoutActor* const pActor = rScreen.made->actor;
-                    if (MR::isDead(pActor) || MR::isHiddenLayout(pActor)) {
+                    if (MR::isDead(pActor) || MR::isHiddenLayout(pActor) || isUnseen(*rScreen.made)) {
                         continue;
                     }
                     if (pTop == nullptr || rScreen.handle > pTop->handle) {
@@ -2084,6 +2128,46 @@ namespace luma {
                     }
                 }
                 return pTop == nullptr || NebulaSettingsMenu::isShown() ? nullptr : pTop;
+            }
+
+            // A screen given to a display (svc.display attach_ui) takes that display's mouse or first finger and nothing
+            // else: the row under it is focused, a press takes it. Its rows' places are those of the display's shape.
+            void givenMenus() {
+                for (u32 i = 0; i < sHigh; i++) {
+                    Screen& rScreen = sScreens.at(i);
+                    if (rScreen.handle == 0 || rScreen.display == 0u || rScreen.menu.count == 0u || rScreen.made == nullptr) {
+                        continue;
+                    }
+                    LayoutActor* const pActor = rScreen.made->actor;
+                    f32 x = 0.0f;
+                    f32 y = 0.0f;
+                    bool pressed = false;
+                    if (MR::isDead(pActor) || MR::isHiddenLayout(pActor) || isUnseen(*rScreen.made) ||
+                        !luma::display::uiPointer(rScreen.display - 1u, &x, &y, &pressed)) {
+                        continue;
+                    }
+                    Menu& rMenu = rScreen.menu;
+                    LayoutManager* const pManager = pActor->getLayoutManager();
+                    luma::display::shapeBegin(rScreen.display - 1u);
+                    pManager->recalcForShape();
+                    s32 under = -1;
+                    for (u32 row = 0; row < rMenu.count && under < 0; row++) {
+                        if (rMenu.panes[row]->IsVisible() && pManager->isPointing(rMenu.panes[row], Vec2f(x, y))) {
+                            under = static_cast< s32 >(row);
+                        }
+                    }
+                    luma::display::shapeEnd();
+                    pManager->recalcForShape();
+                    if (under >= 0 && rMenu.on[under]) {
+                        if (rMenu.focus != under) {
+                            rMenu.focus = under;
+                            lookMenu(rMenu);
+                        }
+                        if (pressed) {
+                            rMenu.chosen = under;
+                        }
+                    }
+                }
             }
 
             // The newest shown screen with a menu takes the player's controls this frame: the
@@ -2095,6 +2179,7 @@ namespace luma {
                 for (u32 i = 0; i < sHigh; i++) {
                     sScreens.at(i).menu.chosen = -1;
                 }
+                givenMenus();
                 Screen* const pTop = topMenu();
                 if (pTop == nullptr) {
                     return;
@@ -2139,7 +2224,8 @@ namespace luma {
                         continue;
                     }
                     const LayoutActor* const pActor = rScreen.made != nullptr ? rScreen.made->actor : nullptr;
-                    if (pActor == nullptr || MR::isDead(pActor) || MR::isHiddenLayout(pActor) || !MR::isExecuteDrawLayout(pActor)) {
+                    if (pActor == nullptr || rScreen.display != 0u || MR::isDead(pActor) || MR::isHiddenLayout(pActor) ||
+                        !MR::isExecuteDrawLayout(pActor) || isUnseen(*rScreen.made)) {
                         return nullptr;
                     }
                     return pActor;
@@ -2211,8 +2297,133 @@ namespace luma {
             }
         }  // namespace
 
+        bool giveToDisplay(const LumaMod* pMod, LumaHandle screen, u32 display) {
+            Screen* const pScreen = screenOf(pMod, screen);
+            if (pScreen == nullptr) {
+                return false;
+            }
+            pScreen->display = display;
+            return true;
+        }
+
+        void displayGone(u32 output) {
+            for (u32 i = 0; i < sHigh; i++) {
+                Screen& rScreen = sScreens.at(i);
+                if (rScreen.handle != 0 && rScreen.display == output + 1u) {
+                    rScreen.display = 0;
+                    rScreen.shown = 2;
+                    if (rScreen.made != nullptr) {
+                        MR::hideLayout(rScreen.made->actor);
+                    }
+                }
+            }
+        }
+
+        void drawDisplayScreens(u32 output) {
+            // The HUD layer's under the PAUSE layer's, and of one layer the older under the newer, as on the main screen.
+            sGiven = true;
+            for (u32 layer = 0; layer <= LUMA_UI_PAUSE; layer++) {
+                LumaHandle last = 0;
+                for (;;) {
+                    const Screen* pNext = nullptr;
+                    for (u32 i = 0; i < sHigh; i++) {
+                        const Screen& rScreen = sScreens.at(i);
+                        if (rScreen.display == output + 1u && rScreen.made != nullptr && rScreen.made->layer == layer &&
+                            rScreen.handle > last && (pNext == nullptr || rScreen.handle < pNext->handle)) {
+                            pNext = &rScreen;
+                        }
+                    }
+                    if (pNext == nullptr) {
+                        break;
+                    }
+                    last = pNext->handle;
+                    const LayoutActor* const pActor = pNext->made->actor;
+                    if (!MR::isDead(pActor) && !MR::isHiddenLayout(pActor) && !isUnseen(*pNext->made)) {
+                        pActor->draw();
+                    }
+                }
+            }
+            sGiven = false;
+        }
+
+        void onlyScreens(bool on) {
+            sOnlyScreens = on;
+        }
+
+        bool drawsNow(const LayoutActor* pActor) {
+            if (sGiven || (sLive == 0 && !sOnlyScreens)) {
+                return true;
+            }
+            const Screen* const pScreen = screenWith(pActor);
+            if (luma::display::current() >= 0) {
+                return pScreen == nullptr;
+            }
+            return pScreen != nullptr ? pScreen->display == 0u : !sOnlyScreens;
+        }
+
         bool takesControls() {
             return sLive != 0 && topMenu() != nullptr;
+        }
+
+        // ---- Star Select (ScenarioSelectScene) ----
+
+        namespace {
+            // The open Star Select screens' actors of pFrom and those after it, oldest first (sMade is newest first),
+            // as a stage's lists run them in the order they were connected. A null layer: both.
+            template < typename F >
+            void eachStarSelect(const Made* pFrom, const F& rRun) {
+                if (pFrom != nullptr) {
+                    eachStarSelect(pFrom->next, rRun);
+                    if (pFrom->starSelect && pFrom->busy) {
+                        rRun(*pFrom);
+                    }
+                }
+            }
+
+            // Star Select is over: its screens' handles end as a scene's do. Their memory goes later with the scene's
+            // arena; taken off the list here, so the stage never uses one again.
+            void endStarSelect() {
+                for (u32 i = 0; i < sHigh; i++) {
+                    Screen& rScreen = sScreens.at(i);
+                    if (rScreen.handle != 0 && rScreen.made->starSelect) {
+                        end(rScreen, "scene", false);
+                    }
+                }
+                Made** ppLink = &sMade;
+                while (*ppLink != nullptr) {
+                    if ((*ppLink)->starSelect) {
+                        *ppLink = (*ppLink)->next;
+                    } else {
+                        ppLink = &(*ppLink)->next;
+                    }
+                }
+            }
+        }  // namespace
+
+        void starSelectMovement(bool up, bool shown) {
+            sStarSelectShown = shown;
+            if (sMade == nullptr) {
+                return;
+            }
+            if (!up) {
+                endStarSelect();
+            } else if (shown) {
+                eachStarSelect(sMade, [](const Made& rMade) { rMade.actor->movement(); });
+            }
+        }
+
+        void starSelectCalcAnim() {
+            if (sStarSelectShown) {
+                eachStarSelect(sMade, [](const Made& rMade) { rMade.actor->calcAnim(); });
+            }
+        }
+
+        void starSelectDraw(LumaUiLayer layer) {
+            eachStarSelect(sMade, [layer](const Made& rMade) {
+                if (rMade.layer == static_cast< u32 >(layer)) {
+                    rMade.actor->draw();
+                }
+            });
         }
 
         void frame() {
@@ -2255,7 +2466,10 @@ namespace luma {
                 char json[96];
                 nebula_snprintf(json, sizeof(json), "{\"alive\":%s,\"hidden\":%s,\"drawn\":%s}", MR::isDead(pActor) ? "false" : "true",
                                 MR::isHiddenLayout(pActor) ? "true" : "false",
-                                MR::isExecuteDrawLayout(pActor) && MR::isConnectToDrawTemporarily(pActor) ? "true" : "false");
+                                MR::isExecuteDrawLayout(pActor) &&
+                                        (rScreen.made->starSelect ? sStarSelectShown : MR::isConnectToDrawTemporarily(pActor))
+                                    ? "true"
+                                    : "false");
                 char key[48];
                 nebula_snprintf(key, sizeof(key), "ui.screen.%llu", static_cast< unsigned long long >(rScreen.handle));
                 luma::modlog::fact(key, json);

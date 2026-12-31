@@ -1,3 +1,4 @@
+#include "Game/System/LumaDisplay.hpp"
 #include "Game/Render/Material.hpp"
 #include "Game/Render/TypedDraw.hpp"
 #include "Game/Render/FrameList.hpp"
@@ -248,14 +249,25 @@ u32 Material::instanceOf() {
         mInstance.mFresh = true;
     }
     const u32 frame = Frame::number();
-    if (!mInstance.mFresh && mInstance.mFrame == frame) {
+    // svc.display: a display's list, which is written after the step's own, leaves the record of what the step's lists
+    // said as it is, so the main screen's lists are what they are with no display open.
+    const bool display = luma::display::current() >= 0;
+    if (display) {
+        if (mInstance.mScreenList == Frame::listId()) {
+            return mInstance.mId;
+        }
+        mInstance.mScreenList = Frame::listId();
+    } else if (!mInstance.mFresh && mInstance.mFrame == frame) {
         return mInstance.mId;
     }
     const bool whole = mInstance.mFresh || frame - mInstance.mFrame > NEBULA_INSTANCE_RESEND_LISTS;
-    mInstance.mFrame = frame;
-    if (!whole && mInstance.mSentStamp == mSources.getStamp()) {
+    if (!display) {
+        mInstance.mFrame = frame;
+    }
+    if (!whole && !mInstance.mStale && mInstance.mSentStamp == mSources.getStamp()) {
         return mInstance.mId;
     }
+    const bool stale = mInstance.mStale;
     u32 flags = whole ? static_cast< u32 >(NEBULA_FRAME_SOURCE_FIRST) : 0u;
     for (u32 i = 0; i < mInstance.mSourceCount; i++) {
         InstanceSource& rSource = mInstance.mSources[i];
@@ -265,13 +277,21 @@ u32 Material::instanceOf() {
         if (rows == 0) {
             continue;
         }
-        if (whole || rSource.mRows != rows || memcmp(rSource.mSent, value, rows * sizeof(value[0])) != 0) {
-            rSource.mRows = static_cast< u8 >(rows);
-            memcpy(rSource.mSent, value, rows * sizeof(value[0]));
+        if (whole || stale || rSource.mRows != rows || memcmp(rSource.mSent, value, rows * sizeof(value[0])) != 0) {
+            if (!display) {
+                rSource.mRows = static_cast< u8 >(rows);
+                memcpy(rSource.mSent, value, rows * sizeof(value[0]));
+            }
             Frame::addSource(mInstance.mId, rSource.mSource, rSource.mIndex, rows, flags, Frame::addSourceValues(value, rows));
             flags = 0;
         }
     }
+    if (display) {
+        // The host now holds the display's values: the step's next list says all of them again.
+        mInstance.mStale = !mInstance.mFresh;
+        return mInstance.mId;
+    }
+    mInstance.mStale = false;
     mInstance.mSentStamp = mSources.getStamp();
     mInstance.mFresh = false;
     return mInstance.mId;
@@ -484,7 +504,11 @@ void MaterialDraw::setFog(f32 start, f32 end, f32 nearZ, f32 farZ, NebulaColor8 
     mFogValues[1][2] = color.b / 255.0f;
     mFogValues[1][3] = 2.0f;
     mEdits |= Edit_Fog;
-    mKey.mFogLinear = (mMaterial->mFileSources->flags & NEBULA_SOURCES_FOG) == 0;
+    // The draw's fog replaces the material's, its kind too. A form cooked with the material's own kind has no fog
+    // lines where that kind is none (most of Mario's materials, the file's fog block being empty), so the linear form
+    // is taken for those as for a material with no fog at all.
+    const NebulaModelSources* pFile = getMaterial()->mFileSources;
+    mKey.mFogLinear = (pFile->flags & NEBULA_SOURCES_FOG) == 0 || pFile->fog.curve == NEBULA_FOG_NONE;
     mForm = -1;
 }
 
@@ -527,6 +551,11 @@ s32 MaterialDraw::resolveForm() {
     s32 form = pMaterial->findForm(mKey);
     if (form < 0 && mKey.mLit) {
         mKey.mLit = false;
+        form = pMaterial->findForm(mKey);
+    }
+    if (form < 0 && mKey.mFogLinear) {
+        // A replacing pass has no linear form: drawn without the draw's fog, not lost.
+        mKey.mFogLinear = false;
         form = pMaterial->findForm(mKey);
     }
     if (form < 0 && (mKey.mPass & NEBULA_FORM_PASS_FLEXIBLE_COORDINATES) != 0) {

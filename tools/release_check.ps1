@@ -22,8 +22,8 @@
 #      .dmg, ...), fails: its files were not checked. The checks: a test's environment name (the
 #      prefixes below: GALAXY_TEST_, NEBULA_OPTION_TEST_, NEBULA_TEST_, NEBULA_DEV and others), a Windows or Unix user-profile path (drive:\Users\<name>\, /Users/<name>/, /home/<name>/), an
 #      e-mail address other than a GitHub noreply one (a one-letter name right after a control byte is binary data, such
-#      as a float constant's last byte "@" before a string, and a name right after another "@" is part of a decorated C++
-#      name; the sums of a Mac program's pages in its code signature are left out, each held to its page first; a license
+#      as a float constant's last byte "@" before a string, after a tab or a line's end only with another control
+#      byte close before it, and a name right after another "@" is part of a decorated C++ name; the sums of a Mac program's pages in its code signature are left out, each held to its page first; a license
 #      text's own authors are theirs to name: a file in a
 #      licenses folder, or named LICENSE, NOTICE, COPYING or THIRD-PARTY-NOTICES), a MAC address (six hex pairs joined by colons or
 #      hyphens, three hex quads joined by dots, or 12 hex digits after "mac"/"bdaddr"/"bluetooth"), or a personal term from the release key's
@@ -45,6 +45,9 @@
 #      is checked once.
 #   3. Every .exe and .dll carries version information (product, file version, description), and none is a .NET
 #      assembly (1.0.0 and 1.0.1, built with .NET, were flagged by antivirus programs; 1.0.2's native ones were not).
+#      Nebula's own programs also carry their company, product version and original file name, a manifest that asks for no
+#      administrator (asInvoker), and no source or debug file's path of the machine that built them: a program that says
+#      nothing about itself is one more thing an antivirus program holds against it.
 #   4. Signatures. Authenticode of every .exe, .dll and .msi: Valid passes; NotSigned is reported as "unsigned" and is
 #      not a failure (it is with -RequireSigned, for the Nebula-owned files); any other state (hash mismatch, untrusted)
 #      is a failure. Each -Installer file's release-key signature (<file>.sig, RSA SHA-256 over the file, checked against
@@ -472,6 +475,7 @@ $scanned = @(foreach ($item in $shipped) {
     else { @{ path = $item.Full; label = $item.Label } }
 })
 $found = Invoke-Scan $scanned $true $false
+$ours = '^(Nebula.*\.exe|smg_game.*\.dll|nebula[-_]import\.(exe|dll))$'
 for ($at = 0; $at -lt $shipped.Count; $at++) {
     $item = $shipped[$at]
     $extension = [IO.Path]::GetExtension($item.Full).ToLowerInvariant()
@@ -480,6 +484,16 @@ for ($at = 0; $at -lt $shipped.Count; $at++) {
         if ([string]::IsNullOrWhiteSpace($info.ProductName) -or [string]::IsNullOrWhiteSpace($info.FileVersion) -or
             [string]::IsNullOrWhiteSpace($info.FileDescription)) {
             $failures.Add("$($item.Label): no version information (product, file version and description)")
+        }
+        if ([IO.Path]::GetFileName($item.Full) -match $ours) {
+            $missing = @('CompanyName', 'ProductVersion', 'OriginalFilename' | Where-Object { [string]::IsNullOrWhiteSpace($info.$_) })
+            if ($missing.Count) { $failures.Add("$($item.Label): its file details lack $($missing -join ', ')") }
+            $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($item.Full))
+            if ($extension -eq ".exe" -and $text -notmatch '<requestedExecutionLevel\s[^>]*level\s*=\s*["'']asInvoker["'']') {
+                $failures.Add("$($item.Label): no manifest that runs it as the user who started it (asInvoker)")
+            }
+            $built = [regex]::Matches($text, '[A-Za-z]:[\\/][\x20-\x7e]{1,240}?\.(?:cpp|cxx|cc|c|h|hpp|inc|hlsl|hlsli|rs|asm|pdb)(?![A-Za-z0-9])')
+            if ($built.Count) { $failures.Add("$($item.Label): $($built.Count) paths of the machine that built it, the first $($built[0].Value)") }
         }
         # The programs that read mods, saves and the net check their indirect calls (D-43; CMakeLists.txt nebula_host_guard_link).
         if ([IO.Path]::GetFileName($item.Full) -match '^Nebula(Vk|D11)?(-x86-64-v2)?\.exe$' -and -not [NebulaPayload]::GuardsCalls($item.Full)) {
@@ -492,7 +506,6 @@ for ($at = 0; $at -lt $shipped.Count; $at++) {
 }
 
 # ---- 4. Signatures ----------------------------------------------------------------------------------------------------
-$ours = '^(Nebula.*\.exe|smg_game.*\.dll)$'
 foreach ($item in $shipped) {
     $extension = [IO.Path]::GetExtension($item.Full).ToLowerInvariant()
     if ($extension -notin @(".exe", ".dll", ".msi")) { continue }

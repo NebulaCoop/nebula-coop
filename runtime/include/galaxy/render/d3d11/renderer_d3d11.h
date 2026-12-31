@@ -18,6 +18,7 @@
 
 #include "galaxy/content_viewport.h"
 #include "galaxy/platform_time.h"
+#include "galaxy/render/display_outputs.h"
 #include "galaxy/launch_args.h"
 #include "galaxy/render/ambient_occlusion_objects.h"
 #include "galaxy/render/game_bloom_shape.h"
@@ -121,11 +122,16 @@ public:
     [[nodiscard]] bool layer_window() const noexcept { return false; }
     void begin_layer_window() {}
     [[nodiscard]] std::int64_t last_present_qpc() const noexcept { return swap_present_qpc_; }
+    // The next present is not held a picture from the last one: that one was the last picture shown again
+    // (frame_schedule.h SteadyHold), and a rate held from it would delay the game's pictures for as long as they keep it.
+    void forget_present_pace() noexcept { present_pacer_.reset(); }
     // The 3D scene in a wide target while `wanted` (the enhanced lighting), its camera at the end (d3d11::SceneCamera).
     bool begin_wide_scene(bool wanted, const SceneClearValues* initial_clear = nullptr);
     void end_wide_scene();
     [[nodiscard]] bool temporal_mode() const { return false; }
     [[nodiscard]] bool motion_pass_only() const { return false; }
+    // RendererVk's: the motion and the reactive mask bound in one pass.
+    [[nodiscard]] bool temporal_targets_shared() const noexcept { return false; }
     [[nodiscard]] bool has_layer_targets() const noexcept { return false; }
     // The draws' textures: a draw's own tables of up to table_slots() maps (no arrays on Direct3D 11).
     [[nodiscard]] bool bindless() const noexcept { return false; }
@@ -165,6 +171,13 @@ public:
                             void* submission_context = nullptr, bool generated = false);
     [[nodiscard]] std::uint64_t completed_fence_value() const;
     [[nodiscard]] std::uint64_t submitted_fence_value() const noexcept { return last_submitted_; }
+
+    // svc.display (render_core.h says what each does; renderer_d3d11_display.cpp).
+    [[nodiscard]] bool begin_display(const display::Target& target, const NebulaOutputPicture& picture);
+    void show_display();
+    [[nodiscard]] bool end_display();
+    [[nodiscard]] bool drop_display(std::uint32_t output);
+    [[nodiscard]] double display_gpu_ms(std::uint32_t output) const noexcept;
     // What the render core holds that the breakdown line (log_video_memory) adds to the renderer's own figures.
     struct VideoMemoryOutside {
         std::uint64_t staging_bytes = 0u;
@@ -670,6 +683,13 @@ private:
     camera::MeterClock camera_clock_;
 
     // The renderer's parts (fx_d3d11.h).
+    // svc.display: each output's swap chain and targets; the output being drawn into.
+    struct DisplayOutput;
+    struct DisplayOutputs;
+    std::shared_ptr<DisplayOutputs> displays_;
+    bool display_in_ = false;  // between begin_display and end_display: the targets in place are a display's
+    [[nodiscard]] bool display_swap_chain(DisplayOutput& display, const display::Target& target);
+    void display_swap_targets(DisplayOutput& display) noexcept;  // the display's targets in, or out again
     d3d11::PostProcessor post_;
     d3d11::GameBloom bloom_;
     d3d11::AmbientOcclusion ao_;

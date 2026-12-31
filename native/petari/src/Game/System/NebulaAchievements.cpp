@@ -17,6 +17,7 @@
 #include "Game/Util/SceneUtil.hpp"
 #include "Game/Util/StringUtil.hpp"
 #include "Game/System/NebulaHost.hpp"
+#include "Game/System/NebulaRetroAchievements.hpp"
 #include <cstring>
 
 namespace {
@@ -115,6 +116,7 @@ namespace {
     struct Waiting {
         char16_t* mName;  // in the kept arena: it waits across scenes, and a restored state leaves it
         const NebulaAchievementIcon* mIcon;
+        bool mSilent;
     };
 
     MR::GrowBuffer< Waiting > sQueue;
@@ -124,6 +126,7 @@ namespace {
         sQueue.room(sQueued + 1);
         Waiting& rWaiting = sQueue[sQueued++];
         rWaiting.mName = new (NebulaArena::kept(), 0) char16_t[nameUnits];
+        rWaiting.mSilent = false;
         return rWaiting;
     }
     s32 sUpdateFrames = 0;
@@ -233,6 +236,21 @@ namespace {
         Waiting& rWaiting = pushWaiting(MR::utf8ToText16(nullptr, pName));
         MR::utf8ToText16(rWaiting.mName, pName);
         rWaiting.mIcon = &cIconMod;
+    }
+
+    // A RetroAchievements unlock: its pop-up, the service named. With another pop-up waiting it makes no second sound.
+    void enqueueRetro() {
+        char title[128];
+        if (!NebulaRetroAchievements::takeUnlocked(title, sizeof(title))) {
+            return;
+        }
+        char name[160];
+        nebula_snprintf(name, sizeof(name), "RetroAchievements: %s", title);
+        const bool alone = sQueued == 0;
+        Waiting& rWaiting = pushWaiting(MR::utf8ToText16(nullptr, name));
+        MR::utf8ToText16(rWaiting.mName, name);
+        rWaiting.mIcon = &cIconPowerStar;
+        rWaiting.mSilent = !alone;
     }
 
     // Waits for its pop-up, with its name in the played language.
@@ -536,6 +554,8 @@ namespace NebulaAchievements {
         for (s32 mod = NebulaHost::modAchievementUnlocked(); mod >= 0; mod = NebulaHost::modAchievementUnlocked()) {
             enqueueMod(mod);
         }
+        NebulaRetroAchievements::update();
+        enqueueRetro();
         // Play time: the game's 60 steps a second, in any stage with a file (not the title and file select).
         if (sFileInPlay && ++sPlayFrames >= NebulaFrameClock::stepsOfSeconds(1)) {
             sPlayFrames = 0;
@@ -568,6 +588,10 @@ namespace NebulaAchievements {
         }
         *ppIcon = sQueue[0].mIcon;
         return sQueue[0].mName;
+    }
+
+    bool isWaitingSilent() {
+        return sQueued != 0 && sQueue[0].mSilent;
     }
 
     void popWaiting() {
