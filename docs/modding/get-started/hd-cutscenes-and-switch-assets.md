@@ -21,8 +21,8 @@ There are two ways to use the files from the Switch version:
 |---|---|---|
 | What you do | Run one command, then import the `.luma` file it makes. | Import the folder on the **Mods** page. |
 | HD textures | On every system | On every system |
-| HD cutscenes | On every system, if you have FFmpeg | On Windows only |
-| Best for | Phones, Macs, Linux, and using the same file on several devices | A quick setup on a Windows PC |
+| HD cutscenes | On every system, if you have FFmpeg | On every system |
+| Best for | Using the same file on several devices | A quick setup on the device you play on |
 
 Both keep the sound and subtitles from your Wii disc, and both leave your dump unchanged.
 
@@ -83,7 +83,7 @@ You can also import the files without LumaLink:
 
 The new mod is called **Switch HD**, and you can turn it on and off like any other mod.
 
-On Windows, the import includes the nine HD cutscenes. On macOS, Linux, and Android, Nebula only plays cutscenes in its own `.nmov` format, so the import adds the textures and tells you that the cutscenes were left out. To get the cutscenes on those systems as well, use [LumaLink](#making-one-luma-file-with-lumalink).
+The import includes the nine HD cutscenes on every system. On Windows, it copies the `.webm` files as they are, and Windows plays them (see [On Windows](#on-windows) if the old cutscenes still play). On macOS, Linux, and Android, it repacks them into Nebula's own `.nmov` format without converting the video, so the import takes about as long as copying the files, and the cutscenes take about 880 MB, the same as in your dump. Nebula plays them with its built-in VP9 decoder. On an older phone, a 1080p cutscene at 60 FPS can be too much for the processor and play unevenly. If that happens, you can make smaller AV1 cutscenes with [LumaLink](#making-one-luma-file-with-lumalink) instead.
 
 ## What you get
 

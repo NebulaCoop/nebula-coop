@@ -29,7 +29,9 @@ typedef struct NebulaSwitchReport {
 /* Non-zero when `path` is, holds or is inside an extracted copy of the Switch version. Reads folder names only. */
 int32_t nebula_switch_find(const char* path);
 
-/* Writes the dump at `path` into `folder` as a mod's textures/ (under Dolphin's names) and, when `with_movies`, movies/.
+/* Writes the dump at `path` into `folder` as a mod's textures/ (under Dolphin's names) and, when `with_movies`, movies/:
+   1 the .webm files as they are (Windows' decoders play them), 2 each cooked to a .nmov of its VP9 frames (the movie
+   player's libvpx plays them on the other systems; a cutscene that cannot be cooked is left out), 0 none.
    Returns 1, or 0 with why in `why`: "CANCELLED", "NO ROOM" (it needs more than `room` bytes), or words. */
 int32_t nebula_switch_convert(const char* path, const char* folder, int32_t with_movies, uint64_t room,
                               NebulaSwitchProgress progress, void* context, NebulaSwitchReport* report, char* why,

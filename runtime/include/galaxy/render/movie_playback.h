@@ -121,8 +121,10 @@ void copy_hdr10_to_movie_planes(const std::uint8_t* y, std::ptrdiff_t y_pitch, c
 // The header's word at 0x24 is the codec: 0 the game's JPEG frames, 1 AV1 (a mod's movie; each frame one
 // temporal unit of OBUs, frame 0 a key frame, 4:2:0, 8 or 10 bits; only where the build has dav1d, NEBULA_AV1). The word at
 // 0x28 is an AV1 movie's colour: 0 BT.601 full range (JPEG's), 1 BT.709 limited range, 2 HDR10 (ten bits, BT.2020 limited
-// range through PQ).
-enum class CookedMovieCodec : std::uint32_t { Jpeg = 0, Av1 = 1 };
+// range through PQ). Codec 2 is VP9 (the Switch version's HD cutscenes, cooked without transcoding; each frame one VP9
+// frame or superframe that shows one picture, frame 0 a key frame, profile 0, 8 bits; only where the build has libvpx,
+// NEBULA_VP9): its colour word is 0, and the stream's own colour space and range are used.
+enum class CookedMovieCodec : std::uint32_t { Jpeg = 0, Av1 = 1, Vp9 = 2 };
 struct CookedMovieIndex {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -147,6 +149,11 @@ struct CookedMovieIndex {
 [[nodiscard]] bool movie_av1_starts_at(const std::uint8_t* unit, std::size_t size) noexcept;
 // Whether this build decodes AV1 movies (built with dav1d).
 [[nodiscard]] bool movie_av1_supported() noexcept;
+// Whether a VP9 frame (or superframe: its first frame) is a key frame, where a decoder can start (VP9 6.2: the
+// uncompressed header's frame marker, profile, show_existing_frame and frame_type).
+[[nodiscard]] bool movie_vp9_starts_at(const std::uint8_t* frame, std::size_t size) noexcept;
+// Whether this build decodes VP9 movies (built with libvpx).
+[[nodiscard]] bool movie_vp9_supported() noexcept;
 [[nodiscard]] CookedMovieIndex index_cooked_movie(const std::uint8_t* data, std::uint64_t size);
 
 // Ends `last` in a job given to `post`, and nowhere else: the job alone holds it. A copy kept here until `post` came back made the

@@ -253,6 +253,49 @@ grant: `third_party/libwebp/PATENTS`; authors: `third_party/libwebp/AUTHORS`.
 > (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 > OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+## libvpx 1.15.2 VP9 decoder (BSD-3-Clause)
+
+`third_party/libvpx/` holds unmodified files of libvpx 1.15.2 from <https://chromium.googlesource.com/webm/libvpx>
+(tag v1.15.2; release file and SHA-256 in `third_party/vendor.tsv`): the VP9 decoder's C sources, its x86-64 and
+aarch64 kernels and the headers they include, built by `cmake/libvpx.cmake`. It decodes the Switch version's HD
+cutscenes, which the Switch import cooks without transcoding, on Linux, the Mac and Android. Its configure step's
+outputs (`third_party/libvpx/config/`: `vpx_config.h`, the run-time CPU dispatch headers) were made by libvpx's own
+configure, as `cmake/libvpx.cmake` records. `third_party/libvpx/third_party/x86inc/x86inc.asm` is the x264 project's,
+under the ISC license (`third_party/libvpx/third_party/x86inc/LICENSE`). Copyright (c) 2010, The WebM Project authors.
+License: `third_party/libvpx/LICENSE`; Google's patent grant: `third_party/libvpx/PATENTS`; authors:
+`third_party/libvpx/AUTHORS`.
+
+> Copyright (c) 2010, The WebM Project authors. All rights reserved.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are
+> met:
+>
+>   * Redistributions of source code must retain the above copyright
+>     notice, this list of conditions and the following disclaimer.
+>
+>   * Redistributions in binary form must reproduce the above copyright
+>     notice, this list of conditions and the following disclaimer in
+>     the documentation and/or other materials provided with the
+>     distribution.
+>
+>   * Neither the name of Google, nor the WebM Project, nor the names
+>     of its contributors may be used to endorse or promote products
+>     derived from this software without specific prior written
+>     permission.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+> "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+> LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+> A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+> HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+> SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+> LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+> DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+> THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+> (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+> OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 ## msdfgen's method (no code of it)
 
 The importer turns a mod's fonts' outlines into distance fields with three channels and a fourth for the true distance

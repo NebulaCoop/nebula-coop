@@ -525,6 +525,15 @@ target_sources(galaxy_audio_mixer_tests PRIVATE ${rt}/audio_dsp.cpp)
 target_sources(galaxy_speaker_law_tests PRIVATE ${rt}/audio_dsp.cpp)
 # MV1-MV5: a movie's colour, upscale and blue-noise quantization, and the frame each picture shows against the sound (galaxy/render/movie_upscale.h).
 galaxy_test(galaxy_movie_upscale_tests SOURCES ${render_src}/movie_upscale_tests.cpp ${render_src}/movie_upscale.cpp)
+# The cooked movie player with VP9 (the Switch version's HD cutscenes) where libvpx is built: Linux and the Mac. Windows'
+# test of it is the renderer library's (CMakeLists.txt). The GPU types are Metal's, the plain C++ ones.
+if(NOT WIN32 AND TARGET nebula_libvpx)
+    galaxy_test(galaxy_movie_playback_vp9_tests
+        SOURCES ${render_src}/movie_playback_tests.cpp ${render_src}/movie_playback.cpp ${rt}/movie_video.cpp
+                ${rt}/crash_report.cpp ${render_src}/movie_upscale.cpp
+        LIBS nebula_libvpx)
+    target_compile_definitions(galaxy_movie_playback_vp9_tests PRIVATE NEBULA_VP9=1 NEBULA_GPU_METAL=1)
+endif()
 
 # What the written materials draw, from their own files on Windows' software device (material_shader_harness.h).
 if(WIN32)

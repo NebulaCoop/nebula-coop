@@ -290,6 +290,11 @@ if(NEBULA_AV1 AND TARGET nebula_dav1d)
     target_link_libraries(galaxy_render_mtl PRIVATE nebula_dav1d)
     target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_AV1=1)
 endif()
+# VP9 movies (the Switch version's HD cutscenes, NMOV codec 2): the SDL folder's libvpx.
+if(NEBULA_VP9 AND TARGET nebula_libvpx)
+    target_link_libraries(galaxy_render_mtl PRIVATE nebula_libvpx)
+    target_compile_definitions(galaxy_render_mtl PRIVATE NEBULA_VP9=1)
+endif()
 set_source_files_properties(${nebula_apple_mtl_backend} PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 # LumaCore's microphone and camera (runtime/src/luma_capture.cpp): AVFoundation's engine input and capture session.
 # Only this renderer's library has them: luma_capture.cpp answers ABSENT where NEBULA_CAPTURE_APPLE is not defined.

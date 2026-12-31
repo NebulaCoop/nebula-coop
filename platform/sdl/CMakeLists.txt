@@ -360,6 +360,13 @@ if(NEBULA_AV1)
     target_link_libraries(galaxy_render_vk PRIVATE nebula_dav1d)
     target_compile_definitions(galaxy_render_vk PRIVATE NEBULA_AV1=1)
 endif()
+# VP9 movies (the Switch version's HD cutscenes): libvpx 1.15.2's VP9 decoder built in-tree, after dav1d (its NASM).
+option(NEBULA_VP9 "Decode VP9 movies with libvpx" ON)
+if(NEBULA_VP9)
+    include("${nebula_root}/cmake/libvpx.cmake")
+    target_link_libraries(galaxy_render_vk PRIVATE nebula_libvpx)
+    target_compile_definitions(galaxy_render_vk PRIVATE NEBULA_VP9=1)
+endif()
 
 # AMD FSR 3 (cmake/fidelityfx_android.cmake).
 include("${nebula_root}/cmake/fidelityfx_android.cmake")

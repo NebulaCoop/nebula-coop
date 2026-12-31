@@ -261,6 +261,59 @@ std::vector<std::uint8_t> av1_movie(const std::function<bool(std::uint32_t)>& br
     return out;
 }
 
+// Twelve 16x16 VP9 frames of one grey each (full range), 40 + 16 * its number, a key frame every four (ffmpeg's geq
+// through libvpx, no hidden frames).
+constexpr std::uint8_t kVp9Frames[] = {
+    0x82, 0x49, 0x83, 0x42, 0x30, 0x00, 0xF0, 0x00, 0xF6, 0x00, 0x38, 0x24, 0x1C, 0x18, 0x02, 0x00, 0x00, 0x30, 0x60,
+    0x00, 0x00, 0x10, 0xBF, 0xFF, 0xFF, 0x39, 0xDC, 0xD8, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x42, 0x00, 0x00,
+    0x03, 0x60, 0x00, 0x00, 0x19, 0x3F, 0xFF, 0xFF, 0xF7, 0x13, 0x00, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x41,
+    0xA0, 0x00, 0x03, 0x60, 0x00, 0x00, 0x00, 0xC9, 0xFF, 0xFF, 0xD7, 0x75, 0x40, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C,
+    0x00, 0x42, 0x00, 0x00, 0x03, 0x60, 0x00, 0x00, 0x00, 0xC9, 0xFF, 0xFF, 0xB8, 0xA6, 0xC0, 0x00, 0x82, 0x49, 0x83,
+    0x42, 0x30, 0x00, 0xF0, 0x00, 0xF6, 0x00, 0x38, 0x24, 0x1C, 0x18, 0x02, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x10,
+    0xBF, 0xFF, 0xFD, 0x59, 0x26, 0x00, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x42, 0x00, 0x00, 0x03, 0x60, 0x00,
+    0x00, 0x00, 0xC9, 0xFF, 0xDA, 0x30, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x41, 0xA0, 0x00, 0x03, 0x60, 0x00,
+    0x00, 0x00, 0xC9, 0xFF, 0xE7, 0xE0, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x42, 0x00, 0x00, 0x03, 0x60, 0x00,
+    0x00, 0x00, 0xC9, 0xFF, 0xFF, 0x68, 0xC8, 0x00, 0x00, 0x82, 0x49, 0x83, 0x42, 0x30, 0x00, 0xF0, 0x00, 0xF6, 0x00,
+    0x38, 0x24, 0x1C, 0x18, 0x02, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x10, 0xBF, 0xFF, 0xFE, 0x6D, 0x10, 0x00, 0x00,
+    0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x42, 0x00, 0x00, 0x03, 0x60, 0x00, 0x00, 0x00, 0xC9, 0xFF, 0xFF, 0xD0, 0xF4,
+    0x00, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x41, 0xA0, 0x00, 0x03, 0x60, 0x00, 0x00, 0x19, 0x3F, 0xFF, 0xFF,
+    0xF8, 0x63, 0xC0, 0x00, 0x86, 0x00, 0x40, 0x92, 0x9C, 0x00, 0x42, 0x00, 0x00, 0x03, 0x60, 0x00, 0x00, 0x19, 0x3F,
+    0xFF, 0xFF, 0xF7, 0x13, 0x00, 0x00};
+constexpr std::array<std::uint32_t, 12> kVp9Sizes{29, 21, 21, 21, 29, 19, 19, 21, 29, 21, 21, 21};
+// They as a cooked movie of 30 frames a second (codec 2), the frames `broken` names ones no decoder takes.
+std::vector<std::uint8_t> vp9_movie(const std::function<bool(std::uint32_t)>& broken) {
+    const auto frames = static_cast<std::uint32_t>(kVp9Sizes.size());
+    std::vector<std::uint8_t> out(0x40u + frames * 16u, 0);
+    const auto put = [&out](std::size_t at, std::uint32_t value) { std::memcpy(out.data() + at, &value, 4); };
+    std::memcpy(out.data(), "NMOV", 4);
+    put(4, frames);
+    const float rate = 30.0f;
+    std::memcpy(out.data() + 8, &rate, 4);
+    put(16, 0x40u);
+    put(20, 16);
+    put(24, 16);
+    put(0x24, 2);
+    const std::uint8_t* unit = kVp9Frames;
+    std::uint32_t largest = 0;
+    for (std::uint32_t f = 0; f < frames; ++f) {
+        const std::size_t at = out.size();
+        const std::uint32_t padded = (kVp9Sizes[f] + 31u) / 32u * 32u;
+        largest = std::max(largest, padded);
+        out.resize(at + padded, 0);
+        put(0x40u + f * 16u, static_cast<std::uint32_t>(at));
+        put(0x40u + f * 16u + 4u, padded);
+        put(0x40u + f * 16u + 8u, kVp9Sizes[f]);
+        if (broken(f)) {
+            std::memset(out.data() + at, 0x00, kVp9Sizes[f]);  // no frame marker: refused
+        } else {
+            std::memcpy(out.data() + at, unit, kVp9Sizes[f]);
+        }
+        unit += kVp9Sizes[f];
+    }
+    put(12, largest);
+    return out;
+}
+
 // Ten-bit pictures: HDR10's codes as they are in 16 bits; BT.709's in bytes, the steps between two bytes kept by noise.
 void test_ten_bits() {
     std::array<std::uint64_t, 3> offsets{};
@@ -331,8 +384,15 @@ void test_index() {
     // The codec word (0x24) and an AV1 movie's colour word (0x28).
     expect(index.codec == CookedMovieCodec::Jpeg && !index.bt709_limited, "a JPEG movie's codec word is 0");
     std::vector<std::uint8_t> other = movie;
-    other[0x24] = 2;
-    expect(index_cooked_movie(other.data(), other.size()).empty(), "codec 2: no table");
+    other[0x24] = 3;
+    expect(index_cooked_movie(other.data(), other.size()).empty(), "codec 3: no table");
+    std::vector<std::uint8_t> vp9 = movie;
+    vp9[0x24] = 2;
+    const CookedMovieIndex vp9_index = index_cooked_movie(vp9.data(), vp9.size());
+    expect(movie_vp9_supported() ? vp9_index.codec == CookedMovieCodec::Vp9 && vp9_index.frames == 3u : vp9_index.empty(),
+           "a VP9 movie: a table only where the build decodes VP9");
+    vp9[0x28] = 1;
+    expect(index_cooked_movie(vp9.data(), vp9.size()).empty(), "a VP9 movie's colour word is 0 (the stream's own)");
     std::vector<std::uint8_t> av1 = movie;
     av1[0x24] = 1;
     av1[0x28] = 1;
@@ -470,6 +530,19 @@ void test_replacement_catches_up() {
     }
     expect(keys == std::vector<bool>({true, false, false, false, true, false, false, false, true, false, false, false}),
            "AV1's key frames are found");
+    keys.clear();
+    unit = kVp9Frames;
+    for (const std::uint32_t size : kVp9Sizes) {
+        keys.push_back(movie_vp9_starts_at(unit, size));
+        unit += size;
+    }
+    expect(keys == std::vector<bool>({true, false, false, false, true, false, false, false, true, false, false, false}),
+           "VP9's key frames are found");
+    expect(!movie_vp9_starts_at(kVp9Frames, 0u) && !movie_vp9_starts_at(nullptr, 4u), "no frame starts nothing");
+    const std::uint8_t profile3_key = 0xB0u;   // marker 2, profile 3, reserved 0, show_existing 0, key
+    const std::uint8_t profile3_inter = 0xB2u;  // ... frame_type 1
+    expect(movie_vp9_starts_at(&profile3_key, 1u) && !movie_vp9_starts_at(&profile3_inter, 1u),
+           "profile 3's flags sit a place lower");
 #if defined(_WIN32)
     std::vector<std::unique_ptr<std::vector<std::uint8_t>>> buffers;
     std::mutex buffers_mutex;
@@ -552,6 +625,79 @@ void test_replacement_catches_up() {
         });
     }
 #endif
+}
+
+// A VP9 replacement (the Switch version's HD cutscenes, where the build has libvpx) through the playback: a late start at
+// the key frame before it, every frame ahead and back, and a broken frame leaving the film shown.
+void test_vp9_replacement() {
+    if (!movie_vp9_supported()) return;
+    std::vector<std::unique_ptr<std::vector<std::uint8_t>>> buffers;
+    std::mutex buffers_mutex;
+    const auto stager = [&](std::uint64_t size) {
+        const std::lock_guard<std::mutex> lock(buffers_mutex);
+        buffers.push_back(std::make_unique<std::vector<std::uint8_t>>(size));
+        TextureBackend::UploadChunk chunk{};
+        chunk.cpu_base = buffers.back()->data();
+        chunk.size = size;
+        return chunk;
+    };
+    const std::vector<std::uint8_t> disc = cooked_movie(12);
+    MovieFrameMark mark{};
+    const char name[] = "/MovieData/Switch.thp";
+    std::memcpy(mark.name.data(), name, sizeof(name));
+    mark.frame_rate = 30.0f;
+    mark.data = disc.data();
+    mark.size = disc.size();
+    mark.width = 16;
+    mark.height = 16;
+    const std::filesystem::path root = galaxy::test_temp_path("nebula-movie-vp9");
+    const auto play = [&](const std::vector<std::uint8_t>& replacement, std::int32_t frame, const auto& check) {
+        std::filesystem::remove_all(root);
+        std::filesystem::create_directories(root);
+        std::ofstream(root / "Switch.nmov", std::ios::binary)
+            .write(reinterpret_cast<const char*>(replacement.data()), static_cast<std::streamsize>(replacement.size()));
+        MoviePlayback playback;
+        playback.configure({root}, stager);
+        mark.frame = frame;
+        check(playback);
+        playback.shutdown();
+        std::filesystem::remove_all(root);
+    };
+    const auto grey = [](const MovieFrame* shown) {
+        return shown != nullptr && shown->staging ? int{shown->staging->cpu_base[shown->offsets[0]]} : -1;
+    };
+    const auto shows = [&](MoviePlayback& playback, int want) {
+        int seen = -1;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::abs(seen - want) > 1 && std::chrono::steady_clock::now() < deadline) {
+            seen = grey(playback.frame(mark));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::abs(seen - want) <= 1;
+    };
+    play(vp9_movie([](std::uint32_t f) { return f < 8u; }), 9, [&](MoviePlayback& playback) {
+        expect(shows(playback, 40 + 16 * 9), "a late VP9 start: frame 9 through the key frame at 8 alone");
+        expect(playback.stats().cooked_failed == 0u, "and no VP9 frame before it was tried");
+    });
+    play(vp9_movie([](std::uint32_t) { return false; }), 0, [&](MoviePlayback& playback) {
+        bool right = true;
+        for (const std::int32_t wanted : {0, 1, 2, 3, 4, 5, 11, 6, 2, 9, 0}) {
+            mark.frame = wanted;
+            right &= shows(playback, 40 + 16 * wanted);
+        }
+        expect(right, "VP9 frames in turn, ahead and back show themselves");
+    });
+    play(vp9_movie([](std::uint32_t f) { return f == 0u; }), 0, [&](MoviePlayback& playback) {
+        expect(shows(playback, 128), "the disc's film plays while the VP9 replacement is read");
+        bool there = true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (int after = 0; after < 20 && std::chrono::steady_clock::now() < deadline;) {
+            there &= grey(playback.frame(mark)) == 128;
+            after += playback.stats().cooked_failed != 0u ? 1 : 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        expect(playback.stats().cooked_failed != 0u && there, "a VP9 frame that does not decode leaves the disc's film");
+    });
 }
 
 // The movie thread may be done with the job before the call that gave it comes back: even then the decoder ends there.
@@ -751,6 +897,7 @@ int main() {
     test_ended_in_the_job();
     test_movie_thread();
     test_replacement_catches_up();
+    test_vp9_replacement();
     test_overtaken();
     if (failures == 0) std::cout << "movie playback tests passed\n";
     return failures == 0 ? 0 : 1;
