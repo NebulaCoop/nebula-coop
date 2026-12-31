@@ -43,8 +43,8 @@ jobs:
       matrix:
         language: [actions, c-cpp, java-kotlin, python, rust]
     steps:
-      - uses: actions/Checkout@v7
-      - uses: github/codeql-action/init@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           languages: ${{ matrix.language }}
           build-mode: none
@@ -52,7 +52,7 @@ jobs:
             paths-ignore:
               - native/petari
               - third_party
-      - uses: github/codeql-action/analyze@v4
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           category: /language:${{ matrix.language }}
           output: sarif-results
@@ -79,7 +79,7 @@ jobs:
                   run["results"] = [r for r in results if owned(r)]
                   print(f"{path.name}: dropped {len(results) - len(run['results'])} of {len(results)} results")
               path.write_text(json.dumps(sarif))
-      - uses: github/codeql-action/upload-sarif@v4
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4
         with:
           sarif_file: sarif-results
           category: /language:${{ matrix.language }}

@@ -22,3 +22,14 @@ updates:
       # moves to compileSdk 37.
       - dependency-name: "androidx.core:core-ktx"
         versions: [">= 1.19"]
+
+  # The actions our workflows use, pinned by commit (each with its version in a comment on the same line, which Dependabot
+  # keeps up to date). Only the workflows: the composite actions in .github/actions are upstream Nebula's, and change with
+  # its syncs.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns: ["*"]
