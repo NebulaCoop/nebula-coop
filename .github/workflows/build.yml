@@ -26,6 +26,12 @@ env:
   # Whose runs the Changes, Earlier build and Android check jobs look at: this branch's, or this pull request's.
   BUILD_BRANCH: ${{ github.head_ref || github.ref_name }}
   BUILD_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+  # The LLVM the game module's row generator and the Android build take (.github/actions/llvm), release.yml's: the
+  # archive is held against its SHA-256 (gh api repos/llvm/llvm-project/releases/tags/llvmorg-<version> gives a new one's).
+  LLVM_VERSION: '22.1.6'
+  LLVM_SHA256_WINDOWS: 657343edf361ca463bd642e39c74b251c6338b96cdbd55ff277555298b027696
+  # The Rust every job builds with, release.yml's.
+  RUST_TOOLCHAIN: '1.100.1'
   # The SDL host's dependencies (platform/sdl/CMakeLists.txt, NEBULA_DEPS), at the versions cmake/vulkan_deps.cmake
   # pins for the Windows build.
   SDL_TAG: release-3.4.18
@@ -66,7 +72,7 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       follow: ${{ steps.filter.outputs.follow }}
     steps:
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         if: github.event_name != 'workflow_dispatch'
         with:
           # A pull request: its merge commit and the base branch it was merged onto (the first parent).
@@ -99,6 +105,8 @@ jobs:
                 tools/compile_metallib.py | tools/programs_msl.cpp | tools/utility_msl.cpp | tools/msl_check.mm | \
                 tools/narrow_float_audit.py | tools/gate/unit_list.py | tools/gate/unit-tests.tsv)
                   game=true; android=true ;;
+                # The pinned LLVM the game module and Android jobs fetch.
+                .github/actions/llvm/* | tools/llvm_toolchain.py) game=true; android=true ;;
                 tools/enter_msvc_environment.ps1) installer=true ;;
                 # A submodule's new commit shows as its path alone: nebulanet and web are never built here.
                 *.md | docs/* | LICENSE | .github/* | nebulanet | nebulanet/* | web | web/* | tools/*) ;;
@@ -323,10 +331,12 @@ jobs:
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
       SCCACHE_GHA_ENABLED: "true"
     steps:
-      - uses: actions/Checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
       - name: Start sccache
         run: sccache --start-server
       # The program (packs the disc) and the library the game loads beside it (nebula_import.dll: a start with mods
@@ -335,7 +345,7 @@ jobs:
         run: cargo build --release --locked -p nebula-import
       - name: Test
         run: cargo test --locked -p nebula-import
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: windows-import
           path: |
@@ -371,7 +381,7 @@ jobs:
       # (core.autocrlf=false): the Windows runner's git would check out CRLF.
       - name: Check out with the repository's line endings
         run: git config --global core.autocrlf false
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
@@ -383,13 +393,13 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check numpy pillow
           echo "exe=$(python -c 'import sys; print(sys.executable.replace(chr(92), "/"))')" >> "$GITHUB_OUTPUT"
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1
         with:
           arch: x64
       # The libraries CMake builds at configure time (zlib, xz, libarchive, the FidelityFX SDK) and the downloaded
       # Vulkan sources: each is skipped when its files are already in the build tree.
       - name: Cache configure-time dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: |
             build/host/archive-deps
@@ -404,14 +414,14 @@ jobs:
         shell: bash
         run: echo "version=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
       - name: Cache the compiled shader stages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: |
             build/host/generated/programs_dxil.bin.stages
             build/host/generated/programs_spirv.bin.stages
           key: host-programs-${{ matrix.vulkan }}-${{ steps.image.outputs.version }}-${{ hashFiles('runtime/src/render/**', 'runtime/include/**', 'tools/dev/**', 'cmake/vulkan_deps.cmake') }}
           restore-keys: host-programs-${{ matrix.vulkan }}-${{ steps.image.outputs.version }}-
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
       - name: Start sccache
         run: sccache --start-server
       - name: Configure
@@ -427,7 +437,7 @@ jobs:
         run: ctest --test-dir build/host --output-on-failure
       # The Vulkan build makes both programs: the test build's.
       - if: matrix.vulkan == 'ON'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: windows-hosts
           path: |
@@ -437,7 +447,7 @@ jobs:
           if-no-files-found: error
       # The shader tools the Android build runs on this machine (platform/sdl's NEBULA_HOST_TOOLS).
       - if: matrix.vulkan == 'ON'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: spirv-tools
           path: |
@@ -457,31 +467,23 @@ jobs:
     env:
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
       SCCACHE_GHA_ENABLED: "true"
-      LLVM_VERSION: '22.1.6'
     steps:
       # Upstream's source checks read files byte for byte (a "\n" in what they look for), as its own clones are made
       # (core.autocrlf=false): the Windows runner's git would check out CRLF.
       - name: Check out with the repository's line endings
         run: git config --global core.autocrlf false
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
       - name: LLVM
         # The row generator needs libclang 21 or later (tools/lumacore/instrument.py); the runner's is older. The
         # release's LLVM, as release.yml's game job takes it.
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o llvm.tar.xz \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
-          mkdir llvm
-          tar -xJf llvm.tar.xz -C llvm --strip-components=1
-          rm llvm.tar.xz
-          llvm/bin/clang --version
+        # Into the runner's temporary folder's llvm, held against LLVM_SHA256_WINDOWS (tools/llvm_toolchain.py).
+        uses: ./.github/actions/llvm
       # Archive deps (zlib, xz, libarchive) built at configure time: skip when already built.
       - name: Cache configure-time dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: |
             build/game/archive-deps
@@ -489,7 +491,7 @@ jobs:
       # The row generator's outputs (tools/lumacore/instrument.py, NEBULA_LUMA_CACHE): a unit none of whose files
       # changed is taken from here instead of parsed again. Entries no build used are dropped before saving.
       - name: Cache the row generator's outputs
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: ${{ runner.temp }}/luma-cache
           key: game-luma-${{ hashFiles('tools/lumacore/*.py') }}-${{ github.sha }}
@@ -498,7 +500,7 @@ jobs:
         id: started
         shell: bash
         run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
       - name: Start sccache
         run: sccache --start-server
       - name: Build
@@ -516,7 +518,7 @@ jobs:
           CACHE: ${{ runner.temp }}/luma-cache
           STARTED: ${{ steps.started.outputs.at }}
         run: tools/ci/prune_luma_cache.sh "$CACHE" "$STARTED"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: windows-game-module
           path: build/game/smg_game.dll
@@ -532,14 +534,14 @@ jobs:
       cancel-in-progress: true
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
           sparse-checkout: |
             LICENSE
             THIRD-PARTY-NOTICES.md
             docs/TEST_BUILDS.md
           sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           pattern: windows-*
           path: dist
@@ -558,7 +560,7 @@ jobs:
           for name in bin/x64/dxc.exe bin/x64/dxcompiler.dll bin/x64/dxil.dll LICENSE-MS.txt LICENCE-MIT.txt LICENSE-LLVM.txt; do
             cp "$RUNNER_TEMP/dxc/$name" dist/dxc/
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: nebula-windows-x64
           path: dist
@@ -567,6 +569,9 @@ jobs:
 
   linux:
     name: Linux
+    # An unfinished port: its check shows how it did, but its failure doesn't make the run fail (Build result is the
+    # gate, and it doesn't wait for this job).
+    continue-on-error: true
     # Needs the game module job: if the game module doesn't build, the Linux binary is useless.
     needs: [changes, game]
     if: needs.changes.outputs.game == 'true'
@@ -578,7 +583,7 @@ jobs:
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
       SCCACHE_GHA_ENABLED: "true"
     steps:
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
@@ -597,8 +602,10 @@ jobs:
             libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev \
             clang-22 libclang1-22 libclang-common-22-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
       - name: Dependencies
         run: |
           mkdir -p deps && cd deps
@@ -614,17 +621,17 @@ jobs:
           pin KhronosGroup/SPIRV-Headers "$SPIRV_HEADERS_COMMIT" glslang-src/External/spirv-tools/external/spirv-headers
       # As the Windows jobs: compiles through sccache, the compiled shader stages and the row generator's outputs kept
       # between runs (see the Host and Game module jobs).
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
       - name: Start sccache
         run: sccache --start-server
       - name: Cache the compiled shader stages
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: build/host/generated/programs_spirv.bin.stages
           key: linux-programs-${{ hashFiles('runtime/src/render/**', 'runtime/include/**', 'tools/dev/**', 'cmake/vulkan_deps.cmake') }}
           restore-keys: linux-programs-
       - name: Cache the row generator's outputs
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: ${{ runner.temp }}/luma-cache
           key: linux-luma-${{ hashFiles('tools/lumacore/*.py') }}-${{ github.sha }}
@@ -667,7 +674,7 @@ jobs:
           cp LICENSE THIRD-PARTY-NOTICES.md docs/TEST_BUILDS.md dist/
           # Artifacts drop file modes: a tar keeps the programs executable.
           tar -C dist -czf nebula-linux-x64.tar.gz .
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: nebula-linux-x64
           path: nebula-linux-x64.tar.gz
@@ -711,6 +718,9 @@ jobs:
 
   android:
     name: Android
+    # An unfinished port: its check shows how it did, but its failure doesn't make the run fail (Build result is the
+    # gate, and it doesn't wait for this job).
+    continue-on-error: true
     # The Vulkan host build's shader tools compile the SPIR-V the APK carries; on a change to platform/android alone
     # the host isn't built, so this job builds the two tools itself. A failed host or game module stops it, and so
     # does a newer run already building Android (Android check).
@@ -724,34 +734,27 @@ jobs:
       cancel-in-progress: true
     runs-on: windows-2025
     env:
-      LLVM_VERSION: '22.1.6'
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
       SCCACHE_GHA_ENABLED: "true"
     steps:
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-linux-android
       # The importer's crates, built where build_apk.ps1 puts them (CARGO_TARGET_DIR).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           workspaces: ". -> build/android/cargo"
       - name: LLVM
         # The game module's row generator runs on this machine and needs libclang 21 or later
         # (tools/lumacore/instrument.py); the NDK has none and the runner's is 20. The Game module job's LLVM: the APK
         # step names it in LLVM_ROOT, which native/CMakeLists.txt looks in first.
-        shell: bash
-        run: |
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o llvm.tar.xz \
-            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/clang+llvm-$LLVM_VERSION-x86_64-pc-windows-msvc.tar.xz"
-          mkdir llvm
-          tar -xJf llvm.tar.xz -C llvm --strip-components=1
-          rm llvm.tar.xz
-          llvm/bin/clang --version
+        # Into the runner's temporary folder's llvm, held against LLVM_SHA256_WINDOWS (tools/llvm_toolchain.py).
+        uses: ./.github/actions/llvm
       - name: Android SDK
         run: |
           $sdkmanager = Join-Path $env:ANDROID_HOME 'cmdline-tools\latest\bin\sdkmanager.bat'
@@ -778,17 +781,17 @@ jobs:
           pin bylaws/libadrenotools 8fae8ce254dfc1344527e05301e43f37dea2df80 libadrenotools-8fae8ce
           pin bylaws/liblinkernsbypass aa3975893d83ef1bc84c321ec60c65fbf1287887 libadrenotools-8fae8ce/lib/linkernsbypass
       - if: needs.host.result == 'success'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: spirv-tools
           path: build/spirv-tools
       - if: needs.host.result != 'success'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1
         with:
           arch: x64
       - if: needs.host.result != 'success'
         name: Cache configure-time dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: |
             build/host/archive-deps
@@ -806,7 +809,7 @@ jobs:
           Copy-Item build/host/galaxy_native_spirv.exe, build/host/galaxy_utility_spirv.exe build/spirv-tools
       # As the Windows jobs: compiles through sccache, and the row generator's outputs kept between runs.
       - name: Cache the row generator's outputs
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: ${{ runner.temp }}/luma-cache
           key: android-luma-${{ hashFiles('tools/lumacore/*.py') }}-${{ github.sha }}
@@ -815,7 +818,7 @@ jobs:
         id: started
         shell: bash
         run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
-      - uses: mozilla-actions/sccache-action@v0.0.11
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
       - name: Start sccache
         run: sccache --start-server
       - name: APK
@@ -838,12 +841,12 @@ jobs:
         run: tools/ci/prune_luma_cache.sh "$CACHE" "$STARTED"
       - name: Logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: android-build-logs
           path: build/android/*.log
           retention-days: 7
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: nebula-android
           path: |
@@ -854,6 +857,9 @@ jobs:
 
   macos:
     name: macOS
+    # An unfinished port: its check shows how it did, but its failure doesn't make the run fail (Build result is the
+    # gate, and it doesn't wait for this job).
+    continue-on-error: true
     # Apple silicon only (the runner's own processor), as platform/apple/build_macos.sh builds it:
     # the Metal renderer, Apple's host and the game module, packed as Nebula.app. Not in Build result's needs: the
     # Mac port isn't finished, so it doesn't block a merge.
@@ -872,18 +878,20 @@ jobs:
       LIBCLANG_LLVM_VERSION: '22.1.6'
       MOLTENVK_TAG: v1.4.2
     steps:
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # The built-in mods, packed in the lumalink submodule (cmake/nebula_builtin_mods.cmake).
       - name: Built-in mods
         run: git submodule update --init --depth 1 lumalink
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master on 2026-12-10; the toolchain is RUST_TOOLCHAIN
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
       - name: Ninja
         run: brew install ninja
       # LLVM and the libc++ build_libcxx.sh makes from its sources: the slow part, kept until either changes.
       - name: Cache the toolchain
         id: toolchain
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: ${{ runner.temp }}/apple/toolchain
           key: macos-toolchain-arm64-${{ env.LLVM_VERSION }}-${{ hashFiles('platform/apple/build_libcxx.sh') }}
@@ -902,7 +910,7 @@ jobs:
       # (lib/clang/<version>/include) are kept from LLVM's package. The toolchain's own LLVM 19 is too old for it.
       - name: Cache the row generator's libclang
         id: libclang
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
         with:
           path: ${{ runner.temp }}/libclang
           key: macos-libclang-arm64-${{ env.LIBCLANG_LLVM_VERSION }}
@@ -947,7 +955,7 @@ jobs:
         run: |
           mkdir -p dist
           cp "$RUNNER_TEMP/apple-build/Nebula-macOS.zip" docs/TEST_BUILDS.md dist/
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: nebula-macos-arm64
           path: dist
@@ -963,7 +971,7 @@ jobs:
       cancel-in-progress: true
     runs-on: windows-2025
     steps:
-      - uses: actions/Checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       # Setup and the install root's Nebula.exe (installer/native) compiled as build-native-setup.ps1 compiles them, with
       # warnings as errors, against a stand-in build_info.h: the release build needs a whole game to pack, this does not.
       - name: Native Setup compiles
